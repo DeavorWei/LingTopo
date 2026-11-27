@@ -126,6 +126,22 @@
           </div>
         </section>
 
+        <!-- Rack U Height Section -->
+        <section class="cfg-card">
+          <div class="cfg-head">
+            <strong>3. 项目机柜 U 高 (Rack U Height)</strong>
+            <span class="preset-lbl">默认新建机柜高度，调整后将批量更新当前项目机柜</span>
+          </div>
+
+          <RackUHeightPicker v-model="defaultRackU" />
+
+          <div v-if="!initMode" class="rack-u-sync-row">
+            <n-checkbox v-model:checked="applyRackUToAll">
+              保存时同步批量调整当前项目全部机柜 U 高为 {{ defaultRackU }}U
+            </n-checkbox>
+          </div>
+        </section>
+
         <!-- Default location summary -->
         <section class="default-strip">
           <span class="def-lbl">新建设备默认位置：</span>
@@ -205,9 +221,11 @@ import {
   NFormItem,
   NFormItemGi,
   NGrid,
+  NCheckbox,
   useMessage,
   type DataTableColumns
 } from 'naive-ui'
+import RackUHeightPicker from '@/components/RackUHeightPicker.vue'
 import { useWorkspaceStore } from '@/stores/workspace'
 import { api } from '@/api/client'
 import type { ProjectSettings } from '@/types/models'
@@ -252,6 +270,9 @@ const regionItems = ref<EditableRegion[]>([])
 const roomItems = ref<EditableRoom[]>([])
 const defaultRegion = ref<string | null>(null)
 const defaultRoom = ref<string | null>(null)
+const defaultRackU = ref<number>(42)
+const loadedDefaultRackU = ref<number>(42)
+const applyRackUToAll = ref<boolean>(false)
 const loadedSnapshot = ref<ProjectSettings | null>(null)
 
 const newRegionInput = ref('')
@@ -493,6 +514,9 @@ watch(
       }))
       defaultRegion.value = settings.default_region || null
       defaultRoom.value = settings.default_room || null
+      defaultRackU.value = settings.default_rack_u || 42
+      loadedDefaultRackU.value = defaultRackU.value
+      applyRackUToAll.value = false
 
       if (proj) {
         metaForm.name = proj.name
@@ -509,6 +533,12 @@ watch(
     }
   }
 )
+
+watch(defaultRackU, (val) => {
+  if (!props.initMode && val !== loadedDefaultRackU.value) {
+    applyRackUToAll.value = true
+  }
+})
 
 function buildRenames() {
   const regionRenames: Record<string, string> = {}
@@ -566,6 +596,8 @@ async function saveSettings() {
       rooms,
       default_region: defaultRegion.value || '',
       default_room: defaultRoom.value || '',
+      default_rack_u: defaultRackU.value,
+      apply_rack_u_to_all: applyRackUToAll.value || defaultRackU.value !== loadedDefaultRackU.value,
       setup_completed: true,
       region_renames: regionRenames,
       room_renames: roomRenames
@@ -610,6 +642,7 @@ async function skipInitSetup() {
       rooms: [],
       default_region: '',
       default_room: '',
+      default_rack_u: 42,
       setup_completed: true
     }
     const saved = await api.updateProjectSettings(pid, {
@@ -739,6 +772,12 @@ function onDialogVisibilityChange(val: boolean) {
   font-size: 12.5px;
   font-weight: 600;
   color: #334155;
+}
+
+.rack-u-sync-row {
+  margin-top: 10px;
+  padding-top: 8px;
+  border-top: 1px dashed #cbd5e1;
 }
 
 .meta-panel {

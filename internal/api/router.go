@@ -663,6 +663,24 @@ func NewRouter(deps *ServerDeps) *gin.Engine {
 				okResp(c, gin.H{"updated": true})
 			})
 
+			proj.PATCH("/racks/batch-u", func(c *gin.Context) {
+				var req struct {
+					TotalU int `json:"total_u"`
+				}
+				if err := c.ShouldBindJSON(&req); err != nil {
+					errResp(c, http.StatusBadRequest, err)
+					return
+				}
+				pid := c.Param("pid")
+				affected, err := deps.RackSvc.BatchUpdateTotalU(pid, req.TotalU)
+				if err != nil {
+					errResp(c, http.StatusBadRequest, err)
+					return
+				}
+				deps.WSHub.BroadcastProjectUpdate(pid, c.GetHeader("X-Client-ID"), "racks_batch_u_updated", "project", "devices", "racks")
+				okResp(c, gin.H{"affected_count": affected, "total_u": req.TotalU})
+			})
+
 			proj.GET("/stats/bom", func(c *gin.Context) {
 				bom, err := deps.LinkSvc.GetBOMSummary(c.Param("pid"))
 				if err != nil {

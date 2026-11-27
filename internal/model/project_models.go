@@ -241,24 +241,27 @@ type ProjectRoomItem struct {
 	Remark string `json:"remark"`
 }
 
-// ProjectSettings stores project-level spatial planning (regions & rooms) and initialization state in project_meta.
+// ProjectSettings stores project-level spatial planning (regions, rooms, default rack U) and initialization state in project_meta.
 type ProjectSettings struct {
 	Regions        []string          `json:"regions"`
 	Rooms          []ProjectRoomItem `json:"rooms"`
 	DefaultRegion  string            `json:"default_region"`
 	DefaultRoom    string            `json:"default_room"`
+	DefaultRackU   int               `json:"default_rack_u"`
 	SetupCompleted bool              `json:"setup_completed"`
 }
 
-// UpdateProjectSettingsRequest updates project-level regions/rooms and cascades renames across devices, cabinets, and links.
+// UpdateProjectSettingsRequest updates project-level regions/rooms/rack-U and cascades renames or batch rack U updates across devices, cabinets, and links.
 type UpdateProjectSettingsRequest struct {
-	Regions        []string          `json:"regions"`
-	Rooms          []ProjectRoomItem `json:"rooms"`
-	DefaultRegion  string            `json:"default_region"`
-	DefaultRoom    string            `json:"default_room"`
-	SetupCompleted bool              `json:"setup_completed"`
-	RegionRenames  map[string]string `json:"region_renames,omitempty"`
-	RoomRenames    map[string]string `json:"room_renames,omitempty"`
+	Regions         []string          `json:"regions"`
+	Rooms           []ProjectRoomItem `json:"rooms"`
+	DefaultRegion   string            `json:"default_region"`
+	DefaultRoom     string            `json:"default_room"`
+	DefaultRackU    int               `json:"default_rack_u"`
+	ApplyRackUToAll bool              `json:"apply_rack_u_to_all,omitempty"`
+	SetupCompleted  bool              `json:"setup_completed"`
+	RegionRenames   map[string]string `json:"region_renames,omitempty"`
+	RoomRenames     map[string]string `json:"room_renames,omitempty"`
 }
 
 // TopologyRestoreOptions configures how a link-matrix Excel restores links and canvas layout.

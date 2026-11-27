@@ -215,6 +215,8 @@ export const api = {
   listRacks: (pid: string) => http.get<any, ProjectCabinet[]>(`/projects/${pid}/racks`),
   updateRack: (pid: string, rackId: string, payload: { total_u: number; sort_order: number; remark: string }) =>
     http.put<any, { updated: boolean }>(`/projects/${pid}/racks/${rackId}`, payload),
+  batchUpdateRackU: (pid: string, totalU: number) =>
+    http.patch<any, { affected_count: number; total_u: number }>(`/projects/${pid}/racks/batch-u`, { total_u: totalU }),
   getBOMSummary: (pid: string) => http.get<any, BOMSummaryResponse>(`/projects/${pid}/stats/bom`),
 
   // Excel & LLD / PDF Downloads

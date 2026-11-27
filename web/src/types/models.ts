@@ -311,10 +311,12 @@ export interface ProjectSettings {
   rooms: ProjectRoomItem[]
   default_region: string
   default_room: string
+  default_rack_u: number
   setup_completed: boolean
 }
 
 export interface UpdateProjectSettingsPayload extends ProjectSettings {
+  apply_rack_u_to_all?: boolean
   region_renames?: Record<string, string>
   room_renames?: Record<string, string>
 }

@@ -4,12 +4,83 @@ import (
 	"database/sql"
 	"fmt"
 	"sort"
+	"strconv"
 	"strings"
 
 	"github.com/google/uuid"
 	"lingtopo/internal/database"
 	"lingtopo/internal/model"
 )
+
+const (
+	MinRackU     = 4
+	MaxRackU     = 60
+	DefaultRackU = 42
+)
+
+// ValidateRackU ensures a rack U height falls within the supported [MinRackU, MaxRackU] range.
+func ValidateRackU(totalU int) error {
+	if totalU < MinRackU || totalU > MaxRackU {
+		return fmt.Errorf("机柜总 U 高须在 %dU ~ %dU 之间", MinRackU, MaxRackU)
+	}
+	return nil
+}
+
+// GetProjectDefaultRackU reads the project-level default rack U height from project_meta, defaulting to 42.
+func GetProjectDefaultRackU(q interface{ QueryRow(string, ...any) *sql.Row }) int {
+	var raw string
+	if err := q.QueryRow(`SELECT value FROM project_meta WHERE key = 'settings_default_rack_u'`).Scan(&raw); err != nil {
+		return DefaultRackU
+	}
+	v, err := strconv.Atoi(strings.TrimSpace(raw))
+	if err != nil || ValidateRackU(v) != nil {
+		return DefaultRackU
+	}
+	return v
+}
+
+// EnsureProjectCabinetsMaterializedTx creates missing project_cabinets rows for devices using defaultU.
+func EnsureProjectCabinetsMaterializedTx(q interface {
+	Exec(string, ...any) (sql.Result, error)
+}, defaultU int) error {
+	if ValidateRackU(defaultU) != nil {
+		defaultU = DefaultRackU
+	}
+	_, err := q.Exec(`
+		INSERT OR IGNORE INTO project_cabinets (id, region, room, cabinet, total_u, sort_order, remark)
+		SELECT 'cab_' || lower(hex(randomblob(6))),
+		       COALESCE(NULLIF(TRIM(region), ''), '默认区域'),
+		       TRIM(room),
+		       TRIM(cabinet),
+		       ?, 0, ''
+		FROM project_devices
+		WHERE TRIM(room) != '' AND TRIM(cabinet) != ''
+		GROUP BY COALESCE(NULLIF(TRIM(region), ''), '默认区域'), TRIM(room), TRIM(cabinet)
+	`, defaultU)
+	return err
+}
+
+// BatchUpdateProjectRackUTx updates project_meta default rack U and batch-updates all cabinets in the project.
+func BatchUpdateProjectRackUTx(tx *sql.Tx, totalU int) (int64, error) {
+	if err := ValidateRackU(totalU); err != nil {
+		return 0, err
+	}
+	if err := EnsureProjectCabinetsMaterializedTx(tx, totalU); err != nil {
+		return 0, err
+	}
+	if _, err := tx.Exec(
+		`INSERT INTO project_meta(key, value) VALUES('settings_default_rack_u', ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value`,
+		strconv.Itoa(totalU),
+	); err != nil {
+		return 0, err
+	}
+	res, err := tx.Exec(`UPDATE project_cabinets SET total_u = ?`, totalU)
+	if err != nil {
+		return 0, err
+	}
+	aff, _ := res.RowsAffected()
+	return aff, nil
+}
 
 // RackService handles structured U-position validation, conflict detection, and rack elevation views.
 type RackService struct {
@@ -46,7 +117,7 @@ func EnsureCabinetAndValidateUTx(
 		return false, "", nil
 	}
 
-	// Ensure cabinet row exists with default 42U
+	// Ensure cabinet row exists with project default U height
 	var cabID string
 	var totalU int
 	qErr := tx.QueryRow(`
@@ -54,11 +125,11 @@ func EnsureCabinetAndValidateUTx(
 	`, region, room, cabinet).Scan(&cabID, &totalU)
 	if qErr == sql.ErrNoRows {
 		cabID = "cab_" + strings.ReplaceAll(uuid.NewString()[:12], "-", "")
-		totalU = 42
+		totalU = GetProjectDefaultRackU(tx)
 		if _, insErr := tx.Exec(`
 			INSERT INTO project_cabinets (id, region, room, cabinet, total_u, sort_order, remark)
-			VALUES (?, ?, ?, ?, 42, 0, '')
-		`, cabID, region, room, cabinet); insErr != nil {
+			VALUES (?, ?, ?, ?, ?, 0, '')
+		`, cabID, region, room, cabinet, totalU); insErr != nil {
 			return false, "", insErr
 		}
 	} else if qErr != nil {
@@ -188,25 +259,17 @@ func ComputeDeviceUConflicts(pdb *sql.DB) (map[string]string, error) {
 	return conflicts, nil
 }
 
-// ListRacks returns all cabinets in a project with full 42U->1U device placement and conflict info.
+// ListRacks returns all cabinets in a project with full U-slot device placement and conflict info.
 func (s *RackService) ListRacks(projectID string) ([]model.ProjectCabinet, error) {
 	pdb, err := s.projMgr.GetProjectDB(projectID)
 	if err != nil {
 		return nil, err
 	}
 
+	defaultU := GetProjectDefaultRackU(pdb)
+
 	// Ensure any (region, room, cabinet) referenced by project_devices is materialized in project_cabinets
-	_, _ = pdb.Exec(`
-		INSERT OR IGNORE INTO project_cabinets (id, region, room, cabinet, total_u, sort_order, remark)
-		SELECT 'cab_' || lower(hex(randomblob(6))),
-		       COALESCE(NULLIF(TRIM(region), ''), '默认区域'),
-		       TRIM(room),
-		       TRIM(cabinet),
-		       42, 0, ''
-		FROM project_devices
-		WHERE TRIM(room) != '' AND TRIM(cabinet) != ''
-		GROUP BY COALESCE(NULLIF(TRIM(region), ''), '默认区域'), TRIM(room), TRIM(cabinet)
-	`)
+	_ = EnsureProjectCabinetsMaterializedTx(pdb, defaultU)
 
 	conflictMap, err := ComputeDeviceUConflicts(pdb)
 	if err != nil {
@@ -231,7 +294,7 @@ func (s *RackService) ListRacks(projectID string) ([]model.ProjectCabinet, error
 			return nil, err
 		}
 		if c.TotalU <= 0 {
-			c.TotalU = 42
+			c.TotalU = defaultU
 		}
 		c.Devices = []model.RackDeviceSlot{}
 		c.Conflicts = []string{}
@@ -298,8 +361,8 @@ func (s *RackService) ListRacks(projectID string) ([]model.ProjectCabinet, error
 
 // UpdateCabinet modifies cabinet total_u (4~60), sort_order, or remark.
 func (s *RackService) UpdateCabinet(projectID, cabinetID string, totalU, sortOrder int, remark string) error {
-	if totalU < 4 || totalU > 60 {
-		return fmt.Errorf("机柜总 U 高须在 4U ~ 60U 之间")
+	if err := ValidateRackU(totalU); err != nil {
+		return err
 	}
 	pdb, err := s.projMgr.GetProjectDB(projectID)
 	if err != nil {
@@ -315,6 +378,31 @@ func (s *RackService) UpdateCabinet(projectID, cabinetID string, totalU, sortOrd
 		return fmt.Errorf("未找到指定机柜记录")
 	}
 	return nil
+}
+
+// BatchUpdateTotalU sets the project default rack U height and batch-updates all cabinets in the project.
+func (s *RackService) BatchUpdateTotalU(projectID string, totalU int) (int64, error) {
+	if err := ValidateRackU(totalU); err != nil {
+		return 0, err
+	}
+	pdb, err := s.projMgr.GetProjectDB(projectID)
+	if err != nil {
+		return 0, err
+	}
+	tx, err := pdb.Begin()
+	if err != nil {
+		return 0, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	affected, err := BatchUpdateProjectRackUTx(tx, totalU)
+	if err != nil {
+		return 0, err
+	}
+	if err := tx.Commit(); err != nil {
+		return 0, err
+	}
+	return affected, nil
 }
 
 func rackKey(region, room, cabinet string) string {

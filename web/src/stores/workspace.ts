@@ -34,6 +34,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     rooms: [],
     default_region: '',
     default_room: '',
+    default_rack_u: 42,
     setup_completed: true
   })
   const bom = ref<BOMSummaryResponse>({
@@ -179,6 +180,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
       rooms: [],
       default_region: '',
       default_room: '',
+      default_rack_u: 42,
       setup_completed: true
     }
     sendWSSubscribe('')
@@ -211,6 +213,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
       rooms: [],
       default_region: '',
       default_room: '',
+      default_rack_u: 42,
       setup_completed: true
     }
   }

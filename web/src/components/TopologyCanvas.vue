@@ -20,6 +20,10 @@
           <span>区域/机房框</span>
         </div>
         <div class="hud-sep"></div>
+        <n-button size="tiny" secondary type="primary" @click="autoLayoutByRegion">
+          <template #icon><Layers :size="13" /></template>
+          按区域自动排版
+        </n-button>
         <n-button size="tiny" secondary type="primary" @click="autoLayoutByRoom">
           <template #icon><LayoutGrid :size="13" /></template>
           按机房自动排版
@@ -227,7 +231,7 @@ import {
   useMessage,
   type DataTableColumns
 } from 'naive-ui'
-import { LayoutGrid, ZoomIn, ZoomOut, Maximize2, MousePointer2, Cable, X, Plus } from 'lucide-vue-next'
+import { Layers, LayoutGrid, ZoomIn, ZoomOut, Maximize2, MousePointer2, Cable, X, Plus } from 'lucide-vue-next'
 import { useWorkspaceStore } from '@/stores/workspace'
 import { api } from '@/api/client'
 import type { DeviceInterface, ProjectDevice, ProjectLink } from '@/types/models'
@@ -295,6 +299,7 @@ const store = useWorkspaceStore()
 const wrapperRef = ref<HTMLDivElement | null>(null)
 const containerRef = ref<HTMLDivElement | null>(null)
 const showRoomFrames = ref(true)
+const frameGroupMode = ref<'room' | 'region'>('room')
 const interactionMode = ref<'select' | 'connect'>('select')
 
 let graph: Graph | null = null
@@ -366,6 +371,76 @@ const canvasDevicesCount = computed(() => store.devices.filter((d) => d.on_canva
 
 const NODE_W = 190
 const NODE_H = 74
+const HOST_LINE_H = 16
+const HOST_MAX_PX = 168
+
+function charVisualPx(ch: string): number {
+  const code = ch.charCodeAt(0)
+  if (code > 0xff) return 13.5
+  if ('WM@%#&'.includes(ch)) return 10.2
+  if ((code >= 65 && code <= 90) || (code >= 48 && code <= 57)) return 8.3
+  if ('ilI1-.:/|'.includes(ch)) return 5.2
+  return 7.5
+}
+
+function wrapHostnameLines(hostname: string): string[] {
+  const raw = (hostname || '').trim()
+  if (!raw) return ['']
+  const out: string[] = []
+  for (const segment of raw.split(/\r?\n/)) {
+    let cur = ''
+    let curPx = 0
+    for (const ch of segment) {
+      const w = charVisualPx(ch)
+      if (cur.length > 0 && curPx + w > HOST_MAX_PX) {
+        let breakAt = -1
+        const minKeep = Math.max(1, Math.floor(cur.length * 0.45))
+        for (let i = cur.length - 1; i >= Math.max(minKeep, cur.length - 8); i--) {
+          if ('-_/.: '.includes(cur[i])) {
+            breakAt = i
+            break
+          }
+        }
+        if (breakAt >= 0) {
+          out.push(cur.slice(0, breakAt + 1))
+          cur = cur.slice(breakAt + 1) + ch
+          curPx = Array.from(cur).reduce((sum, c) => sum + charVisualPx(c), 0)
+        } else {
+          out.push(cur)
+          cur = ch
+          curPx = w
+        }
+      } else {
+        cur += ch
+        curPx += w
+      }
+    }
+    if (cur.length > 0) out.push(cur)
+  }
+  return out.length > 0 ? out : [raw]
+}
+
+function getDeviceNodeLayout(hostname: string) {
+  const lines = wrapHostnameLines(hostname)
+  const extraH = Math.max(0, lines.length - 1) * HOST_LINE_H
+  return {
+    text: lines.join('\n'),
+    nodeH: NODE_H + extraH,
+    hostRefY: 40 + extraH / 2,
+    subRefY: 59 + extraH
+  }
+}
+
+function formatCanvasCabinetUText(dev: ProjectDevice): string {
+  if (dev.u_start !== null && dev.u_start !== undefined && dev.u_start > 0) {
+    const h = Math.max(1, dev.u_height || 1)
+    return h <= 1 ? `${dev.u_start}U` : `${dev.u_start}U-${dev.u_start + h - 1}U`
+  }
+  if (dev.u_range_text) {
+    return dev.u_range_text.replace(/\bU(\d+)\b/gi, '$1U')
+  }
+  return ''
+}
 
 function setInteractionMode(mode: 'select' | 'connect') {
   interactionMode.value = mode
@@ -785,7 +860,8 @@ function computePairParallelMetrics(pairA: string, pairB: string, total: number)
   const nx = -dy / dist
   const ny = dx / dist
 
-  const projHalfSpan = Math.abs(nx) * (NODE_W / 2 - 12) + Math.abs(ny) * (NODE_H / 2 - 9)
+  const halfH = Math.min(nA.getBBox().height, nB.getBBox().height) / 2
+  const projHalfSpan = Math.abs(nx) * (NODE_W / 2 - 12) + Math.abs(ny) * Math.max(20, halfH - 9)
   const spacing = total <= 1 ? 0 : Math.min(22, Math.max(12, (projHalfSpan * 2) / (total - 1)))
 
   const segLen = Math.max(24, dist - 110)
@@ -979,15 +1055,17 @@ function syncGraphFromStore() {
     for (const dev of onCanvasDevs) {
       const theme = categoryTheme(dev)
       const isSelected = store.selectedDeviceId === dev.id || activeHighlightId === dev.id
-      const locStr = [dev.cabinet, dev.u_range_text].filter(Boolean).join('·') || dev.room || '未落柜'
+      const uLabel = formatCanvasCabinetUText(dev)
+      const locStr = [dev.cabinet, uLabel].filter(Boolean).join('·') || dev.room || '未落柜'
       const subText = `${truncateText(dev.model, 22)} (${dev.used_ports}/${dev.total_ports})`
+      const layout = getDeviceNodeLayout(dev.hostname)
 
       graph.addNode({
         id: dev.id,
         x: dev.canvas_x || 160,
         y: dev.canvas_y || 140,
         width: NODE_W,
-        height: NODE_H,
+        height: layout.nodeH,
         zIndex: 10,
         data: { deviceId: dev.id, region: dev.region, room: dev.room },
         ports: makeDevicePortAttrs(),
@@ -1002,7 +1080,7 @@ function syncGraphFromStore() {
         attrs: {
           card: {
             width: NODE_W,
-            height: NODE_H,
+            height: layout.nodeH,
             rx: 7,
             ry: 7,
             fill: theme.bg,
@@ -1028,7 +1106,7 @@ function syncGraphFromStore() {
             fontFamily: 'Microsoft YaHei, sans-serif'
           },
           locText: {
-            text: truncateText(locStr, 14),
+            text: truncateText(locStr, 18),
             refX: NODE_W - 8,
             refY: 11,
             textAnchor: 'end',
@@ -1038,9 +1116,10 @@ function syncGraphFromStore() {
             fontFamily: 'Consolas, Microsoft YaHei, sans-serif'
           },
           hostText: {
-            text: truncateText(dev.hostname, 21),
+            text: layout.text,
+            lineHeight: `${HOST_LINE_H}px`,
             refX: 0.5,
-            refY: 40,
+            refY: layout.hostRefY,
             textAnchor: 'middle',
             textVerticalAnchor: 'middle',
             fill: '#0f172a',
@@ -1051,7 +1130,7 @@ function syncGraphFromStore() {
           subText: {
             text: subText,
             refX: 0.5,
-            refY: 59,
+            refY: layout.subRefY,
             textAnchor: 'middle',
             textVerticalAnchor: 'middle',
             fill: '#64748b',
@@ -1261,6 +1340,75 @@ function edgeVisualStyle(usage: string, isCrossRoom: boolean, count: number, isI
   }
 }
 
+function resolveDeviceRegion(data: { region?: string; room?: string }): string {
+  const r = (data?.region || '').trim()
+  if (r && r !== '默认区域') return r
+  const rm = (data?.room || '').trim()
+  if (rm && store.roomRegionMap[rm]) return store.roomRegionMap[rm]
+  if (r === '默认区域') return '默认区域'
+  return ''
+}
+
+function classifyDeviceTier(dev: ProjectDevice, degree: number): number {
+  const role = (dev.role || '').toLowerCase()
+  const host = (dev.hostname || '').toLowerCase()
+  const cat = (dev.category || '').toLowerCase()
+  const text = `${role} ${host}`
+
+  if (cat === 'router' || cat === 'firewall' || text.includes('出口') || text.includes('边界') || text.includes('fw') || text.includes('rt')) {
+    return 0
+  }
+  if (dev.form_factor === 'chassis' || text.includes('核心') || text.includes('core') || text.includes('spine')) {
+    return 1
+  }
+  if (text.includes('汇聚') || text.includes('agg') || text.includes('dist')) {
+    return 2
+  }
+  if (cat === 'server' || cat === 'storage' || text.includes('服务器') || text.includes('srv') || text.includes('存储')) {
+    return 4
+  }
+  if (text.includes('接入') || text.includes('access') || text.includes('leaf') || text.includes('tor')) {
+    return 3
+  }
+  if (degree >= 4) {
+    return 2
+  }
+  return 3
+}
+
+function orderTierDevices(devs: ProjectDevice[], haMap: Map<string, Set<string>>): ProjectDevice[] {
+  const sorted = [...devs].sort((a, b) => {
+    const rmCmp = (a.room || '').localeCompare(b.room || '', 'zh-CN')
+    if (rmCmp !== 0) return rmCmp
+    const cabCmp = (a.cabinet || '').localeCompare(b.cabinet || '', 'zh-CN')
+    if (cabCmp !== 0) return cabCmp
+    return a.hostname.localeCompare(b.hostname, 'zh-CN')
+  })
+  const tierIdSet = new Set(sorted.map((d) => d.id))
+  const byId = new Map(sorted.map((d) => [d.id, d]))
+  const visited = new Set<string>()
+  const out: ProjectDevice[] = []
+
+  for (const d of sorted) {
+    if (visited.has(d.id)) continue
+    visited.add(d.id)
+    out.push(d)
+    const partners = haMap.get(d.id)
+    if (partners) {
+      for (const pid of partners) {
+        if (!visited.has(pid) && tierIdSet.has(pid)) {
+          const p = byId.get(pid)
+          if (p) {
+            visited.add(pid)
+            out.push(p)
+          }
+        }
+      }
+    }
+  }
+  return out
+}
+
 function renderRoomFramesOnly() {
   if (!graph) return
   const existingFrames = graph.getNodes().filter((n) => n.id.startsWith('room_frame_'))
@@ -1274,18 +1422,35 @@ function renderRoomFramesOnly() {
 
   for (const n of devNodes) {
     const data = n.getData()
+    const reg = resolveDeviceRegion(data || {})
     const room = (data?.room || '').trim()
-    if (!room) continue
-    const region = (data?.region || '').trim()
-    const title = region ? `${region} · ${room}` : room
+    let groupKey = ''
+    let title = ''
+
+    if (frameGroupMode.value === 'region') {
+      if (!reg) continue
+      groupKey = `region::${reg}`
+      title = `[区域] ${reg}`
+    } else if (room) {
+      const label = reg && reg !== '默认区域' ? `${reg} · ${room}` : room
+      groupKey = `room::${label}`
+      title = `[机房] ${label}`
+    } else if (reg) {
+      groupKey = `region_only::${reg}`
+      title = `[区域] ${reg}`
+    } else {
+      continue
+    }
+
     const pos = n.getPosition()
-    let g = groups.get(title)
+    const size = n.getSize()
+    let g = groups.get(groupKey)
     if (!g) {
       g = { title, xs: [], ys: [] }
-      groups.set(title, g)
+      groups.set(groupKey, g)
     }
-    g.xs.push(pos.x, pos.x + NODE_W)
-    g.ys.push(pos.y, pos.y + NODE_H)
+    g.xs.push(pos.x, pos.x + size.width)
+    g.ys.push(pos.y, pos.y + size.height)
   }
 
   let idx = 0
@@ -1334,7 +1499,7 @@ function renderRoomFramesOnly() {
           style: { pointerEvents: 'none' }
         },
         title: {
-          text: `[机房] ${g.title}`,
+          text: g.title,
           refX: 14,
           refY: 18,
           textAnchor: 'start',
@@ -1347,6 +1512,123 @@ function renderRoomFramesOnly() {
         }
       }
     })
+  }
+}
+
+async function autoLayoutByRegion() {
+  if (!store.currentProject) return
+  const onCanvas = store.devices.filter((d) => d.on_canvas)
+  if (onCanvas.length === 0) return
+
+  const onCanvasIds = new Set(onCanvas.map((d) => d.id))
+  const degreeMap = new Map<string, number>()
+  const haMap = new Map<string, Set<string>>()
+
+  for (const l of store.links) {
+    if (!onCanvasIds.has(l.src_device_id) || !onCanvasIds.has(l.dst_device_id)) continue
+    degreeMap.set(l.src_device_id, (degreeMap.get(l.src_device_id) || 0) + 1)
+    degreeMap.set(l.dst_device_id, (degreeMap.get(l.dst_device_id) || 0) + 1)
+    if (l.link_usage === 'peer-link' || l.link_usage === 'dad' || l.link_usage === 'stack-link') {
+      if (!haMap.has(l.src_device_id)) haMap.set(l.src_device_id, new Set())
+      if (!haMap.has(l.dst_device_id)) haMap.set(l.dst_device_id, new Set())
+      haMap.get(l.src_device_id)!.add(l.dst_device_id)
+      haMap.get(l.dst_device_id)!.add(l.src_device_id)
+    }
+  }
+
+  const byRegion = new Map<string, ProjectDevice[]>()
+  for (const d of onCanvas) {
+    const regKey = resolveDeviceRegion(d) || '未分配区域'
+    const arr = byRegion.get(regKey) || []
+    arr.push(d)
+    byRegion.set(regKey, arr)
+  }
+
+  const orderedKeys: string[] = []
+  const usedKeys = new Set<string>()
+  for (const r of store.uniqueRegions) {
+    if (byRegion.has(r) && !usedKeys.has(r)) {
+      orderedKeys.push(r)
+      usedKeys.add(r)
+    }
+  }
+  const restKeys = Array.from(byRegion.keys())
+    .filter((k) => !usedKeys.has(k) && k !== '默认区域' && k !== '未分配区域')
+    .sort((a, b) => a.localeCompare(b, 'zh-CN'))
+  orderedKeys.push(...restKeys)
+  if (byRegion.has('默认区域') && !usedKeys.has('默认区域')) orderedKeys.push('默认区域')
+  if (byRegion.has('未分配区域') && !usedKeys.has('未分配区域')) orderedKeys.push('未分配区域')
+
+  const colStep = 240
+  const maxCols = 4
+  const maxRegionCols = 3
+  const gapX = 130
+  const gapY = 130
+
+  const patches: { id: string; on_canvas: boolean; canvas_x: number; canvas_y: number }[] = []
+  let gridX = 80
+  let gridY = 90
+  let gridCol = 0
+  let rowMaxBlockH = 0
+
+  for (const key of orderedKeys) {
+    const list = byRegion.get(key) || []
+    const tiers: ProjectDevice[][] = [[], [], [], [], []]
+    for (const d of list) {
+      tiers[classifyDeviceTier(d, degreeMap.get(d.id) || 0)].push(d)
+    }
+
+    const subRows: ProjectDevice[][] = []
+    for (const tierList of tiers) {
+      if (tierList.length === 0) continue
+      const ordered = orderTierDevices(tierList, haMap)
+      for (let i = 0; i < ordered.length; i += maxCols) {
+        subRows.push(ordered.slice(i, i + maxCols))
+      }
+    }
+
+    const blockMaxCols = Math.max(1, ...subRows.map((rw) => rw.length))
+    const blockW = (blockMaxCols - 1) * colStep + NODE_W
+
+    if (gridCol >= maxRegionCols) {
+      gridX = 80
+      gridY += rowMaxBlockH + gapY
+      gridCol = 0
+      rowMaxBlockH = 0
+    }
+
+    let localY = 0
+    for (const rw of subRows) {
+      const rwW = (rw.length - 1) * colStep + NODE_W
+      const offsetX = Math.round((blockW - rwW) / 2)
+      let maxRowH = NODE_H
+      rw.forEach((d, cIdx) => {
+        const nodeH = getDeviceNodeLayout(d.hostname).nodeH
+        if (nodeH > maxRowH) maxRowH = nodeH
+        patches.push({
+          id: d.id,
+          on_canvas: true,
+          canvas_x: gridX + offsetX + cIdx * colStep,
+          canvas_y: gridY + localY
+        })
+      })
+      localY += maxRowH + 62
+    }
+
+    const blockH = Math.max(NODE_H, localY - 62)
+    if (blockH > rowMaxBlockH) rowMaxBlockH = blockH
+    gridX += blockW + gapX
+    gridCol++
+  }
+
+  frameGroupMode.value = 'region'
+  try {
+    await api.patchPositions(store.currentProject.id, patches)
+    await store.reloadProjectAll()
+    setTimeout(() => fitView(), 60)
+    message.success('已按区域自动分组排版')
+  } catch (e: any) {
+    message.error(e.message)
   }
 }
 
@@ -1369,19 +1651,26 @@ async function autoLayoutByRoom() {
 
   for (const [, list] of byRoom.entries()) {
     const cols = Math.min(3, Math.max(1, Math.ceil(Math.sqrt(list.length))))
-    list.forEach((d, idx) => {
-      const col = idx % cols
-      const row = Math.floor(idx / cols)
-      patches.push({
-        id: d.id,
-        on_canvas: true,
-        canvas_x: roomOriginX + col * 240,
-        canvas_y: roomOriginY + row * 135
+    let curY = roomOriginY
+    for (let start = 0; start < list.length; start += cols) {
+      const rw = list.slice(start, start + cols)
+      let maxRowH = NODE_H
+      rw.forEach((d, col) => {
+        const nodeH = getDeviceNodeLayout(d.hostname).nodeH
+        if (nodeH > maxRowH) maxRowH = nodeH
+        patches.push({
+          id: d.id,
+          on_canvas: true,
+          canvas_x: roomOriginX + col * 240,
+          canvas_y: curY
+        })
       })
-    })
+      curY += maxRowH + 62
+    }
     roomOriginX += cols * 240 + 110
   }
 
+  frameGroupMode.value = 'room'
   try {
     await api.patchPositions(store.currentProject.id, patches)
     await store.reloadProjectAll()
@@ -1539,7 +1828,7 @@ function truncateText(s: string, maxLen: number): string {
 }
 
 watch(
-  () => [store.devices, store.links, store.aggregateLinksMode, store.selectedDeviceId, showRoomFrames.value],
+  () => [store.devices, store.links, store.aggregateLinksMode, store.selectedDeviceId, showRoomFrames.value, frameGroupMode.value],
   () => {
     syncGraphFromStore()
   },
@@ -1586,6 +1875,7 @@ onBeforeUnmount(() => {
   display: flex;
   justify-content: space-between;
   align-items: center;
+  flex-wrap: wrap;
   pointer-events: none;
   gap: 12px;
 }
@@ -1597,6 +1887,7 @@ onBeforeUnmount(() => {
   padding: 5px 10px;
   display: flex;
   align-items: center;
+  flex-wrap: wrap;
   gap: 10px;
   pointer-events: auto;
   box-shadow: 0 4px 14px rgba(15, 23, 42, 0.08);

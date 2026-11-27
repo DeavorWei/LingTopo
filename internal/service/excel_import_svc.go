@@ -314,11 +314,12 @@ func (s *ExcelImportService) ImportDevicesExcel(projectID string, fileBytes []by
 			if regNorm == "" {
 				regNorm = "默认区域"
 			}
+			defaultRackU := GetProjectDefaultRackU(tx)
 			cabID := "cab_" + strings.ReplaceAll(uuid.NewString()[:12], "-", "")
 			_, _ = tx.Exec(`
 				INSERT OR IGNORE INTO project_cabinets (id, region, room, cabinet, total_u, sort_order, remark)
-				VALUES (?, ?, ?, ?, 42, 0, '')
-			`, cabID, regNorm, room, cabinet)
+				VALUES (?, ?, ?, ?, ?, 0, '')
+			`, cabID, regNorm, room, cabinet, defaultRackU)
 		}
 
 		// Check if hostname already exists in project -> Upsert (preserve coordinates, chassis cards, and links!)

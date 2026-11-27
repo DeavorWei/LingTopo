@@ -7,6 +7,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
@@ -461,6 +462,7 @@ func (s *ProjectService) GetProjectSettings(projectID string) (*model.ProjectSet
 		Rooms:         []model.ProjectRoomItem{},
 		DefaultRegion: strings.TrimSpace(meta["settings_default_region"]),
 		DefaultRoom:   strings.TrimSpace(meta["settings_default_room"]),
+		DefaultRackU:  GetProjectDefaultRackU(pdb),
 	}
 
 	if raw := strings.TrimSpace(meta["settings_regions_json"]); raw != "" {
@@ -606,11 +608,25 @@ func (s *ProjectService) UpdateProjectSettings(projectID string, req model.Updat
 		defaultRoom = ""
 	}
 
+	oldDefaultRackU := GetProjectDefaultRackU(pdb)
+	targetRackU := req.DefaultRackU
+	if targetRackU <= 0 {
+		targetRackU = oldDefaultRackU
+	} else if err := ValidateRackU(targetRackU); err != nil {
+		return nil, err
+	}
+
 	tx, err := pdb.Begin()
 	if err != nil {
 		return nil, err
 	}
 	defer func() { _ = tx.Rollback() }()
+
+	if req.ApplyRackUToAll || (req.DefaultRackU > 0 && targetRackU != oldDefaultRackU) {
+		if _, err := BatchUpdateProjectRackUTx(tx, targetRackU); err != nil {
+			return nil, err
+		}
+	}
 
 	renamed := false
 	now := time.Now().Format("2006-01-02 15:04:05")
@@ -669,6 +685,7 @@ func (s *ProjectService) UpdateProjectSettings(projectID string, req model.Updat
 		"settings_rooms_json":      string(roomsJSON),
 		"settings_default_region":  defaultRegion,
 		"settings_default_room":    defaultRoom,
+		"settings_default_rack_u":  strconv.Itoa(targetRackU),
 		"settings_setup_completed": setupStr,
 	}
 	for k, v := range pairs {

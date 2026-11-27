@@ -1046,6 +1046,160 @@ func TestTopologyRestoreFromLinkTableE2E(t *testing.T) {
 	}
 }
 
+// Test 6: Project Settings Default Rack U Height & Batch Rack U Adjustment Sync
+func TestProjectRackUBatchAdjustAndSettingsSync(t *testing.T) {
+	env := setupTestServer(t, 10*1024*1024)
+	defer env.cleanup()
+
+	var proj model.ProjectRegistry
+	if code := env.doJSON(http.MethodPost, "/api/v1/projects", map[string]any{
+		"name": "机柜U高批量调整测试",
+	}, &proj); code != http.StatusOK {
+		t.Fatalf("create project failed: %d", code)
+	}
+
+	// 1. Default rack U on new project should be 42
+	var s0 model.ProjectSettings
+	if code := env.doJSON(http.MethodGet, fmt.Sprintf("/api/v1/projects/%s/settings", proj.ID), nil, &s0); code != http.StatusOK {
+		t.Fatalf("get settings failed: %d", code)
+	}
+	if s0.DefaultRackU != 42 {
+		t.Fatalf("expected initial default_rack_u=42, got %d", s0.DefaultRackU)
+	}
+
+	// 2. Add two devices in two cabinets -> both start at 42U; U45 should be rejected while 42U
+	u40 := 40
+	u45 := 45
+	u1 := 1
+	var d1, d2 model.ProjectDevice
+	if code := env.doJSON(http.MethodPost, fmt.Sprintf("/api/v1/projects/%s/devices", proj.ID), map[string]any{
+		"hostname":    "RACK-SW-01",
+		"template_id": "builtin_sw_24ge_4x",
+		"region":      "核心区",
+		"room":        "A机房",
+		"cabinet":     "R01",
+		"u_start":     u40,
+	}, &d1); code != http.StatusOK {
+		t.Fatalf("create RACK-SW-01 failed: %d", code)
+	}
+	if code := env.doJSON(http.MethodPost, fmt.Sprintf("/api/v1/projects/%s/devices", proj.ID), map[string]any{
+		"hostname":    "RACK-SW-02",
+		"template_id": "builtin_sw_24ge_4x",
+		"region":      "核心区",
+		"room":        "A机房",
+		"cabinet":     "R02",
+		"u_start":     u1,
+	}, &d2); code != http.StatusOK {
+		t.Fatalf("create RACK-SW-02 failed: %d", code)
+	}
+	if code := env.doJSON(http.MethodPost, fmt.Sprintf("/api/v1/projects/%s/devices", proj.ID), map[string]any{
+		"hostname":    "RACK-SW-OVER",
+		"template_id": "builtin_sw_24ge_4x",
+		"region":      "核心区",
+		"room":        "A机房",
+		"cabinet":     "R01",
+		"u_start":     u45,
+	}, nil); code != http.StatusBadRequest {
+		t.Fatalf("expected U45 in 42U cabinet to return 400, got %d", code)
+	}
+
+	// 3. Update Project Settings to 47U -> batch updates existing cabinets to 47U
+	var s1 model.ProjectSettings
+	if code := env.doJSON(http.MethodPut, fmt.Sprintf("/api/v1/projects/%s/settings", proj.ID), model.UpdateProjectSettingsRequest{
+		Regions:        []string{"核心区"},
+		Rooms:          []model.ProjectRoomItem{{Name: "A机房", Region: "核心区"}},
+		DefaultRackU:   47,
+		SetupCompleted: true,
+	}, &s1); code != http.StatusOK {
+		t.Fatalf("update settings 47U failed: %d", code)
+	}
+	if s1.DefaultRackU != 47 {
+		t.Fatalf("expected default_rack_u=47, got %d", s1.DefaultRackU)
+	}
+
+	var racks1 []model.ProjectCabinet
+	env.doJSON(http.MethodGet, fmt.Sprintf("/api/v1/projects/%s/racks", proj.ID), nil, &racks1)
+	if len(racks1) != 2 {
+		t.Fatalf("expected 2 racks, got %d", len(racks1))
+	}
+	for _, rk := range racks1 {
+		if rk.TotalU != 47 || rk.HasConflict {
+			t.Fatalf("expected rack %s at 47U with no conflict, got total_u=%d conflict=%v", rk.Cabinet, rk.TotalU, rk.HasConflict)
+		}
+	}
+
+	// 4. Add a new cabinet R03 at U45 -> should inherit project default 47U and succeed
+	var d3 model.ProjectDevice
+	if code := env.doJSON(http.MethodPost, fmt.Sprintf("/api/v1/projects/%s/devices", proj.ID), map[string]any{
+		"hostname":    "RACK-SW-03",
+		"template_id": "builtin_sw_24ge_4x",
+		"region":      "核心区",
+		"room":        "A机房",
+		"cabinet":     "R03",
+		"u_start":     u45,
+	}, &d3); code != http.StatusOK {
+		t.Fatalf("create RACK-SW-03 at U45 in 47U project failed: %d", code)
+	}
+	var racks2 []model.ProjectCabinet
+	env.doJSON(http.MethodGet, fmt.Sprintf("/api/v1/projects/%s/racks", proj.ID), nil, &racks2)
+	for _, rk := range racks2 {
+		if rk.Cabinet == "R03" && rk.TotalU != 47 {
+			t.Fatalf("expected new rack R03 to inherit 47U, got %d", rk.TotalU)
+		}
+	}
+
+	// 5. Batch adjust to 36U -> R01 (U40) and R03 (U45) should flag conflicts
+	if code := env.doJSON(http.MethodPatch, fmt.Sprintf("/api/v1/projects/%s/racks/batch-u", proj.ID), map[string]any{
+		"total_u": 36,
+	}, nil); code != http.StatusOK {
+		t.Fatalf("batch-u 36U failed: %d", code)
+	}
+	var racks36 []model.ProjectCabinet
+	env.doJSON(http.MethodGet, fmt.Sprintf("/api/v1/projects/%s/racks", proj.ID), nil, &racks36)
+	for _, rk := range racks36 {
+		if rk.TotalU != 36 {
+			t.Fatalf("expected rack %s at 36U, got %d", rk.Cabinet, rk.TotalU)
+		}
+		if (rk.Cabinet == "R01" || rk.Cabinet == "R03") && !rk.HasConflict {
+			t.Fatalf("expected rack %s to have conflict at 36U", rk.Cabinet)
+		}
+	}
+
+	// 6. Batch adjust via PATCH /racks/batch-u with manual value 50U -> updates all 3 racks, clears conflicts, and syncs settings.default_rack_u
+	var batchRes struct {
+		AffectedCount int `json:"affected_count"`
+		TotalU        int `json:"total_u"`
+	}
+	if code := env.doJSON(http.MethodPatch, fmt.Sprintf("/api/v1/projects/%s/racks/batch-u", proj.ID), map[string]any{
+		"total_u": 50,
+	}, &batchRes); code != http.StatusOK {
+		t.Fatalf("batch-u 50U failed: %d", code)
+	}
+	if batchRes.AffectedCount != 3 || batchRes.TotalU != 50 {
+		t.Fatalf("unexpected batch-u response: %+v", batchRes)
+	}
+
+	var s2 model.ProjectSettings
+	env.doJSON(http.MethodGet, fmt.Sprintf("/api/v1/projects/%s/settings", proj.ID), nil, &s2)
+	if s2.DefaultRackU != 50 {
+		t.Fatalf("expected settings.default_rack_u synced to 50, got %d", s2.DefaultRackU)
+	}
+	var racks3 []model.ProjectCabinet
+	env.doJSON(http.MethodGet, fmt.Sprintf("/api/v1/projects/%s/racks", proj.ID), nil, &racks3)
+	for _, rk := range racks3 {
+		if rk.TotalU != 50 || rk.HasConflict {
+			t.Fatalf("expected rack %s batch-updated to 50U without conflict, got total_u=%d conflict=%v", rk.Cabinet, rk.TotalU, rk.HasConflict)
+		}
+	}
+
+	// 7. Out-of-range U height (3 or 61) should be rejected
+	if code := env.doJSON(http.MethodPatch, fmt.Sprintf("/api/v1/projects/%s/racks/batch-u", proj.ID), map[string]any{
+		"total_u": 61,
+	}, nil); code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for out-of-range 61U, got %d", code)
+	}
+}
+
 func makeSamplePNGDataURL() string {
 	img := image.NewRGBA(image.Rect(0, 0, 120, 60))
 	for y := 0; y < 60; y++ {

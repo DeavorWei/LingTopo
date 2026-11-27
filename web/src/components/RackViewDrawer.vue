@@ -5,9 +5,18 @@
     placement="right"
     @update:show="$emit('update:modelValue', $event)"
   >
-    <n-drawer-content title="机柜立面排布图 (Rack Elevation)" closable>
+    <n-drawer-content closable>
+      <template #header>
+        <div class="rack-drawer-header">
+          <span>机柜立面排布图 (Rack Elevation)</span>
+          <n-button size="small" secondary type="primary" @click="openBatchUModal">
+            批量调整U高
+          </n-button>
+        </div>
+      </template>
+
       <div v-if="store.racks.length === 0" class="rack-empty">
-        当前工程暂无已填写「机房 + 机柜编号」的设备。为设备设置机房、机柜和起始 U 位后，将在此实时生成 42U→1U 机柜立面图。
+        当前工程暂无已填写「机房 + 机柜编号」的设备。为设备设置机房、机柜和起始 U 位后，将在此实时生成 {{ store.projectSettings.default_rack_u || 42 }}U→1U 机柜立面图。
       </div>
 
       <div v-else class="rack-drawer-body">
@@ -34,17 +43,16 @@
                 <strong>{{ cab.room }} · {{ cab.cabinet }}</strong>
                 <span class="u-cap">({{ cab.total_u }}U)</span>
               </div>
-              <n-popover placement="bottom" trigger="click" :width="210">
+              <n-popover placement="bottom" trigger="click" :width="280">
                 <template #trigger>
                   <n-button text size="tiny" style="color: #93c5fd">设U高</n-button>
                 </template>
                 <div style="display: flex; flex-direction: column; gap: 8px">
                   <div style="font-size: 12px; color: #334155">调整机柜总高度 (U)：</div>
-                  <n-select
-                    :value="cab.total_u"
-                    :options="uHeightOptions"
-                    size="small"
-                    @update:value="(val: number) => changeCabinetTotalU(cab, val)"
+                  <RackUHeightPicker
+                    :model-value="cab.total_u"
+                    compact
+                    @update:model-value="(val: number) => changeCabinetTotalU(cab, val)"
                   />
                 </div>
               </n-popover>
@@ -70,10 +78,10 @@
                   v-if="row.device"
                   class="u-device"
                   :class="[deviceColorClass(row.device), { 'single-u': row.span === 1 }]"
+                  :title="`${row.device.hostname} (${row.device.model}${row.device.role ? ' · ' + row.device.role : ''})`"
                   @click="selectDeviceFromRack(row.device.device_id)"
                 >
                   <div class="dv-host mono">{{ row.device.hostname }}</div>
-                  <div class="dv-model">{{ row.device.model }}</div>
                 </div>
                 <div v-else class="u-free"></div>
               </div>
@@ -87,12 +95,36 @@
       </div>
     </n-drawer-content>
   </n-drawer>
+
+  <n-modal
+    v-model:show="batchUModalVisible"
+    preset="card"
+    title="批量调整项目机柜 U 高"
+    style="width: min(520px, 92vw)"
+    :mask-closable="false"
+  >
+    <div class="batch-u-body">
+      <div class="batch-u-desc">
+        调整后将同步更新「项目设置」中的默认机柜 U 高，并将当前项目全部 {{ store.racks.length }} 个机柜批量调整为所选 U 高。
+      </div>
+      <RackUHeightPicker v-model="batchRackU" />
+    </div>
+    <template #footer>
+      <div class="modal-footer-end">
+        <n-button @click="batchUModalVisible = false">取消</n-button>
+        <n-button type="primary" :loading="savingBatchU" @click="applyBatchRackU">
+          确认批量调整
+        </n-button>
+      </div>
+    </template>
+  </n-modal>
 </template>
 
 <script setup lang="ts">
 import { ref, computed } from 'vue'
-import { NDrawer, NDrawerContent, NRadioGroup, NRadioButton, NPopover, NButton, NSelect, useMessage } from 'naive-ui'
+import { NDrawer, NDrawerContent, NRadioGroup, NRadioButton, NPopover, NButton, NModal, useMessage } from 'naive-ui'
 import { AlertTriangle } from 'lucide-vue-next'
+import RackUHeightPicker from '@/components/RackUHeightPicker.vue'
 import { useWorkspaceStore } from '@/stores/workspace'
 import { api } from '@/api/client'
 import type { ProjectCabinet, RackDeviceSlot } from '@/types/models'
@@ -103,13 +135,9 @@ const emit = defineEmits<{ (e: 'update:modelValue', v: boolean): void }>()
 const store = useWorkspaceStore()
 const message = useMessage()
 const selectedRoom = ref('')
-
-const uHeightOptions = [
-  { value: 42, label: '42U (标准机柜)' },
-  { value: 45, label: '45U' },
-  { value: 47, label: '47U' },
-  { value: 48, label: '48U (高密机柜)' }
-]
+const batchUModalVisible = ref(false)
+const batchRackU = ref(42)
+const savingBatchU = ref(false)
 
 const rackRooms = computed(() => {
   const s = new Set<string>()
@@ -177,7 +205,7 @@ function deviceColorClass(dv: RackDeviceSlot): string {
 }
 
 async function changeCabinetTotalU(cab: ProjectCabinet, newTotalU: number) {
-  if (!store.currentProject) return
+  if (!store.currentProject || newTotalU === cab.total_u) return
   try {
     await api.updateRack(store.currentProject.id, cab.id, {
       total_u: newTotalU,
@@ -191,6 +219,26 @@ async function changeCabinetTotalU(cab: ProjectCabinet, newTotalU: number) {
   }
 }
 
+function openBatchUModal() {
+  batchRackU.value = store.projectSettings.default_rack_u || 42
+  batchUModalVisible.value = true
+}
+
+async function applyBatchRackU() {
+  if (!store.currentProject) return
+  savingBatchU.value = true
+  try {
+    const res = await api.batchUpdateRackU(store.currentProject.id, batchRackU.value)
+    await store.reloadProjectAll()
+    batchUModalVisible.value = false
+    message.success(`已将当前项目机柜（共 ${res.affected_count} 个）及默认 U 高调整为 ${res.total_u}U`)
+  } catch (e: any) {
+    message.error(e.message)
+  } finally {
+    savingBatchU.value = false
+  }
+}
+
 function selectDeviceFromRack(deviceId: string) {
   store.selectedDeviceId = deviceId
   emit('update:modelValue', false)
@@ -198,6 +246,30 @@ function selectDeviceFromRack(deviceId: string) {
 </script>
 
 <style scoped>
+.rack-drawer-header {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+
+.batch-u-body {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.batch-u-desc {
+  font-size: 13px;
+  color: #475569;
+  line-height: 1.5;
+}
+
+.modal-footer-end {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+}
+
 .rack-empty {
   padding: 56px;
   text-align: center;
@@ -347,21 +419,12 @@ function selectDeviceFromRack(deviceId: string) {
 .u-device.single-u {
   flex-direction: row;
   align-items: center;
-  justify-content: space-between;
-  gap: 6px;
+  justify-content: flex-start;
 }
 
 .dv-host {
   font-size: 11.5px;
   font-weight: 700;
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-
-.dv-model {
-  font-size: 10px;
-  opacity: 0.8;
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
