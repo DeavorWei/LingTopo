@@ -24,10 +24,15 @@
           <template #icon><Layers :size="13" /></template>
           按区域自动排版
         </n-button>
-        <n-button size="tiny" secondary type="primary" @click="autoLayoutByRoom">
-          <template #icon><LayoutGrid :size="13" /></template>
-          按机房自动排版
-        </n-button>
+        <n-tooltip trigger="hover" placement="bottom">
+          <template #trigger>
+            <n-button size="tiny" secondary type="primary" @click="onRoomLayoutBtnClick">
+              <template #icon><LayoutGrid :size="13" /></template>
+              按机房自动排版
+            </n-button>
+          </template>
+          单击：在区域排版基础上按机房排版；双击：仅按机房排版
+        </n-tooltip>
       </div>
 
       <div class="hud-pill">
@@ -299,14 +304,28 @@ const store = useWorkspaceStore()
 const wrapperRef = ref<HTMLDivElement | null>(null)
 const containerRef = ref<HTMLDivElement | null>(null)
 const showRoomFrames = ref(true)
-const frameGroupMode = ref<'room' | 'region'>('room')
+const frameGroupMode = ref<'room' | 'region' | 'region_room' | 'room_only'>('room')
 const interactionMode = ref<'select' | 'connect'>('select')
 
 let graph: Graph | null = null
 let resizeObserver: ResizeObserver | null = null
 let posDebounceTimer: ReturnType<typeof setTimeout> | null = null
+let roomLayoutClickTimer: ReturnType<typeof setTimeout> | null = null
 const pendingPositions = new Map<string, { x: number; y: number }>()
 let isSyncingGraph = false
+
+function onRoomLayoutBtnClick() {
+  if (roomLayoutClickTimer) {
+    clearTimeout(roomLayoutClickTimer)
+    roomLayoutClickTimer = null
+    void autoLayoutByRoomOnly()
+    return
+  }
+  roomLayoutClickTimer = setTimeout(() => {
+    roomLayoutClickTimer = null
+    void autoLayoutByRegionThenRoom()
+  }, 250)
+}
 
 const bundleDialogVisible = ref(false)
 const activeBundleTitle = ref('')
@@ -1409,6 +1428,107 @@ function orderTierDevices(devs: ProjectDevice[], haMap: Map<string, Set<string>>
   return out
 }
 
+function buildCanvasLinkMaps(onCanvas: ProjectDevice[]) {
+  const onCanvasIds = new Set(onCanvas.map((d) => d.id))
+  const degreeMap = new Map<string, number>()
+  const haMap = new Map<string, Set<string>>()
+
+  for (const l of store.links) {
+    if (!onCanvasIds.has(l.src_device_id) || !onCanvasIds.has(l.dst_device_id)) continue
+    degreeMap.set(l.src_device_id, (degreeMap.get(l.src_device_id) || 0) + 1)
+    degreeMap.set(l.dst_device_id, (degreeMap.get(l.dst_device_id) || 0) + 1)
+    if (l.link_usage === 'peer-link' || l.link_usage === 'dad' || l.link_usage === 'stack-link') {
+      if (!haMap.has(l.src_device_id)) haMap.set(l.src_device_id, new Set())
+      if (!haMap.has(l.dst_device_id)) haMap.set(l.dst_device_id, new Set())
+      haMap.get(l.src_device_id)!.add(l.dst_device_id)
+      haMap.get(l.dst_device_id)!.add(l.src_device_id)
+    }
+  }
+  return { degreeMap, haMap }
+}
+
+function buildOrderedRegionKeys(keys: Iterable<string>): string[] {
+  const keySet = new Set(keys)
+  const ordered: string[] = []
+  const used = new Set<string>()
+  for (const r of store.uniqueRegions) {
+    if (keySet.has(r) && !used.has(r)) {
+      ordered.push(r)
+      used.add(r)
+    }
+  }
+  const rest = Array.from(keySet)
+    .filter((k) => !used.has(k) && k !== '默认区域' && k !== '未分配区域')
+    .sort((a, b) => a.localeCompare(b, 'zh-CN'))
+  ordered.push(...rest)
+  if (keySet.has('默认区域') && !used.has('默认区域')) ordered.push('默认区域')
+  if (keySet.has('未分配区域') && !used.has('未分配区域')) ordered.push('未分配区域')
+  return ordered
+}
+
+function buildOrderedRoomKeys(keys: Iterable<string>): string[] {
+  const keySet = new Set(keys)
+  const ordered: string[] = []
+  const used = new Set<string>()
+  for (const rm of store.uniqueRooms) {
+    if (keySet.has(rm) && !used.has(rm)) {
+      ordered.push(rm)
+      used.add(rm)
+    }
+  }
+  const rest = Array.from(keySet)
+    .filter((k) => !used.has(k) && k !== '未分配机房')
+    .sort((a, b) => a.localeCompare(b, 'zh-CN'))
+  ordered.push(...rest)
+  if (keySet.has('未分配机房') && !used.has('未分配机房')) ordered.push('未分配机房')
+  return ordered
+}
+
+function buildTierSubRows(
+  devs: ProjectDevice[],
+  degreeMap: Map<string, number>,
+  haMap: Map<string, Set<string>>,
+  maxCols: number
+): ProjectDevice[][] {
+  const tiers: ProjectDevice[][] = [[], [], [], [], []]
+  for (const d of devs) {
+    tiers[classifyDeviceTier(d, degreeMap.get(d.id) || 0)].push(d)
+  }
+  const subRows: ProjectDevice[][] = []
+  for (const tierList of tiers) {
+    if (tierList.length === 0) continue
+    const ordered = orderTierDevices(tierList, haMap)
+    for (let i = 0; i < ordered.length; i += maxCols) {
+      subRows.push(ordered.slice(i, i + maxCols))
+    }
+  }
+  return subRows
+}
+
+function measureAndLayoutSubRows(subRows: ProjectDevice[][], colStep: number, rowGapY: number) {
+  const blockMaxCols = Math.max(1, ...subRows.map((rw) => rw.length))
+  const width = (blockMaxCols - 1) * colStep + NODE_W
+  const items: { device: ProjectDevice; relX: number; relY: number }[] = []
+  let localY = 0
+  for (const rw of subRows) {
+    const rwW = (rw.length - 1) * colStep + NODE_W
+    const offsetX = Math.round((width - rwW) / 2)
+    let maxRowH = NODE_H
+    rw.forEach((d, cIdx) => {
+      const nodeH = getDeviceNodeLayout(d.hostname).nodeH
+      if (nodeH > maxRowH) maxRowH = nodeH
+      items.push({
+        device: d,
+        relX: offsetX + cIdx * colStep,
+        relY: localY
+      })
+    })
+    localY += maxRowH + rowGapY
+  }
+  const height = Math.max(NODE_H, localY - rowGapY)
+  return { width, height, items }
+}
+
 function renderRoomFramesOnly() {
   if (!graph) return
   const existingFrames = graph.getNodes().filter((n) => n.id.startsWith('room_frame_'))
@@ -1418,8 +1538,167 @@ function renderRoomFramesOnly() {
   if (!showRoomFrames.value) return
 
   const devNodes = graph.getNodes().filter((n) => !n.id.startsWith('room_frame_'))
-  const groups = new Map<string, { title: string; xs: number[]; ys: number[] }>()
+  const palette = [
+    { stroke: '#93c5fd', fill: 'rgba(219, 234, 254, 0.28)', outerFill: 'rgba(219, 234, 254, 0.18)', pill: '#1d4ed8' },
+    { stroke: '#6ee7b7', fill: 'rgba(209, 250, 229, 0.28)', outerFill: 'rgba(209, 250, 229, 0.18)', pill: '#047857' },
+    { stroke: '#fcd34d', fill: 'rgba(254, 243, 199, 0.28)', outerFill: 'rgba(254, 243, 199, 0.18)', pill: '#b45309' },
+    { stroke: '#c4b5fd', fill: 'rgba(237, 233, 254, 0.28)', outerFill: 'rgba(237, 233, 254, 0.18)', pill: '#6d28d9' }
+  ]
 
+  let idx = 0
+  const addFrameNode = (opts: {
+    x: number
+    y: number
+    width: number
+    height: number
+    zIndex: number
+    rx: number
+    fill: string
+    stroke: string
+    strokeWidth: number
+    dash: string
+    title: string
+    titleColor: string
+    fontSize: number
+    refX: number
+  }) => {
+    idx++
+    graph!.addNode({
+      id: `room_frame_${idx}`,
+      x: opts.x,
+      y: opts.y,
+      width: opts.width,
+      height: opts.height,
+      zIndex: opts.zIndex,
+      movable: false,
+      selectable: false,
+      data: { isRoomFrame: true },
+      markup: [
+        { tagName: 'rect', selector: 'box' },
+        { tagName: 'text', selector: 'title' }
+      ],
+      attrs: {
+        box: {
+          width: opts.width,
+          height: opts.height,
+          rx: opts.rx,
+          ry: opts.rx,
+          fill: opts.fill,
+          stroke: opts.stroke,
+          strokeWidth: opts.strokeWidth,
+          strokeDasharray: opts.dash,
+          style: { pointerEvents: 'none' }
+        },
+        title: {
+          text: opts.title,
+          refX: opts.refX,
+          refY: 18,
+          textAnchor: 'start',
+          textVerticalAnchor: 'middle',
+          fill: opts.titleColor,
+          fontSize: opts.fontSize,
+          fontWeight: 700,
+          fontFamily: 'Microsoft YaHei, sans-serif',
+          style: { pointerEvents: 'none' }
+        }
+      }
+    })
+  }
+
+  if (frameGroupMode.value === 'region_room') {
+    const regGroups = new Map<string, { title: string; xs: number[]; ys: number[]; hasInnerRoom: boolean }>()
+    const roomGroups = new Map<string, { title: string; xs: number[]; ys: number[] }>()
+
+    for (const n of devNodes) {
+      const data = n.getData()
+      const reg = resolveDeviceRegion(data || {})
+      const room = (data?.room || '').trim()
+      const pos = n.getPosition()
+      const size = n.getSize()
+
+      if (reg) {
+        let rg = regGroups.get(reg)
+        if (!rg) {
+          rg = { title: `[区域] ${reg}`, xs: [], ys: [], hasInnerRoom: false }
+          regGroups.set(reg, rg)
+        }
+        rg.xs.push(pos.x, pos.x + size.width)
+        rg.ys.push(pos.y, pos.y + size.height)
+        if (room) rg.hasInnerRoom = true
+      }
+
+      if (room) {
+        const rk = `${reg || '__noreg__'}::${room}`
+        let rmg = roomGroups.get(rk)
+        if (!rmg) {
+          rmg = { title: `[机房] ${room}`, xs: [], ys: [] }
+          roomGroups.set(rk, rmg)
+        }
+        rmg.xs.push(pos.x, pos.x + size.width)
+        rmg.ys.push(pos.y, pos.y + size.height)
+      }
+    }
+
+    let colorIdx = 0
+    for (const [, rg] of regGroups.entries()) {
+      const padX = rg.hasInnerRoom ? 46 : 28
+      const padTop = rg.hasInnerRoom ? 70 : 40
+      const padBot = rg.hasInnerRoom ? 38 : 24
+      const minX = Math.min(...rg.xs) - padX
+      const maxX = Math.max(...rg.xs) + padX
+      const minY = Math.min(...rg.ys) - padTop
+      const maxY = Math.max(...rg.ys) + padBot
+      const c = palette[colorIdx % palette.length]
+      colorIdx++
+
+      addFrameNode({
+        x: minX,
+        y: minY,
+        width: Math.max(260, maxX - minX),
+        height: Math.max(150, maxY - minY),
+        zIndex: 1,
+        rx: 12,
+        fill: c.outerFill,
+        stroke: c.stroke,
+        strokeWidth: 2.2,
+        dash: '12 6',
+        title: rg.title,
+        titleColor: c.pill,
+        fontSize: 13.5,
+        refX: 16
+      })
+    }
+
+    for (const [, rmg] of roomGroups.entries()) {
+      const padX = 24
+      const padTop = 36
+      const padBot = 20
+      const minX = Math.min(...rmg.xs) - padX
+      const maxX = Math.max(...rmg.xs) + padX
+      const minY = Math.min(...rmg.ys) - padTop
+      const maxY = Math.max(...rmg.ys) + padBot
+
+      addFrameNode({
+        x: minX,
+        y: minY,
+        width: Math.max(220, maxX - minX),
+        height: Math.max(120, maxY - minY),
+        zIndex: 2,
+        rx: 8,
+        fill: 'rgba(255, 255, 255, 0.58)',
+        stroke: '#64748b',
+        strokeWidth: 1.6,
+        dash: '6 4',
+        title: rmg.title,
+        titleColor: '#334155',
+        fontSize: 12,
+        refX: 12
+      })
+    }
+    return
+  }
+
+  const groups = new Map<string, { title: string; xs: number[]; ys: number[] }>()
   for (const n of devNodes) {
     const data = n.getData()
     const reg = resolveDeviceRegion(data || {})
@@ -1431,6 +1710,10 @@ function renderRoomFramesOnly() {
       if (!reg) continue
       groupKey = `region::${reg}`
       title = `[区域] ${reg}`
+    } else if (frameGroupMode.value === 'room_only') {
+      if (!room) continue
+      groupKey = `room_only::${room}`
+      title = `[机房] ${room}`
     } else if (room) {
       const label = reg && reg !== '默认区域' ? `${reg} · ${room}` : room
       groupKey = `room::${label}`
@@ -1453,14 +1736,7 @@ function renderRoomFramesOnly() {
     g.ys.push(pos.y, pos.y + size.height)
   }
 
-  let idx = 0
-  const palette = [
-    { stroke: '#93c5fd', fill: 'rgba(219, 234, 254, 0.28)', pill: '#1d4ed8' },
-    { stroke: '#6ee7b7', fill: 'rgba(209, 250, 229, 0.28)', pill: '#047857' },
-    { stroke: '#fcd34d', fill: 'rgba(254, 243, 199, 0.28)', pill: '#b45309' },
-    { stroke: '#c4b5fd', fill: 'rgba(237, 233, 254, 0.28)', pill: '#6d28d9' }
-  ]
-
+  let colorIdx = 0
   for (const [, g] of groups.entries()) {
     const padX = 28
     const padTop = 40
@@ -1469,48 +1745,24 @@ function renderRoomFramesOnly() {
     const maxX = Math.max(...g.xs) + padX
     const minY = Math.min(...g.ys) - padTop
     const maxY = Math.max(...g.ys) + padBot
-    const c = palette[idx % palette.length]
-    idx++
+    const c = palette[colorIdx % palette.length]
+    colorIdx++
 
-    graph.addNode({
-      id: `room_frame_${idx}`,
+    addFrameNode({
       x: minX,
       y: minY,
       width: Math.max(240, maxX - minX),
       height: Math.max(130, maxY - minY),
       zIndex: 1,
-      movable: false,
-      selectable: false,
-      data: { isRoomFrame: true },
-      markup: [
-        { tagName: 'rect', selector: 'box' },
-        { tagName: 'text', selector: 'title' }
-      ],
-      attrs: {
-        box: {
-          width: Math.max(240, maxX - minX),
-          height: Math.max(130, maxY - minY),
-          rx: 10,
-          ry: 10,
-          fill: c.fill,
-          stroke: c.stroke,
-          strokeWidth: 2,
-          strokeDasharray: '8 5',
-          style: { pointerEvents: 'none' }
-        },
-        title: {
-          text: g.title,
-          refX: 14,
-          refY: 18,
-          textAnchor: 'start',
-          textVerticalAnchor: 'middle',
-          fill: c.pill,
-          fontSize: 13,
-          fontWeight: 700,
-          fontFamily: 'Microsoft YaHei, sans-serif',
-          style: { pointerEvents: 'none' }
-        }
-      }
+      rx: 10,
+      fill: c.fill,
+      stroke: c.stroke,
+      strokeWidth: 2,
+      dash: '8 5',
+      title: g.title,
+      titleColor: c.pill,
+      fontSize: 13,
+      refX: 14
     })
   }
 }
@@ -1520,22 +1772,7 @@ async function autoLayoutByRegion() {
   const onCanvas = store.devices.filter((d) => d.on_canvas)
   if (onCanvas.length === 0) return
 
-  const onCanvasIds = new Set(onCanvas.map((d) => d.id))
-  const degreeMap = new Map<string, number>()
-  const haMap = new Map<string, Set<string>>()
-
-  for (const l of store.links) {
-    if (!onCanvasIds.has(l.src_device_id) || !onCanvasIds.has(l.dst_device_id)) continue
-    degreeMap.set(l.src_device_id, (degreeMap.get(l.src_device_id) || 0) + 1)
-    degreeMap.set(l.dst_device_id, (degreeMap.get(l.dst_device_id) || 0) + 1)
-    if (l.link_usage === 'peer-link' || l.link_usage === 'dad' || l.link_usage === 'stack-link') {
-      if (!haMap.has(l.src_device_id)) haMap.set(l.src_device_id, new Set())
-      if (!haMap.has(l.dst_device_id)) haMap.set(l.dst_device_id, new Set())
-      haMap.get(l.src_device_id)!.add(l.dst_device_id)
-      haMap.get(l.dst_device_id)!.add(l.src_device_id)
-    }
-  }
-
+  const { degreeMap, haMap } = buildCanvasLinkMaps(onCanvas)
   const byRegion = new Map<string, ProjectDevice[]>()
   for (const d of onCanvas) {
     const regKey = resolveDeviceRegion(d) || '未分配区域'
@@ -1544,21 +1781,7 @@ async function autoLayoutByRegion() {
     byRegion.set(regKey, arr)
   }
 
-  const orderedKeys: string[] = []
-  const usedKeys = new Set<string>()
-  for (const r of store.uniqueRegions) {
-    if (byRegion.has(r) && !usedKeys.has(r)) {
-      orderedKeys.push(r)
-      usedKeys.add(r)
-    }
-  }
-  const restKeys = Array.from(byRegion.keys())
-    .filter((k) => !usedKeys.has(k) && k !== '默认区域' && k !== '未分配区域')
-    .sort((a, b) => a.localeCompare(b, 'zh-CN'))
-  orderedKeys.push(...restKeys)
-  if (byRegion.has('默认区域') && !usedKeys.has('默认区域')) orderedKeys.push('默认区域')
-  if (byRegion.has('未分配区域') && !usedKeys.has('未分配区域')) orderedKeys.push('未分配区域')
-
+  const orderedKeys = buildOrderedRegionKeys(byRegion.keys())
   const colStep = 240
   const maxCols = 4
   const maxRegionCols = 3
@@ -1573,22 +1796,8 @@ async function autoLayoutByRegion() {
 
   for (const key of orderedKeys) {
     const list = byRegion.get(key) || []
-    const tiers: ProjectDevice[][] = [[], [], [], [], []]
-    for (const d of list) {
-      tiers[classifyDeviceTier(d, degreeMap.get(d.id) || 0)].push(d)
-    }
-
-    const subRows: ProjectDevice[][] = []
-    for (const tierList of tiers) {
-      if (tierList.length === 0) continue
-      const ordered = orderTierDevices(tierList, haMap)
-      for (let i = 0; i < ordered.length; i += maxCols) {
-        subRows.push(ordered.slice(i, i + maxCols))
-      }
-    }
-
-    const blockMaxCols = Math.max(1, ...subRows.map((rw) => rw.length))
-    const blockW = (blockMaxCols - 1) * colStep + NODE_W
+    const subRows = buildTierSubRows(list, degreeMap, haMap, maxCols)
+    const block = measureAndLayoutSubRows(subRows, colStep, 62)
 
     if (gridCol >= maxRegionCols) {
       gridX = 80
@@ -1597,27 +1806,17 @@ async function autoLayoutByRegion() {
       rowMaxBlockH = 0
     }
 
-    let localY = 0
-    for (const rw of subRows) {
-      const rwW = (rw.length - 1) * colStep + NODE_W
-      const offsetX = Math.round((blockW - rwW) / 2)
-      let maxRowH = NODE_H
-      rw.forEach((d, cIdx) => {
-        const nodeH = getDeviceNodeLayout(d.hostname).nodeH
-        if (nodeH > maxRowH) maxRowH = nodeH
-        patches.push({
-          id: d.id,
-          on_canvas: true,
-          canvas_x: gridX + offsetX + cIdx * colStep,
-          canvas_y: gridY + localY
-        })
+    for (const item of block.items) {
+      patches.push({
+        id: item.device.id,
+        on_canvas: true,
+        canvas_x: gridX + item.relX,
+        canvas_y: gridY + item.relY
       })
-      localY += maxRowH + 62
     }
 
-    const blockH = Math.max(NODE_H, localY - 62)
-    if (blockH > rowMaxBlockH) rowMaxBlockH = blockH
-    gridX += blockW + gapX
+    if (block.height > rowMaxBlockH) rowMaxBlockH = block.height
+    gridX += block.width + gapX
     gridCol++
   }
 
@@ -1632,50 +1831,178 @@ async function autoLayoutByRegion() {
   }
 }
 
-async function autoLayoutByRoom() {
+async function autoLayoutByRegionThenRoom() {
   if (!store.currentProject) return
   const onCanvas = store.devices.filter((d) => d.on_canvas)
   if (onCanvas.length === 0) return
 
-  const byRoom = new Map<string, ProjectDevice[]>()
+  const { degreeMap, haMap } = buildCanvasLinkMaps(onCanvas)
+  const byRegion = new Map<string, ProjectDevice[]>()
   for (const d of onCanvas) {
-    const k = `${d.region || '默认区域'}::${d.room || '未分配机房'}`
-    const arr = byRoom.get(k) || []
+    const regKey = resolveDeviceRegion(d) || '未分配区域'
+    const arr = byRegion.get(regKey) || []
     arr.push(d)
-    byRoom.set(k, arr)
+    byRegion.set(regKey, arr)
   }
+
+  const orderedRegionKeys = buildOrderedRegionKeys(byRegion.keys())
+  const colStep = 240
+  const maxDevColsInRoom = 3
+  const nodeRowGapY = 62
+  const maxRoomsPerRegionRow = 2
+  const innerRoomGapX = 88
+  const innerRoomGapY = 96
+  const maxRegionCols = 2
+  const outerRegionGapX = 156
+  const outerRegionGapY = 170
 
   const patches: { id: string; on_canvas: boolean; canvas_x: number; canvas_y: number }[] = []
-  let roomOriginX = 80
-  const roomOriginY = 90
+  let gridX = 100
+  let gridY = 110
+  let gridCol = 0
+  let rowMaxRegionH = 0
 
-  for (const [, list] of byRoom.entries()) {
-    const cols = Math.min(3, Math.max(1, Math.ceil(Math.sqrt(list.length))))
-    let curY = roomOriginY
-    for (let start = 0; start < list.length; start += cols) {
-      const rw = list.slice(start, start + cols)
-      let maxRowH = NODE_H
-      rw.forEach((d, col) => {
-        const nodeH = getDeviceNodeLayout(d.hostname).nodeH
-        if (nodeH > maxRowH) maxRowH = nodeH
-        patches.push({
-          id: d.id,
-          on_canvas: true,
-          canvas_x: roomOriginX + col * 240,
-          canvas_y: curY
-        })
-      })
-      curY += maxRowH + 62
+  for (const regKey of orderedRegionKeys) {
+    const regDevs = byRegion.get(regKey) || []
+    const byRoom = new Map<string, ProjectDevice[]>()
+    for (const d of regDevs) {
+      const rmKey = (d.room || '').trim() || '未分配机房'
+      const arr = byRoom.get(rmKey) || []
+      arr.push(d)
+      byRoom.set(rmKey, arr)
     }
-    roomOriginX += cols * 240 + 110
+    const orderedRooms = buildOrderedRoomKeys(byRoom.keys())
+
+    const roomPlacements: {
+      offsetX: number
+      offsetY: number
+      items: { device: ProjectDevice; relX: number; relY: number }[]
+    }[] = []
+    let innerX = 0
+    let innerY = 0
+    let innerCol = 0
+    let innerRowMaxH = 0
+    let regionW = NODE_W
+    let regionH = NODE_H
+
+    for (const rmKey of orderedRooms) {
+      const roomDevs = byRoom.get(rmKey) || []
+      const subRows = buildTierSubRows(roomDevs, degreeMap, haMap, maxDevColsInRoom)
+      const roomBlock = measureAndLayoutSubRows(subRows, colStep, nodeRowGapY)
+
+      if (innerCol >= maxRoomsPerRegionRow) {
+        innerX = 0
+        innerY += innerRowMaxH + innerRoomGapY
+        innerCol = 0
+        innerRowMaxH = 0
+      }
+
+      roomPlacements.push({
+        offsetX: innerX,
+        offsetY: innerY,
+        items: roomBlock.items
+      })
+
+      regionW = Math.max(regionW, innerX + roomBlock.width)
+      regionH = Math.max(regionH, innerY + roomBlock.height)
+      if (roomBlock.height > innerRowMaxH) innerRowMaxH = roomBlock.height
+      innerX += roomBlock.width + innerRoomGapX
+      innerCol++
+    }
+
+    if (gridCol >= maxRegionCols) {
+      gridX = 100
+      gridY += rowMaxRegionH + outerRegionGapY
+      gridCol = 0
+      rowMaxRegionH = 0
+    }
+
+    for (const rp of roomPlacements) {
+      for (const item of rp.items) {
+        patches.push({
+          id: item.device.id,
+          on_canvas: true,
+          canvas_x: gridX + rp.offsetX + item.relX,
+          canvas_y: gridY + rp.offsetY + item.relY
+        })
+      }
+    }
+
+    if (regionH > rowMaxRegionH) rowMaxRegionH = regionH
+    gridX += regionW + outerRegionGapX
+    gridCol++
   }
 
-  frameGroupMode.value = 'room'
+  frameGroupMode.value = 'region_room'
   try {
     await api.patchPositions(store.currentProject.id, patches)
     await store.reloadProjectAll()
     setTimeout(() => fitView(), 60)
-    message.success('已按区域与机房自动分组排版')
+    message.success('已在区域排版基础上按机房自动排版（双击可仅按机房排版）')
+  } catch (e: any) {
+    message.error(e.message)
+  }
+}
+
+async function autoLayoutByRoomOnly() {
+  if (!store.currentProject) return
+  const onCanvas = store.devices.filter((d) => d.on_canvas)
+  if (onCanvas.length === 0) return
+
+  const { degreeMap, haMap } = buildCanvasLinkMaps(onCanvas)
+  const byRoom = new Map<string, ProjectDevice[]>()
+  for (const d of onCanvas) {
+    const rmKey = (d.room || '').trim() || '未分配机房'
+    const arr = byRoom.get(rmKey) || []
+    arr.push(d)
+    byRoom.set(rmKey, arr)
+  }
+
+  const orderedRooms = buildOrderedRoomKeys(byRoom.keys())
+  const colStep = 240
+  const maxCols = 3
+  const maxRoomCols = 3
+  const roomGapX = 130
+  const roomGapY = 130
+
+  const patches: { id: string; on_canvas: boolean; canvas_x: number; canvas_y: number }[] = []
+  let gridX = 80
+  let gridY = 90
+  let gridCol = 0
+  let rowMaxH = 0
+
+  for (const rmKey of orderedRooms) {
+    const list = byRoom.get(rmKey) || []
+    const subRows = buildTierSubRows(list, degreeMap, haMap, maxCols)
+    const block = measureAndLayoutSubRows(subRows, colStep, 62)
+
+    if (gridCol >= maxRoomCols) {
+      gridX = 80
+      gridY += rowMaxH + roomGapY
+      gridCol = 0
+      rowMaxH = 0
+    }
+
+    for (const item of block.items) {
+      patches.push({
+        id: item.device.id,
+        on_canvas: true,
+        canvas_x: gridX + item.relX,
+        canvas_y: gridY + item.relY
+      })
+    }
+
+    if (block.height > rowMaxH) rowMaxH = block.height
+    gridX += block.width + roomGapX
+    gridCol++
+  }
+
+  frameGroupMode.value = 'room_only'
+  try {
+    await api.patchPositions(store.currentProject.id, patches)
+    await store.reloadProjectAll()
+    setTimeout(() => fitView(), 60)
+    message.success('已仅按机房自动分组排版')
   } catch (e: any) {
     message.error(e.message)
   }
@@ -1844,6 +2171,7 @@ onMounted(() => {
 onBeforeUnmount(() => {
   window.removeEventListener('keydown', onGlobalKeyDown)
   if (posDebounceTimer) clearTimeout(posDebounceTimer)
+  if (roomLayoutClickTimer) clearTimeout(roomLayoutClickTimer)
   resizeObserver?.disconnect()
   graph?.dispose()
   graph = null
