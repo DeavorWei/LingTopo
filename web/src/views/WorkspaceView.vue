@@ -386,7 +386,11 @@ const filteredPaletteTemplates = computed(() => {
   const kw = paletteSearch.value.trim().toLowerCase()
   return kw
     ? store.fixedTemplates.filter(
-        (t) => t.model.toLowerCase().includes(kw) || t.category.toLowerCase().includes(kw)
+        (t) =>
+          t.model.toLowerCase().includes(kw) ||
+          t.display_name.toLowerCase().includes(kw) ||
+          t.vendor.toLowerCase().includes(kw) ||
+          t.category.toLowerCase().includes(kw)
       )
     : store.fixedTemplates
 })

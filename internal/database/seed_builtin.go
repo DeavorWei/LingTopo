@@ -145,6 +145,20 @@ func builtinInterfaceSpecs() []model.InterfaceTypeDict {
 			},
 		},
 		{
+			Code:           "ETH_RJ45_2_5G",
+			Name:           "2.5GE Multi-GE 以太网电接口 (1G/2.5G)",
+			Connector:      "RJ45",
+			DefaultRate:    "2.5G",
+			SupportedRates: []string{"1G", "2.5G"},
+			PortRole:       "service",
+			DefaultPrefix:  "MultiGE1/0/",
+			Description:    "支持10M/100M/1000M/2.5GE自适应的Multi-GE RJ45电接口，配合Cat5e/Cat6网线支持2.5GE电口互联。",
+			SortOrder:      15,
+			AllowedParts: []model.AllowedPartOption{
+				{PartCategory: "rj45_cable", Label: "内置2.5GE电口 + Cat5e/Cat6网线", Rate: "2.5G", OpticModels: nil, CableTypes: []string{"Cat6非屏蔽网线", "Cat6A屏蔽网线", "Cat5e网线"}},
+			},
+		},
+		{
 			Code:           "ETH_RJ45_MULTIGE",
 			Name:           "Multi-GE 多速率以太网电接口 (1G/2.5G/5G/10G)",
 			Connector:      "RJ45",
@@ -156,6 +170,20 @@ func builtinInterfaceSpecs() []model.InterfaceTypeDict {
 			SortOrder:      20,
 			AllowedParts: []model.AllowedPartOption{
 				{PartCategory: "rj45_cable", Label: "内置多速率电口 + Cat6/Cat6A网线", Rate: "10G", OpticModels: nil, CableTypes: []string{"Cat6A屏蔽网线", "Cat6非屏蔽网线"}},
+			},
+		},
+		{
+			Code:           "ETH_RJ45_10G",
+			Name:           "10GBASE-T 万兆以太网电接口 (1G/10G)",
+			Connector:      "RJ45",
+			DefaultRate:    "10G",
+			SupportedRates: []string{"1G", "10G"},
+			PortRole:       "service",
+			DefaultPrefix:  "10GE1/0/",
+			Description:    "CloudEngine万兆RJ45电接口，支持1G/10G速率，配合Cat6A屏蔽网线支持100米万兆传输。",
+			SortOrder:      22,
+			AllowedParts: []model.AllowedPartOption{
+				{PartCategory: "rj45_cable", Label: "内置10GE电口 + Cat6A屏蔽网线", Rate: "10G", OpticModels: nil, CableTypes: []string{"Cat6A屏蔽网线", "Cat6非屏蔽网线"}},
 			},
 		},
 		{
@@ -174,6 +202,60 @@ func builtinInterfaceSpecs() []model.InterfaceTypeDict {
 					Label:        "GE eSFP封装光模块 + 光纤",
 					Rate:         "1G",
 					OpticModels:  []string{"GE-eSFP-SX-MM850 (多模)", "GE-eSFP-LX-SM1310 (单模10km)", "GE-eSFP-LH40-SM1310 (单模40km)", "GE-CWDM-eSFP", "GE-DWDM-eSFP"},
+					CableTypes:   lcFibers,
+				},
+				{
+					PartCategory: "copper_module",
+					Label:        "GE SFP封装光电模块 + 网线",
+					Rate:         "1G",
+					OpticModels:  []string{"GE-SFP-Copper-RJ45 (千兆光电模块)"},
+					CableTypes:   ethCables,
+				},
+			},
+		},
+		{
+			Code:           "COMBO_GE_RJ45_SFP",
+			Name:           "Combo 千兆光电复用接口 (RJ45/SFP)",
+			Connector:      "RJ45/SFP",
+			DefaultRate:    "1G",
+			SupportedRates: []string{"1G"},
+			PortRole:       "service",
+			DefaultPrefix:  "GE1/0/",
+			Description:    "光电复用Combo接口，可在千兆RJ45电口与千兆SFP光口之间择一使用。",
+			SortOrder:      32,
+			AllowedParts: []model.AllowedPartOption{
+				{
+					PartCategory: "rj45_cable",
+					Label:        "Combo电口模式 + 以太网网线",
+					Rate:         "1G",
+					OpticModels:  nil,
+					CableTypes:   ethCables,
+				},
+				{
+					PartCategory: "optic_fiber",
+					Label:        "Combo光口模式 + GE eSFP光模块 + 光纤",
+					Rate:         "1G",
+					OpticModels:  []string{"GE-eSFP-SX-MM850 (多模)", "GE-eSFP-LX-SM1310 (单模10km)", "GE-eSFP-LH40-SM1310 (单模40km)"},
+					CableTypes:   lcFibers,
+				},
+			},
+		},
+		{
+			Code:           "OPTIC_SFP_2_5G",
+			Name:           "2.5GE SFP 以太网光接口",
+			Connector:      "SFP",
+			DefaultRate:    "2.5G",
+			SupportedRates: []string{"1G", "2.5G"},
+			PortRole:       "service",
+			DefaultPrefix:  "2.5GE1/0/",
+			Description:    "支持2.5GE/GE/FE速率的SFP封装光接口，兼容2.5GE与GE eSFP光模块及光电模块。",
+			SortOrder:      35,
+			AllowedParts: []model.AllowedPartOption{
+				{
+					PartCategory: "optic_fiber",
+					Label:        "2.5GE eSFP封装光模块 + 光纤",
+					Rate:         "2.5G",
+					OpticModels:  []string{"2.5G-eSFP-MM850", "2.5G-eSFP-SM1310", "GE-eSFP-SX-MM850 (兼容千兆多模)", "GE-eSFP-LX-SM1310 (兼容千兆单模)"},
 					CableTypes:   lcFibers,
 				},
 				{
@@ -398,6 +480,183 @@ func builtinInterfaceSpecs() []model.InterfaceTypeDict {
 			},
 		},
 		{
+			Code:           "OPTIC_SFP56_50G",
+			Name:           "25GE/50GE SFP56 以太网光接口",
+			Connector:      "SFP56",
+			DefaultRate:    "25G",
+			SupportedRates: []string{"1G", "10G", "25G", "50G"},
+			PortRole:       "service",
+			DefaultPrefix:  "25GE1/0/",
+			Description:    "CloudEngine高速SFP56光接口，默认25GE并兼容1G/10G，支持通过License升级至50GE。",
+			SortOrder:      55,
+			AllowedParts: []model.AllowedPartOption{
+				{
+					PartCategory: "optic_fiber",
+					Label:        "50GE/25GE SFP56/SFP28光模块 + 光纤",
+					Rate:         "25G",
+					OpticModels:  []string{"50G-SFP56-SR (多模)", "50G-SFP56-LR (单模10km)", "25G-SFP28-SR (多模)", "25G-SFP28-LR (单模10km)", "10G-SFP+-SR (兼容10G多模)"},
+					CableTypes:   lcFibers,
+				},
+				{
+					PartCategory: "dac",
+					Label:        "SFP56 / SFP28 高速电缆 (DAC)",
+					Rate:         "25G",
+					OpticModels:  nil,
+					CableTypes:   []string{"SFP28高速电缆(DAC)", "SFP+高速电缆(DAC)"},
+				},
+				{
+					PartCategory: "aoc",
+					Label:        "SFP28 AOC 有源光线缆",
+					Rate:         "25G",
+					OpticModels:  nil,
+					CableTypes:   []string{"SFP28 AOC有源光线缆"},
+				},
+			},
+		},
+		{
+			Code:           "OPTIC_DSFP_100G",
+			Name:           "100GE DSFP 高密以太网光接口",
+			Connector:      "DSFP",
+			DefaultRate:    "100G",
+			SupportedRates: []string{"1G", "10G", "25G", "100G"},
+			PortRole:       "service",
+			DefaultPrefix:  "100GE1/0/",
+			Description:    "CloudEngine 100GE DSFP双通道高密光接口，向下兼容25GE/10GE/1GE光模块及100G DSFP AOC。",
+			SortOrder:      72,
+			AllowedParts: []model.AllowedPartOption{
+				{
+					PartCategory: "optic_fiber",
+					Label:        "100GE DSFP / 25GE SFP28光模块 + 光纤",
+					Rate:         "100G",
+					OpticModels:  []string{"100G-DSFP-SR2 (多模)", "100G-DSFP-DR (单模500m)", "25G-SFP28-SR (兼容25G)", "10G-SFP+-SR (兼容10G)"},
+					CableTypes:   lcFibers,
+				},
+				{
+					PartCategory: "aoc",
+					Label:        "100GE DSFP AOC 有源光线缆",
+					Rate:         "100G",
+					OpticModels:  nil,
+					CableTypes:   []string{"100GE DSFP AOC有源光线缆"},
+				},
+			},
+		},
+		{
+			Code:           "OPTIC_QSFP56_200G",
+			Name:           "100GE/200GE QSFP56 以太网光接口",
+			Connector:      "QSFP56",
+			DefaultRate:    "200G",
+			SupportedRates: []string{"40G", "100G", "200G"},
+			PortRole:       "uplink",
+			DefaultPrefix:  "200GE1/0/",
+			Description:    "CloudEngine 200GE QSFP56高速光接口，兼容40GE QSFP+与100GE QSFP28光模块、DAC及AOC。",
+			SortOrder:      75,
+			AllowedParts: []model.AllowedPartOption{
+				{
+					PartCategory: "optic_fiber",
+					Label:        "200GE QSFP56光模块 + 光纤",
+					Rate:         "200G",
+					OpticModels:  []string{"200G-QSFP56-SR4 (MPO多模)", "200G-QSFP56-FR4 (LC单模2km)", "100G-QSFP28-SR4 (兼容100G多模)", "100G-QSFP28-LR4 (兼容100G单模)"},
+					CableTypes:   mpoFibers,
+				},
+				{
+					PartCategory: "dac",
+					Label:        "QSFP56 / QSFP28 高速电缆 (DAC)",
+					Rate:         "200G",
+					OpticModels:  nil,
+					CableTypes:   []string{"QSFP56高速电缆(DAC)", "QSFP28高速电缆(DAC)"},
+				},
+				{
+					PartCategory: "aoc",
+					Label:        "QSFP56 / QSFP28 AOC 光线缆",
+					Rate:         "200G",
+					OpticModels:  nil,
+					CableTypes:   []string{"QSFP56 AOC有源光线缆", "QSFP28 AOC有源光线缆"},
+				},
+			},
+		},
+		{
+			Code:           "OPTIC_QSFP112_400G",
+			Name:           "200GE/400GE QSFP112 以太网光接口",
+			Connector:      "QSFP112",
+			DefaultRate:    "400G",
+			SupportedRates: []string{"100G", "200G", "400G"},
+			PortRole:       "uplink",
+			DefaultPrefix:  "400GE1/0/",
+			Description:    "CloudEngine单波100G PAM4架构的QSFP112高速光接口，支持400GE/200GE/100GE互联。",
+			SortOrder:      82,
+			AllowedParts: []model.AllowedPartOption{
+				{
+					PartCategory: "optic_fiber",
+					Label:        "400GE/200GE QSFP112光模块 + 光纤",
+					Rate:         "400G",
+					OpticModels:  []string{"400G-QSFP112-SR4 (MPO多模)", "400G-QSFP112-DR4 (MPO单模500m)", "400G-QSFP112-FR4 (LC单模2km)", "200G-QSFP112-SR2 (MPO多模)"},
+					CableTypes:   []string{"MPO-MPO OM4多模光纤(8/12芯)", "LC-LC OS2单模双芯光纤"},
+				},
+				{
+					PartCategory: "dac",
+					Label:        "QSFP112 高速电缆 / AOC",
+					Rate:         "400G",
+					OpticModels:  nil,
+					CableTypes:   []string{"QSFP112高速电缆(DAC)", "QSFP112 AOC有源光线缆"},
+				},
+			},
+		},
+		{
+			Code:           "OPTIC_OSFP_800G",
+			Name:           "800GE OSFP800 超高速以太网光接口",
+			Connector:      "OSFP800",
+			DefaultRate:    "800G",
+			SupportedRates: []string{"200G", "400G", "800G"},
+			PortRole:       "uplink",
+			DefaultPrefix:  "800GE1/0/",
+			Description:    "CloudEngine AI/智算网络800GE OSFP800超高速光接口，支持800GE光模块（可1分4拆分为4×200GE）。",
+			SortOrder:      84,
+			AllowedParts: []model.AllowedPartOption{
+				{
+					PartCategory: "optic_fiber",
+					Label:        "800GE OSFP800光模块 + 光纤",
+					Rate:         "800G",
+					OpticModels:  []string{"800G-OSFP800-2VR4 (MPO多模)", "800G-OSFP800-2SR4 (MPO多模)", "800G-OSFP800-2DR4 (MPO单模500m)", "800G-OSFP800-2FR4 (LC单模2km)"},
+					CableTypes:   []string{"MPO-MPO OM4多模光纤(16芯/双8芯)", "MPO-MPO OS2单模光纤"},
+				},
+			},
+		},
+		{
+			Code:           "OPTIC_CFP2_PEN",
+			Name:           "160G/40G CFP2 超融合光接口",
+			Connector:      "CFP2",
+			DefaultRate:    "160G",
+			SupportedRates: []string{"40G", "160G"},
+			PortRole:       "service",
+			DefaultPrefix:  "CFP2-1/0/",
+			Description:    "S6730-H6FX4Y2CZ-V2等超融合交换机CFP2 PEN中心光接口，单个CFP2口可提供16个10GE/2.5GE通道。",
+			SortOrder:      85,
+			AllowedParts: []model.AllowedPartOption{
+				{
+					PartCategory: "optic_fiber",
+					Label:        "PEN中心CFP2光模块 + 单模光纤",
+					Rate:         "160G",
+					OpticModels:  []string{"CFP2-PEN-160G (PEN中心光模块)"},
+					CableTypes:   []string{"LC-LC OS2单模双芯光纤"},
+				},
+			},
+		},
+		{
+			Code:           "STACK_SFP_PLUS",
+			Name:           "12GE SFP+ 专用堆叠接口",
+			Connector:      "SFP+",
+			DefaultRate:    "12G",
+			SupportedRates: []string{"10G", "12G"},
+			PortRole:       "stack",
+			DefaultPrefix:  "Stack1/0/",
+			Description:    "S5735-V2等盒式交换机专用免配置堆叠口，使用SFP+专用堆叠线缆时默认工作在12GE速率。",
+			SortOrder:      88,
+			AllowedParts: []model.AllowedPartOption{
+				{PartCategory: "stack_cable", Label: "SFP+ 专用堆叠电缆 (12G)", Rate: "12G", OpticModels: nil, CableTypes: []string{"SFP+专用堆叠电缆"}},
+				{PartCategory: "dac", Label: "SFP+ 高速电缆 (DAC)", Rate: "10G", OpticModels: nil, CableTypes: []string{"SFP+高速电缆(DAC)"}},
+			},
+		},
+		{
 			Code:           "MGMT_ETH_RJ45",
 			Name:           "ETH 带外管理接口",
 			Connector:      "RJ45",
@@ -438,7 +697,7 @@ func builtinDeviceTemplates(now string) []model.DeviceTemplate {
 		DefaultRate: "Console", SupportedRates: []string{"Console"}, Prefix: "Console", StartIndex: 0, Count: 1, NoIndex: true, PortRole: "console",
 	}
 
-	return []model.DeviceTemplate{
+	base := []model.DeviceTemplate{
 		{
 			ID:          "builtin_sw_24ge_4sfp",
 			Vendor:      "Generic",
@@ -502,23 +761,6 @@ func builtinDeviceTemplates(now string) []model.DeviceTemplate {
 			PortGroups: []model.PortGroupDef{
 				{GroupName: "10GE SFP+光口", InterfaceSpecCode: "OPTIC_SFP_PLUS_10G", Connector: "SFP+", DefaultRate: "10G", SupportedRates: []string{"1G", "2.5G", "10G"}, Prefix: "10GE1/0/", StartIndex: 1, Count: 24, PortRole: "service"},
 				{GroupName: "40/100GE QSFP28光口", InterfaceSpecCode: "OPTIC_QSFP28_40_100G", Connector: "QSFP28", DefaultRate: "100G", SupportedRates: []string{"40G", "100G"}, Prefix: "100GE1/0/", StartIndex: 1, Count: 6, PortRole: "uplink"},
-				mgmtGroup,
-				consoleGroup,
-			},
-		},
-		{
-			ID:          "builtin_huawei_s6730_h48x6c_tv2",
-			Vendor:      "Huawei",
-			Category:    "Switch",
-			FormFactor:  "fixed",
-			Model:       "S6730-H48X6C-TV2",
-			DisplayName: "48×10GE SFP+ + 6×40/100GE QSFP28 万兆核心/汇聚交换机",
-			UHeight:     1,
-			IconType:    "switch_fixed",
-			Remark:      "华为V600R025C00产品文档标杆样板(02354NGT)：48个10GE SFP+光口 + 6个40GE/100GE QSFP28光口(缺省40GE，License可升100GE) + 1个ETH管理口 + 1个Console口",
-			PortGroups: []model.PortGroupDef{
-				{GroupName: "10GE SFP+以太网光接口", InterfaceSpecCode: "OPTIC_SFP_PLUS_10G", Connector: "SFP+", DefaultRate: "10G", SupportedRates: []string{"1G", "2.5G", "10G"}, Prefix: "10GE1/0/", StartIndex: 1, Count: 48, PortRole: "service"},
-				{GroupName: "40GE/100GE QSFP28以太网光接口", InterfaceSpecCode: "OPTIC_QSFP28_40_100G", Connector: "QSFP28", DefaultRate: "40G", SupportedRates: []string{"40G", "100G"}, Prefix: "100GE1/0/", StartIndex: 1, Count: 6, PortRole: "uplink"},
 				mgmtGroup,
 				consoleGroup,
 			},
@@ -635,6 +877,8 @@ func builtinDeviceTemplates(now string) []model.DeviceTemplate {
 			},
 		},
 	}
+	all := append(base, builtinHuaweiSwitches()...)
+	return append(all, builtinHuaweiCESwitches()...)
 }
 
 func builtinLinecardTemplates(now string) []model.LinecardTemplate {
@@ -673,6 +917,204 @@ func builtinLinecardTemplates(now string) []model.LinecardTemplate {
 			CardDesc:  "36端口40GE/100GE QSFP28高密核心业务线卡",
 			PortGroups: []model.PortGroupDef{
 				{GroupName: "36口40/100GE光口", InterfaceSpecCode: "OPTIC_QSFP28_40_100G", Connector: "QSFP28", DefaultRate: "100G", SupportedRates: []string{"40G", "100G"}, Prefix: "100GE{slot}/0/", StartIndex: 1, Count: 36, PortRole: "service"},
+			},
+		},
+		{
+			ID:        "builtin_huawei_card_s7x08000",
+			Vendor:    "Huawei",
+			CardModel: "S7X08000 (8×10GE SFP+插卡)",
+			CardDesc:  "8接口10GE SFP+或2接口25GE SFP28光接口后插卡(仅1/2口支持25GE)",
+			PortGroups: []model.PortGroupDef{
+				{GroupName: "8口10GE SFP+光口", InterfaceSpecCode: "OPTIC_SFP_PLUS_10G", Connector: "SFP+", DefaultRate: "10G", SupportedRates: []string{"1G", "10G", "25G"}, Prefix: "10GE{slot}/0/", StartIndex: 1, Count: 8, PortRole: "service"},
+			},
+		},
+		{
+			ID:        "builtin_huawei_card_s7c02000",
+			Vendor:    "Huawei",
+			CardModel: "S7C02000 (2×100GE QSFP28接口板)",
+			CardDesc:  "2端口100GE QSFP28接口板(02313UBV)",
+			PortGroups: []model.PortGroupDef{
+				{GroupName: "2口40/100GE QSFP28光口", InterfaceSpecCode: "OPTIC_QSFP28_40_100G", Connector: "QSFP28", DefaultRate: "100G", SupportedRates: []string{"40G", "100G"}, Prefix: "100GE{slot}/0/", StartIndex: 1, Count: 2, PortRole: "uplink"},
+			},
+		},
+		{
+			ID:        "builtin_huawei_card_hsic_x08s000",
+			Vendor:    "Huawei",
+			CardModel: "HSIC-X08S000 (8×10GE SFP+插卡)",
+			CardDesc:  "8个万兆SFP+或4个25GE SFP28光接口插卡(仅1/2/3/4口支持25GE, 02314VYH)",
+			PortGroups: []model.PortGroupDef{
+				{GroupName: "8口10GE SFP+光口", InterfaceSpecCode: "OPTIC_SFP_PLUS_10G", Connector: "SFP+", DefaultRate: "10G", SupportedRates: []string{"1G", "10G", "25G"}, Prefix: "10GE{slot}/0/", StartIndex: 1, Count: 8, PortRole: "service"},
+			},
+		},
+		{
+			ID:        "builtin_huawei_card_hsic_y08s000",
+			Vendor:    "Huawei",
+			CardModel: "HSIC-Y08S000 (8×25GE SFP28插卡)",
+			CardDesc:  "8个25GE SFP28光接口插卡(02314VPG)",
+			PortGroups: []model.PortGroupDef{
+				{GroupName: "8口25GE SFP28光口", InterfaceSpecCode: "OPTIC_SFP28_25G", Connector: "SFP28", DefaultRate: "25G", SupportedRates: []string{"1G", "10G", "25G"}, Prefix: "25GE{slot}/0/", StartIndex: 1, Count: 8, PortRole: "service"},
+			},
+		},
+		{
+			ID:        "builtin_huawei_card_xsic_m26b000",
+			Vendor:    "Huawei",
+			CardModel: "XSIC-M26B000 (24×10GE电+2×100GE光插卡)",
+			CardDesc:  "24个1000M/10GBASE-T以太网电口 + 2个100GE QSFP28光口插卡(03035KKW)",
+			PortGroups: []model.PortGroupDef{
+				{GroupName: "24口1G/10G BASE-T电口", InterfaceSpecCode: "ETH_RJ45_MULTIGE", Connector: "RJ45", DefaultRate: "10G", SupportedRates: []string{"1G", "10G"}, Prefix: "10GE{slot}/0/", StartIndex: 1, Count: 24, PortRole: "service"},
+				{GroupName: "2口40/100GE QSFP28光口", InterfaceSpecCode: "OPTIC_QSFP28_40_100G", Connector: "QSFP28", DefaultRate: "100G", SupportedRates: []string{"40G", "100G"}, Prefix: "100GE{slot}/0/", StartIndex: 1, Count: 2, PortRole: "uplink"},
+			},
+		},
+		{
+			ID:        "builtin_huawei_card_xsic_x26b000",
+			Vendor:    "Huawei",
+			CardModel: "XSIC-X26B000 (24×10GE光+2×100GE光插卡)",
+			CardDesc:  "24个10GE SFP+光口 + 2个100GE QSFP28光口插卡(03035KKX)",
+			PortGroups: []model.PortGroupDef{
+				{GroupName: "24口10GE SFP+光口", InterfaceSpecCode: "OPTIC_SFP_PLUS_10G", Connector: "SFP+", DefaultRate: "10G", SupportedRates: []string{"1G", "2.5G", "10G"}, Prefix: "10GE{slot}/0/", StartIndex: 1, Count: 24, PortRole: "service"},
+				{GroupName: "2口40/100GE QSFP28光口", InterfaceSpecCode: "OPTIC_QSFP28_40_100G", Connector: "QSFP28", DefaultRate: "100G", SupportedRates: []string{"40G", "100G"}, Prefix: "100GE{slot}/0/", StartIndex: 1, Count: 2, PortRole: "uplink"},
+			},
+		},
+		{
+			ID:        "builtin_huawei_card_xsic_y26b000",
+			Vendor:    "Huawei",
+			CardModel: "XSIC-Y26B000 (24×25GE光+2×100GE光插卡)",
+			CardDesc:  "24个25GE SFP28光口 + 2个100GE QSFP28光口插卡(03035KKY)",
+			PortGroups: []model.PortGroupDef{
+				{GroupName: "24口25GE SFP28光口", InterfaceSpecCode: "OPTIC_SFP28_25G", Connector: "SFP28", DefaultRate: "25G", SupportedRates: []string{"1G", "2.5G", "10G", "25G"}, Prefix: "25GE{slot}/0/", StartIndex: 1, Count: 24, PortRole: "service"},
+				{GroupName: "2口40/100GE QSFP28光口", InterfaceSpecCode: "OPTIC_QSFP28_40_100G", Connector: "QSFP28", DefaultRate: "100G", SupportedRates: []string{"40G", "100G"}, Prefix: "100GE{slot}/0/", StartIndex: 1, Count: 2, PortRole: "uplink"},
+			},
+		},
+		{
+			ID:        "builtin_huawei_card_xsic_l16q000",
+			Vendor:    "Huawei",
+			CardModel: "XSIC-L16Q000 (16×40GE QSFP+插卡)",
+			CardDesc:  "16个40GE QSFP+光接口插卡(03035KLB)",
+			PortGroups: []model.PortGroupDef{
+				{GroupName: "16口40GE QSFP+光口", InterfaceSpecCode: "OPTIC_QSFP_PLUS_40G", Connector: "QSFP+", DefaultRate: "40G", SupportedRates: []string{"40G"}, Prefix: "40GE{slot}/0/", StartIndex: 1, Count: 16, PortRole: "service"},
+			},
+		},
+		{
+			ID:        "builtin_huawei_card_xsic_c10h000",
+			Vendor:    "Huawei",
+			CardModel: "XSIC-C10H000 (10×100GE QSFP28插卡)",
+			CardDesc:  "10个100GE QSFP28光接口插卡(03035KLA)",
+			PortGroups: []model.PortGroupDef{
+				{GroupName: "10口40/100GE QSFP28光口", InterfaceSpecCode: "OPTIC_QSFP28_40_100G", Connector: "QSFP28", DefaultRate: "100G", SupportedRates: []string{"40G", "100G"}, Prefix: "100GE{slot}/0/", StartIndex: 1, Count: 10, PortRole: "service"},
+			},
+		},
+		{
+			ID:        "builtin_huawei_card_xsic_c16h000",
+			Vendor:    "Huawei",
+			CardModel: "XSIC-C16H000 (16×100GE QSFP28插卡)",
+			CardDesc:  "16个100GE QSFP28光接口插卡(03035KLC)",
+			PortGroups: []model.PortGroupDef{
+				{GroupName: "16口40/100GE QSFP28光口", InterfaceSpecCode: "OPTIC_QSFP28_40_100G", Connector: "QSFP28", DefaultRate: "100G", SupportedRates: []string{"40G", "100G"}, Prefix: "100GE{slot}/0/", StartIndex: 1, Count: 16, PortRole: "service"},
+			},
+		},
+		{
+			ID:        "builtin_huawei_card_xsic_d12b000",
+			Vendor:    "Huawei",
+			CardModel: "XSIC-D12B000 (8×25GE+4×400GE插卡)",
+			CardDesc:  "8个25GE SFP28光口 + 4个400GE QSFP-DD光口插卡(03035KLD/03035KLD-001)",
+			PortGroups: []model.PortGroupDef{
+				{GroupName: "8口25GE SFP28光口", InterfaceSpecCode: "OPTIC_SFP28_25G", Connector: "SFP28", DefaultRate: "25G", SupportedRates: []string{"10G", "25G"}, Prefix: "25GE{slot}/0/", StartIndex: 1, Count: 8, PortRole: "service"},
+				{GroupName: "4口400GE QSFP-DD光口", InterfaceSpecCode: "OPTIC_QSFPD_400G", Connector: "QSFP-DD", DefaultRate: "400G", SupportedRates: []string{"40G", "100G", "400G"}, Prefix: "400GE{slot}/0/", StartIndex: 1, Count: 4, PortRole: "uplink"},
+			},
+		},
+		{
+			ID:        "builtin_huawei_card_ce88_d24t2cq_h",
+			Vendor:    "Huawei",
+			CardModel: "CE88-D24T2CQ-H (24×10GE电+2×100GE光插卡)",
+			CardDesc:  "CE8865: 24端口10GE Base-T电口 + 2端口100GE QSFP28光口接口卡(0302041922/0302071958)",
+			PortGroups: []model.PortGroupDef{
+				{GroupName: "24口10GE Base-T电口", InterfaceSpecCode: "ETH_RJ45_10G", Connector: "RJ45", DefaultRate: "10G", SupportedRates: []string{"1G", "10G"}, Prefix: "10GE{slot}/0/", StartIndex: 1, Count: 24, PortRole: "service"},
+				{GroupName: "2口40/100GE QSFP28光口", InterfaceSpecCode: "OPTIC_QSFP28_40_100G", Connector: "QSFP28", DefaultRate: "100G", SupportedRates: []string{"40G", "100G"}, Prefix: "100GE{slot}/0/", StartIndex: 1, Count: 2, PortRole: "uplink"},
+			},
+		},
+		{
+			ID:        "builtin_huawei_card_ce88_d24ys2cq_h",
+			Vendor:    "Huawei",
+			CardModel: "CE88-D24YS2CQ-H (24×25GE光+2×100GE光插卡)",
+			CardDesc:  "CE8865: 24端口25GE SFP28光口 + 2端口100GE QSFP28光口接口卡(0302041923)",
+			PortGroups: []model.PortGroupDef{
+				{GroupName: "24口25GE SFP28光口", InterfaceSpecCode: "OPTIC_SFP28_25G", Connector: "SFP28", DefaultRate: "25G", SupportedRates: []string{"1G", "10G", "25G"}, Prefix: "25GE{slot}/0/", StartIndex: 1, Count: 24, PortRole: "service"},
+				{GroupName: "2口40/100GE QSFP28光口", InterfaceSpecCode: "OPTIC_QSFP28_40_100G", Connector: "QSFP28", DefaultRate: "100G", SupportedRates: []string{"40G", "100G"}, Prefix: "100GE{slot}/0/", StartIndex: 1, Count: 2, PortRole: "uplink"},
+			},
+		},
+		{
+			ID:        "builtin_huawei_card_ce88_san_d26f_h",
+			Vendor:    "Huawei",
+			CardModel: "CE88-SAN-D26F-H (24×25GE光+2×100GE光插卡)",
+			CardDesc:  "CE8865-SAN: 24端口25GE SFP28光口 + 2端口100GE QSFP28光口接口卡(03035BWC)",
+			PortGroups: []model.PortGroupDef{
+				{GroupName: "24口25GE SFP28光口", InterfaceSpecCode: "OPTIC_SFP28_25G", Connector: "SFP28", DefaultRate: "25G", SupportedRates: []string{"1G", "10G", "25G"}, Prefix: "25GE{slot}/0/", StartIndex: 1, Count: 24, PortRole: "service"},
+				{GroupName: "2口40/100GE QSFP28光口", InterfaceSpecCode: "OPTIC_QSFP28_40_100G", Connector: "QSFP28", DefaultRate: "100G", SupportedRates: []string{"40G", "100G"}, Prefix: "100GE{slot}/0/", StartIndex: 1, Count: 2, PortRole: "uplink"},
+			},
+		},
+		{
+			ID:        "builtin_huawei_card_ce88_d10cq_h",
+			Vendor:    "Huawei",
+			CardModel: "CE88-D10CQ-H (10×100GE QSFP28插卡)",
+			CardDesc:  "CE8865: 10端口100GE QSFP28光接口卡(0302050806)",
+			PortGroups: []model.PortGroupDef{
+				{GroupName: "10口40/100GE QSFP28光口", InterfaceSpecCode: "OPTIC_QSFP28_40_100G", Connector: "QSFP28", DefaultRate: "100G", SupportedRates: []string{"40G", "100G"}, Prefix: "100GE{slot}/0/", StartIndex: 1, Count: 10, PortRole: "service"},
+			},
+		},
+		{
+			ID:        "builtin_huawei_card_ce88_d16cq_h",
+			Vendor:    "Huawei",
+			CardModel: "CE88-D16CQ-H (16×100GE QSFP28插卡)",
+			CardDesc:  "CE8865: 16端口100GE QSFP28光接口卡(0302041929)",
+			PortGroups: []model.PortGroupDef{
+				{GroupName: "16口40/100GE QSFP28光口", InterfaceSpecCode: "OPTIC_QSFP28_40_100G", Connector: "QSFP28", DefaultRate: "100G", SupportedRates: []string{"40G", "100G"}, Prefix: "100GE{slot}/0/", StartIndex: 1, Count: 16, PortRole: "service"},
+			},
+		},
+		{
+			ID:        "builtin_huawei_card_ce88_san_d16cq_h",
+			Vendor:    "Huawei",
+			CardModel: "CE88-SAN-D16CQ-H (16×100GE QSFP28插卡)",
+			CardDesc:  "CE8865-SAN: 16端口100GE QSFP28光接口卡(03035BWB)",
+			PortGroups: []model.PortGroupDef{
+				{GroupName: "16口40/100GE QSFP28光口", InterfaceSpecCode: "OPTIC_QSFP28_40_100G", Connector: "QSFP28", DefaultRate: "100G", SupportedRates: []string{"40G", "100G"}, Prefix: "100GE{slot}/0/", StartIndex: 1, Count: 16, PortRole: "service"},
+			},
+		},
+		{
+			ID:        "builtin_huawei_card_ce98_d32cq_f",
+			Vendor:    "Huawei",
+			CardModel: "CE98-D32CQ-F (32×100GE QSFP28插卡)",
+			CardDesc:  "CE9865: 32端口40GE/100GE QSFP28光接口卡(03035LSP)",
+			PortGroups: []model.PortGroupDef{
+				{GroupName: "32口40/100GE QSFP28光口", InterfaceSpecCode: "OPTIC_QSFP28_40_100G", Connector: "QSFP28", DefaultRate: "100G", SupportedRates: []string{"40G", "100G"}, Prefix: "100GE{slot}/0/", StartIndex: 1, Count: 32, PortRole: "service"},
+			},
+		},
+		{
+			ID:        "builtin_huawei_card_ce88_d8ys4dq_h",
+			Vendor:    "Huawei",
+			CardModel: "CE88-D8YS4DQ-H (8×25GE+4×400GE插卡)",
+			CardDesc:  "CE8865: 8端口25GE SFP28光口 + 4端口400GE QSFP-DD光口接口卡(0302050807)",
+			PortGroups: []model.PortGroupDef{
+				{GroupName: "8口25GE SFP28光口", InterfaceSpecCode: "OPTIC_SFP28_25G", Connector: "SFP28", DefaultRate: "25G", SupportedRates: []string{"10G", "25G"}, Prefix: "25GE{slot}/0/", StartIndex: 1, Count: 8, PortRole: "service"},
+				{GroupName: "4口400GE QSFP-DD光口", InterfaceSpecCode: "OPTIC_QSFPD_400G", Connector: "QSFP-DD", DefaultRate: "400G", SupportedRates: []string{"40G", "100G", "200G", "400G"}, Prefix: "400GE{slot}/0/", StartIndex: 1, Count: 4, PortRole: "uplink"},
+			},
+		},
+		{
+			ID:        "builtin_huawei_card_ce88_san_d12f_h",
+			Vendor:    "Huawei",
+			CardModel: "CE88-SAN-D12F-H (8×25GE+4×400GE插卡)",
+			CardDesc:  "CE8865-SAN: 8端口25GE SFP28光口 + 4端口400GE QSFP-DD光口接口卡(03036FUM)",
+			PortGroups: []model.PortGroupDef{
+				{GroupName: "8口25GE SFP28光口", InterfaceSpecCode: "OPTIC_SFP28_25G", Connector: "SFP28", DefaultRate: "25G", SupportedRates: []string{"10G", "25G"}, Prefix: "25GE{slot}/0/", StartIndex: 1, Count: 8, PortRole: "service"},
+				{GroupName: "4口400GE QSFP-DD光口", InterfaceSpecCode: "OPTIC_QSFPD_400G", Connector: "QSFP-DD", DefaultRate: "400G", SupportedRates: []string{"40G", "100G", "200G", "400G"}, Prefix: "400GE{slot}/0/", StartIndex: 1, Count: 4, PortRole: "uplink"},
+			},
+		},
+		{
+			ID:        "builtin_huawei_card_ce98_d8dq_f",
+			Vendor:    "Huawei",
+			CardModel: "CE98-D8DQ-F (8×400GE QSFP-DD插卡)",
+			CardDesc:  "CE9865: 8端口400GE QSFP-DD光接口卡(03035LSN)",
+			PortGroups: []model.PortGroupDef{
+				{GroupName: "8口400GE QSFP-DD光口", InterfaceSpecCode: "OPTIC_QSFPD_400G", Connector: "QSFP-DD", DefaultRate: "400G", SupportedRates: []string{"40G", "100G", "200G", "400G"}, Prefix: "400GE{slot}/0/", StartIndex: 1, Count: 8, PortRole: "service"},
 			},
 		},
 	}
