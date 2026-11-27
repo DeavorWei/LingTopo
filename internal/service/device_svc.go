@@ -1,0 +1,711 @@
+package service
+
+import (
+	"database/sql"
+	"encoding/json"
+	"fmt"
+	"slices"
+	"strings"
+	"time"
+
+	"github.com/google/uuid"
+	"lingtopo/internal/database"
+	"lingtopo/internal/logger"
+	"lingtopo/internal/model"
+)
+
+// DeviceService handles project device lifecycle, chassis linecard configuration, and port pool management.
+type DeviceService struct {
+	projMgr   *database.ProjectDBManager
+	devCenter *DeviceCenterService
+}
+
+func NewDeviceService(projMgr *database.ProjectDBManager, devCenter *DeviceCenterService) *DeviceService {
+	return &DeviceService{
+		projMgr:   projMgr,
+		devCenter: devCenter,
+	}
+}
+
+// CreateDeviceRequest defines parameters to instantiate a device inside a project.
+type CreateDeviceRequest struct {
+	Hostname   string  `json:"hostname"`
+	TemplateID string  `json:"template_id"`
+	Role       string  `json:"role"`
+	Region     string  `json:"region"`
+	Room       string  `json:"room"`
+	Cabinet    string  `json:"cabinet"`
+	UStart     *int    `json:"u_start"`
+	UHeight    int     `json:"u_height"`
+	MgmtIP     string  `json:"mgmt_ip"`
+	OnCanvas   bool    `json:"on_canvas"`
+	CanvasX    float64 `json:"canvas_x"`
+	CanvasY    float64 `json:"canvas_y"`
+	Remark     string  `json:"remark"`
+}
+
+// UpdateDeviceRequest defines editable fields of a ProjectDevice.
+type UpdateDeviceRequest struct {
+	Hostname string  `json:"hostname"`
+	Role     string  `json:"role"`
+	Region   string  `json:"region"`
+	Room     string  `json:"room"`
+	Cabinet  string  `json:"cabinet"`
+	UStart   *int    `json:"u_start"`
+	UHeight  int     `json:"u_height"`
+	MgmtIP   string  `json:"mgmt_ip"`
+	OnCanvas *bool   `json:"on_canvas"`
+	CanvasX  *float64 `json:"canvas_x"`
+	CanvasY  *float64 `json:"canvas_y"`
+	Remark   string  `json:"remark"`
+}
+
+// UpdateDeviceResult wraps the updated device and any cross-room media change warnings.
+type UpdateDeviceResult struct {
+	Device        *model.ProjectDevice `json:"device"`
+	MediaWarnings []string             `json:"media_warnings"`
+}
+
+// SlotCardConfigInput defines a single slot's assigned linecard template.
+type SlotCardConfigInput struct {
+	SlotNo         string `json:"slot_no"`
+	CardTemplateID string `json:"card_template_id"`
+}
+
+// ListDevices returns all devices in the project enriched with port counts, chassis cards, and U-conflict status.
+func (s *DeviceService) ListDevices(projectID string) ([]model.ProjectDevice, error) {
+	pdb, err := s.projMgr.GetProjectDB(projectID)
+	if err != nil {
+		return nil, err
+	}
+
+	conflictMap, err := ComputeDeviceUConflicts(pdb)
+	if err != nil {
+		return nil, err
+	}
+
+	rows, err := pdb.Query(`
+		SELECT d.id, d.hostname, d.template_id, d.template_snapshot_json, d.vendor, d.category,
+		       d.form_factor, d.model, d.role, d.region, d.room, d.cabinet, d.u_start, d.u_height,
+		       d.mgmt_ip, d.chassis_ready, d.on_canvas, d.canvas_x, d.canvas_y, d.remark,
+		       d.created_at, d.updated_at,
+		       (SELECT COUNT(*) FROM device_interfaces i WHERE i.device_id = d.id) AS total_ports,
+		       (SELECT COUNT(*) FROM device_interfaces i WHERE i.device_id = d.id AND i.occupied_link_id IS NOT NULL) AS used_ports
+		FROM project_devices d
+		ORDER BY d.region ASC, d.room ASC, d.cabinet ASC, COALESCE(d.u_start, 999) DESC, d.hostname ASC
+	`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var devices []model.ProjectDevice
+	idxByID := make(map[string]int)
+	for rows.Next() {
+		var d model.ProjectDevice
+		var uStart sql.NullInt64
+		var chassisReady, onCanvas int
+		if err := rows.Scan(
+			&d.ID, &d.Hostname, &d.TemplateID, &d.TemplateSnapshotJSON, &d.Vendor, &d.Category,
+			&d.FormFactor, &d.Model, &d.Role, &d.Region, &d.Room, &d.Cabinet, &uStart, &d.UHeight,
+			&d.MgmtIP, &chassisReady, &onCanvas, &d.CanvasX, &d.CanvasY, &d.Remark,
+			&d.CreatedAt, &d.UpdatedAt, &d.TotalPorts, &d.UsedPorts,
+		); err != nil {
+			return nil, err
+		}
+		if uStart.Valid {
+			v := int(uStart.Int64)
+			d.UStart = &v
+		}
+		d.URangeText = model.FormatURange(d.UStart, d.UHeight)
+		d.ChassisReady = chassisReady == 1
+		d.OnCanvas = onCanvas == 1
+		d.ChassisCards = []model.DeviceChassisCard{}
+		d.LPUSlots = extractLPUSlotsFromSnapshot(d.TemplateSnapshotJSON)
+
+		if msg, bad := conflictMap[d.ID]; bad {
+			d.UConflict = true
+			d.UConflictDetail = msg
+		}
+		idxByID[d.ID] = len(devices)
+		devices = append(devices, d)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+
+	// Attach chassis cards
+	cRows, err := pdb.Query(`
+		SELECT id, device_id, slot_no, card_template_id, card_model, port_groups_json
+		FROM device_chassis_cards
+		ORDER BY CAST(slot_no AS INTEGER) ASC, slot_no ASC
+	`)
+	if err == nil {
+		defer cRows.Close()
+		for cRows.Next() {
+			var cc model.DeviceChassisCard
+			var pgJSON string
+			if cRows.Scan(&cc.ID, &cc.DeviceID, &cc.SlotNo, &cc.CardTemplateID, &cc.CardModel, &pgJSON) == nil {
+				_ = json.Unmarshal([]byte(pgJSON), &cc.PortGroups)
+				if idx, ok := idxByID[cc.DeviceID]; ok {
+					devices[idx].ChassisCards = append(devices[idx].ChassisCards, cc)
+				}
+			}
+		}
+	}
+
+	for i := range devices {
+		if len(devices[i].ChassisCards) > 0 {
+			var parts []string
+			for _, cc := range devices[i].ChassisCards {
+				parts = append(parts, fmt.Sprintf("Slot%s:%s", cc.SlotNo, cc.CardModel))
+			}
+			devices[i].CardsSummary = strings.Join(parts, "; ")
+		}
+		// Omit bulky snapshot JSON in list view
+		devices[i].TemplateSnapshotJSON = ""
+	}
+	return devices, nil
+}
+
+// GetDevice returns a single enriched ProjectDevice.
+func (s *DeviceService) GetDevice(projectID, deviceID string) (*model.ProjectDevice, error) {
+	list, err := s.ListDevices(projectID)
+	if err != nil {
+		return nil, err
+	}
+	for i := range list {
+		if list[i].ID == deviceID {
+			return &list[i], nil
+		}
+	}
+	return nil, fmt.Errorf("设备不存在: %s", deviceID)
+}
+
+// CreateDevice instantiates a device from global Device Center into the project's .ltopo DB.
+func (s *DeviceService) CreateDevice(projectID string, req CreateDeviceRequest) (*model.ProjectDevice, error) {
+	req.Hostname = strings.TrimSpace(req.Hostname)
+	if req.Hostname == "" {
+		return nil, fmt.Errorf("设备名称不能为空")
+	}
+
+	tpl, err := s.devCenter.GetTemplate(req.TemplateID)
+	if err != nil {
+		return nil, err
+	}
+
+	pdb, err := s.projMgr.GetProjectDB(projectID)
+	if err != nil {
+		return nil, err
+	}
+
+	uHeight := req.UHeight
+	if uHeight <= 0 {
+		uHeight = tpl.UHeight
+	}
+	if uHeight <= 0 {
+		uHeight = 1
+	}
+
+	// Enforce rule: modular chassis switches MUST configure linecards before entering topology canvas!
+	chassisReady := tpl.FormFactor != "chassis"
+	onCanvas := req.OnCanvas
+	if !chassisReady {
+		onCanvas = false
+	}
+
+	expandedPorts, err := ExpandPortGroups(tpl.PortGroups, "")
+	if err != nil {
+		return nil, err
+	}
+
+	tx, err := pdb.Begin()
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	var dupCount int
+	if err := tx.QueryRow(`SELECT COUNT(*) FROM project_devices WHERE LOWER(hostname) = LOWER(?)`, req.Hostname).Scan(&dupCount); err != nil {
+		return nil, err
+	}
+	if dupCount > 0 {
+		return nil, fmt.Errorf("设备名称 [%s] 在当前项目中已存在", req.Hostname)
+	}
+
+	hasConflict, conflictMsg, err := EnsureCabinetAndValidateUTx(tx, "", req.Region, req.Room, req.Cabinet, req.UStart, uHeight)
+	if err != nil {
+		return nil, err
+	}
+	if hasConflict {
+		return nil, fmt.Errorf("%s", conflictMsg)
+	}
+
+	devID := "dev_" + strings.ReplaceAll(uuid.NewString()[:12], "-", "")
+	now := time.Now().Format("2006-01-02 15:04:05")
+	snapBytes, _ := json.Marshal(tpl)
+
+	_, err = tx.Exec(`
+		INSERT INTO project_devices (
+			id, hostname, template_id, template_snapshot_json, vendor, category, form_factor, model,
+			role, region, room, cabinet, u_start, u_height, mgmt_ip, chassis_ready, on_canvas,
+			canvas_x, canvas_y, remark, created_at, updated_at
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+	`, devID, req.Hostname, tpl.ID, string(snapBytes), tpl.Vendor, tpl.Category, tpl.FormFactor, tpl.Model,
+		strings.TrimSpace(req.Role), strings.TrimSpace(req.Region), strings.TrimSpace(req.Room), strings.TrimSpace(req.Cabinet),
+		req.UStart, uHeight, strings.TrimSpace(req.MgmtIP), boolToInt(chassisReady), boolToInt(onCanvas),
+		req.CanvasX, req.CanvasY, strings.TrimSpace(req.Remark), now, now)
+	if err != nil {
+		return nil, fmt.Errorf("写入设备实例失败: %w", err)
+	}
+
+	if err := insertExpandedInterfacesTx(tx, devID, expandedPorts); err != nil {
+		return nil, err
+	}
+
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+	logger.Info("device_svc", "Created project device proj=%s id=%s host=%s model=%s form=%s ports=%d",
+		projectID, devID, req.Hostname, tpl.Model, tpl.FormFactor, len(expandedPorts))
+	return s.GetDevice(projectID, devID)
+}
+
+// ConfigureChassisCards configures linecards in slots of a chassis switch, protects occupied ports, and unlocks canvas placement.
+func (s *DeviceService) ConfigureChassisCards(projectID, deviceID string, inputs []SlotCardConfigInput) (*model.ProjectDevice, error) {
+	pdb, err := s.projMgr.GetProjectDB(projectID)
+	if err != nil {
+		return nil, err
+	}
+
+	var formFactor, hostname string
+	var onCanvas int
+	err = pdb.QueryRow(`SELECT hostname, form_factor, on_canvas FROM project_devices WHERE id = ?`, deviceID).
+		Scan(&hostname, &formFactor, &onCanvas)
+	if err == sql.ErrNoRows {
+		return nil, fmt.Errorf("设备不存在")
+	}
+	if err != nil {
+		return nil, err
+	}
+	if formFactor != "chassis" {
+		return nil, fmt.Errorf("仅框式设备支持配置槽位业务板卡")
+	}
+
+	// Build desired slot -> cardTemplate map
+	desired := make(map[string]*model.LinecardTemplate)
+	for _, in := range inputs {
+		slot := strings.TrimSpace(in.SlotNo)
+		cardID := strings.TrimSpace(in.CardTemplateID)
+		if slot == "" || cardID == "" {
+			continue
+		}
+		if _, dup := desired[slot]; dup {
+			return nil, fmt.Errorf("槽位 %s 重复指定了多块板卡", slot)
+		}
+		cardTpl, err := s.devCenter.GetLinecard(cardID)
+		if err != nil {
+			return nil, err
+		}
+		desired[slot] = cardTpl
+	}
+
+	if len(desired) == 0 && onCanvas == 1 {
+		return nil, fmt.Errorf("框式设备 [%s] 当前已在拓扑画布上，至少需保留 1 块业务板卡", hostname)
+	}
+
+	tx, err := pdb.Begin()
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	// Query existing cards
+	existingCards := make(map[string]string) // slot_no -> card_template_id
+	rows, err := tx.Query(`SELECT slot_no, card_template_id FROM device_chassis_cards WHERE device_id = ?`, deviceID)
+	if err != nil {
+		return nil, err
+	}
+	for rows.Next() {
+		var sl, cid string
+		if rows.Scan(&sl, &cid) == nil {
+			existingCards[sl] = cid
+		}
+	}
+	rows.Close()
+
+	// Check removed or changed slots for occupied links!
+	for oldSlot, oldCardID := range existingCards {
+		newCard, stillPresent := desired[oldSlot]
+		if stillPresent && newCard.ID == oldCardID {
+			continue // Unchanged slot: keep interfaces & existing links intact!
+		}
+		// Check if any port in oldSlot is occupied
+		occRows, err := tx.Query(`
+			SELECT port_name FROM device_interfaces
+			WHERE device_id = ? AND slot_no = ? AND occupied_link_id IS NOT NULL
+		`, deviceID, oldSlot)
+		if err != nil {
+			return nil, err
+		}
+		var busyPorts []string
+		for occRows.Next() {
+			var pn string
+			if occRows.Scan(&pn) == nil {
+				busyPorts = append(busyPorts, pn)
+			}
+		}
+		occRows.Close()
+		if len(busyPorts) > 0 {
+			return nil, fmt.Errorf("槽位 Slot %s 上已有物理连线占用端口 (%s)，请先删除或迁移相关连线后再更换/拔除该槽位板卡",
+				oldSlot, strings.Join(busyPorts, ", "))
+		}
+
+		// Safe to remove old slot interfaces & card record
+		if _, err := tx.Exec(`DELETE FROM device_interfaces WHERE device_id = ? AND slot_no = ?`, deviceID, oldSlot); err != nil {
+			return nil, err
+		}
+		if _, err := tx.Exec(`DELETE FROM device_chassis_cards WHERE device_id = ? AND slot_no = ?`, deviceID, oldSlot); err != nil {
+			return nil, err
+		}
+	}
+
+	// Add newly configured or replaced slots
+	for slotNo, cardTpl := range desired {
+		if oldCardID, ok := existingCards[slotNo]; ok && oldCardID == cardTpl.ID {
+			continue
+		}
+		expanded, err := ExpandPortGroups(cardTpl.PortGroups, slotNo)
+		if err != nil {
+			return nil, fmt.Errorf("展开槽位 Slot %s 板卡端口失败: %w", slotNo, err)
+		}
+		pgJSON, _ := json.Marshal(cardTpl.PortGroups)
+		ccID := "cc_" + strings.ReplaceAll(uuid.NewString()[:12], "-", "")
+		if _, err := tx.Exec(`
+			INSERT INTO device_chassis_cards (id, device_id, slot_no, card_template_id, card_model, port_groups_json)
+			VALUES (?, ?, ?, ?, ?, ?)
+		`, ccID, deviceID, slotNo, cardTpl.ID, cardTpl.CardModel, string(pgJSON)); err != nil {
+			return nil, err
+		}
+		if err := insertExpandedInterfacesTx(tx, deviceID, expanded); err != nil {
+			return nil, fmt.Errorf("生成槽位 Slot %s 端口失败: %w", slotNo, err)
+		}
+	}
+
+	ready := 0
+	if len(desired) > 0 {
+		ready = 1
+	}
+	now := time.Now().Format("2006-01-02 15:04:05")
+	if _, err := tx.Exec(`UPDATE project_devices SET chassis_ready = ?, updated_at = ? WHERE id = ?`, ready, now, deviceID); err != nil {
+		return nil, err
+	}
+
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+	logger.Info("device_svc", "Configured chassis cards proj=%s dev=%s(%s) slots=%d ready=%d",
+		projectID, hostname, deviceID, len(desired), ready)
+	return s.GetDevice(projectID, deviceID)
+}
+
+// UpdateDevice updates device attributes, validates U-slot conflicts, and automatically recalculates all attached links' space classification!
+func (s *DeviceService) UpdateDevice(projectID, deviceID string, req UpdateDeviceRequest) (*UpdateDeviceResult, error) {
+	req.Hostname = strings.TrimSpace(req.Hostname)
+	if req.Hostname == "" {
+		return nil, fmt.Errorf("设备名称不能为空")
+	}
+
+	pdb, err := s.projMgr.GetProjectDB(projectID)
+	if err != nil {
+		return nil, err
+	}
+
+	tx, err := pdb.Begin()
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	var formFactor string
+	var chassisReady, curOnCanvas, curUHeight int
+	var curX, curY float64
+	err = tx.QueryRow(`
+		SELECT form_factor, chassis_ready, on_canvas, canvas_x, canvas_y, u_height
+		FROM project_devices WHERE id = ?
+	`, deviceID).Scan(&formFactor, &chassisReady, &curOnCanvas, &curX, &curY, &curUHeight)
+	if err == sql.ErrNoRows {
+		return nil, fmt.Errorf("设备不存在")
+	}
+	if err != nil {
+		return nil, err
+	}
+
+	var dupCount int
+	if err := tx.QueryRow(`SELECT COUNT(*) FROM project_devices WHERE LOWER(hostname) = LOWER(?) AND id != ?`, req.Hostname, deviceID).Scan(&dupCount); err != nil {
+		return nil, err
+	}
+	if dupCount > 0 {
+		return nil, fmt.Errorf("设备名称 [%s] 已存在", req.Hostname)
+	}
+
+	uHeight := req.UHeight
+	if uHeight <= 0 {
+		uHeight = curUHeight
+	}
+	if uHeight < 1 || uHeight > 48 {
+		return nil, fmt.Errorf("占用 U 高需在 1 ~ 48U 之间")
+	}
+
+	onCanvas := curOnCanvas == 1
+	if req.OnCanvas != nil {
+		onCanvas = *req.OnCanvas
+	}
+	if formFactor == "chassis" && chassisReady == 0 && onCanvas {
+		return nil, fmt.Errorf("框式交换机 [%s] 尚未配置业务板卡，请先配置板卡后再放入拓扑画布", req.Hostname)
+	}
+
+	canvasX := curX
+	if req.CanvasX != nil {
+		canvasX = *req.CanvasX
+	}
+	canvasY := curY
+	if req.CanvasY != nil {
+		canvasY = *req.CanvasY
+	}
+
+	hasConflict, conflictMsg, err := EnsureCabinetAndValidateUTx(tx, deviceID, req.Region, req.Room, req.Cabinet, req.UStart, uHeight)
+	if err != nil {
+		return nil, err
+	}
+	if hasConflict {
+		return nil, fmt.Errorf("%s", conflictMsg)
+	}
+
+	now := time.Now().Format("2006-01-02 15:04:05")
+	_, err = tx.Exec(`
+		UPDATE project_devices SET
+			hostname=?, role=?, region=?, room=?, cabinet=?, u_start=?, u_height=?,
+			mgmt_ip=?, on_canvas=?, canvas_x=?, canvas_y=?, remark=?, updated_at=?
+		WHERE id=?
+	`, req.Hostname, strings.TrimSpace(req.Role), strings.TrimSpace(req.Region),
+		strings.TrimSpace(req.Room), strings.TrimSpace(req.Cabinet), req.UStart, uHeight,
+		strings.TrimSpace(req.MgmtIP), boolToInt(onCanvas), canvasX, canvasY,
+		strings.TrimSpace(req.Remark), now, deviceID)
+	if err != nil {
+		return nil, err
+	}
+
+	// Global SSoT linkage: recalculate space classification for all links touching this device!
+	warnings, err := RecalculateDeviceLinksSpaceTx(tx, deviceID)
+	if err != nil {
+		return nil, err
+	}
+
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+
+	dev, err := s.GetDevice(projectID, deviceID)
+	if err != nil {
+		return nil, err
+	}
+	logger.Info("device_svc", "Updated device proj=%s id=%s host=%s warnings=%d", projectID, deviceID, req.Hostname, len(warnings))
+	return &UpdateDeviceResult{
+		Device:        dev,
+		MediaWarnings: warnings,
+	}, nil
+}
+
+// UpdateDevicePositions batch-updates canvas coordinates and on_canvas state (enforcing chassis_ready guard).
+func (s *DeviceService) UpdateDevicePositions(projectID string, patches []model.DevicePositionPatch) error {
+	if len(patches) == 0 {
+		return nil
+	}
+	pdb, err := s.projMgr.GetProjectDB(projectID)
+	if err != nil {
+		return err
+	}
+	tx, err := pdb.Begin()
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	now := time.Now().Format("2006-01-02 15:04:05")
+	for _, p := range patches {
+		if p.OnCanvas {
+			var host, ff string
+			var ready int
+			err := tx.QueryRow(`SELECT hostname, form_factor, chassis_ready FROM project_devices WHERE id = ?`, p.ID).
+				Scan(&host, &ff, &ready)
+			if err == nil && ff == "chassis" && ready == 0 {
+				return fmt.Errorf("框式设备 [%s] 尚未配置板卡，无法放入拓扑画布", host)
+			}
+		}
+		if _, err := tx.Exec(`
+			UPDATE project_devices SET on_canvas=?, canvas_x=?, canvas_y=?, updated_at=? WHERE id=?
+		`, boolToInt(p.OnCanvas), p.CanvasX, p.CanvasY, now, p.ID); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
+}
+
+// DeleteDevice deletes a device and cleanly frees peer interfaces on any connected links.
+func (s *DeviceService) DeleteDevice(projectID, deviceID string) error {
+	pdb, err := s.projMgr.GetProjectDB(projectID)
+	if err != nil {
+		return err
+	}
+	tx, err := pdb.Begin()
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	// Release peer interfaces occupied by links connected to this device
+	_, err = tx.Exec(`
+		UPDATE device_interfaces
+		SET occupied_link_id = NULL
+		WHERE occupied_link_id IN (
+			SELECT id FROM project_links WHERE src_device_id = ? OR dst_device_id = ?
+		)
+	`, deviceID, deviceID)
+	if err != nil {
+		return err
+	}
+
+	if _, err := tx.Exec(`DELETE FROM project_links WHERE src_device_id = ? OR dst_device_id = ?`, deviceID, deviceID); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`DELETE FROM project_devices WHERE id = ?`, deviceID); err != nil {
+		return err
+	}
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	logger.Info("device_svc", "Deleted device proj=%s id=%s", projectID, deviceID)
+	return nil
+}
+
+// ListDeviceInterfaces returns all expanded physical ports for a device with peer connection summary.
+func (s *DeviceService) ListDeviceInterfaces(projectID, deviceID string) ([]model.DeviceInterface, error) {
+	pdb, err := s.projMgr.GetProjectDB(projectID)
+	if err != nil {
+		return nil, err
+	}
+
+	rows, err := pdb.Query(`
+		SELECT i.id, i.device_id, i.slot_no, i.interface_spec_code, i.port_name, i.port_index,
+		       i.connector, i.port_rate, i.supported_rates_json, i.port_role, i.occupied_link_id,
+		       CASE
+		           WHEN l.id IS NULL THEN ''
+		           WHEN l.src_interface_id = i.id THEN dst_d.hostname || ' (' || dst_i.port_name || ')'
+		           ELSE src_d.hostname || ' (' || src_i.port_name || ')'
+		       END AS peer_summary
+		FROM device_interfaces i
+		LEFT JOIN project_links l ON i.occupied_link_id = l.id
+		LEFT JOIN project_devices src_d ON l.src_device_id = src_d.id
+		LEFT JOIN device_interfaces src_i ON l.src_interface_id = src_i.id
+		LEFT JOIN project_devices dst_d ON l.dst_device_id = dst_d.id
+		LEFT JOIN device_interfaces dst_i ON l.dst_interface_id = dst_i.id
+		WHERE i.device_id = ?
+		ORDER BY CASE WHEN i.slot_no = '' THEN 0 ELSE CAST(i.slot_no AS INTEGER) END ASC,
+		         i.slot_no ASC, i.port_index ASC, i.port_name ASC
+	`, deviceID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var list []model.DeviceInterface
+	for rows.Next() {
+		var it model.DeviceInterface
+		var ratesJSON string
+		var occ sql.NullString
+		if err := rows.Scan(
+			&it.ID, &it.DeviceID, &it.SlotNo, &it.InterfaceSpecCode, &it.PortName, &it.PortIndex,
+			&it.Connector, &it.PortRate, &ratesJSON, &it.PortRole, &occ, &it.PeerSummary,
+		); err != nil {
+			return nil, err
+		}
+		_ = json.Unmarshal([]byte(ratesJSON), &it.SupportedRates)
+		if occ.Valid && occ.String != "" {
+			s := occ.String
+			it.OccupiedLinkID = &s
+		}
+		list = append(list, it)
+	}
+	return list, rows.Err()
+}
+
+// SwitchInterfaceRate updates active port_rate for multi-rate ports (e.g. S6730 QSFP28 40G <-> 100G).
+func (s *DeviceService) SwitchInterfaceRate(projectID, interfaceID, newRate string) error {
+	pdb, err := s.projMgr.GetProjectDB(projectID)
+	if err != nil {
+		return err
+	}
+	var ratesJSON string
+	err = pdb.QueryRow(`SELECT supported_rates_json FROM device_interfaces WHERE id = ?`, interfaceID).Scan(&ratesJSON)
+	if err == sql.ErrNoRows {
+		return fmt.Errorf("接口不存在")
+	}
+	if err != nil {
+		return err
+	}
+	var supported []string
+	_ = json.Unmarshal([]byte(ratesJSON), &supported)
+	newRate = strings.TrimSpace(newRate)
+	if len(supported) > 0 && !slices.Contains(supported, newRate) {
+		return fmt.Errorf("该接口不支持切换至速率 %s（支持范围: %s）", newRate, strings.Join(supported, "/"))
+	}
+	_, err = pdb.Exec(`UPDATE device_interfaces SET port_rate = ? WHERE id = ?`, newRate, interfaceID)
+	return err
+}
+
+func insertExpandedInterfacesTx(tx *sql.Tx, deviceID string, ports []ExpandedPortItem) error {
+	if len(ports) == 0 {
+		return nil
+	}
+	stmt, err := tx.Prepare(`
+		INSERT INTO device_interfaces (
+			id, device_id, slot_no, interface_spec_code, port_name, port_index,
+			connector, port_rate, supported_rates_json, port_role, occupied_link_id
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)
+	`)
+	if err != nil {
+		return err
+	}
+	defer stmt.Close()
+
+	for _, p := range ports {
+		iid := "if_" + strings.ReplaceAll(uuid.NewString()[:12], "-", "")
+		ratesJSON, _ := json.Marshal(p.SupportedRates)
+		if _, err := stmt.Exec(
+			iid, deviceID, p.SlotNo, p.InterfaceSpecCode, p.PortName, p.PortIndex,
+			p.Connector, p.PortRate, string(ratesJSON), p.PortRole,
+		); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func extractLPUSlotsFromSnapshot(snap string) []string {
+	if snap == "" || snap == "{}" {
+		return nil
+	}
+	var tpl model.DeviceTemplate
+	if json.Unmarshal([]byte(snap), &tpl) == nil {
+		return tpl.ChassisSlots.LPUSlots
+	}
+	return nil
+}
+
+func boolToInt(b bool) int {
+	if b {
+		return 1
+	}
+	return 0
+}

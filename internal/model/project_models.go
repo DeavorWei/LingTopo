@@ -1,0 +1,235 @@
+package model
+
+import "fmt"
+
+// ProjectCabinet represents a physical rack definition inside a project's .ltopo DB.
+type ProjectCabinet struct {
+	ID          string           `json:"id"`
+	Region      string           `json:"region"`
+	Room        string           `json:"room"`
+	Cabinet     string           `json:"cabinet"`
+	TotalU      int              `json:"total_u"`
+	SortOrder   int              `json:"sort_order"`
+	Remark      string           `json:"remark"`
+	UsedU       int              `json:"used_u"`
+	DeviceCount int              `json:"device_count"`
+	HasConflict bool             `json:"has_conflict"`
+	Conflicts   []string         `json:"conflicts"`
+	Devices     []RackDeviceSlot `json:"devices"`
+}
+
+// RackDeviceSlot represents a placed device in a rack elevation diagram.
+type RackDeviceSlot struct {
+	DeviceID    string `json:"device_id"`
+	Hostname    string `json:"hostname"`
+	Model       string `json:"model"`
+	Category    string `json:"category"`
+	FormFactor  string `json:"form_factor"`
+	Role        string `json:"role"`
+	UStart      int    `json:"u_start"`
+	UEnd        int    `json:"u_end"`
+	UHeight     int    `json:"u_height"`
+	MgmtIP      string `json:"mgmt_ip"`
+	HasConflict bool   `json:"has_conflict"`
+}
+
+// DeviceChassisCard represents an installed linecard in a chassis switch slot.
+type DeviceChassisCard struct {
+	ID             string         `json:"id"`
+	DeviceID       string         `json:"device_id"`
+	SlotNo         string         `json:"slot_no"`
+	CardTemplateID string         `json:"card_template_id"`
+	CardModel      string         `json:"card_model"`
+	PortGroups     []PortGroupDef `json:"port_groups"`
+}
+
+// ProjectDevice represents an instantiated device in a project's .ltopo DB.
+type ProjectDevice struct {
+	ID                   string              `json:"id"`
+	Hostname             string              `json:"hostname"`
+	TemplateID           string              `json:"template_id"`
+	TemplateSnapshotJSON string              `json:"template_snapshot_json,omitempty"`
+	Vendor               string              `json:"vendor"`
+	Category             string              `json:"category"`
+	FormFactor           string              `json:"form_factor"` // fixed | chassis
+	Model                string              `json:"model"`
+	Role                 string              `json:"role"`
+	Region               string              `json:"region"`
+	Room                 string              `json:"room"`
+	Cabinet              string              `json:"cabinet"`
+	UStart               *int                `json:"u_start"`
+	UHeight              int                 `json:"u_height"`
+	URangeText           string              `json:"u_range_text"`
+	MgmtIP               string              `json:"mgmt_ip"`
+	ChassisReady         bool                `json:"chassis_ready"`
+	OnCanvas             bool                `json:"on_canvas"`
+	CanvasX              float64             `json:"canvas_x"`
+	CanvasY              float64             `json:"canvas_y"`
+	Remark               string              `json:"remark"`
+	TotalPorts           int                 `json:"total_ports"`
+	UsedPorts            int                 `json:"used_ports"`
+	CardsSummary         string              `json:"cards_summary"`
+	ChassisCards         []DeviceChassisCard `json:"chassis_cards"`
+	LPUSlots             []string            `json:"lpu_slots"`
+	UConflict            bool                `json:"u_conflict"`
+	UConflictDetail      string              `json:"u_conflict_detail"`
+	CreatedAt            string              `json:"created_at"`
+	UpdatedAt            string              `json:"updated_at"`
+}
+
+// FormatURange formats u_start and u_height into "U40" or "U40-U41".
+func FormatURange(uStart *int, uHeight int) string {
+	if uStart == nil || *uStart <= 0 {
+		return ""
+	}
+	if uHeight <= 1 {
+		return fmt.Sprintf("U%d", *uStart)
+	}
+	return fmt.Sprintf("U%d-U%d", *uStart, *uStart+uHeight-1)
+}
+
+// DeviceInterface represents an expanded physical interface on a ProjectDevice.
+type DeviceInterface struct {
+	ID                string   `json:"id"`
+	DeviceID          string   `json:"device_id"`
+	SlotNo            string   `json:"slot_no"`
+	InterfaceSpecCode string   `json:"interface_spec_code"`
+	PortName          string   `json:"port_name"`
+	PortIndex         int      `json:"port_index"`
+	Connector         string   `json:"connector"`
+	PortRate          string   `json:"port_rate"`
+	SupportedRates    []string `json:"supported_rates"`
+	PortRole          string   `json:"port_role"`
+	OccupiedLinkID    *string  `json:"occupied_link_id"`
+	PeerSummary       string   `json:"peer_summary"`
+}
+
+// ProjectLink represents a point-to-point physical connection in project_links.
+type ProjectLink struct {
+	ID              string   `json:"id"`
+	SrcDeviceID     string   `json:"src_device_id"`
+	SrcInterfaceID  string   `json:"src_interface_id"`
+	DstDeviceID     string   `json:"dst_device_id"`
+	DstInterfaceID  string   `json:"dst_interface_id"`
+	PartCategory    string   `json:"part_category"`
+	SrcOpticType    string   `json:"src_optic_type"`
+	DstOpticType    string   `json:"dst_optic_type"`
+	FiberType       string   `json:"fiber_type"`
+	CableLength     *float64 `json:"cable_length"` // Strictly nil by default, NEVER auto-populated!
+	LinkGroup       string   `json:"link_group"`
+	LinkUsage       string   `json:"link_usage"` // peer-link | dad | stack-link | normal | mgmt | console
+	SpaceType       string   `json:"space_type"` // intra_cabinet | cross_cabinet | cross_room | unknown
+	IsCrossRoom     string   `json:"is_cross_room"`
+	IsCrossCabinet  string   `json:"is_cross_cabinet"`
+	Remark          string   `json:"remark"`
+	CreatedAt       string   `json:"created_at"`
+	UpdatedAt       string   `json:"updated_at"`
+
+	// Enriched real-time SSoT display fields
+	SrcHostname  string `json:"src_hostname"`
+	SrcModel     string `json:"src_model"`
+	SrcRegion    string `json:"src_region"`
+	SrcRoom      string `json:"src_room"`
+	SrcCabinet   string `json:"src_cabinet"`
+	SrcUText     string `json:"src_u_text"`
+	SrcPortName  string `json:"src_port_name"`
+	SrcConnector string `json:"src_connector"`
+	SrcPortRate  string `json:"src_port_rate"`
+
+	DstHostname  string `json:"dst_hostname"`
+	DstModel     string `json:"dst_model"`
+	DstRegion    string `json:"dst_region"`
+	DstRoom      string `json:"dst_room"`
+	DstCabinet   string `json:"dst_cabinet"`
+	DstUText     string `json:"dst_u_text"`
+	DstPortName  string `json:"dst_port_name"`
+	DstConnector string `json:"dst_connector"`
+	DstPortRate  string `json:"dst_port_rate"`
+
+	MediaWarning string `json:"media_warning"`
+}
+
+// DevicePositionPatch is used for debounced canvas coordinate persistence.
+type DevicePositionPatch struct {
+	ID       string  `json:"id"`
+	OnCanvas bool    `json:"on_canvas"`
+	CanvasX  float64 `json:"canvas_x"`
+	CanvasY  float64 `json:"canvas_y"`
+}
+
+// BatchLengthFilter defines multi-dimensional filter criteria for batch modifying cable_length.
+type BatchLengthFilter struct {
+	Dimension      string   `json:"dimension"`       // region_pair | room_pair | cabinet_pair | space_type | link_ids
+	EndpointA      string   `json:"endpoint_a"`      // Region A, Room A, or "RoomA::CabinetA"
+	EndpointB      string   `json:"endpoint_b"`      // Region B, Room B, or "RoomB::CabinetB"
+	Bidirectional  bool     `json:"bidirectional"`   // True matches A<->B in both directions
+	RoomScope      string   `json:"room_scope"`      // Optional room filter for cabinet_pair or space_type
+	SpaceType      string   `json:"space_type"`      // Optional: intra_cabinet | cross_cabinet | cross_room
+	FiberType      string   `json:"fiber_type"`      // Optional cable type filter
+	OnlyEmpty      bool     `json:"only_empty"`      // Only update links whose cable_length is currently NULL
+	LinkIDs        []string `json:"link_ids"`        // Direct table selection IDs
+	TargetLength   *float64 `json:"target_length"`   // Target cable length in meters (nil to clear length)
+}
+
+// OpticsBOMItem is an aggregated transceiver item for Sheet 4.
+type OpticsBOMItem struct {
+	OpticType     string `json:"optic_type"`
+	ModuleClass   string `json:"module_class"` // 光模块 | 光电模块
+	Rate          string `json:"rate"`
+	Connector     string `json:"connector"`
+	TotalCount    int    `json:"total_count"`
+	RoomsSummary  string `json:"rooms_summary"`
+}
+
+// OpticsDeviceDetailItem is per-room/device transceiver breakdown for Sheet 4-2.
+type OpticsDeviceDetailItem struct {
+	Room       string `json:"room"`
+	Hostname   string `json:"hostname"`
+	Model      string `json:"model"`
+	OpticType  string `json:"optic_type"`
+	Count      int    `json:"count"`
+}
+
+// CablePurchaseBOMItem is Sheet 5-1 aggregated by cable_type + length + space_type.
+type CablePurchaseBOMItem struct {
+	FiberType   string   `json:"fiber_type"`
+	LengthLabel string   `json:"length_label"`
+	LengthVal   *float64 `json:"length_val"`
+	SpaceLabel  string   `json:"space_label"`
+	Count       int      `json:"count"`
+	TotalMeters float64  `json:"total_meters"`
+}
+
+// CrossRoomRouteItem is Sheet 5-2 trunk cable summary per undirected room pair.
+type CrossRoomRouteItem struct {
+	EndpointA    string  `json:"endpoint_a"`
+	EndpointB    string  `json:"endpoint_b"`
+	FiberType    string  `json:"fiber_type"`
+	LengthLabel  string  `json:"length_label"`
+	Count        int     `json:"count"`
+	TotalMeters  float64 `json:"total_meters"`
+	UsageSummary string  `json:"usage_summary"`
+}
+
+// CrossCabinetRouteItem is Sheet 5-3 intra-room cross-cabinet summary.
+type CrossCabinetRouteItem struct {
+	Room        string  `json:"room"`
+	CabinetPair string  `json:"cabinet_pair"`
+	FiberType   string  `json:"fiber_type"`
+	LengthLabel string  `json:"length_label"`
+	Count       int     `json:"count"`
+	TotalMeters float64 `json:"total_meters"`
+}
+
+// BOMSummaryResponse bundles all real-time BOM statistics for the bottom drawer & LLD export.
+type BOMSummaryResponse struct {
+	OpticsTotals       []OpticsBOMItem          `json:"optics_totals"`
+	OpticsByDevice     []OpticsDeviceDetailItem `json:"optics_by_device"`
+	CablePurchase      []CablePurchaseBOMItem   `json:"cable_purchase"`
+	CrossRoomRoutes    []CrossRoomRouteItem     `json:"cross_room_routes"`
+	CrossCabinetRoutes []CrossCabinetRouteItem  `json:"cross_cabinet_routes"`
+	TotalOpticsCount   int                      `json:"total_optics_count"`
+	TotalCablesCount   int                      `json:"total_cables_count"`
+	MissingLengthCount int                      `json:"missing_length_count"`
+	MediaWarningCount  int                      `json:"media_warning_count"`
+}

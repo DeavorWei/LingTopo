@@ -1,0 +1,965 @@
+package service
+
+import (
+	"bytes"
+	"encoding/base64"
+	"fmt"
+	_ "image/jpeg"
+	_ "image/png"
+	"strings"
+	"time"
+
+	"github.com/xuri/excelize/v2"
+	"lingtopo/internal/logger"
+	"lingtopo/internal/model"
+)
+
+// LLDExportService generates the comprehensive 6-Sheet Excel LLD deliverable (including Sheet 6 Rack Elevation diagram).
+type LLDExportService struct {
+	projSvc *ProjectService
+	devSvc  *DeviceService
+	linkSvc *LinkService
+	rackSvc *RackService
+}
+
+func NewLLDExportService(projSvc *ProjectService, devSvc *DeviceService, linkSvc *LinkService, rackSvc *RackService) *LLDExportService {
+	return &LLDExportService{
+		projSvc: projSvc,
+		devSvc:  devSvc,
+		linkSvc: linkSvc,
+		rackSvc: rackSvc,
+	}
+}
+
+// LLDExportOptions carries optional topology image data from the frontend canvas.
+type LLDExportOptions struct {
+	TopologyPNGDataURL string `json:"topology_png_data_url"`
+}
+
+type lldStyleBundle struct {
+	titleBanner   int
+	sectionHeader int
+	thNavy        int
+	thTeal        int
+	thSlate       int
+	thGreen       int
+	tdNormal      int
+	tdCenter      int
+	tdWarnAmber   int
+	tdAlertRed    int
+	tdTotalRow    int
+	metaLabel     int
+	metaValue     int
+	rackHeader    int
+	rackFooter    int
+	rackURuler    int
+	rackEmptyU    int
+	rackChassis   int
+	rackSwitch    int
+	rackFirewall  int
+	rackRouter    int
+	rackServer    int
+	rackConflict  int
+}
+
+// GenerateLLDWorkbook builds the 6-Sheet .xlsx LLD document in memory and returns its bytes and suggested filename.
+func (s *LLDExportService) GenerateLLDWorkbook(projectID string, opts LLDExportOptions) ([]byte, string, error) {
+	proj, err := s.projSvc.GetProject(projectID, false)
+	if err != nil {
+		return nil, "", err
+	}
+	devices, err := s.devSvc.ListDevices(projectID)
+	if err != nil {
+		return nil, "", err
+	}
+	links, err := s.linkSvc.ListLinks(projectID)
+	if err != nil {
+		return nil, "", err
+	}
+	bom, err := s.linkSvc.GetBOMSummary(projectID)
+	if err != nil {
+		return nil, "", err
+	}
+	racks, err := s.rackSvc.ListRacks(projectID)
+	if err != nil {
+		return nil, "", err
+	}
+
+	f := excelize.NewFile()
+	defer func() { _ = f.Close() }()
+
+	styles := buildLLDStyles(f)
+
+	s1 := "1.项目总览与拓扑图"
+	s2 := "2.设备清单与位置规划表"
+	s3 := "3.物理端口连线表"
+	s4 := "4.光模块数量统计表"
+	s5 := "5.线缆与跨机房布线统计表"
+	s6 := "6.机柜立面排布图"
+
+	f.SetSheetName("Sheet1", s1)
+	for _, name := range []string{s2, s3, s4, s5, s6} {
+		_, _ = f.NewSheet(name)
+	}
+
+	s.buildSheet1Overview(f, s1, styles, proj, devices, links, bom, racks, opts.TopologyPNGDataURL)
+	s.buildSheet2Devices(f, s2, styles, devices)
+	s.buildSheet3CableMatrix(f, s3, styles, links)
+	s.buildSheet4OpticsBOM(f, s4, styles, bom)
+	s.buildSheet5CablesBOM(f, s5, styles, bom)
+	s.buildSheet6RackElevation(f, s6, styles, racks)
+
+	f.SetActiveSheet(0)
+
+	var buf bytes.Buffer
+	if err := f.Write(&buf); err != nil {
+		return nil, "", fmt.Errorf("生成 Excel 流失败: %w", err)
+	}
+
+	safeName := sanitizeFilename(proj.Name)
+	if safeName == "" {
+		safeName = projectID
+	}
+	filename := fmt.Sprintf("%s_网络物理拓扑与LLD台账_%s.xlsx", safeName, time.Now().Format("20060102_1504"))
+	logger.Info("lld_export", "Generated 6-Sheet LLD Excel proj=%s devices=%d links=%d racks=%d size=%dB",
+		projectID, len(devices), len(links), len(racks), buf.Len())
+	return buf.Bytes(), filename, nil
+}
+
+func (s *LLDExportService) buildSheet1Overview(
+	f *excelize.File,
+	sheet string,
+	st lldStyleBundle,
+	proj *model.ProjectRegistry,
+	devices []model.ProjectDevice,
+	links []model.ProjectLink,
+	bom *model.BOMSummaryResponse,
+	racks []model.ProjectCabinet,
+	pngDataURL string,
+) {
+	widths := []float64{4, 18, 28, 18, 28, 18, 24}
+	for i, w := range widths {
+		col, _ := excelize.ColumnNumberToName(i + 1)
+		_ = f.SetColWidth(sheet, col, col, w)
+	}
+
+	_ = f.MergeCell(sheet, "B2", "G2")
+	_ = f.SetRowHeight(sheet, 2, 38)
+	_ = f.SetCellValue(sheet, "B2", fmt.Sprintf("%s —— 网络物理拓扑与详细设计台账 (LLD)", proj.Name))
+	_ = f.SetCellStyle(sheet, "B2", "G2", st.titleBanner)
+
+	// Project metadata table
+	metaRows := [][]string{
+		{"项目名称", proj.Name, "项目编号", emptyFallback(proj.ProjectCode, "-"), "文档版本", emptyFallback(proj.Version, "v1.0")},
+		{"建设单位/客户", emptyFallback(proj.Customer, "-"), "设计人", emptyFallback(proj.Author, "-"), "生成时间", time.Now().Format("2006-01-02 15:04:05")},
+	}
+	for idx, r := range metaRows {
+		rowNo := 4 + idx
+		_ = f.SetRowHeight(sheet, rowNo, 24)
+		for pair := 0; pair < 3; pair++ {
+			lblCol, _ := excelize.ColumnNumberToName(2 + pair*2)
+			valCol, _ := excelize.ColumnNumberToName(3 + pair*2)
+			_ = f.SetCellValue(sheet, fmt.Sprintf("%s%d", lblCol, rowNo), r[pair*2])
+			_ = f.SetCellStyle(sheet, fmt.Sprintf("%s%d", lblCol, rowNo), fmt.Sprintf("%s%d", lblCol, rowNo), st.metaLabel)
+			_ = f.SetCellValue(sheet, fmt.Sprintf("%s%d", valCol, rowNo), r[pair*2+1])
+			_ = f.SetCellStyle(sheet, fmt.Sprintf("%s%d", valCol, rowNo), fmt.Sprintf("%s%d", valCol, rowNo), st.metaValue)
+		}
+	}
+
+	// Count rooms and U-conflicts
+	roomSet := make(map[string]bool)
+	uConflictDevs := 0
+	for _, d := range devices {
+		if strings.TrimSpace(d.Room) != "" {
+			roomSet[strings.TrimSpace(d.Room)] = true
+		}
+		if d.UConflict {
+			uConflictDevs++
+		}
+	}
+
+	_ = f.MergeCell(sheet, "B7", "G7")
+	_ = f.SetRowHeight(sheet, 7, 26)
+	_ = f.SetCellValue(sheet, "B7", "一、 工程规模与健康核查指标概览")
+	_ = f.SetCellStyle(sheet, "B7", "G7", st.sectionHeader)
+
+	kpiHeaders := []string{"规划机房数", "规划机柜数", "设备总台数", "物理连线总数", "光/光电模块总数", "待填长度 / U位冲突"}
+	kpiVals := []any{
+		len(roomSet),
+		len(racks),
+		len(devices),
+		len(links),
+		bom.TotalOpticsCount,
+		fmt.Sprintf("待填长 %d 条 / U冲突 %d 台", bom.MissingLengthCount, uConflictDevs),
+	}
+	_ = f.SetRowHeight(sheet, 8, 24)
+	_ = f.SetRowHeight(sheet, 9, 26)
+	for i := 0; i < 6; i++ {
+		col, _ := excelize.ColumnNumberToName(2 + i)
+		_ = f.SetCellValue(sheet, col+"8", kpiHeaders[i])
+		_ = f.SetCellStyle(sheet, col+"8", col+"8", st.thNavy)
+		_ = f.SetCellValue(sheet, col+"9", kpiVals[i])
+		valStyle := st.tdCenter
+		if i == 5 && (bom.MissingLengthCount > 0 || uConflictDevs > 0) {
+			valStyle = st.tdWarnAmber
+		}
+		_ = f.SetCellStyle(sheet, col+"9", col+"9", valStyle)
+	}
+
+	_ = f.MergeCell(sheet, "B11", "G11")
+	_ = f.SetRowHeight(sheet, 11, 26)
+	_ = f.SetCellValue(sheet, "B11", "二、 网络物理拓扑架构图")
+	_ = f.SetCellStyle(sheet, "B11", "G11", st.sectionHeader)
+
+	if imgBytes := decodeDataURLPNG(pngDataURL); len(imgBytes) > 0 {
+		_ = f.AddPictureFromBytes(sheet, "B12", &excelize.Picture{
+			Extension: ".png",
+			File:      imgBytes,
+			Format: &excelize.GraphicOptions{
+				ScaleX:          0.55,
+				ScaleY:          0.55,
+				LockAspectRatio: true,
+			},
+		})
+	} else {
+		_ = f.MergeCell(sheet, "B12", "G14")
+		_ = f.SetCellValue(sheet, "B12", "（提示：在拓扑工作台界面点击【导出 6-Sheet LLD】会自动将高清拓扑画布截图嵌入此处）")
+		_ = f.SetCellStyle(sheet, "B12", "G14", st.tdCenter)
+	}
+}
+
+func (s *LLDExportService) buildSheet2Devices(f *excelize.File, sheet string, st lldStyleBundle, devices []model.ProjectDevice) {
+	headers := []string{
+		"序号", "区域", "机房", "机柜", "起始U位", "占用U高", "U位区间",
+		"设备名称", "设备角色", "厂商", "设备形态", "设备型号", "框式已配板卡摘要", "管理IP", "备注",
+	}
+	widths := []float64{7, 16, 18, 12, 10, 10, 13, 24, 16, 12, 12, 32, 34, 16, 26}
+	_ = f.SetRowHeight(sheet, 1, 28)
+	for i, h := range headers {
+		col, _ := excelize.ColumnNumberToName(i + 1)
+		_ = f.SetCellValue(sheet, col+"1", h)
+		_ = f.SetCellStyle(sheet, col+"1", col+"1", st.thNavy)
+		_ = f.SetColWidth(sheet, col, col, widths[i])
+	}
+
+	for idx, d := range devices {
+		r := idx + 2
+		_ = f.SetRowHeight(sheet, r, 22)
+		ffLabel := "盒式固定口"
+		if d.FormFactor == "chassis" {
+			ffLabel = "框式插卡"
+		}
+		var uStartVal any = ""
+		if d.UStart != nil {
+			uStartVal = *d.UStart
+		}
+		remark := d.Remark
+		if d.UConflict && d.UConflictDetail != "" {
+			if remark != "" {
+				remark += " | "
+			}
+			remark += "[U位冲突] " + d.UConflictDetail
+		}
+
+		vals := []any{
+			idx + 1, d.Region, d.Room, d.Cabinet, uStartVal, d.UHeight, d.URangeText,
+			d.Hostname, d.Role, d.Vendor, ffLabel, d.Model, d.CardsSummary, d.MgmtIP, remark,
+		}
+		rowStyle := st.tdNormal
+		if d.UConflict {
+			rowStyle = st.tdAlertRed
+		}
+		for cIdx, v := range vals {
+			col, _ := excelize.ColumnNumberToName(cIdx + 1)
+			cell := fmt.Sprintf("%s%d", col, r)
+			_ = f.SetCellValue(sheet, cell, v)
+			if !d.UConflict && (cIdx == 0 || cIdx == 4 || cIdx == 5 || cIdx == 6 || cIdx == 10) {
+				_ = f.SetCellStyle(sheet, cell, cell, st.tdCenter)
+			} else {
+				_ = f.SetCellStyle(sheet, cell, cell, rowStyle)
+			}
+		}
+	}
+
+	lastCol, _ := excelize.ColumnNumberToName(len(headers))
+	_ = f.AutoFilter(sheet, fmt.Sprintf("A1:%s%d", lastCol, maxInt(2, len(devices)+1)), nil)
+	freezeTopRow(f, sheet)
+}
+
+func (s *LLDExportService) buildSheet3CableMatrix(f *excelize.File, sheet string, st lldStyleBundle, links []model.ProjectLink) {
+	headers := []string{
+		"序号",
+		"源区域", "源机房", "源机柜", "源U位", "源设备名称", "源接口", "源连接器/速率", "源模块型号",
+		"目的区域", "目的机房", "目的机柜", "目的U位", "目的设备名称", "目的接口", "目连接器/速率", "目模块型号",
+		"逻辑组/聚合号", "链路用途", "部件类别", "光纤/线缆类型", "线缆长度(m)",
+		"空间分类", "是否跨机柜", "是否跨机房", "备注",
+	}
+	widths := []float64{
+		7,
+		14, 16, 10, 11, 22, 16, 15, 24,
+		14, 16, 10, 11, 22, 16, 15, 24,
+		16, 20, 14, 26, 14,
+		14, 12, 12, 26,
+	}
+	_ = f.SetRowHeight(sheet, 1, 30)
+	for i, h := range headers {
+		col, _ := excelize.ColumnNumberToName(i + 1)
+		_ = f.SetCellValue(sheet, col+"1", h)
+		_ = f.SetColWidth(sheet, col, col, widths[i])
+		var hStyle int
+		switch {
+		case i <= 8:
+			hStyle = st.thNavy
+		case i <= 16:
+			hStyle = st.thTeal
+		case i <= 21:
+			hStyle = st.thSlate
+		default:
+			hStyle = st.thGreen
+		}
+		_ = f.SetCellStyle(sheet, col+"1", col+"1", hStyle)
+	}
+
+	for idx, l := range links {
+		r := idx + 2
+		_ = f.SetRowHeight(sheet, r, 22)
+		var lenVal any = ""
+		if l.CableLength != nil {
+			lenVal = *l.CableLength
+		}
+		remark := l.Remark
+		if l.MediaWarning != "" {
+			if remark != "" {
+				remark += " | "
+			}
+			remark += "[提示] " + l.MediaWarning
+		}
+		vals := []any{
+			idx + 1,
+			l.SrcRegion, l.SrcRoom, l.SrcCabinet, l.SrcUText, l.SrcHostname, l.SrcPortName, l.SrcConnector + "/" + l.SrcPortRate, emptyFallback(l.SrcOpticType, "-"),
+			l.DstRegion, l.DstRoom, l.DstCabinet, l.DstUText, l.DstHostname, l.DstPortName, l.DstConnector + "/" + l.DstPortRate, emptyFallback(l.DstOpticType, "-"),
+			l.LinkGroup, UsageDisplayLabel(l.LinkUsage), partCategoryLabel(l.PartCategory), l.FiberType, lenVal,
+			SpaceTypeLabel(l.SpaceType), l.IsCrossCabinet, l.IsCrossRoom, remark,
+		}
+		for cIdx, v := range vals {
+			col, _ := excelize.ColumnNumberToName(cIdx + 1)
+			cell := fmt.Sprintf("%s%d", col, r)
+			_ = f.SetCellValue(sheet, cell, v)
+			switch {
+			case cIdx == 21 && l.CableLength == nil:
+				_ = f.SetCellStyle(sheet, cell, cell, st.tdWarnAmber)
+			case cIdx == 0 || cIdx == 4 || cIdx == 12 || cIdx == 21 || cIdx == 22 || cIdx == 23 || cIdx == 24:
+				_ = f.SetCellStyle(sheet, cell, cell, st.tdCenter)
+			default:
+				_ = f.SetCellStyle(sheet, cell, cell, st.tdNormal)
+			}
+		}
+	}
+
+	lastCol, _ := excelize.ColumnNumberToName(len(headers))
+	_ = f.AutoFilter(sheet, fmt.Sprintf("A1:%s%d", lastCol, maxInt(2, len(links)+1)), nil)
+	freezeTopRow(f, sheet)
+}
+
+func (s *LLDExportService) buildSheet4OpticsBOM(f *excelize.File, sheet string, st lldStyleBundle, bom *model.BOMSummaryResponse) {
+	widths := []float64{8, 32, 16, 14, 16, 16, 36}
+	for i, w := range widths {
+		col, _ := excelize.ColumnNumberToName(i + 1)
+		_ = f.SetColWidth(sheet, col, col, w)
+	}
+
+	row := 1
+	_ = f.MergeCell(sheet, "A1", "G1")
+	_ = f.SetRowHeight(sheet, 1, 28)
+	_ = f.SetCellValue(sheet, "A1", "表 4-1：光模块与光电模块采购汇总表 (Optics BOM，已自动剔除内置电口与一体式 DAC/AOC/堆叠线缆)")
+	_ = f.SetCellStyle(sheet, "A1", "G1", st.sectionHeader)
+
+	row = 2
+	h1 := []string{"序号", "光模块/光电模块型号规格", "模块类别", "适用速率", "连接器封装", "总需求数量(个)", "涉及机房分布"}
+	_ = f.SetRowHeight(sheet, row, 26)
+	for i, h := range h1 {
+		col, _ := excelize.ColumnNumberToName(i + 1)
+		_ = f.SetCellValue(sheet, fmt.Sprintf("%s%d", col, row), h)
+		_ = f.SetCellStyle(sheet, fmt.Sprintf("%s%d", col, row), fmt.Sprintf("%s%d", col, row), st.thNavy)
+	}
+
+	row = 3
+	for idx, it := range bom.OpticsTotals {
+		_ = f.SetRowHeight(sheet, row, 22)
+		vals := []any{idx + 1, it.OpticType, it.ModuleClass, it.Rate, it.Connector, it.TotalCount, it.RoomsSummary}
+		for cIdx, v := range vals {
+			col, _ := excelize.ColumnNumberToName(cIdx + 1)
+			cell := fmt.Sprintf("%s%d", col, row)
+			_ = f.SetCellValue(sheet, cell, v)
+			if cIdx == 0 || cIdx == 2 || cIdx == 3 || cIdx == 4 || cIdx == 5 {
+				_ = f.SetCellStyle(sheet, cell, cell, st.tdCenter)
+			} else {
+				_ = f.SetCellStyle(sheet, cell, cell, st.tdNormal)
+			}
+		}
+		row++
+	}
+	// Total row
+	_ = f.SetRowHeight(sheet, row, 24)
+	_ = f.MergeCell(sheet, fmt.Sprintf("A%d", row), fmt.Sprintf("E%d", row))
+	_ = f.SetCellValue(sheet, fmt.Sprintf("A%d", row), "光模块/光电模块总计")
+	_ = f.SetCellValue(sheet, fmt.Sprintf("F%d", row), bom.TotalOpticsCount)
+	_ = f.SetCellStyle(sheet, fmt.Sprintf("A%d", row), fmt.Sprintf("G%d", row), st.tdTotalRow)
+	row += 2
+
+	// Sub-table 4-2
+	_ = f.MergeCell(sheet, fmt.Sprintf("A%d", row), fmt.Sprintf("F%d", row))
+	_ = f.SetRowHeight(sheet, row, 28)
+	_ = f.SetCellValue(sheet, fmt.Sprintf("A%d", row), "表 4-2：按机房与设备维度领用明细表")
+	_ = f.SetCellStyle(sheet, fmt.Sprintf("A%d", row), fmt.Sprintf("F%d", row), st.sectionHeader)
+	row++
+
+	h2 := []string{"序号", "所属机房", "设备名称", "设备型号", "模块型号/规格", "数量(个)"}
+	_ = f.SetRowHeight(sheet, row, 26)
+	for i, h := range h2 {
+		col, _ := excelize.ColumnNumberToName(i + 1)
+		cell := fmt.Sprintf("%s%d", col, row)
+		_ = f.SetCellValue(sheet, cell, h)
+		_ = f.SetCellStyle(sheet, cell, cell, st.thTeal)
+	}
+	row++
+	for idx, d := range bom.OpticsByDevice {
+		_ = f.SetRowHeight(sheet, row, 22)
+		vals := []any{idx + 1, d.Room, d.Hostname, d.Model, d.OpticType, d.Count}
+		for cIdx, v := range vals {
+			col, _ := excelize.ColumnNumberToName(cIdx + 1)
+			cell := fmt.Sprintf("%s%d", col, row)
+			_ = f.SetCellValue(sheet, cell, v)
+			if cIdx == 0 || cIdx == 5 {
+				_ = f.SetCellStyle(sheet, cell, cell, st.tdCenter)
+			} else {
+				_ = f.SetCellStyle(sheet, cell, cell, st.tdNormal)
+			}
+		}
+		row++
+	}
+}
+
+func (s *LLDExportService) buildSheet5CablesBOM(f *excelize.File, sheet string, st lldStyleBundle, bom *model.BOMSummaryResponse) {
+	widths := []float64{8, 28, 28, 28, 18, 16, 18, 28}
+	for i, w := range widths {
+		col, _ := excelize.ColumnNumberToName(i + 1)
+		_ = f.SetColWidth(sheet, col, col, w)
+	}
+
+	row := 1
+	// Sub-table 5-1: Cable Purchase Totals
+	_ = f.MergeCell(sheet, "A1", "F1")
+	_ = f.SetRowHeight(sheet, 1, 28)
+	_ = f.SetCellValue(sheet, "A1", "表 5-1：线缆采购汇总总表 (按 线缆类型 + 自定义长度规格 + 互斥空间场景 汇总)")
+	_ = f.SetCellStyle(sheet, "A1", "F1", st.sectionHeader)
+	row = 2
+
+	h1 := []string{"序号", "光纤/网线/成品线缆类型", "线缆长度规格", "适用空间场景", "需求根数(条)", "累计米数(m)"}
+	_ = f.SetRowHeight(sheet, row, 26)
+	for i, h := range h1 {
+		col, _ := excelize.ColumnNumberToName(i + 1)
+		cell := fmt.Sprintf("%s%d", col, row)
+		_ = f.SetCellValue(sheet, cell, h)
+		_ = f.SetCellStyle(sheet, cell, cell, st.thNavy)
+	}
+	row++
+	var sumMeters float64
+	for idx, cp := range bom.CablePurchase {
+		_ = f.SetRowHeight(sheet, row, 22)
+		sumMeters = roundMeters(sumMeters + cp.TotalMeters)
+		var metersCell any = "-"
+		if cp.LengthVal != nil {
+			metersCell = cp.TotalMeters
+		}
+		vals := []any{idx + 1, cp.FiberType, cp.LengthLabel, cp.SpaceLabel, cp.Count, metersCell}
+		for cIdx, v := range vals {
+			col, _ := excelize.ColumnNumberToName(cIdx + 1)
+			cell := fmt.Sprintf("%s%d", col, row)
+			_ = f.SetCellValue(sheet, cell, v)
+			if cIdx == 2 && cp.LengthVal == nil {
+				_ = f.SetCellStyle(sheet, cell, cell, st.tdWarnAmber)
+			} else if cIdx == 0 || cIdx >= 2 {
+				_ = f.SetCellStyle(sheet, cell, cell, st.tdCenter)
+			} else {
+				_ = f.SetCellStyle(sheet, cell, cell, st.tdNormal)
+			}
+		}
+		row++
+	}
+	_ = f.SetRowHeight(sheet, row, 24)
+	_ = f.MergeCell(sheet, fmt.Sprintf("A%d", row), fmt.Sprintf("D%d", row))
+	_ = f.SetCellValue(sheet, fmt.Sprintf("A%d", row), "线缆总计")
+	_ = f.SetCellValue(sheet, fmt.Sprintf("E%d", row), bom.TotalCablesCount)
+	_ = f.SetCellValue(sheet, fmt.Sprintf("F%d", row), sumMeters)
+	_ = f.SetCellStyle(sheet, fmt.Sprintf("A%d", row), fmt.Sprintf("F%d", row), st.tdTotalRow)
+	row += 2
+
+	// Sub-table 5-2: Cross-Room Trunk Routes
+	_ = f.MergeCell(sheet, fmt.Sprintf("A%d", row), fmt.Sprintf("H%d", row))
+	_ = f.SetRowHeight(sheet, row, 28)
+	_ = f.SetCellValue(sheet, fmt.Sprintf("A%d", row), "表 5-2：跨区域 / 跨机房主干布线路由统计表 (无向路径聚合)")
+	_ = f.SetCellStyle(sheet, fmt.Sprintf("A%d", row), fmt.Sprintf("H%d", row), st.sectionHeader)
+	row++
+
+	h2 := []string{"序号", "本端区域-机房", "对端区域-机房", "光纤/线缆类型", "线缆长度规格", "主干需求条数(根)", "累计米数(m)", "涉及链路用途"}
+	_ = f.SetRowHeight(sheet, row, 26)
+	for i, h := range h2 {
+		col, _ := excelize.ColumnNumberToName(i + 1)
+		cell := fmt.Sprintf("%s%d", col, row)
+		_ = f.SetCellValue(sheet, cell, h)
+		_ = f.SetCellStyle(sheet, cell, cell, st.thGreen)
+	}
+	row++
+	if len(bom.CrossRoomRoutes) == 0 {
+		_ = f.MergeCell(sheet, fmt.Sprintf("A%d", row), fmt.Sprintf("H%d", row))
+		_ = f.SetCellValue(sheet, fmt.Sprintf("A%d", row), "当前工程暂无跨机房连线")
+		_ = f.SetCellStyle(sheet, fmt.Sprintf("A%d", row), fmt.Sprintf("H%d", row), st.tdCenter)
+		row++
+	} else {
+		for idx, cr := range bom.CrossRoomRoutes {
+			_ = f.SetRowHeight(sheet, row, 22)
+			vals := []any{idx + 1, cr.EndpointA, cr.EndpointB, cr.FiberType, cr.LengthLabel, cr.Count, cr.TotalMeters, cr.UsageSummary}
+			for cIdx, v := range vals {
+				col, _ := excelize.ColumnNumberToName(cIdx + 1)
+				cell := fmt.Sprintf("%s%d", col, row)
+				_ = f.SetCellValue(sheet, cell, v)
+				if cIdx == 4 && cr.LengthLabel == "待确认长度" {
+					_ = f.SetCellStyle(sheet, cell, cell, st.tdWarnAmber)
+				} else if cIdx == 0 || cIdx == 4 || cIdx == 5 || cIdx == 6 {
+					_ = f.SetCellStyle(sheet, cell, cell, st.tdCenter)
+				} else {
+					_ = f.SetCellStyle(sheet, cell, cell, st.tdNormal)
+				}
+			}
+			row++
+		}
+	}
+	row++
+
+	// Sub-table 5-3: Intra-Room Cross-Cabinet Routes
+	_ = f.MergeCell(sheet, fmt.Sprintf("A%d", row), fmt.Sprintf("G%d", row))
+	_ = f.SetRowHeight(sheet, row, 28)
+	_ = f.SetCellValue(sheet, fmt.Sprintf("A%d", row), "表 5-3：同机房跨机柜布线统计表 (互斥口径，不含跨机房链路)")
+	_ = f.SetCellStyle(sheet, fmt.Sprintf("A%d", row), fmt.Sprintf("G%d", row), st.sectionHeader)
+	row++
+
+	h3 := []string{"序号", "所属机房", "机柜间路径 (A <-> B)", "光纤/线缆类型", "线缆长度规格", "需求条数(根)", "累计米数(m)"}
+	_ = f.SetRowHeight(sheet, row, 26)
+	for i, h := range h3 {
+		col, _ := excelize.ColumnNumberToName(i + 1)
+		cell := fmt.Sprintf("%s%d", col, row)
+		_ = f.SetCellValue(sheet, cell, h)
+		_ = f.SetCellStyle(sheet, cell, cell, st.thTeal)
+	}
+	row++
+	if len(bom.CrossCabinetRoutes) == 0 {
+		_ = f.MergeCell(sheet, fmt.Sprintf("A%d", row), fmt.Sprintf("G%d", row))
+		_ = f.SetCellValue(sheet, fmt.Sprintf("A%d", row), "当前工程暂无同机房跨机柜连线")
+		_ = f.SetCellStyle(sheet, fmt.Sprintf("A%d", row), fmt.Sprintf("G%d", row), st.tdCenter)
+	} else {
+		for idx, cc := range bom.CrossCabinetRoutes {
+			_ = f.SetRowHeight(sheet, row, 22)
+			vals := []any{idx + 1, cc.Room, cc.CabinetPair, cc.FiberType, cc.LengthLabel, cc.Count, cc.TotalMeters}
+			for cIdx, v := range vals {
+				col, _ := excelize.ColumnNumberToName(cIdx + 1)
+				cell := fmt.Sprintf("%s%d", col, row)
+				_ = f.SetCellValue(sheet, cell, v)
+				if cIdx == 4 && cc.LengthLabel == "待确认长度" {
+					_ = f.SetCellStyle(sheet, cell, cell, st.tdWarnAmber)
+				} else if cIdx == 0 || cIdx == 4 || cIdx == 5 || cIdx == 6 {
+					_ = f.SetCellStyle(sheet, cell, cell, st.tdCenter)
+				} else {
+					_ = f.SetCellStyle(sheet, cell, cell, st.tdNormal)
+				}
+			}
+			row++
+		}
+	}
+}
+
+// buildSheet6RackElevation renders visual 42U->1U rack elevation diagrams grouped by Room!
+func (s *LLDExportService) buildSheet6RackElevation(f *excelize.File, sheet string, st lldStyleBundle, racks []model.ProjectCabinet) {
+	if len(racks) == 0 {
+		_ = f.SetColWidth(sheet, "A", "F", 20)
+		_ = f.MergeCell(sheet, "A2", "F3")
+		_ = f.SetCellValue(sheet, "A2", "当前工程暂无已填写机房与机柜编号的设备，填写机房、机柜与起始U位后将在此自动绘制机柜立面排布图。")
+		_ = f.SetCellStyle(sheet, "A2", "F3", st.tdCenter)
+		return
+	}
+
+	// Group racks by Room key while preserving order
+	type roomGroup struct {
+		title string
+		cabs  []model.ProjectCabinet
+	}
+	var groups []roomGroup
+	groupIdx := make(map[string]int)
+	for _, r := range racks {
+		title := formatRegionRoom(r.Region, r.Room)
+		idx, ok := groupIdx[title]
+		if !ok {
+			idx = len(groups)
+			groupIdx[title] = idx
+			groups = append(groups, roomGroup{title: title})
+		}
+		groups[idx].cabs = append(groups[idx].cabs, r)
+	}
+
+	const cabsPerRow = 5
+	curRow := 1
+
+	for _, grp := range groups {
+		// Room banner
+		_ = f.SetRowHeight(sheet, curRow, 28)
+		bannerEndCol, _ := excelize.ColumnNumberToName(minInt(len(grp.cabs), cabsPerRow)*3 - 1)
+		if bannerEndCol == "" {
+			bannerEndCol = "E"
+		}
+		_ = f.MergeCell(sheet, fmt.Sprintf("A%d", curRow), fmt.Sprintf("%s%d", bannerEndCol, curRow))
+		_ = f.SetCellValue(sheet, fmt.Sprintf("A%d", curRow), fmt.Sprintf("机房立面排布区：%s（共 %d 台机柜）", grp.title, len(grp.cabs)))
+		_ = f.SetCellStyle(sheet, fmt.Sprintf("A%d", curRow), fmt.Sprintf("%s%d", bannerEndCol, curRow), st.sectionHeader)
+		curRow += 2
+
+		for chunkStart := 0; chunkStart < len(grp.cabs); chunkStart += cabsPerRow {
+			chunkEnd := minInt(chunkStart+cabsPerRow, len(grp.cabs))
+			chunk := grp.cabs[chunkStart:chunkEnd]
+
+			maxU := 42
+			for _, c := range chunk {
+				if c.TotalU > maxU {
+					maxU = c.TotalU
+				}
+			}
+
+			headerRow := curRow
+			topURow := curRow + 1
+			footerRow := topURow + maxU
+			conflictRow := footerRow + 1
+			_ = f.SetRowHeight(sheet, headerRow, 28)
+			for uRow := topURow; uRow < footerRow; uRow++ {
+				_ = f.SetRowHeight(sheet, uRow, 18)
+			}
+			_ = f.SetRowHeight(sheet, footerRow, 24)
+
+			hasAnyConflictInChunk := false
+
+			for cPos, cab := range chunk {
+				uColNum := cPos*3 + 1
+				slotColNum := cPos*3 + 2
+				spacerColNum := cPos*3 + 3
+
+				uCol, _ := excelize.ColumnNumberToName(uColNum)
+				slotCol, _ := excelize.ColumnNumberToName(slotColNum)
+				spacerCol, _ := excelize.ColumnNumberToName(spacerColNum)
+
+				_ = f.SetColWidth(sheet, uCol, uCol, 6.5)
+				_ = f.SetColWidth(sheet, slotCol, slotCol, 30)
+				_ = f.SetColWidth(sheet, spacerCol, spacerCol, 3)
+
+				// Rack Title Header
+				_ = f.MergeCell(sheet, fmt.Sprintf("%s%d", uCol, headerRow), fmt.Sprintf("%s%d", slotCol, headerRow))
+				_ = f.SetCellValue(sheet, fmt.Sprintf("%s%d", uCol, headerRow), fmt.Sprintf("机柜 %s (%dU)", cab.Cabinet, cab.TotalU))
+				_ = f.SetCellStyle(sheet, fmt.Sprintf("%s%d", uCol, headerRow), fmt.Sprintf("%s%d", slotCol, headerRow), st.rackHeader)
+
+				// Pre-fill U ruler & empty slots from maxU down to 1U
+				for u := maxU; u >= 1; u-- {
+					r := topURow + (maxU - u)
+					uCell := fmt.Sprintf("%s%d", uCol, r)
+					sCell := fmt.Sprintf("%s%d", slotCol, r)
+					if u <= cab.TotalU {
+						_ = f.SetCellValue(sheet, uCell, fmt.Sprintf("%dU", u))
+						_ = f.SetCellStyle(sheet, uCell, uCell, st.rackURuler)
+						_ = f.SetCellStyle(sheet, sCell, sCell, st.rackEmptyU)
+					} else {
+						_ = f.SetCellValue(sheet, uCell, "-")
+						_ = f.SetCellStyle(sheet, uCell, sCell, st.tdCenter)
+					}
+				}
+
+				// Track already-rendered U slots so overlapping conflicting devices don't corrupt Excel merged cells
+				renderedU := make(map[int]bool)
+				for _, dv := range cab.Devices {
+					if dv.UStart < 1 || dv.UStart > cab.TotalU {
+						continue
+					}
+					uEnd := minInt(dv.UEnd, cab.TotalU)
+					canMerge := true
+					for u := dv.UStart; u <= uEnd; u++ {
+						if renderedU[u] {
+							canMerge = false
+							break
+						}
+					}
+					if !canMerge {
+						// Overlapping U conflict: mark affected unmerged or existing cells in crimson
+						for u := dv.UStart; u <= uEnd; u++ {
+							r := topURow + (maxU - u)
+							sCell := fmt.Sprintf("%s%d", slotCol, r)
+							_ = f.SetCellValue(sheet, sCell, fmt.Sprintf("[U位冲突] %s", dv.Hostname))
+							_ = f.SetCellStyle(sheet, sCell, sCell, st.rackConflict)
+						}
+						continue
+					}
+					for u := dv.UStart; u <= uEnd; u++ {
+						renderedU[u] = true
+					}
+
+					rTop := topURow + (maxU - uEnd)
+					rBot := topURow + (maxU - dv.UStart)
+					topCell := fmt.Sprintf("%s%d", slotCol, rTop)
+					botCell := fmt.Sprintf("%s%d", slotCol, rBot)
+					if rTop < rBot {
+						_ = f.MergeCell(sheet, topCell, botCell)
+					}
+					label := fmt.Sprintf("%s [%s]", dv.Hostname, dv.Model)
+					if dv.UHeight >= 2 && dv.Role != "" {
+						label = fmt.Sprintf("%s\n[%s · %s]", dv.Hostname, dv.Model, dv.Role)
+					}
+					_ = f.SetCellValue(sheet, topCell, label)
+					_ = f.SetCellStyle(sheet, topCell, botCell, pickRackDeviceStyle(st, dv))
+				}
+
+				// Rack Footer Summary
+				_ = f.MergeCell(sheet, fmt.Sprintf("%s%d", uCol, footerRow), fmt.Sprintf("%s%d", slotCol, footerRow))
+				freeU := maxInt(0, cab.TotalU-cab.UsedU)
+				_ = f.SetCellValue(sheet, fmt.Sprintf("%s%d", uCol, footerRow),
+					fmt.Sprintf("已用 %dU / 空闲 %dU | 设备 %d 台", cab.UsedU, freeU, cab.DeviceCount))
+				_ = f.SetCellStyle(sheet, fmt.Sprintf("%s%d", uCol, footerRow), fmt.Sprintf("%s%d", slotCol, footerRow), st.rackFooter)
+
+				if cab.HasConflict && len(cab.Conflicts) > 0 {
+					hasAnyConflictInChunk = true
+					_ = f.SetRowHeight(sheet, conflictRow, 28)
+					_ = f.MergeCell(sheet, fmt.Sprintf("%s%d", uCol, conflictRow), fmt.Sprintf("%s%d", slotCol, conflictRow))
+					_ = f.SetCellValue(sheet, fmt.Sprintf("%s%d", uCol, conflictRow), "告警: "+strings.Join(cab.Conflicts, " | "))
+					_ = f.SetCellStyle(sheet, fmt.Sprintf("%s%d", uCol, conflictRow), fmt.Sprintf("%s%d", slotCol, conflictRow), st.tdAlertRed)
+				}
+			}
+
+			if hasAnyConflictInChunk {
+				curRow = conflictRow + 3
+			} else {
+				curRow = footerRow + 3
+			}
+		}
+	}
+}
+
+func pickRackDeviceStyle(st lldStyleBundle, dv model.RackDeviceSlot) int {
+	if dv.HasConflict {
+		return st.rackConflict
+	}
+	if dv.FormFactor == "chassis" || strings.Contains(dv.Role, "核心") {
+		return st.rackChassis
+	}
+	switch dv.Category {
+	case "Firewall":
+		return st.rackFirewall
+	case "Router":
+		return st.rackRouter
+	case "Server":
+		return st.rackServer
+	default:
+		return st.rackSwitch
+	}
+}
+
+func buildLLDStyles(f *excelize.File) lldStyleBundle {
+	thinBorders := []excelize.Border{
+		{Type: "left", Color: "#CBD5E1", Style: 1},
+		{Type: "right", Color: "#CBD5E1", Style: 1},
+		{Type: "top", Color: "#CBD5E1", Style: 1},
+		{Type: "bottom", Color: "#CBD5E1", Style: 1},
+	}
+	rackSlotBorders := []excelize.Border{
+		{Type: "left", Color: "#334155", Style: 2},
+		{Type: "right", Color: "#334155", Style: 2},
+		{Type: "top", Color: "#475569", Style: 1},
+		{Type: "bottom", Color: "#475569", Style: 1},
+	}
+
+	mkHeader := func(bgHex string) int {
+		id, _ := f.NewStyle(&excelize.Style{
+			Font:      &excelize.Font{Bold: true, Color: "#FFFFFF", Size: 10, Family: "Microsoft YaHei"},
+			Fill:      excelize.Fill{Type: "pattern", Color: []string{bgHex}, Pattern: 1},
+			Alignment: &excelize.Alignment{Horizontal: "center", Vertical: "center", WrapText: true},
+			Border:    thinBorders,
+		})
+		return id
+	}
+	mkRackSlot := func(bgHex, fgHex string) int {
+		id, _ := f.NewStyle(&excelize.Style{
+			Font:      &excelize.Font{Bold: true, Color: fgHex, Size: 9, Family: "Microsoft YaHei"},
+			Fill:      excelize.Fill{Type: "pattern", Color: []string{bgHex}, Pattern: 1},
+			Alignment: &excelize.Alignment{Horizontal: "center", Vertical: "center", WrapText: true},
+			Border:    rackSlotBorders,
+		})
+		return id
+	}
+
+	banner, _ := f.NewStyle(&excelize.Style{
+		Font:      &excelize.Font{Bold: true, Color: "#FFFFFF", Size: 15, Family: "Microsoft YaHei"},
+		Fill:      excelize.Fill{Type: "pattern", Color: []string{"#0F172A"}, Pattern: 1},
+		Alignment: &excelize.Alignment{Horizontal: "center", Vertical: "center"},
+	})
+	secHdr, _ := f.NewStyle(&excelize.Style{
+		Font:      &excelize.Font{Bold: true, Color: "#0F172A", Size: 11, Family: "Microsoft YaHei"},
+		Fill:      excelize.Fill{Type: "pattern", Color: []string{"#E2E8F0"}, Pattern: 1},
+		Alignment: &excelize.Alignment{Horizontal: "left", Vertical: "center"},
+		Border:    thinBorders,
+	})
+	tdNorm, _ := f.NewStyle(&excelize.Style{
+		Font:      &excelize.Font{Color: "#1E293B", Size: 10, Family: "Microsoft YaHei"},
+		Alignment: &excelize.Alignment{Horizontal: "left", Vertical: "center", WrapText: true},
+		Border:    thinBorders,
+	})
+	tdCtr, _ := f.NewStyle(&excelize.Style{
+		Font:      &excelize.Font{Color: "#1E293B", Size: 10, Family: "Microsoft YaHei"},
+		Alignment: &excelize.Alignment{Horizontal: "center", Vertical: "center", WrapText: true},
+		Border:    thinBorders,
+	})
+	tdWarn, _ := f.NewStyle(&excelize.Style{
+		Font:      &excelize.Font{Bold: true, Color: "#92400E", Size: 10, Family: "Microsoft YaHei"},
+		Fill:      excelize.Fill{Type: "pattern", Color: []string{"#FEF3C7"}, Pattern: 1},
+		Alignment: &excelize.Alignment{Horizontal: "center", Vertical: "center", WrapText: true},
+		Border:    thinBorders,
+	})
+	tdRed, _ := f.NewStyle(&excelize.Style{
+		Font:      &excelize.Font{Bold: true, Color: "#991B1B", Size: 10, Family: "Microsoft YaHei"},
+		Fill:      excelize.Fill{Type: "pattern", Color: []string{"#FEE2E2"}, Pattern: 1},
+		Alignment: &excelize.Alignment{Horizontal: "left", Vertical: "center", WrapText: true},
+		Border:    thinBorders,
+	})
+	tdTot, _ := f.NewStyle(&excelize.Style{
+		Font:      &excelize.Font{Bold: true, Color: "#0F172A", Size: 10, Family: "Microsoft YaHei"},
+		Fill:      excelize.Fill{Type: "pattern", Color: []string{"#F1F5F9"}, Pattern: 1},
+		Alignment: &excelize.Alignment{Horizontal: "center", Vertical: "center"},
+		Border:    thinBorders,
+	})
+	metaLbl, _ := f.NewStyle(&excelize.Style{
+		Font:      &excelize.Font{Bold: true, Color: "#334155", Size: 10, Family: "Microsoft YaHei"},
+		Fill:      excelize.Fill{Type: "pattern", Color: []string{"#F8FAFC"}, Pattern: 1},
+		Alignment: &excelize.Alignment{Horizontal: "center", Vertical: "center"},
+		Border:    thinBorders,
+	})
+	rackHdr, _ := f.NewStyle(&excelize.Style{
+		Font:      &excelize.Font{Bold: true, Color: "#FFFFFF", Size: 11, Family: "Microsoft YaHei"},
+		Fill:      excelize.Fill{Type: "pattern", Color: []string{"#1E293B"}, Pattern: 1},
+		Alignment: &excelize.Alignment{Horizontal: "center", Vertical: "center"},
+		Border:    rackSlotBorders,
+	})
+	rackFtr, _ := f.NewStyle(&excelize.Style{
+		Font:      &excelize.Font{Bold: true, Color: "#334155", Size: 9, Family: "Microsoft YaHei"},
+		Fill:      excelize.Fill{Type: "pattern", Color: []string{"#E2E8F0"}, Pattern: 1},
+		Alignment: &excelize.Alignment{Horizontal: "center", Vertical: "center"},
+		Border:    rackSlotBorders,
+	})
+	rackRuler, _ := f.NewStyle(&excelize.Style{
+		Font:      &excelize.Font{Bold: true, Color: "#475569", Size: 8.5, Family: "Consolas"},
+		Fill:      excelize.Fill{Type: "pattern", Color: []string{"#F1F5F9"}, Pattern: 1},
+		Alignment: &excelize.Alignment{Horizontal: "center", Vertical: "center"},
+		Border: []excelize.Border{
+			{Type: "left", Color: "#334155", Style: 2},
+			{Type: "right", Color: "#94A3B8", Style: 1},
+			{Type: "top", Color: "#CBD5E1", Style: 1},
+			{Type: "bottom", Color: "#CBD5E1", Style: 1},
+		},
+	})
+	rackEmpty, _ := f.NewStyle(&excelize.Style{
+		Font:      &excelize.Font{Color: "#94A3B8", Size: 8, Family: "Microsoft YaHei"},
+		Fill:      excelize.Fill{Type: "pattern", Color: []string{"#FFFFFF"}, Pattern: 1},
+		Alignment: &excelize.Alignment{Horizontal: "center", Vertical: "center"},
+		Border: []excelize.Border{
+			{Type: "left", Color: "#94A3B8", Style: 1},
+			{Type: "right", Color: "#334155", Style: 2},
+			{Type: "top", Color: "#E2E8F0", Style: 3},
+			{Type: "bottom", Color: "#E2E8F0", Style: 3},
+		},
+	})
+
+	return lldStyleBundle{
+		titleBanner:   banner,
+		sectionHeader: secHdr,
+		thNavy:        mkHeader("#1E3A8A"),
+		thTeal:        mkHeader("#0F766E"),
+		thSlate:       mkHeader("#334155"),
+		thGreen:       mkHeader("#15803D"),
+		tdNormal:      tdNorm,
+		tdCenter:      tdCtr,
+		tdWarnAmber:   tdWarn,
+		tdAlertRed:    tdRed,
+		tdTotalRow:    tdTot,
+		metaLabel:     metaLbl,
+		metaValue:     tdNorm,
+		rackHeader:    rackHdr,
+		rackFooter:    rackFtr,
+		rackURuler:    rackRuler,
+		rackEmptyU:    rackEmpty,
+		rackChassis:   mkRackSlot("#1E3A8A", "#FFFFFF"),
+		rackSwitch:    mkRackSlot("#DBEAFE", "#1E3A8A"),
+		rackFirewall:  mkRackSlot("#FFEDD5", "#9A3412"),
+		rackRouter:    mkRackSlot("#CCFBF1", "#115E59"),
+		rackServer:    mkRackSlot("#F1F5F9", "#334155"),
+		rackConflict:  mkRackSlot("#FEE2E2", "#991B1B"),
+	}
+}
+
+func freezeTopRow(f *excelize.File, sheet string) {
+	_ = f.SetPanes(sheet, &excelize.Panes{
+		Freeze:      true,
+		XSplit:      0,
+		YSplit:      1,
+		TopLeftCell: "A2",
+		ActivePane:  "bottomLeft",
+	})
+}
+
+func decodeDataURLPNG(dataURL string) []byte {
+	s := strings.TrimSpace(dataURL)
+	if s == "" {
+		return nil
+	}
+	if idx := strings.Index(s, ","); idx >= 0 {
+		s = s[idx+1:]
+	}
+	b, err := base64.StdEncoding.DecodeString(s)
+	if err != nil {
+		return nil
+	}
+	return b
+}
+
+func partCategoryLabel(cat string) string {
+	switch cat {
+	case "optic_fiber":
+		return "光模块+光纤"
+	case "copper_module":
+		return "光电模块+网线"
+	case "dac":
+		return "DAC高速铜缆"
+	case "aoc":
+		return "AOC有源光缆"
+	case "stack_cable":
+		return "专用堆叠电缆"
+	case "rj45_cable":
+		return "内置电口+网线"
+	case "console_cable":
+		return "Console线缆"
+	default:
+		return cat
+	}
+}
+
+func minInt(a, b int) int {
+	if a < b {
+		return a
+	}
+	return b
+}
+
+func maxInt(a, b int) int {
+	if a > b {
+		return a
+	}
+	return b
+}

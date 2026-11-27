@@ -1,0 +1,235 @@
+import axios from 'axios'
+import { feLogger } from '@/utils/fe_logger'
+import type {
+  BatchLengthFilter,
+  BOMSummaryResponse,
+  DeviceInterface,
+  DeviceTemplate,
+  ExcelImportReport,
+  InterfaceTypeDict,
+  LinecardTemplate,
+  PortGroupDef,
+  ProjectCabinet,
+  ProjectDevice,
+  ProjectLink,
+  ProjectRegistry,
+  SystemInfo
+} from '@/types/models'
+
+export const CLIENT_ID = 'tab_' + Math.random().toString(36).slice(2, 10)
+
+const http = axios.create({
+  baseURL: '/api/v1',
+  timeout: 30000,
+  headers: {
+    'X-Client-ID': CLIENT_ID
+  }
+})
+
+http.interceptors.response.use(
+  (resp) => {
+    const body = resp.data
+    if (body && typeof body === 'object' && 'code' in body) {
+      if (body.code !== 0) {
+        const msg = body.message || '操作失败'
+        feLogger.warn('api_client', `Business error on ${resp.config.url}: ${msg}`)
+        return Promise.reject(new Error(msg))
+      }
+      return body.data
+    }
+    return resp.data
+  },
+  (err) => {
+    const msg = err?.response?.data?.message || err?.message || '网络请求异常'
+    feLogger.error('api_client', `HTTP error on ${err?.config?.url}: ${msg}`)
+    return Promise.reject(new Error(msg))
+  }
+)
+
+function parseContentDispositionFilename(disposition: string | undefined, fallback: string): string {
+  if (!disposition) return fallback
+  const utf8Match = disposition.match(/filename\*=UTF-8''([^;]+)/i)
+  if (utf8Match && utf8Match[1]) {
+    try {
+      return decodeURIComponent(utf8Match[1])
+    } catch {
+      return utf8Match[1]
+    }
+  }
+  const plainMatch = disposition.match(/filename="?([^";]+)"?/i)
+  if (plainMatch && plainMatch[1]) {
+    return plainMatch[1]
+  }
+  return fallback
+}
+
+function triggerBlobDownload(blob: Blob, filename: string) {
+  const url = URL.createObjectURL(blob)
+  const a = document.createElement('a')
+  a.href = url
+  a.download = filename
+  document.body.appendChild(a)
+  a.click()
+  document.body.removeChild(a)
+  setTimeout(() => URL.revokeObjectURL(url), 3000)
+}
+
+export const api = {
+  // System
+  getSystemInfo: () => http.get<any, SystemInfo>('/system/info'),
+  shutdownSystem: () => http.post<any, { shutting_down: boolean }>('/system/shutdown'),
+
+  // Projects
+  listProjects: () => http.get<any, ProjectRegistry[]>('/projects'),
+  getProject: (pid: string, open = true) =>
+    http.get<any, ProjectRegistry>(`/projects/${pid}`, { params: { open: open ? '1' : '0' } }),
+  createProject: (payload: Partial<ProjectRegistry>) => http.post<any, ProjectRegistry>('/projects', payload),
+  updateProject: (pid: string, payload: Partial<ProjectRegistry>) =>
+    http.put<any, ProjectRegistry>(`/projects/${pid}`, payload),
+  cloneProject: (pid: string, newName: string) =>
+    http.post<any, ProjectRegistry>(`/projects/${pid}/clone`, { new_name: newName }),
+  deleteProject: (pid: string) => http.delete<any, { deleted: boolean }>(`/projects/${pid}`),
+  importProjectFile: (file: File, name: string, syncCustom: boolean) => {
+    const fd = new FormData()
+    fd.append('file', file)
+    if (name) fd.append('name', name)
+    fd.append('sync_custom', syncCustom ? 'true' : 'false')
+    return http.post<any, { project: ProjectRegistry; synced_custom_templates: number }>('/projects/import-file', fd)
+  },
+  downloadProjectFile: (pid: string) => {
+    window.open(`/api/v1/projects/${encodeURIComponent(pid)}/export-file`, '_blank')
+  },
+
+  // Global Device Center
+  listInterfaceTypes: () => http.get<any, InterfaceTypeDict[]>('/device-center/interface-types'),
+  listTemplates: (params?: { category?: string; form_factor?: string; keyword?: string }) =>
+    http.get<any, DeviceTemplate[]>('/device-center/templates', { params }),
+  createTemplate: (payload: Partial<DeviceTemplate>) =>
+    http.post<any, DeviceTemplate>('/device-center/templates', payload),
+  updateTemplate: (tid: string, payload: Partial<DeviceTemplate>) =>
+    http.put<any, DeviceTemplate>(`/device-center/templates/${tid}`, payload),
+  cloneTemplate: (tid: string, newModel: string) =>
+    http.post<any, DeviceTemplate>(`/device-center/templates/${tid}/clone`, { new_model: newModel }),
+  deleteTemplate: (tid: string) => http.delete<any, { deleted: boolean }>(`/device-center/templates/${tid}`),
+  previewPorts: (portGroups: PortGroupDef[], slotNo = '') =>
+    http.post<any, { total: number; port_names: string[] }>('/device-center/preview-ports', {
+      port_groups: portGroups,
+      slot_no: slotNo
+    }),
+  listLinecards: () => http.get<any, LinecardTemplate[]>('/device-center/cards'),
+  createLinecard: (payload: Partial<LinecardTemplate>) =>
+    http.post<any, LinecardTemplate>('/device-center/cards', payload),
+  deleteLinecard: (cid: string) => http.delete<any, { deleted: boolean }>(`/device-center/cards/${cid}`),
+
+  // Project Devices & Chassis Linecards
+  listDevices: (pid: string) => http.get<any, ProjectDevice[]>(`/projects/${pid}/devices`),
+  createDevice: (
+    pid: string,
+    payload: {
+      hostname: string
+      template_id: string
+      role?: string
+      region?: string
+      room?: string
+      cabinet?: string
+      u_start?: number | null
+      u_height?: number
+      mgmt_ip?: string
+      on_canvas?: boolean
+      canvas_x?: number
+      canvas_y?: number
+      remark?: string
+    }
+  ) => http.post<any, ProjectDevice>(`/projects/${pid}/devices`, payload),
+  updateDevice: (
+    pid: string,
+    deviceId: string,
+    payload: {
+      hostname: string
+      role?: string
+      region?: string
+      room?: string
+      cabinet?: string
+      u_start?: number | null
+      u_height?: number
+      mgmt_ip?: string
+      on_canvas?: boolean
+      canvas_x?: number
+      canvas_y?: number
+      remark?: string
+    }
+  ) =>
+    http.put<any, { device: ProjectDevice; media_warnings: string[] }>(`/projects/${pid}/devices/${deviceId}`, payload),
+  deleteDevice: (pid: string, deviceId: string) =>
+    http.delete<any, { deleted: boolean }>(`/projects/${pid}/devices/${deviceId}`),
+  configureChassisCards: (pid: string, deviceId: string, slots: { slot_no: string; card_template_id: string }[]) =>
+    http.put<any, ProjectDevice>(`/projects/${pid}/devices/${deviceId}/chassis-cards`, { slots }),
+  patchPositions: (
+    pid: string,
+    positions: { id: string; on_canvas: boolean; canvas_x: number; canvas_y: number }[]
+  ) => http.patch<any, { updated: number }>(`/projects/${pid}/devices/positions`, { positions }),
+  listDeviceInterfaces: (pid: string, deviceId: string) =>
+    http.get<any, DeviceInterface[]>(`/projects/${pid}/devices/${deviceId}/interfaces`),
+  switchInterfaceRate: (pid: string, interfaceId: string, portRate: string) =>
+    http.patch<any, { updated: boolean }>(`/projects/${pid}/interfaces/${interfaceId}`, { port_rate: portRate }),
+
+  // Links & Batch Cable Length
+  listLinks: (pid: string) => http.get<any, ProjectLink[]>(`/projects/${pid}/links`),
+  createLinks: (
+    pid: string,
+    links: {
+      src_device_id: string
+      src_interface_id: string
+      dst_device_id: string
+      dst_interface_id: string
+      part_category: string
+      src_optic_type: string
+      dst_optic_type: string
+      fiber_type: string
+      cable_length: number | null
+      link_group: string
+      link_usage: string
+      remark: string
+    }[]
+  ) => http.post<any, ProjectLink[]>(`/projects/${pid}/links`, { links }),
+  updateLink: (pid: string, linkId: string, payload: Record<string, any>) =>
+    http.put<any, ProjectLink>(`/projects/${pid}/links/${linkId}`, payload),
+  deleteLink: (pid: string, linkId: string) =>
+    http.delete<any, { deleted: boolean }>(`/projects/${pid}/links/${linkId}`),
+  previewBatchLength: (pid: string, filter: BatchLengthFilter) =>
+    http.post<any, { count: number; links: ProjectLink[] }>(`/projects/${pid}/links/batch-length/preview`, filter),
+  applyBatchLength: (pid: string, filter: BatchLengthFilter) =>
+    http.patch<any, { affected_count: number }>(`/projects/${pid}/links/batch-length`, filter),
+
+  // Racks & BOM
+  listRacks: (pid: string) => http.get<any, ProjectCabinet[]>(`/projects/${pid}/racks`),
+  updateRack: (pid: string, rackId: string, payload: { total_u: number; sort_order: number; remark: string }) =>
+    http.put<any, { updated: boolean }>(`/projects/${pid}/racks/${rackId}`, payload),
+  getBOMSummary: (pid: string) => http.get<any, BOMSummaryResponse>(`/projects/${pid}/stats/bom`),
+
+  // Excel & LLD / PDF Downloads
+  downloadExcelTemplate: async (pid: string) => {
+    const resp = await axios.get(`/api/v1/projects/${pid}/excel/template`, { responseType: 'blob' })
+    const name = parseContentDispositionFilename(resp.headers['content-disposition'], 'LingTopo_设备导入模板.xlsx')
+    triggerBlobDownload(resp.data, name)
+  },
+  importDevicesExcel: (pid: string, file: File) => {
+    const fd = new FormData()
+    fd.append('file', file)
+    return http.post<any, ExcelImportReport>(`/projects/${pid}/excel/import`, fd)
+  },
+  exportLLDWorkbook: async (pid: string, topologyPngDataUrl = '') => {
+    const resp = await axios.post(
+      `/api/v1/projects/${pid}/export/lld`,
+      { topology_png_data_url: topologyPngDataUrl },
+      { responseType: 'blob' }
+    )
+    const name = parseContentDispositionFilename(resp.headers['content-disposition'], 'LingTopo_LLD台账.xlsx')
+    triggerBlobDownload(resp.data, name)
+  },
+  exportTopologyPDF: async (pid: string, payload: { image_data_url: string; svg_markup: string; paper_size: string }) => {
+    const resp = await axios.post(`/api/v1/projects/${pid}/export/pdf`, payload, { responseType: 'blob' })
+    const name = parseContentDispositionFilename(resp.headers['content-disposition'], 'LingTopo_物理拓扑图.pdf')
+    triggerBlobDownload(resp.data, name)
+  }
+}

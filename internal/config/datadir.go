@@ -1,0 +1,83 @@
+package config
+
+import (
+	"flag"
+	"fmt"
+	"os"
+	"path/filepath"
+)
+
+// AppConfig holds runtime configuration and unified ./lingTopoData paths.
+type AppConfig struct {
+	Host       string
+	Port       int
+	NoBrowser  bool
+	LogMaxMB   int
+	DataRoot   string
+	LogsDir    string
+	DBDir      string
+	ProjectsDir string
+	ExportsDir string
+	GlobalDB   string
+}
+
+// ParseFlags parses command line flags without terminating tests.
+func ParseFlags(args []string) (*AppConfig, error) {
+	fs := flag.NewFlagSet("lingtopo", flag.ContinueOnError)
+	host := fs.String("host", "127.0.0.1", "HTTP listen host")
+	port := fs.Int("port", 0, "HTTP listen port (0 for random free port)")
+	noBrowser := fs.Bool("no-browser", false, "Do not open system default browser automatically")
+	logMaxMB := fs.Int("log-max-mb", 10, "Maximum active log.log size in MB before size-based rotation")
+	dataDir := fs.String("data-dir", "", "Custom path for lingTopoData directory")
+
+	if err := fs.Parse(args); err != nil {
+		return nil, err
+	}
+
+	root := *dataDir
+	if root == "" {
+		cwd, err := os.Getwd()
+		if err != nil {
+			exePath, exeErr := os.Executable()
+			if exeErr != nil {
+				return nil, fmt.Errorf("resolve working directory: %w", err)
+			}
+			cwd = filepath.Dir(exePath)
+		}
+		root = filepath.Join(cwd, "lingTopoData")
+	}
+
+	return InitDataDirs(root, *host, *port, *noBrowser, *logMaxMB)
+}
+
+// InitDataDirs ensures ./lingTopoData and all standard subdirectories exist.
+func InitDataDirs(dataRoot string, host string, port int, noBrowser bool, logMaxMB int) (*AppConfig, error) {
+	absRoot, err := filepath.Abs(dataRoot)
+	if err != nil {
+		return nil, fmt.Errorf("resolve data root abs path: %w", err)
+	}
+	if logMaxMB <= 0 {
+		logMaxMB = 10
+	}
+
+	cfg := &AppConfig{
+		Host:        host,
+		Port:        port,
+		NoBrowser:   noBrowser,
+		LogMaxMB:    logMaxMB,
+		DataRoot:    absRoot,
+		LogsDir:     filepath.Join(absRoot, "logs"),
+		DBDir:       filepath.Join(absRoot, "db"),
+		ProjectsDir: filepath.Join(absRoot, "projects"),
+		ExportsDir:  filepath.Join(absRoot, "exports"),
+		GlobalDB:    filepath.Join(absRoot, "db", "global.db"),
+	}
+
+	for _, dir := range []string{cfg.DataRoot, cfg.LogsDir, cfg.DBDir, cfg.ProjectsDir, cfg.ExportsDir} {
+		if err := os.MkdirAll(dir, 0755); err != nil {
+			return nil, fmt.Errorf("create runtime directory %s: %w", dir, err)
+		}
+	}
+
+	return cfg, nil
+}

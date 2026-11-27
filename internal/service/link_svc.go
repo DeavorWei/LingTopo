@@ -1,0 +1,892 @@
+package service
+
+import (
+	"database/sql"
+	"fmt"
+	"math"
+	"sort"
+	"strings"
+	"time"
+
+	"github.com/google/uuid"
+	"lingtopo/internal/database"
+	"lingtopo/internal/logger"
+	"lingtopo/internal/model"
+)
+
+// LinkService manages point-to-point physical links, mutually exclusive 3-tier space derivation,
+// multi-dimensional batch cable length updates, and BOM aggregation.
+type LinkService struct {
+	projMgr *database.ProjectDBManager
+}
+
+func NewLinkService(projMgr *database.ProjectDBManager) *LinkService {
+	return &LinkService{projMgr: projMgr}
+}
+
+// CreateLinkInput defines parameters to create a single physical port-to-port link.
+type CreateLinkInput struct {
+	SrcDeviceID    string   `json:"src_device_id"`
+	SrcInterfaceID string   `json:"src_interface_id"`
+	DstDeviceID    string   `json:"dst_device_id"`
+	DstInterfaceID string   `json:"dst_interface_id"`
+	PartCategory   string   `json:"part_category"`
+	SrcOpticType   string   `json:"src_optic_type"`
+	DstOpticType   string   `json:"dst_optic_type"`
+	FiberType      string   `json:"fiber_type"`
+	CableLength    *float64 `json:"cable_length"` // Strictly nil unless user explicitly inputs a value!
+	LinkGroup      string   `json:"link_group"`
+	LinkUsage      string   `json:"link_usage"` // peer-link | dad | stack-link | normal | mgmt | console
+	Remark         string   `json:"remark"`
+}
+
+// ComputeSpaceClassification implements the strictly mutually exclusive 3-tier cabling space rule:
+// - intra_cabinet: cross_room="否", cross_cabinet="否"
+// - cross_cabinet: cross_room="否", cross_cabinet="是"
+// - cross_room:    cross_room="是", cross_cabinet="否" (mutually exclusive!)
+func ComputeSpaceClassification(srcRegion, srcRoom, srcCab, dstRegion, dstRoom, dstCab string) (spaceType, isCrossRoom, isCrossCab string) {
+	sr := strings.TrimSpace(srcRegion)
+	srm := strings.TrimSpace(srcRoom)
+	sc := strings.TrimSpace(srcCab)
+	dr := strings.TrimSpace(dstRegion)
+	drm := strings.TrimSpace(dstRoom)
+	dc := strings.TrimSpace(dstCab)
+
+	if srm == "" || drm == "" || sc == "" || dc == "" {
+		return "unknown", "待定", "待定"
+	}
+	if (sr != "" && dr != "" && sr != dr) || srm != drm {
+		return "cross_room", "是", "否"
+	}
+	if sc != dc {
+		return "cross_cabinet", "否", "是"
+	}
+	return "intra_cabinet", "否", "否"
+}
+
+// DetectMediaWarning checks whether a cross-room link uses short-reach optics/DAC/stack cable.
+func DetectMediaWarning(spaceType, partCategory, srcOptic, dstOptic, fiberType string) string {
+	if spaceType != "cross_room" {
+		return ""
+	}
+	upperOptic := strings.ToUpper(srcOptic + " " + dstOptic)
+	upperFiber := strings.ToUpper(fiberType)
+	if partCategory == "dac" || partCategory == "stack_cable" {
+		return "跨机房链路使用了短距铜缆/堆叠线，建议核查距离或切换为单模光模块+OS2光纤"
+	}
+	if strings.Contains(upperOptic, "-SR") || strings.Contains(upperOptic, "-SX") ||
+		strings.Contains(upperFiber, "OM3") || strings.Contains(upperFiber, "OM4") {
+		return "跨机房链路当前配置为多模(SR/OM3/OM4)，若距离较远建议切换为单模(LR + OS2单模光纤)"
+	}
+	return ""
+}
+
+// RecalculateDeviceLinksSpaceTx updates space_type / is_cross_room / is_cross_cabinet for all links touching deviceID.
+func RecalculateDeviceLinksSpaceTx(tx *sql.Tx, deviceID string) ([]string, error) {
+	rows, err := tx.Query(`
+		SELECT l.id, l.part_category, l.src_optic_type, l.dst_optic_type, l.fiber_type, l.space_type,
+		       sd.hostname, sd.region, sd.room, sd.cabinet,
+		       dd.hostname, dd.region, dd.room, dd.cabinet
+		FROM project_links l
+		JOIN project_devices sd ON l.src_device_id = sd.id
+		JOIN project_devices dd ON l.dst_device_id = dd.id
+		WHERE l.src_device_id = ? OR l.dst_device_id = ?
+	`, deviceID, deviceID)
+	if err != nil {
+		return nil, err
+	}
+	type linkRow struct {
+		id, partCat, srcOpt, dstOpt, fiber, oldSpace string
+		sHost, sReg, sRoom, sCab                     string
+		dHost, dReg, dRoom, dCab                     string
+	}
+	var list []linkRow
+	for rows.Next() {
+		var r linkRow
+		if err := rows.Scan(
+			&r.id, &r.partCat, &r.srcOpt, &r.dstOpt, &r.fiber, &r.oldSpace,
+			&r.sHost, &r.sReg, &r.sRoom, &r.sCab,
+			&r.dHost, &r.dReg, &r.dRoom, &r.dCab,
+		); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		list = append(list, r)
+	}
+	rows.Close()
+
+	now := time.Now().Format("2006-01-02 15:04:05")
+	var warnings []string
+	for _, r := range list {
+		sp, cr, cc := ComputeSpaceClassification(r.sReg, r.sRoom, r.sCab, r.dReg, r.dRoom, r.dCab)
+		if _, err := tx.Exec(`
+			UPDATE project_links SET space_type=?, is_cross_room=?, is_cross_cabinet=?, updated_at=? WHERE id=?
+		`, sp, cr, cc, now, r.id); err != nil {
+			return nil, err
+		}
+		if sp == "cross_room" && r.oldSpace != "cross_room" {
+			if w := DetectMediaWarning(sp, r.partCat, r.srcOpt, r.dstOpt, r.fiber); w != "" {
+				warnings = append(warnings, fmt.Sprintf("[%s <-> %s]: %s", r.sHost, r.dHost, w))
+			}
+		}
+	}
+	return warnings, nil
+}
+
+// ListLinks returns all physical links enriched with live source/destination device location & interface info.
+func (s *LinkService) ListLinks(projectID string) ([]model.ProjectLink, error) {
+	pdb, err := s.projMgr.GetProjectDB(projectID)
+	if err != nil {
+		return nil, err
+	}
+	return queryEnrichedLinks(pdb, "", nil)
+}
+
+func queryEnrichedLinks(pdb *sql.DB, extraWhere string, args []any) ([]model.ProjectLink, error) {
+	q := `
+		SELECT l.id, l.src_device_id, l.src_interface_id, l.dst_device_id, l.dst_interface_id,
+		       l.part_category, l.src_optic_type, l.dst_optic_type, l.fiber_type, l.cable_length,
+		       l.link_group, l.link_usage, l.space_type, l.is_cross_room, l.is_cross_cabinet,
+		       l.remark, l.created_at, l.updated_at,
+		       sd.hostname, sd.model, sd.region, sd.room, sd.cabinet, sd.u_start, sd.u_height,
+		       si.port_name, si.connector, si.port_rate,
+		       dd.hostname, dd.model, dd.region, dd.room, dd.cabinet, dd.u_start, dd.u_height,
+		       di.port_name, di.connector, di.port_rate
+		FROM project_links l
+		JOIN project_devices sd ON l.src_device_id = sd.id
+		JOIN device_interfaces si ON l.src_interface_id = si.id
+		JOIN project_devices dd ON l.dst_device_id = dd.id
+		JOIN device_interfaces di ON l.dst_interface_id = di.id
+	`
+	if extraWhere != "" {
+		q += " WHERE " + extraWhere
+	}
+	q += " ORDER BY sd.region ASC, sd.room ASC, sd.hostname ASC, si.port_index ASC, l.created_at ASC"
+
+	rows, err := pdb.Query(q, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var links []model.ProjectLink
+	for rows.Next() {
+		var l model.ProjectLink
+		var cableLen sql.NullFloat64
+		var suStart, duStart sql.NullInt64
+		var suHeight, duHeight int
+		if err := rows.Scan(
+			&l.ID, &l.SrcDeviceID, &l.SrcInterfaceID, &l.DstDeviceID, &l.DstInterfaceID,
+			&l.PartCategory, &l.SrcOpticType, &l.DstOpticType, &l.FiberType, &cableLen,
+			&l.LinkGroup, &l.LinkUsage, &l.SpaceType, &l.IsCrossRoom, &l.IsCrossCabinet,
+			&l.Remark, &l.CreatedAt, &l.UpdatedAt,
+			&l.SrcHostname, &l.SrcModel, &l.SrcRegion, &l.SrcRoom, &l.SrcCabinet, &suStart, &suHeight,
+			&l.SrcPortName, &l.SrcConnector, &l.SrcPortRate,
+			&l.DstHostname, &l.DstModel, &l.DstRegion, &l.DstRoom, &l.DstCabinet, &duStart, &duHeight,
+			&l.DstPortName, &l.DstConnector, &l.DstPortRate,
+		); err != nil {
+			return nil, err
+		}
+		if cableLen.Valid {
+			v := cableLen.Float64
+			l.CableLength = &v
+		}
+		if suStart.Valid {
+			v := int(suStart.Int64)
+			l.SrcUText = model.FormatURange(&v, suHeight)
+		}
+		if duStart.Valid {
+			v := int(duStart.Int64)
+			l.DstUText = model.FormatURange(&v, duHeight)
+		}
+		// Keep derived space properties consistent at read time too
+		l.SpaceType, l.IsCrossRoom, l.IsCrossCabinet = ComputeSpaceClassification(
+			l.SrcRegion, l.SrcRoom, l.SrcCabinet, l.DstRegion, l.DstRoom, l.DstCabinet,
+		)
+		l.MediaWarning = DetectMediaWarning(l.SpaceType, l.PartCategory, l.SrcOpticType, l.DstOpticType, l.FiberType)
+		links = append(links, l)
+	}
+	return links, rows.Err()
+}
+
+// CreateLinks atomically creates one or multiple physical port-to-port links.
+// cable_length is NEVER defaulted—it remains NULL unless explicitly passed by the user.
+func (s *LinkService) CreateLinks(projectID string, inputs []CreateLinkInput) ([]model.ProjectLink, error) {
+	if len(inputs) == 0 {
+		return nil, fmt.Errorf("请至少提交一条连线配置")
+	}
+	pdb, err := s.projMgr.GetProjectDB(projectID)
+	if err != nil {
+		return nil, err
+	}
+
+	tx, err := pdb.Begin()
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	var createdIDs []any
+	var placeholders []string
+	now := time.Now().Format("2006-01-02 15:04:05")
+
+	for idx, in := range inputs {
+		if in.SrcInterfaceID == "" || in.DstInterfaceID == "" {
+			return nil, fmt.Errorf("第 %d 条连线未选择源端口或目的端口", idx+1)
+		}
+		if in.SrcInterfaceID == in.DstInterfaceID {
+			return nil, fmt.Errorf("源端口与目的端口不能为同一个接口")
+		}
+		if in.CableLength != nil && *in.CableLength <= 0 {
+			return nil, fmt.Errorf("线缆长度必须大于 0 米（留空则暂不设置）")
+		}
+
+		srcDev, srcPort, srcOcc, err := inspectInterfaceTx(tx, in.SrcInterfaceID)
+		if err != nil {
+			return nil, err
+		}
+		dstDev, dstPort, dstOcc, err := inspectInterfaceTx(tx, in.DstInterfaceID)
+		if err != nil {
+			return nil, err
+		}
+		if srcOcc != "" {
+			return nil, fmt.Errorf("源端接口 [%s : %s] 已被其他连线占用", srcDev.hostname, srcPort)
+		}
+		if dstOcc != "" {
+			return nil, fmt.Errorf("目的端接口 [%s : %s] 已被其他连线占用", dstDev.hostname, dstPort)
+		}
+
+		partCat, srcOptic, dstOptic, fiber := normalizeLinkParts(in.PartCategory, in.SrcOpticType, in.DstOpticType, in.FiberType)
+		usage := normalizeLinkUsage(in.LinkUsage)
+		sp, cr, cc := ComputeSpaceClassification(srcDev.region, srcDev.room, srcDev.cabinet, dstDev.region, dstDev.room, dstDev.cabinet)
+
+		linkID := "lnk_" + strings.ReplaceAll(uuid.NewString()[:12], "-", "")
+		_, err = tx.Exec(`
+			INSERT INTO project_links (
+				id, src_device_id, src_interface_id, dst_device_id, dst_interface_id,
+				part_category, src_optic_type, dst_optic_type, fiber_type, cable_length,
+				link_group, link_usage, space_type, is_cross_room, is_cross_cabinet,
+				remark, created_at, updated_at
+			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		`, linkID, srcDev.id, in.SrcInterfaceID, dstDev.id, in.DstInterfaceID,
+			partCat, srcOptic, dstOptic, fiber, in.CableLength,
+			strings.TrimSpace(in.LinkGroup), usage, sp, cr, cc,
+			strings.TrimSpace(in.Remark), now, now)
+		if err != nil {
+			return nil, fmt.Errorf("保存连线失败: %w", err)
+		}
+
+		if _, err := tx.Exec(`UPDATE device_interfaces SET occupied_link_id = ? WHERE id IN (?, ?)`,
+			linkID, in.SrcInterfaceID, in.DstInterfaceID); err != nil {
+			return nil, err
+		}
+
+		createdIDs = append(createdIDs, linkID)
+		placeholders = append(placeholders, "?")
+	}
+
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+	logger.Info("link_svc", "Created %d physical links in proj=%s", len(createdIDs), projectID)
+	return queryEnrichedLinks(pdb, fmt.Sprintf("l.id IN (%s)", strings.Join(placeholders, ",")), createdIDs)
+}
+
+// UpdateLink updates a single physical link (including optional port re-assignment, optics, cable_length, group, usage).
+func (s *LinkService) UpdateLink(projectID, linkID string, in CreateLinkInput) (*model.ProjectLink, error) {
+	if in.CableLength != nil && *in.CableLength <= 0 {
+		return nil, fmt.Errorf("线缆长度必须大于 0 米（留空则清除长度）")
+	}
+	pdb, err := s.projMgr.GetProjectDB(projectID)
+	if err != nil {
+		return nil, err
+	}
+
+	tx, err := pdb.Begin()
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	var oldSrcIf, oldDstIf string
+	err = tx.QueryRow(`SELECT src_interface_id, dst_interface_id FROM project_links WHERE id = ?`, linkID).
+		Scan(&oldSrcIf, &oldDstIf)
+	if err == sql.ErrNoRows {
+		return nil, fmt.Errorf("连线不存在")
+	}
+	if err != nil {
+		return nil, err
+	}
+
+	newSrcIf := strings.TrimSpace(in.SrcInterfaceID)
+	if newSrcIf == "" {
+		newSrcIf = oldSrcIf
+	}
+	newDstIf := strings.TrimSpace(in.DstInterfaceID)
+	if newDstIf == "" {
+		newDstIf = oldDstIf
+	}
+	if newSrcIf == newDstIf {
+		return nil, fmt.Errorf("源端口与目的端口不能相同")
+	}
+
+	srcDev, srcPort, srcOcc, err := inspectInterfaceTx(tx, newSrcIf)
+	if err != nil {
+		return nil, err
+	}
+	dstDev, dstPort, dstOcc, err := inspectInterfaceTx(tx, newDstIf)
+	if err != nil {
+		return nil, err
+	}
+	if srcOcc != "" && srcOcc != linkID {
+		return nil, fmt.Errorf("源端接口 [%s : %s] 已被其他连线占用", srcDev.hostname, srcPort)
+	}
+	if dstOcc != "" && dstOcc != linkID {
+		return nil, fmt.Errorf("目的端接口 [%s : %s] 已被其他连线占用", dstDev.hostname, dstPort)
+	}
+
+	// Free old interfaces first if changed
+	if oldSrcIf != newSrcIf || oldDstIf != newDstIf {
+		if _, err := tx.Exec(`UPDATE device_interfaces SET occupied_link_id = NULL WHERE occupied_link_id = ?`, linkID); err != nil {
+			return nil, err
+		}
+	}
+
+	partCat, srcOptic, dstOptic, fiber := normalizeLinkParts(in.PartCategory, in.SrcOpticType, in.DstOpticType, in.FiberType)
+	usage := normalizeLinkUsage(in.LinkUsage)
+	sp, cr, cc := ComputeSpaceClassification(srcDev.region, srcDev.room, srcDev.cabinet, dstDev.region, dstDev.room, dstDev.cabinet)
+	now := time.Now().Format("2006-01-02 15:04:05")
+
+	_, err = tx.Exec(`
+		UPDATE project_links SET
+			src_device_id=?, src_interface_id=?, dst_device_id=?, dst_interface_id=?,
+			part_category=?, src_optic_type=?, dst_optic_type=?, fiber_type=?, cable_length=?,
+			link_group=?, link_usage=?, space_type=?, is_cross_room=?, is_cross_cabinet=?,
+			remark=?, updated_at=?
+		WHERE id=?
+	`, srcDev.id, newSrcIf, dstDev.id, newDstIf,
+		partCat, srcOptic, dstOptic, fiber, in.CableLength,
+		strings.TrimSpace(in.LinkGroup), usage, sp, cr, cc,
+		strings.TrimSpace(in.Remark), now, linkID)
+	if err != nil {
+		return nil, err
+	}
+
+	if _, err := tx.Exec(`UPDATE device_interfaces SET occupied_link_id = ? WHERE id IN (?, ?)`,
+		linkID, newSrcIf, newDstIf); err != nil {
+		return nil, err
+	}
+
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+
+	res, err := queryEnrichedLinks(pdb, "l.id = ?", []any{linkID})
+	if err != nil || len(res) == 0 {
+		return nil, fmt.Errorf("读取更新后的连线失败")
+	}
+	return &res[0], nil
+}
+
+// DeleteLink deletes a physical link and frees both endpoints' interfaces.
+func (s *LinkService) DeleteLink(projectID, linkID string) error {
+	pdb, err := s.projMgr.GetProjectDB(projectID)
+	if err != nil {
+		return err
+	}
+	tx, err := pdb.Begin()
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	if _, err := tx.Exec(`UPDATE device_interfaces SET occupied_link_id = NULL WHERE occupied_link_id = ?`, linkID); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`DELETE FROM project_links WHERE id = ?`, linkID); err != nil {
+		return err
+	}
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	logger.Info("link_svc", "Deleted link proj=%s id=%s", projectID, linkID)
+	return nil
+}
+
+// PreviewBatchLength returns all links matching the multi-dimensional filter (region pair / room pair / cabinet pair / space / IDs).
+func (s *LinkService) PreviewBatchLength(projectID string, filter model.BatchLengthFilter) ([]model.ProjectLink, error) {
+	all, err := s.ListLinks(projectID)
+	if err != nil {
+		return nil, err
+	}
+	return filterLinksForBatchLength(all, filter), nil
+}
+
+// ApplyBatchLength updates cable_length for all links matching the filter criteria in one transaction.
+func (s *LinkService) ApplyBatchLength(projectID string, filter model.BatchLengthFilter) (int, error) {
+	if filter.TargetLength != nil && *filter.TargetLength <= 0 {
+		return 0, fmt.Errorf("目标线缆长度必须大于 0 米（若需清空长度请传空值）")
+	}
+	matched, err := s.PreviewBatchLength(projectID, filter)
+	if err != nil {
+		return 0, err
+	}
+	if len(matched) == 0 {
+		return 0, nil
+	}
+
+	pdb, err := s.projMgr.GetProjectDB(projectID)
+	if err != nil {
+		return 0, err
+	}
+	tx, err := pdb.Begin()
+	if err != nil {
+		return 0, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	now := time.Now().Format("2006-01-02 15:04:05")
+	stmt, err := tx.Prepare(`UPDATE project_links SET cable_length = ?, updated_at = ? WHERE id = ?`)
+	if err != nil {
+		return 0, err
+	}
+	defer stmt.Close()
+
+	for _, l := range matched {
+		if _, err := stmt.Exec(filter.TargetLength, now, l.ID); err != nil {
+			return 0, err
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return 0, err
+	}
+
+	logger.Info("link_svc", "Batch updated cable_length proj=%s dimension=%s count=%d", projectID, filter.Dimension, len(matched))
+	return len(matched), nil
+}
+
+func filterLinksForBatchLength(links []model.ProjectLink, f model.BatchLengthFilter) []model.ProjectLink {
+	idSet := make(map[string]bool, len(f.LinkIDs))
+	for _, id := range f.LinkIDs {
+		idSet[id] = true
+	}
+	epA := strings.TrimSpace(f.EndpointA)
+	epB := strings.TrimSpace(f.EndpointB)
+	roomScope := strings.TrimSpace(f.RoomScope)
+	fiberFilter := strings.TrimSpace(f.FiberType)
+	spaceFilter := strings.TrimSpace(f.SpaceType)
+
+	var out []model.ProjectLink
+	for _, l := range links {
+		if f.OnlyEmpty && l.CableLength != nil {
+			continue
+		}
+		if fiberFilter != "" && l.FiberType != fiberFilter {
+			continue
+		}
+		if spaceFilter != "" && l.SpaceType != spaceFilter {
+			continue
+		}
+
+		match := false
+		switch f.Dimension {
+		case "link_ids":
+			match = idSet[l.ID]
+		case "region_pair":
+			sReg := strings.TrimSpace(l.SrcRegion)
+			dReg := strings.TrimSpace(l.DstRegion)
+			match = matchPair(sReg, dReg, epA, epB, f.Bidirectional)
+		case "room_pair":
+			sRoom := strings.TrimSpace(l.SrcRoom)
+			dRoom := strings.TrimSpace(l.DstRoom)
+			sFull := formatRegionRoom(l.SrcRegion, l.SrcRoom)
+			dFull := formatRegionRoom(l.DstRegion, l.DstRoom)
+			match = matchPair(sRoom, dRoom, epA, epB, f.Bidirectional) ||
+				matchPair(sFull, dFull, epA, epB, f.Bidirectional)
+		case "cabinet_pair":
+			if roomScope != "" && (strings.TrimSpace(l.SrcRoom) != roomScope || strings.TrimSpace(l.DstRoom) != roomScope) {
+				match = false
+			} else {
+				match = matchPair(strings.TrimSpace(l.SrcCabinet), strings.TrimSpace(l.DstCabinet), epA, epB, f.Bidirectional)
+			}
+		case "space_type":
+			if roomScope != "" {
+				match = strings.TrimSpace(l.SrcRoom) == roomScope && strings.TrimSpace(l.DstRoom) == roomScope
+			} else {
+				match = true
+			}
+		}
+
+		if match {
+			out = append(out, l)
+		}
+	}
+	return out
+}
+
+func matchPair(actualSrc, actualDst, wantA, wantB string, bidir bool) bool {
+	if wantA == "" && wantB == "" {
+		return false
+	}
+	if actualSrc == wantA && actualDst == wantB {
+		return true
+	}
+	if bidir && actualSrc == wantB && actualDst == wantA {
+		return true
+	}
+	return false
+}
+
+// GetBOMSummary computes Sheet 4 (Optics BOM) and Sheet 5 (Cables & Cross-Room/Cabinet BOM) in real time.
+func (s *LinkService) GetBOMSummary(projectID string) (*model.BOMSummaryResponse, error) {
+	links, err := s.ListLinks(projectID)
+	if err != nil {
+		return nil, err
+	}
+
+	res := &model.BOMSummaryResponse{
+		OpticsTotals:       []model.OpticsBOMItem{},
+		OpticsByDevice:     []model.OpticsDeviceDetailItem{},
+		CablePurchase:      []model.CablePurchaseBOMItem{},
+		CrossRoomRoutes:    []model.CrossRoomRouteItem{},
+		CrossCabinetRoutes: []model.CrossCabinetRouteItem{},
+		TotalCablesCount:   len(links),
+	}
+
+	type opticAgg struct {
+		item  model.OpticsBOMItem
+		rooms map[string]bool
+	}
+	opticMap := make(map[string]*opticAgg)
+	devOpticMap := make(map[string]*model.OpticsDeviceDetailItem)
+
+	addOptic := func(opticType, rate, connector, room, host, devModel, partCat string) {
+		opticType = strings.TrimSpace(opticType)
+		if opticType == "" {
+			return
+		}
+		// Only standalone optical modules and copper SFP transceivers count into Sheet 4 Optics BOM!
+		if partCat != "optic_fiber" && partCat != "copper_module" {
+			return
+		}
+		res.TotalOpticsCount++
+		modClass := "光模块"
+		if partCat == "copper_module" || strings.Contains(opticType, "光电") || strings.Contains(strings.ToUpper(opticType), "COPPER") {
+			modClass = "光电模块"
+		}
+		agg, ok := opticMap[opticType]
+		if !ok {
+			agg = &opticAgg{
+				item: model.OpticsBOMItem{
+					OpticType:   opticType,
+					ModuleClass: modClass,
+					Rate:        rate,
+					Connector:   connector,
+				},
+				rooms: make(map[string]bool),
+			}
+			opticMap[opticType] = agg
+		}
+		agg.item.TotalCount++
+		if strings.TrimSpace(room) != "" {
+			agg.rooms[strings.TrimSpace(room)] = true
+		}
+
+		dKey := room + "||" + host + "||" + opticType
+		dItem, exists := devOpticMap[dKey]
+		if !exists {
+			dItem = &model.OpticsDeviceDetailItem{
+				Room:      emptyFallback(room, "未分配机房"),
+				Hostname:  host,
+				Model:     devModel,
+				OpticType: opticType,
+			}
+			devOpticMap[dKey] = dItem
+		}
+		dItem.Count++
+	}
+
+	cableMap := make(map[string]*model.CablePurchaseBOMItem)
+	type crossRoomAgg struct {
+		item   model.CrossRoomRouteItem
+		usages map[string]bool
+	}
+	crossRoomMap := make(map[string]*crossRoomAgg)
+	crossCabMap := make(map[string]*model.CrossCabinetRouteItem)
+
+	for _, l := range links {
+		if l.CableLength == nil {
+			res.MissingLengthCount++
+		}
+		if l.MediaWarning != "" {
+			res.MediaWarningCount++
+		}
+
+		// 1. Sheet 4 Optics BOM
+		addOptic(l.SrcOpticType, l.SrcPortRate, l.SrcConnector, l.SrcRoom, l.SrcHostname, l.SrcModel, l.PartCategory)
+		addOptic(l.DstOpticType, l.DstPortRate, l.DstConnector, l.DstRoom, l.DstHostname, l.DstModel, l.PartCategory)
+
+		// 2. Sheet 5-1 Cable Purchase Totals
+		fiber := emptyFallback(l.FiberType, "未指定线缆类型")
+		lenLabel := FormatLengthLabel(l.CableLength)
+		spaceLabel := SpaceTypeLabel(l.SpaceType)
+		cKey := fiber + "||" + lenLabel + "||" + spaceLabel
+		cp, ok := cableMap[cKey]
+		if !ok {
+			var copyLen *float64
+			if l.CableLength != nil {
+				v := *l.CableLength
+				copyLen = &v
+			}
+			cp = &model.CablePurchaseBOMItem{
+				FiberType:   fiber,
+				LengthLabel: lenLabel,
+				LengthVal:   copyLen,
+				SpaceLabel:  spaceLabel,
+			}
+			cableMap[cKey] = cp
+		}
+		cp.Count++
+		if l.CableLength != nil {
+			cp.TotalMeters = roundMeters(cp.TotalMeters + *l.CableLength)
+		}
+
+		// 3. Sheet 5-2 Cross-Room Trunk Routes
+		if l.SpaceType == "cross_room" {
+			ep1, ep2 := canonicalPair(formatRegionRoom(l.SrcRegion, l.SrcRoom), formatRegionRoom(l.DstRegion, l.DstRoom))
+			rKey := ep1 + "||" + ep2 + "||" + fiber + "||" + lenLabel
+			cr, ok := crossRoomMap[rKey]
+			if !ok {
+				cr = &crossRoomAgg{
+					item: model.CrossRoomRouteItem{
+						EndpointA:   ep1,
+						EndpointB:   ep2,
+						FiberType:   fiber,
+						LengthLabel: lenLabel,
+					},
+					usages: make(map[string]bool),
+				}
+				crossRoomMap[rKey] = cr
+			}
+			cr.item.Count++
+			if l.CableLength != nil {
+				cr.item.TotalMeters = roundMeters(cr.item.TotalMeters + *l.CableLength)
+			}
+			cr.usages[UsageDisplayLabel(l.LinkUsage)] = true
+		}
+
+		// 4. Sheet 5-3 Intra-Room Cross-Cabinet Routes
+		if l.SpaceType == "cross_cabinet" {
+			c1, c2 := canonicalPair(l.SrcCabinet, l.DstCabinet)
+			pairStr := fmt.Sprintf("%s <-> %s", c1, c2)
+			rm := emptyFallback(l.SrcRoom, "默认机房")
+			ccKey := rm + "||" + pairStr + "||" + fiber + "||" + lenLabel
+			ccItem, ok := crossCabMap[ccKey]
+			if !ok {
+				ccItem = &model.CrossCabinetRouteItem{
+					Room:        rm,
+					CabinetPair: pairStr,
+					FiberType:   fiber,
+					LengthLabel: lenLabel,
+				}
+				crossCabMap[ccKey] = ccItem
+			}
+			ccItem.Count++
+			if l.CableLength != nil {
+				ccItem.TotalMeters = roundMeters(ccItem.TotalMeters + *l.CableLength)
+			}
+		}
+	}
+
+	for _, agg := range opticMap {
+		var rms []string
+		for r := range agg.rooms {
+			rms = append(rms, r)
+		}
+		sort.Strings(rms)
+		agg.item.RoomsSummary = strings.Join(rms, "、")
+		res.OpticsTotals = append(res.OpticsTotals, agg.item)
+	}
+	sort.Slice(res.OpticsTotals, func(i, j int) bool {
+		return res.OpticsTotals[i].OpticType < res.OpticsTotals[j].OpticType
+	})
+
+	for _, d := range devOpticMap {
+		res.OpticsByDevice = append(res.OpticsByDevice, *d)
+	}
+	sort.Slice(res.OpticsByDevice, func(i, j int) bool {
+		if res.OpticsByDevice[i].Room != res.OpticsByDevice[j].Room {
+			return res.OpticsByDevice[i].Room < res.OpticsByDevice[j].Room
+		}
+		if res.OpticsByDevice[i].Hostname != res.OpticsByDevice[j].Hostname {
+			return res.OpticsByDevice[i].Hostname < res.OpticsByDevice[j].Hostname
+		}
+		return res.OpticsByDevice[i].OpticType < res.OpticsByDevice[j].OpticType
+	})
+
+	for _, c := range cableMap {
+		res.CablePurchase = append(res.CablePurchase, *c)
+	}
+	sort.Slice(res.CablePurchase, func(i, j int) bool {
+		if res.CablePurchase[i].FiberType != res.CablePurchase[j].FiberType {
+			return res.CablePurchase[i].FiberType < res.CablePurchase[j].FiberType
+		}
+		return res.CablePurchase[i].LengthLabel < res.CablePurchase[j].LengthLabel
+	})
+
+	for _, cr := range crossRoomMap {
+		var us []string
+		for u := range cr.usages {
+			us = append(us, u)
+		}
+		sort.Strings(us)
+		cr.item.UsageSummary = strings.Join(us, "/")
+		res.CrossRoomRoutes = append(res.CrossRoomRoutes, cr.item)
+	}
+	sort.Slice(res.CrossRoomRoutes, func(i, j int) bool {
+		if res.CrossRoomRoutes[i].EndpointA != res.CrossRoomRoutes[j].EndpointA {
+			return res.CrossRoomRoutes[i].EndpointA < res.CrossRoomRoutes[j].EndpointA
+		}
+		return res.CrossRoomRoutes[i].EndpointB < res.CrossRoomRoutes[j].EndpointB
+	})
+
+	for _, cc := range crossCabMap {
+		res.CrossCabinetRoutes = append(res.CrossCabinetRoutes, *cc)
+	}
+	sort.Slice(res.CrossCabinetRoutes, func(i, j int) bool {
+		if res.CrossCabinetRoutes[i].Room != res.CrossCabinetRoutes[j].Room {
+			return res.CrossCabinetRoutes[i].Room < res.CrossCabinetRoutes[j].Room
+		}
+		return res.CrossCabinetRoutes[i].CabinetPair < res.CrossCabinetRoutes[j].CabinetPair
+	})
+
+	return res, nil
+}
+
+type devLocInfo struct {
+	id, hostname, region, room, cabinet string
+}
+
+func inspectInterfaceTx(tx *sql.Tx, interfaceID string) (dev devLocInfo, portName string, occupiedBy string, err error) {
+	var occ sql.NullString
+	err = tx.QueryRow(`
+		SELECT d.id, d.hostname, d.region, d.room, d.cabinet, i.port_name, i.occupied_link_id
+		FROM device_interfaces i
+		JOIN project_devices d ON i.device_id = d.id
+		WHERE i.id = ?
+	`, interfaceID).Scan(&dev.id, &dev.hostname, &dev.region, &dev.room, &dev.cabinet, &portName, &occ)
+	if err == sql.ErrNoRows {
+		return dev, "", "", fmt.Errorf("未找到指定物理接口 (%s)", interfaceID)
+	}
+	if occ.Valid {
+		occupiedBy = occ.String
+	}
+	return dev, portName, occupiedBy, err
+}
+
+func normalizeLinkParts(partCat, srcOptic, dstOptic, fiber string) (string, string, string, string) {
+	partCat = strings.TrimSpace(partCat)
+	if partCat == "" {
+		if strings.TrimSpace(srcOptic) != "" || strings.TrimSpace(dstOptic) != "" {
+			partCat = "optic_fiber"
+		} else {
+			partCat = "rj45_cable"
+		}
+	}
+	switch partCat {
+	case "dac", "aoc", "stack_cable", "rj45_cable", "console_cable":
+		// Integrated cables or built-in RJ45 ports do not use separate optical transceivers
+		return partCat, "", "", strings.TrimSpace(fiber)
+	default:
+		return partCat, strings.TrimSpace(srcOptic), strings.TrimSpace(dstOptic), strings.TrimSpace(fiber)
+	}
+}
+
+func normalizeLinkUsage(usage string) string {
+	switch strings.ToLower(strings.TrimSpace(usage)) {
+	case "peer-link":
+		return "peer-link"
+	case "dad":
+		return "dad"
+	case "stack-link":
+		return "stack-link"
+	case "mgmt":
+		return "mgmt"
+	case "console":
+		return "console"
+	default:
+		return "normal"
+	}
+}
+
+// UsageDisplayLabel returns human-readable label for link_usage.
+func UsageDisplayLabel(usage string) string {
+	switch usage {
+	case "peer-link":
+		return "peer-link (M-LAG核心)"
+	case "dad":
+		return "dad (双主检测)"
+	case "stack-link":
+		return "stack-link (堆叠)"
+	case "mgmt":
+		return "带外管理"
+	case "console":
+		return "Console管理"
+	default:
+		return "常规业务互联"
+	}
+}
+
+// SpaceTypeLabel maps internal space_type to Chinese display label.
+func SpaceTypeLabel(st string) string {
+	switch st {
+	case "intra_cabinet":
+		return "同机柜内"
+	case "cross_cabinet":
+		return "同机房跨机柜"
+	case "cross_room":
+		return "跨机房"
+	default:
+		return "位置待定"
+	}
+}
+
+// FormatLengthLabel formats nullable cable_length cleanly.
+func FormatLengthLabel(v *float64) string {
+	if v == nil {
+		return "待确认长度"
+	}
+	if math.Abs(*v-math.Round(*v)) < 1e-6 {
+		return fmt.Sprintf("%.0fm", *v)
+	}
+	return fmt.Sprintf("%.1fm", *v)
+}
+
+func formatRegionRoom(region, room string) string {
+	reg := strings.TrimSpace(region)
+	rm := strings.TrimSpace(room)
+	if reg != "" && reg != "默认区域" {
+		return reg + "-" + rm
+	}
+	return rm
+}
+
+func canonicalPair(a, b string) (string, string) {
+	a = strings.TrimSpace(a)
+	b = strings.TrimSpace(b)
+	if a > b {
+		return b, a
+	}
+	return a, b
+}
+
+func emptyFallback(s, fallback string) string {
+	if strings.TrimSpace(s) == "" {
+		return fallback
+	}
+	return strings.TrimSpace(s)
+}
+
+func roundMeters(v float64) float64 {
+	return math.Round(v*100) / 100
+}

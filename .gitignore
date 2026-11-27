@@ -1,0 +1,18 @@
+# Runtime data directory
+lingTopoData/
+
+# Build outputs
+lingtopo.exe
+lingtopo
+*.exe
+*.test
+*.out
+web/node_modules/
+web/dist/*
+!web/dist/.gitkeep
+
+# IDE & OS
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db

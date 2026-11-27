@@ -1,0 +1,90 @@
+package database
+
+import (
+	"database/sql"
+	"fmt"
+
+	_ "github.com/glebarez/go-sqlite"
+)
+
+const globalSchemaDDL = `
+PRAGMA journal_mode = WAL;
+PRAGMA synchronous = NORMAL;
+PRAGMA foreign_keys = ON;
+PRAGMA busy_timeout = 5000;
+
+CREATE TABLE IF NOT EXISTS projects_registry (
+    id              TEXT PRIMARY KEY,
+    name            TEXT NOT NULL,
+    db_filename     TEXT NOT NULL UNIQUE,
+    project_code    TEXT NOT NULL DEFAULT '',
+    customer        TEXT NOT NULL DEFAULT '',
+    author          TEXT NOT NULL DEFAULT '',
+    version         TEXT NOT NULL DEFAULT 'v1.0',
+    description     TEXT NOT NULL DEFAULT '',
+    last_opened_at  TEXT NOT NULL DEFAULT '',
+    created_at      TEXT NOT NULL DEFAULT '',
+    updated_at      TEXT NOT NULL DEFAULT ''
+);
+
+CREATE TABLE IF NOT EXISTS interface_type_dict (
+    code                 TEXT PRIMARY KEY,
+    name                 TEXT NOT NULL,
+    connector            TEXT NOT NULL,
+    default_rate         TEXT NOT NULL,
+    supported_rates_json TEXT NOT NULL,
+    port_role            TEXT NOT NULL DEFAULT 'service',
+    default_prefix       TEXT NOT NULL,
+    description          TEXT NOT NULL DEFAULT '',
+    allowed_parts_json   TEXT NOT NULL,
+    sort_order           INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE TABLE IF NOT EXISTS device_templates (
+    id                 TEXT PRIMARY KEY,
+    vendor             TEXT NOT NULL DEFAULT 'Generic',
+    category           TEXT NOT NULL,
+    form_factor        TEXT NOT NULL DEFAULT 'fixed',
+    model              TEXT NOT NULL,
+    display_name       TEXT NOT NULL DEFAULT '',
+    u_height           INTEGER NOT NULL DEFAULT 1,
+    icon_type          TEXT NOT NULL DEFAULT 'switch_fixed',
+    port_groups_json   TEXT NOT NULL DEFAULT '[]',
+    chassis_slots_json TEXT NOT NULL DEFAULT '{}',
+    remark             TEXT NOT NULL DEFAULT '',
+    is_builtin         INTEGER NOT NULL DEFAULT 0,
+    created_at         TEXT NOT NULL DEFAULT '',
+    updated_at         TEXT NOT NULL DEFAULT ''
+);
+
+CREATE TABLE IF NOT EXISTS linecard_templates (
+    id               TEXT PRIMARY KEY,
+    vendor           TEXT NOT NULL DEFAULT 'Generic',
+    card_model       TEXT NOT NULL,
+    card_desc        TEXT NOT NULL DEFAULT '',
+    port_groups_json TEXT NOT NULL,
+    is_builtin       INTEGER NOT NULL DEFAULT 0,
+    created_at       TEXT NOT NULL DEFAULT ''
+);
+`
+
+// OpenGlobalDB opens and migrates ./lingTopoData/db/global.db, seeding standard builtin data.
+func OpenGlobalDB(dbPath string) (*sql.DB, error) {
+	db, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		return nil, fmt.Errorf("open global.db: %w", err)
+	}
+	db.SetMaxOpenConns(1)
+
+	if _, err := db.Exec(globalSchemaDDL); err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("migrate global.db schema: %w", err)
+	}
+
+	if err := SeedBuiltinData(db); err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("seed builtin data: %w", err)
+	}
+
+	return db, nil
+}

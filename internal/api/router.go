@@ -1,0 +1,739 @@
+package api
+
+import (
+	"bytes"
+	"encoding/json"
+	"fmt"
+	"io"
+	"io/fs"
+	"net/http"
+	"os"
+	"path/filepath"
+	"strings"
+
+	"github.com/gin-gonic/gin"
+	"lingtopo/internal/config"
+	"lingtopo/internal/logger"
+	"lingtopo/internal/model"
+	"lingtopo/internal/service"
+)
+
+// ServerDeps aggregates all initialized services for HTTP & WebSocket handlers.
+type ServerDeps struct {
+	Config      *config.AppConfig
+	RotateLog   *logger.RotateLogger
+	DevCenter   *service.DeviceCenterService
+	ProjectSvc  *service.ProjectService
+	DeviceSvc   *service.DeviceService
+	RackSvc     *service.RackService
+	LinkSvc     *service.LinkService
+	ExcelImpSvc *service.ExcelImportService
+	LLDExpSvc   *service.LLDExportService
+	PDFExpSvc   *service.PDFExportService
+	WSHub       *WSHub
+	WebDistFS   fs.FS
+	ShutdownFn  func()
+}
+
+func okResp(c *gin.Context, data any) {
+	c.JSON(http.StatusOK, gin.H{"code": 0, "message": "ok", "data": data})
+}
+
+func errResp(c *gin.Context, status int, err error) {
+	msg := "请求失败"
+	if err != nil {
+		msg = err.Error()
+	}
+	c.JSON(status, gin.H{"code": -1, "message": msg})
+}
+
+// NewRouter builds the Gin HTTP engine with unified error recovery, API v1 routes, and embedded SPA hosting.
+func NewRouter(deps *ServerDeps) *gin.Engine {
+	gin.SetMode(gin.ReleaseMode)
+	r := gin.New()
+	r.MaxMultipartMemory = 64 << 20 // 64 MB
+
+	r.Use(func(c *gin.Context) {
+		defer func() {
+			if rec := recover(); rec != nil {
+				logger.Error("http_panic", "Recovered panic on %s %s: %v", c.Request.Method, c.Request.URL.Path, rec)
+				c.AbortWithStatusJSON(http.StatusInternalServerError, gin.H{
+					"code":    -1,
+					"message": fmt.Sprintf("服务器内部异常: %v", rec),
+				})
+			}
+		}()
+		c.Next()
+	})
+
+	v1 := r.Group("/api/v1")
+	{
+		// 1. Unified Frontend-to-Backend Single-Writer Log Ingestion Endpoint
+		v1.POST("/logs", func(c *gin.Context) {
+			raw, err := io.ReadAll(io.LimitReader(c.Request.Body, 512*1024))
+			if err != nil || len(bytes.TrimSpace(raw)) == 0 {
+				okResp(c, gin.H{"written": 0})
+				return
+			}
+			trimmed := bytes.TrimSpace(raw)
+			var items []model.FrontendLogItem
+			if trimmed[0] == '[' {
+				_ = json.Unmarshal(trimmed, &items)
+			} else {
+				var wrapper struct {
+					Logs []model.FrontendLogItem `json:"logs"`
+				}
+				if json.Unmarshal(trimmed, &wrapper) == nil && len(wrapper.Logs) > 0 {
+					items = wrapper.Logs
+				} else {
+					var single model.FrontendLogItem
+					if json.Unmarshal(trimmed, &single) == nil && single.Message != "" {
+						items = []model.FrontendLogItem{single}
+					}
+				}
+			}
+			written := 0
+			for _, it := range items {
+				if strings.TrimSpace(it.Message) == "" {
+					continue
+				}
+				if deps.RotateLog != nil {
+					deps.RotateLog.WriteFrontend(it.Level, it.Module, it.Message, it.ClientTime)
+					written++
+				}
+			}
+			okResp(c, gin.H{"written": written})
+		})
+
+		// 2. System Info & Safe Shutdown
+		v1.GET("/system/info", func(c *gin.Context) {
+			browserPath, hasPDF := service.DetectHeadlessBrowser()
+			okResp(c, gin.H{
+				"version":          "v1.1.0",
+				"data_root":        deps.Config.DataRoot,
+				"logs_dir":         deps.Config.LogsDir,
+				"projects_dir":     deps.Config.ProjectsDir,
+				"headless_pdf":     hasPDF,
+				"headless_browser": filepath.Base(browserPath),
+			})
+		})
+
+		v1.POST("/system/shutdown", func(c *gin.Context) {
+			logger.Info("system", "Received graceful shutdown request from UI")
+			okResp(c, gin.H{"shutting_down": true})
+			if deps.ShutdownFn != nil {
+				go deps.ShutdownFn()
+			}
+		})
+
+		// 3. WebSocket Real-time State Sync Endpoint
+		v1.GET("/ws", deps.WSHub.HandleWS)
+
+		// 4. Multi-Project Management Endpoints
+		v1.GET("/projects", func(c *gin.Context) {
+			list, err := deps.ProjectSvc.ListProjects()
+			if err != nil {
+				errResp(c, http.StatusInternalServerError, err)
+				return
+			}
+			okResp(c, list)
+		})
+
+		v1.POST("/projects", func(c *gin.Context) {
+			var req model.ProjectRegistry
+			if err := c.ShouldBindJSON(&req); err != nil {
+				errResp(c, http.StatusBadRequest, err)
+				return
+			}
+			proj, err := deps.ProjectSvc.CreateProject(&req)
+			if err != nil {
+				errResp(c, http.StatusBadRequest, err)
+				return
+			}
+			okResp(c, proj)
+		})
+
+		v1.POST("/projects/import-file", func(c *gin.Context) {
+			fh, err := c.FormFile("file")
+			if err != nil {
+				errResp(c, http.StatusBadRequest, fmt.Errorf("请上传 .ltopo 工程文件"))
+				return
+			}
+			overrideName := c.PostForm("name")
+			syncCustom := c.DefaultPostForm("sync_custom", "true") != "false"
+
+			tmpFile, err := os.CreateTemp(deps.Config.ExportsDir, "import_*.ltopo")
+			if err != nil {
+				errResp(c, http.StatusInternalServerError, err)
+				return
+			}
+			tmpPath := tmpFile.Name()
+			_ = tmpFile.Close()
+			defer func() { _ = os.Remove(tmpPath) }()
+
+			if err := c.SaveUploadedFile(fh, tmpPath); err != nil {
+				errResp(c, http.StatusInternalServerError, err)
+				return
+			}
+			res, err := deps.ProjectSvc.ImportProjectFile(tmpPath, overrideName, syncCustom)
+			if err != nil {
+				errResp(c, http.StatusBadRequest, err)
+				return
+			}
+			deps.WSHub.BroadcastProjectUpdate("", c.GetHeader("X-Client-ID"), "project_imported", "projects", "device_center")
+			okResp(c, res)
+		})
+
+		// 5. Global Device Center Endpoints (shared across ALL projects via global.db)
+		dc := v1.Group("/device-center")
+		{
+			dc.GET("/interface-types", func(c *gin.Context) {
+				list, err := deps.DevCenter.ListInterfaceTypes()
+				if err != nil {
+					errResp(c, http.StatusInternalServerError, err)
+					return
+				}
+				okResp(c, list)
+			})
+
+			dc.GET("/templates", func(c *gin.Context) {
+				list, err := deps.DevCenter.ListTemplates(
+					c.Query("category"),
+					c.Query("form_factor"),
+					c.Query("keyword"),
+				)
+				if err != nil {
+					errResp(c, http.StatusInternalServerError, err)
+					return
+				}
+				okResp(c, list)
+			})
+
+			dc.POST("/templates", func(c *gin.Context) {
+				var req model.DeviceTemplate
+				if err := c.ShouldBindJSON(&req); err != nil {
+					errResp(c, http.StatusBadRequest, err)
+					return
+				}
+				tpl, err := deps.DevCenter.CreateTemplate(&req)
+				if err != nil {
+					errResp(c, http.StatusBadRequest, err)
+					return
+				}
+				deps.WSHub.BroadcastProjectUpdate("", c.GetHeader("X-Client-ID"), "template_created", "device_center")
+				okResp(c, tpl)
+			})
+
+			dc.PUT("/templates/:tid", func(c *gin.Context) {
+				var req model.DeviceTemplate
+				if err := c.ShouldBindJSON(&req); err != nil {
+					errResp(c, http.StatusBadRequest, err)
+					return
+				}
+				tpl, err := deps.DevCenter.UpdateTemplate(c.Param("tid"), &req)
+				if err != nil {
+					errResp(c, http.StatusBadRequest, err)
+					return
+				}
+				deps.WSHub.BroadcastProjectUpdate("", c.GetHeader("X-Client-ID"), "template_updated", "device_center")
+				okResp(c, tpl)
+			})
+
+			dc.POST("/templates/:tid/clone", func(c *gin.Context) {
+				var req struct {
+					NewModel string `json:"new_model"`
+				}
+				_ = c.ShouldBindJSON(&req)
+				tpl, err := deps.DevCenter.CloneTemplate(c.Param("tid"), req.NewModel)
+				if err != nil {
+					errResp(c, http.StatusBadRequest, err)
+					return
+				}
+				deps.WSHub.BroadcastProjectUpdate("", c.GetHeader("X-Client-ID"), "template_cloned", "device_center")
+				okResp(c, tpl)
+			})
+
+			dc.DELETE("/templates/:tid", func(c *gin.Context) {
+				if err := deps.DevCenter.DeleteTemplate(c.Param("tid")); err != nil {
+					errResp(c, http.StatusBadRequest, err)
+					return
+				}
+				deps.WSHub.BroadcastProjectUpdate("", c.GetHeader("X-Client-ID"), "template_deleted", "device_center")
+				okResp(c, gin.H{"deleted": true})
+			})
+
+			dc.POST("/preview-ports", func(c *gin.Context) {
+				var req struct {
+					PortGroups []model.PortGroupDef `json:"port_groups"`
+					SlotNo     string               `json:"slot_no"`
+				}
+				if err := c.ShouldBindJSON(&req); err != nil {
+					errResp(c, http.StatusBadRequest, err)
+					return
+				}
+				expanded, err := service.ExpandPortGroups(req.PortGroups, req.SlotNo)
+				if err != nil {
+					errResp(c, http.StatusBadRequest, err)
+					return
+				}
+				names := make([]string, 0, len(expanded))
+				for _, p := range expanded {
+					names = append(names, p.PortName)
+				}
+				okResp(c, gin.H{"total": len(names), "port_names": names})
+			})
+
+			dc.GET("/cards", func(c *gin.Context) {
+				cards, err := deps.DevCenter.ListLinecards()
+				if err != nil {
+					errResp(c, http.StatusInternalServerError, err)
+					return
+				}
+				okResp(c, cards)
+			})
+
+			dc.POST("/cards", func(c *gin.Context) {
+				var req model.LinecardTemplate
+				if err := c.ShouldBindJSON(&req); err != nil {
+					errResp(c, http.StatusBadRequest, err)
+					return
+				}
+				card, err := deps.DevCenter.CreateLinecard(&req)
+				if err != nil {
+					errResp(c, http.StatusBadRequest, err)
+					return
+				}
+				deps.WSHub.BroadcastProjectUpdate("", c.GetHeader("X-Client-ID"), "card_created", "device_center")
+				okResp(c, card)
+			})
+
+			dc.DELETE("/cards/:cid", func(c *gin.Context) {
+				if err := deps.DevCenter.DeleteLinecard(c.Param("cid")); err != nil {
+					errResp(c, http.StatusBadRequest, err)
+					return
+				}
+				deps.WSHub.BroadcastProjectUpdate("", c.GetHeader("X-Client-ID"), "card_deleted", "device_center")
+				okResp(c, gin.H{"deleted": true})
+			})
+		}
+
+		// 6. Per-Project Isolated Scope Endpoints (/api/v1/projects/:pid/...)
+		proj := v1.Group("/projects/:pid")
+		{
+			proj.GET("", func(c *gin.Context) {
+				p, err := deps.ProjectSvc.GetProject(c.Param("pid"), c.Query("open") == "1")
+				if err != nil {
+					errResp(c, http.StatusNotFound, err)
+					return
+				}
+				okResp(c, p)
+			})
+
+			proj.PUT("", func(c *gin.Context) {
+				var req model.ProjectRegistry
+				if err := c.ShouldBindJSON(&req); err != nil {
+					errResp(c, http.StatusBadRequest, err)
+					return
+				}
+				p, err := deps.ProjectSvc.UpdateProject(c.Param("pid"), &req)
+				if err != nil {
+					errResp(c, http.StatusBadRequest, err)
+					return
+				}
+				deps.WSHub.BroadcastProjectUpdate(c.Param("pid"), c.GetHeader("X-Client-ID"), "project_meta_updated", "project")
+				okResp(c, p)
+			})
+
+			proj.POST("/clone", func(c *gin.Context) {
+				var req struct {
+					NewName string `json:"new_name"`
+				}
+				_ = c.ShouldBindJSON(&req)
+				p, err := deps.ProjectSvc.CloneProject(c.Param("pid"), req.NewName)
+				if err != nil {
+					errResp(c, http.StatusBadRequest, err)
+					return
+				}
+				okResp(c, p)
+			})
+
+			proj.DELETE("", func(c *gin.Context) {
+				if err := deps.ProjectSvc.DeleteProject(c.Param("pid")); err != nil {
+					errResp(c, http.StatusBadRequest, err)
+					return
+				}
+				okResp(c, gin.H{"deleted": true})
+			})
+
+			proj.GET("/export-file", func(c *gin.Context) {
+				fp, dlName, err := deps.ProjectSvc.ExportProjectFile(c.Param("pid"))
+				if err != nil {
+					errResp(c, http.StatusBadRequest, err)
+					return
+				}
+				c.FileAttachment(fp, dlName)
+			})
+
+			// Project Devices
+			proj.GET("/devices", func(c *gin.Context) {
+				list, err := deps.DeviceSvc.ListDevices(c.Param("pid"))
+				if err != nil {
+					errResp(c, http.StatusBadRequest, err)
+					return
+				}
+				okResp(c, list)
+			})
+
+			proj.POST("/devices", func(c *gin.Context) {
+				var req service.CreateDeviceRequest
+				if err := c.ShouldBindJSON(&req); err != nil {
+					errResp(c, http.StatusBadRequest, err)
+					return
+				}
+				pid := c.Param("pid")
+				dev, err := deps.DeviceSvc.CreateDevice(pid, req)
+				if err != nil {
+					errResp(c, http.StatusBadRequest, err)
+					return
+				}
+				deps.WSHub.BroadcastProjectUpdate(pid, c.GetHeader("X-Client-ID"), "device_created", "devices", "racks")
+				okResp(c, dev)
+			})
+
+			proj.PUT("/devices/:id", func(c *gin.Context) {
+				var req service.UpdateDeviceRequest
+				if err := c.ShouldBindJSON(&req); err != nil {
+					errResp(c, http.StatusBadRequest, err)
+					return
+				}
+				pid := c.Param("pid")
+				res, err := deps.DeviceSvc.UpdateDevice(pid, c.Param("id"), req)
+				if err != nil {
+					errResp(c, http.StatusBadRequest, err)
+					return
+				}
+				deps.WSHub.BroadcastProjectUpdate(pid, c.GetHeader("X-Client-ID"), "device_updated", "devices", "links", "bom", "racks")
+				okResp(c, res)
+			})
+
+			proj.DELETE("/devices/:id", func(c *gin.Context) {
+				pid := c.Param("pid")
+				if err := deps.DeviceSvc.DeleteDevice(pid, c.Param("id")); err != nil {
+					errResp(c, http.StatusBadRequest, err)
+					return
+				}
+				deps.WSHub.BroadcastProjectUpdate(pid, c.GetHeader("X-Client-ID"), "device_deleted", "devices", "links", "bom", "racks")
+				okResp(c, gin.H{"deleted": true})
+			})
+
+			proj.PUT("/devices/:id/chassis-cards", func(c *gin.Context) {
+				var req struct {
+					Slots []service.SlotCardConfigInput `json:"slots"`
+				}
+				if err := c.ShouldBindJSON(&req); err != nil {
+					errResp(c, http.StatusBadRequest, err)
+					return
+				}
+				pid := c.Param("pid")
+				dev, err := deps.DeviceSvc.ConfigureChassisCards(pid, c.Param("id"), req.Slots)
+				if err != nil {
+					errResp(c, http.StatusBadRequest, err)
+					return
+				}
+				deps.WSHub.BroadcastProjectUpdate(pid, c.GetHeader("X-Client-ID"), "chassis_cards_updated", "devices")
+				okResp(c, dev)
+			})
+
+			proj.PATCH("/devices/positions", func(c *gin.Context) {
+				var req struct {
+					Positions []model.DevicePositionPatch `json:"positions"`
+				}
+				if err := c.ShouldBindJSON(&req); err != nil {
+					errResp(c, http.StatusBadRequest, err)
+					return
+				}
+				pid := c.Param("pid")
+				if err := deps.DeviceSvc.UpdateDevicePositions(pid, req.Positions); err != nil {
+					errResp(c, http.StatusBadRequest, err)
+					return
+				}
+				deps.WSHub.BroadcastProjectUpdate(pid, c.GetHeader("X-Client-ID"), "positions_updated", "positions")
+				okResp(c, gin.H{"updated": len(req.Positions)})
+			})
+
+			proj.GET("/devices/:id/interfaces", func(c *gin.Context) {
+				list, err := deps.DeviceSvc.ListDeviceInterfaces(c.Param("pid"), c.Param("id"))
+				if err != nil {
+					errResp(c, http.StatusBadRequest, err)
+					return
+				}
+				okResp(c, list)
+			})
+
+			proj.PATCH("/interfaces/:iid", func(c *gin.Context) {
+				var req struct {
+					PortRate string `json:"port_rate"`
+				}
+				if err := c.ShouldBindJSON(&req); err != nil {
+					errResp(c, http.StatusBadRequest, err)
+					return
+				}
+				pid := c.Param("pid")
+				if err := deps.DeviceSvc.SwitchInterfaceRate(pid, c.Param("iid"), req.PortRate); err != nil {
+					errResp(c, http.StatusBadRequest, err)
+					return
+				}
+				deps.WSHub.BroadcastProjectUpdate(pid, c.GetHeader("X-Client-ID"), "interface_rate_switched", "links", "bom")
+				okResp(c, gin.H{"updated": true})
+			})
+
+			// Project Links & Multi-Dimensional Batch Cable Length Adjustment
+			proj.GET("/links", func(c *gin.Context) {
+				list, err := deps.LinkSvc.ListLinks(c.Param("pid"))
+				if err != nil {
+					errResp(c, http.StatusBadRequest, err)
+					return
+				}
+				okResp(c, list)
+			})
+
+			proj.POST("/links", func(c *gin.Context) {
+				raw, err := io.ReadAll(io.LimitReader(c.Request.Body, 2*1024*1024))
+				if err != nil {
+					errResp(c, http.StatusBadRequest, err)
+					return
+				}
+				trimmed := bytes.TrimSpace(raw)
+				var inputs []service.CreateLinkInput
+				if len(trimmed) > 0 && trimmed[0] == '[' {
+					if err := json.Unmarshal(trimmed, &inputs); err != nil {
+						errResp(c, http.StatusBadRequest, err)
+						return
+					}
+				} else {
+					var wrapper struct {
+						Links []service.CreateLinkInput `json:"links"`
+					}
+					if json.Unmarshal(trimmed, &wrapper) == nil && len(wrapper.Links) > 0 {
+						inputs = wrapper.Links
+					} else {
+						var single service.CreateLinkInput
+						if err := json.Unmarshal(trimmed, &single); err != nil {
+							errResp(c, http.StatusBadRequest, err)
+							return
+						}
+						inputs = []service.CreateLinkInput{single}
+					}
+				}
+				pid := c.Param("pid")
+				created, err := deps.LinkSvc.CreateLinks(pid, inputs)
+				if err != nil {
+					errResp(c, http.StatusBadRequest, err)
+					return
+				}
+				deps.WSHub.BroadcastProjectUpdate(pid, c.GetHeader("X-Client-ID"), "links_created", "devices", "links", "bom")
+				okResp(c, created)
+			})
+
+			proj.PUT("/links/:id", func(c *gin.Context) {
+				var req service.CreateLinkInput
+				if err := c.ShouldBindJSON(&req); err != nil {
+					errResp(c, http.StatusBadRequest, err)
+					return
+				}
+				pid := c.Param("pid")
+				updated, err := deps.LinkSvc.UpdateLink(pid, c.Param("id"), req)
+				if err != nil {
+					errResp(c, http.StatusBadRequest, err)
+					return
+				}
+				deps.WSHub.BroadcastProjectUpdate(pid, c.GetHeader("X-Client-ID"), "link_updated", "devices", "links", "bom")
+				okResp(c, updated)
+			})
+
+			proj.DELETE("/links/:id", func(c *gin.Context) {
+				pid := c.Param("pid")
+				if err := deps.LinkSvc.DeleteLink(pid, c.Param("id")); err != nil {
+					errResp(c, http.StatusBadRequest, err)
+					return
+				}
+				deps.WSHub.BroadcastProjectUpdate(pid, c.GetHeader("X-Client-ID"), "link_deleted", "devices", "links", "bom")
+				okResp(c, gin.H{"deleted": true})
+			})
+
+			proj.POST("/links/batch-length/preview", func(c *gin.Context) {
+				var filter model.BatchLengthFilter
+				if err := c.ShouldBindJSON(&filter); err != nil {
+					errResp(c, http.StatusBadRequest, err)
+					return
+				}
+				matched, err := deps.LinkSvc.PreviewBatchLength(c.Param("pid"), filter)
+				if err != nil {
+					errResp(c, http.StatusBadRequest, err)
+					return
+				}
+				okResp(c, gin.H{"count": len(matched), "links": matched})
+			})
+
+			proj.PATCH("/links/batch-length", func(c *gin.Context) {
+				var filter model.BatchLengthFilter
+				if err := c.ShouldBindJSON(&filter); err != nil {
+					errResp(c, http.StatusBadRequest, err)
+					return
+				}
+				pid := c.Param("pid")
+				count, err := deps.LinkSvc.ApplyBatchLength(pid, filter)
+				if err != nil {
+					errResp(c, http.StatusBadRequest, err)
+					return
+				}
+				deps.WSHub.BroadcastProjectUpdate(pid, c.GetHeader("X-Client-ID"), "batch_length_applied", "links", "bom")
+				okResp(c, gin.H{"affected_count": count})
+			})
+
+			// Racks & BOM
+			proj.GET("/racks", func(c *gin.Context) {
+				racks, err := deps.RackSvc.ListRacks(c.Param("pid"))
+				if err != nil {
+					errResp(c, http.StatusBadRequest, err)
+					return
+				}
+				okResp(c, racks)
+			})
+
+			proj.PUT("/racks/:id", func(c *gin.Context) {
+				var req struct {
+					TotalU    int    `json:"total_u"`
+					SortOrder int    `json:"sort_order"`
+					Remark    string `json:"remark"`
+				}
+				if err := c.ShouldBindJSON(&req); err != nil {
+					errResp(c, http.StatusBadRequest, err)
+					return
+				}
+				pid := c.Param("pid")
+				if err := deps.RackSvc.UpdateCabinet(pid, c.Param("id"), req.TotalU, req.SortOrder, req.Remark); err != nil {
+					errResp(c, http.StatusBadRequest, err)
+					return
+				}
+				deps.WSHub.BroadcastProjectUpdate(pid, c.GetHeader("X-Client-ID"), "rack_updated", "devices", "racks")
+				okResp(c, gin.H{"updated": true})
+			})
+
+			proj.GET("/stats/bom", func(c *gin.Context) {
+				bom, err := deps.LinkSvc.GetBOMSummary(c.Param("pid"))
+				if err != nil {
+					errResp(c, http.StatusBadRequest, err)
+					return
+				}
+				okResp(c, bom)
+			})
+
+			// Excel Import & 6-Sheet LLD / PDF Export
+			proj.GET("/excel/template", func(c *gin.Context) {
+				b, err := deps.ExcelImpSvc.GenerateDeviceImportTemplate()
+				if err != nil {
+					errResp(c, http.StatusInternalServerError, err)
+					return
+				}
+				c.Header("Content-Disposition", `attachment; filename="LingTopo_Device_Import_Template.xlsx"`)
+				c.Data(http.StatusOK, "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", b)
+			})
+
+			proj.POST("/excel/import", func(c *gin.Context) {
+				fh, err := c.FormFile("file")
+				if err != nil {
+					errResp(c, http.StatusBadRequest, fmt.Errorf("请选择要导入的 .xlsx 文件"))
+					return
+				}
+				f, err := fh.Open()
+				if err != nil {
+					errResp(c, http.StatusBadRequest, err)
+					return
+				}
+				defer f.Close()
+				fileBytes, err := io.ReadAll(io.LimitReader(f, 32*1024*1024))
+				if err != nil {
+					errResp(c, http.StatusBadRequest, err)
+					return
+				}
+				pid := c.Param("pid")
+				report, err := deps.ExcelImpSvc.ImportDevicesExcel(pid, fileBytes)
+				if err != nil {
+					errResp(c, http.StatusBadRequest, err)
+					return
+				}
+				deps.WSHub.BroadcastProjectUpdate(pid, c.GetHeader("X-Client-ID"), "excel_imported", "devices", "links", "bom", "racks")
+				okResp(c, report)
+			})
+
+			proj.POST("/export/lld", func(c *gin.Context) {
+				var opts service.LLDExportOptions
+				_ = c.ShouldBindJSON(&opts)
+				b, dlName, err := deps.LLDExpSvc.GenerateLLDWorkbook(c.Param("pid"), opts)
+				if err != nil {
+					errResp(c, http.StatusBadRequest, err)
+					return
+				}
+				c.Header("Content-Disposition", fmt.Sprintf(`attachment; filename*=UTF-8''%s`, urlEncodeFilename(dlName)))
+				c.Data(http.StatusOK, "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", b)
+			})
+
+			proj.POST("/export/pdf", func(c *gin.Context) {
+				var req service.PDFExportRequest
+				if err := c.ShouldBindJSON(&req); err != nil {
+					errResp(c, http.StatusBadRequest, err)
+					return
+				}
+				b, dlName, err := deps.PDFExpSvc.RenderTopologyPDF(c.Param("pid"), req)
+				if err != nil {
+					errResp(c, http.StatusBadRequest, err)
+					return
+				}
+				c.Header("Content-Disposition", fmt.Sprintf(`attachment; filename*=UTF-8''%s`, urlEncodeFilename(dlName)))
+				c.Data(http.StatusOK, "application/pdf", b)
+			})
+		}
+	}
+
+	// Serve Embedded Frontend SPA (web/dist)
+	if deps.WebDistFS != nil {
+		fileServer := http.FileServer(http.FS(deps.WebDistFS))
+		r.NoRoute(func(c *gin.Context) {
+			if strings.HasPrefix(c.Request.URL.Path, "/api/") {
+				c.JSON(http.StatusNotFound, gin.H{"code": -1, "message": "API 路径不存在"})
+				return
+			}
+			reqPath := strings.TrimPrefix(c.Request.URL.Path, "/")
+			if reqPath == "" {
+				reqPath = "index.html"
+			}
+			if f, err := deps.WebDistFS.Open(reqPath); err == nil {
+				_ = f.Close()
+				fileServer.ServeHTTP(c.Writer, c.Request)
+				return
+			}
+			// SPA fallback to index.html
+			indexBytes, err := fs.ReadFile(deps.WebDistFS, "index.html")
+			if err != nil {
+				c.String(http.StatusOK, "LingTopo Backend Running")
+				return
+			}
+			c.Data(http.StatusOK, "text/html; charset=utf-8", indexBytes)
+		})
+	}
+
+	return r
+}
+
+func urlEncodeFilename(s string) string {
+	var b strings.Builder
+	for _, bt := range []byte(s) {
+		if (bt >= 'a' && bt <= 'z') || (bt >= 'A' && bt <= 'Z') || (bt >= '0' && bt <= '9') || bt == '-' || bt == '_' || bt == '.' {
+			b.WriteByte(bt)
+		} else {
+			fmt.Fprintf(&b, "%%%02X", bt)
+		}
+	}
+	return b.String()
+}

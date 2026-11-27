@@ -1,0 +1,100 @@
+package model
+
+// ProjectRegistry represents a project entry in global.db (projects_registry).
+type ProjectRegistry struct {
+	ID           string `json:"id"`
+	Name         string `json:"name"`
+	DBFilename   string `json:"db_filename"`
+	ProjectCode  string `json:"project_code"`
+	Customer     string `json:"customer"`
+	Author       string `json:"author"`
+	Version      string `json:"version"`
+	Description  string `json:"description"`
+	DeviceCount  int    `json:"device_count"`
+	LinkCount    int    `json:"link_count"`
+	LastOpenedAt string `json:"last_opened_at"`
+	CreatedAt    string `json:"created_at"`
+	UpdatedAt    string `json:"updated_at"`
+}
+
+// AllowedPartOption defines a usable transceiver/cable option for an interface spec (modeled after Huawei S6730 Table 2).
+type AllowedPartOption struct {
+	PartCategory string   `json:"part_category"` // optic_fiber | copper_module | dac | aoc | stack_cable | rj45_cable | console_cable
+	Label        string   `json:"label"`
+	Rate         string   `json:"rate"`
+	OpticModels  []string `json:"optic_models"`
+	CableTypes   []string `json:"cable_types"`
+}
+
+// InterfaceTypeDict defines a standard physical interface type and its compatible parts.
+type InterfaceTypeDict struct {
+	Code           string              `json:"code"`
+	Name           string              `json:"name"`
+	Connector      string              `json:"connector"`
+	DefaultRate    string              `json:"default_rate"`
+	SupportedRates []string            `json:"supported_rates"`
+	PortRole       string              `json:"port_role"` // service | uplink | mgmt | console | stack
+	DefaultPrefix  string              `json:"default_prefix"`
+	Description    string              `json:"description"`
+	AllowedParts   []AllowedPartOption `json:"allowed_parts"`
+	SortOrder      int                 `json:"sort_order"`
+}
+
+// PortGroupDef defines a batch port generation rule for a device or linecard template.
+type PortGroupDef struct {
+	GroupName         string   `json:"group_name"`
+	InterfaceSpecCode string   `json:"interface_spec_code"`
+	Connector         string   `json:"connector"`
+	DefaultRate       string   `json:"default_rate"`
+	SupportedRates    []string `json:"supported_rates"`
+	Prefix            string   `json:"prefix"`
+	StartIndex        int      `json:"start_index"`
+	Count             int      `json:"count"`
+	NoIndex           bool     `json:"no_index"` // true when Count==1 and port name is exact Prefix (e.g., "ETH", "Console")
+	PortRole          string   `json:"port_role"`
+}
+
+// ChassisSlotsSpec defines slot layout for a modular chassis switch.
+type ChassisSlotsSpec struct {
+	LPUSlots []string `json:"lpu_slots"`
+	MPUSlots []string `json:"mpu_slots"`
+}
+
+// DeviceTemplate represents a device template in global Device Center (global.db).
+type DeviceTemplate struct {
+	ID           string           `json:"id"`
+	Vendor       string           `json:"vendor"`
+	Category     string           `json:"category"`    // Switch | Firewall | Router | Server | Storage | Other
+	FormFactor   string           `json:"form_factor"` // fixed | chassis
+	Model        string           `json:"model"`
+	DisplayName  string           `json:"display_name"`
+	UHeight      int              `json:"u_height"`
+	IconType     string           `json:"icon_type"`
+	PortGroups   []PortGroupDef   `json:"port_groups"`
+	ChassisSlots ChassisSlotsSpec `json:"chassis_slots"`
+	TotalPorts   int              `json:"total_ports"`
+	Remark       string           `json:"remark"`
+	IsBuiltin    bool             `json:"is_builtin"`
+	CreatedAt    string           `json:"created_at"`
+	UpdatedAt    string           `json:"updated_at"`
+}
+
+// LinecardTemplate represents a modular linecard template in global Device Center.
+type LinecardTemplate struct {
+	ID         string         `json:"id"`
+	Vendor     string         `json:"vendor"`
+	CardModel  string         `json:"card_model"`
+	CardDesc   string         `json:"card_desc"`
+	PortGroups []PortGroupDef `json:"port_groups"`
+	TotalPorts int            `json:"total_ports"`
+	IsBuiltin  bool           `json:"is_builtin"`
+	CreatedAt  string         `json:"created_at"`
+}
+
+// FrontendLogItem is the payload unit for POST /api/v1/logs.
+type FrontendLogItem struct {
+	Level      string `json:"level"`
+	Module     string `json:"module"`
+	Message    string `json:"message"`
+	ClientTime string `json:"client_time"`
+}

@@ -1,0 +1,211 @@
+package database
+
+import (
+	"database/sql"
+	"fmt"
+	"os"
+	"path/filepath"
+	"sync"
+)
+
+const projectSchemaDDL = `
+PRAGMA journal_mode = WAL;
+PRAGMA synchronous = NORMAL;
+PRAGMA foreign_keys = ON;
+PRAGMA busy_timeout = 5000;
+
+CREATE TABLE IF NOT EXISTS project_meta (
+    key   TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS project_cabinets (
+    id         TEXT PRIMARY KEY,
+    region     TEXT NOT NULL DEFAULT '默认区域',
+    room       TEXT NOT NULL,
+    cabinet    TEXT NOT NULL,
+    total_u    INTEGER NOT NULL DEFAULT 42,
+    sort_order INTEGER NOT NULL DEFAULT 0,
+    remark     TEXT NOT NULL DEFAULT '',
+    UNIQUE(region, room, cabinet)
+);
+
+CREATE TABLE IF NOT EXISTS project_devices (
+    id                     TEXT PRIMARY KEY,
+    hostname               TEXT NOT NULL UNIQUE,
+    template_id            TEXT NOT NULL DEFAULT '',
+    template_snapshot_json TEXT NOT NULL DEFAULT '{}',
+    vendor                 TEXT NOT NULL DEFAULT '',
+    category               TEXT NOT NULL,
+    form_factor            TEXT NOT NULL DEFAULT 'fixed',
+    model                  TEXT NOT NULL,
+    role                   TEXT NOT NULL DEFAULT '',
+    region                 TEXT NOT NULL DEFAULT '',
+    room                   TEXT NOT NULL DEFAULT '',
+    cabinet                TEXT NOT NULL DEFAULT '',
+    u_start                INTEGER,
+    u_height               INTEGER NOT NULL DEFAULT 1,
+    mgmt_ip                TEXT NOT NULL DEFAULT '',
+    chassis_ready          INTEGER NOT NULL DEFAULT 1,
+    on_canvas              INTEGER NOT NULL DEFAULT 0,
+    canvas_x               REAL NOT NULL DEFAULT 0,
+    canvas_y               REAL NOT NULL DEFAULT 0,
+    remark                 TEXT NOT NULL DEFAULT '',
+    created_at             TEXT NOT NULL DEFAULT '',
+    updated_at             TEXT NOT NULL DEFAULT ''
+);
+
+CREATE TABLE IF NOT EXISTS device_chassis_cards (
+    id               TEXT PRIMARY KEY,
+    device_id        TEXT NOT NULL REFERENCES project_devices(id) ON DELETE CASCADE,
+    slot_no          TEXT NOT NULL,
+    card_template_id TEXT NOT NULL DEFAULT '',
+    card_model       TEXT NOT NULL,
+    port_groups_json TEXT NOT NULL,
+    UNIQUE(device_id, slot_no)
+);
+
+CREATE TABLE IF NOT EXISTS device_interfaces (
+    id                   TEXT PRIMARY KEY,
+    device_id            TEXT NOT NULL REFERENCES project_devices(id) ON DELETE CASCADE,
+    slot_no              TEXT NOT NULL DEFAULT '',
+    interface_spec_code  TEXT NOT NULL DEFAULT '',
+    port_name            TEXT NOT NULL,
+    port_index           INTEGER NOT NULL DEFAULT 0,
+    connector            TEXT NOT NULL,
+    port_rate            TEXT NOT NULL,
+    supported_rates_json TEXT NOT NULL DEFAULT '[]',
+    port_role            TEXT NOT NULL DEFAULT 'service',
+    occupied_link_id     TEXT,
+    UNIQUE(device_id, port_name)
+);
+
+CREATE TABLE IF NOT EXISTS project_links (
+    id               TEXT PRIMARY KEY,
+    src_device_id    TEXT NOT NULL REFERENCES project_devices(id) ON DELETE CASCADE,
+    src_interface_id TEXT NOT NULL UNIQUE REFERENCES device_interfaces(id),
+    dst_device_id    TEXT NOT NULL REFERENCES project_devices(id) ON DELETE CASCADE,
+    dst_interface_id TEXT NOT NULL UNIQUE REFERENCES device_interfaces(id),
+    part_category    TEXT NOT NULL DEFAULT 'optic_fiber',
+    src_optic_type   TEXT NOT NULL DEFAULT '',
+    dst_optic_type   TEXT NOT NULL DEFAULT '',
+    fiber_type       TEXT NOT NULL DEFAULT '',
+    cable_length     REAL,
+    link_group       TEXT NOT NULL DEFAULT '',
+    link_usage       TEXT NOT NULL DEFAULT 'normal',
+    space_type       TEXT NOT NULL DEFAULT 'unknown',
+    is_cross_room    TEXT NOT NULL DEFAULT '否',
+    is_cross_cabinet TEXT NOT NULL DEFAULT '否',
+    remark           TEXT NOT NULL DEFAULT '',
+    created_at       TEXT NOT NULL DEFAULT '',
+    updated_at       TEXT NOT NULL DEFAULT '',
+    CHECK (src_device_id != dst_device_id OR src_interface_id != dst_interface_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_devices_location ON project_devices(region, room, cabinet);
+CREATE INDEX IF NOT EXISTS idx_links_src_dev ON project_links(src_device_id);
+CREATE INDEX IF NOT EXISTS idx_links_dst_dev ON project_links(dst_device_id);
+CREATE INDEX IF NOT EXISTS idx_links_space ON project_links(space_type, fiber_type, cable_length);
+`
+
+// ProjectDBManager manages isolated per-project SQLite connections in ./lingTopoData/projects/*.ltopo.
+type ProjectDBManager struct {
+	mu          sync.Mutex
+	globalDB    *sql.DB
+	projectsDir string
+	conns       map[string]*sql.DB
+}
+
+// NewProjectDBManager creates a manager for per-project isolated databases.
+func NewProjectDBManager(globalDB *sql.DB, projectsDir string) *ProjectDBManager {
+	return &ProjectDBManager{
+		globalDB:    globalDB,
+		projectsDir: projectsDir,
+		conns:       make(map[string]*sql.DB),
+	}
+}
+
+// GetProjectDB resolves projectId via global.db and returns an initialized *sql.DB for its .ltopo file.
+func (m *ProjectDBManager) GetProjectDB(projectID string) (*sql.DB, error) {
+	if projectID == "" {
+		return nil, fmt.Errorf("project id is empty")
+	}
+
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	if db, ok := m.conns[projectID]; ok {
+		return db, nil
+	}
+
+	var dbFilename string
+	err := m.globalDB.QueryRow(`SELECT db_filename FROM projects_registry WHERE id = ?`, projectID).Scan(&dbFilename)
+	if err == sql.ErrNoRows {
+		return nil, fmt.Errorf("项目不存在 (id=%s)", projectID)
+	}
+	if err != nil {
+		return nil, fmt.Errorf("查询项目注册表失败: %w", err)
+	}
+
+	fullPath := filepath.Join(m.projectsDir, filepath.Base(dbFilename))
+	if _, statErr := os.Stat(fullPath); os.IsNotExist(statErr) {
+		return nil, fmt.Errorf("项目数据库文件缺失: %s", dbFilename)
+	}
+
+	db, err := OpenAndMigrateProjectFile(fullPath)
+	if err != nil {
+		return nil, err
+	}
+	m.conns[projectID] = db
+	return db, nil
+}
+
+// OpenAndMigrateProjectFile opens any .ltopo file and ensures the schema is applied.
+func OpenAndMigrateProjectFile(filePath string) (*sql.DB, error) {
+	db, err := sql.Open("sqlite", filePath)
+	if err != nil {
+		return nil, fmt.Errorf("open project db %s: %w", filePath, err)
+	}
+	db.SetMaxOpenConns(1)
+	if _, err := db.Exec(projectSchemaDDL); err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("migrate project db %s: %w", filePath, err)
+	}
+	return db, nil
+}
+
+// CloseProject closes and evicts a single project's DB handle (used before deleting/exporting/overwriting a project).
+func (m *ProjectDBManager) CloseProject(projectID string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if db, ok := m.conns[projectID]; ok {
+		_, _ = db.Exec(`PRAGMA wal_checkpoint(TRUNCATE);`)
+		err := db.Close()
+		delete(m.conns, projectID)
+		return err
+	}
+	return nil
+}
+
+// CheckpointProject flushes WAL changes into the main .ltopo file so single-file download/copy is 100% consistent.
+func (m *ProjectDBManager) CheckpointProject(projectID string) error {
+	m.mu.Lock()
+	db, ok := m.conns[projectID]
+	m.mu.Unlock()
+	if !ok {
+		return nil
+	}
+	_, err := db.Exec(`PRAGMA wal_checkpoint(TRUNCATE);`)
+	return err
+}
+
+// CloseAll safely checkpoints and closes all open project DB connections.
+func (m *ProjectDBManager) CloseAll() {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for id, db := range m.conns {
+		_, _ = db.Exec(`PRAGMA wal_checkpoint(TRUNCATE);`)
+		_ = db.Close()
+		delete(m.conns, id)
+	}
+}

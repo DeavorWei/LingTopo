@@ -1,0 +1,301 @@
+export interface SystemInfo {
+  version: string
+  data_root: string
+  logs_dir: string
+  projects_dir: string
+  headless_pdf: boolean
+  headless_browser: string
+}
+
+export interface ProjectRegistry {
+  id: string
+  name: string
+  db_filename: string
+  project_code: string
+  customer: string
+  author: string
+  version: string
+  description: string
+  device_count: number
+  link_count: number
+  last_opened_at: string
+  created_at: string
+  updated_at: string
+}
+
+export interface AllowedPartOption {
+  part_category: 'optic_fiber' | 'copper_module' | 'dac' | 'aoc' | 'stack_cable' | 'rj45_cable' | 'console_cable' | string
+  label: string
+  rate: string
+  optic_models: string[] | null
+  cable_types: string[] | null
+}
+
+export interface InterfaceTypeDict {
+  code: string
+  name: string
+  connector: string
+  default_rate: string
+  supported_rates: string[]
+  port_role: string
+  default_prefix: string
+  description: string
+  allowed_parts: AllowedPartOption[]
+  sort_order: number
+}
+
+export interface PortGroupDef {
+  group_name: string
+  interface_spec_code: string
+  connector: string
+  default_rate: string
+  supported_rates: string[]
+  prefix: string
+  start_index: number
+  count: number
+  no_index: boolean
+  port_role: string
+}
+
+export interface ChassisSlotsSpec {
+  lpu_slots: string[]
+  mpu_slots: string[]
+}
+
+export interface DeviceTemplate {
+  id: string
+  vendor: string
+  category: string
+  form_factor: 'fixed' | 'chassis'
+  model: string
+  display_name: string
+  u_height: number
+  icon_type: string
+  port_groups: PortGroupDef[]
+  chassis_slots: ChassisSlotsSpec
+  total_ports: number
+  remark: string
+  is_builtin: boolean
+  created_at: string
+  updated_at: string
+}
+
+export interface LinecardTemplate {
+  id: string
+  vendor: string
+  card_model: string
+  card_desc: string
+  port_groups: PortGroupDef[]
+  total_ports: number
+  is_builtin: boolean
+  created_at: string
+}
+
+export interface DeviceChassisCard {
+  id: string
+  device_id: string
+  slot_no: string
+  card_template_id: string
+  card_model: string
+  port_groups: PortGroupDef[]
+}
+
+export interface ProjectDevice {
+  id: string
+  hostname: string
+  template_id: string
+  vendor: string
+  category: string
+  form_factor: 'fixed' | 'chassis'
+  model: string
+  role: string
+  region: string
+  room: string
+  cabinet: string
+  u_start: number | null
+  u_height: number
+  u_range_text: string
+  mgmt_ip: string
+  chassis_ready: boolean
+  on_canvas: boolean
+  canvas_x: number
+  canvas_y: number
+  remark: string
+  total_ports: number
+  used_ports: number
+  cards_summary: string
+  chassis_cards: DeviceChassisCard[]
+  lpu_slots: string[] | null
+  u_conflict: boolean
+  u_conflict_detail: string
+  created_at: string
+  updated_at: string
+}
+
+export interface DeviceInterface {
+  id: string
+  device_id: string
+  slot_no: string
+  interface_spec_code: string
+  port_name: string
+  port_index: number
+  connector: string
+  port_rate: string
+  supported_rates: string[]
+  port_role: string
+  occupied_link_id: string | null
+  peer_summary: string
+}
+
+export type LinkUsageType = 'peer-link' | 'dad' | 'stack-link' | 'normal' | 'mgmt' | 'console'
+
+export interface ProjectLink {
+  id: string
+  src_device_id: string
+  src_interface_id: string
+  dst_device_id: string
+  dst_interface_id: string
+  part_category: string
+  src_optic_type: string
+  dst_optic_type: string
+  fiber_type: string
+  cable_length: number | null
+  link_group: string
+  link_usage: LinkUsageType
+  space_type: 'intra_cabinet' | 'cross_cabinet' | 'cross_room' | 'unknown'
+  is_cross_room: string
+  is_cross_cabinet: string
+  remark: string
+  created_at: string
+  updated_at: string
+
+  src_hostname: string
+  src_model: string
+  src_region: string
+  src_room: string
+  src_cabinet: string
+  src_u_text: string
+  src_port_name: string
+  src_connector: string
+  src_port_rate: string
+
+  dst_hostname: string
+  dst_model: string
+  dst_region: string
+  dst_room: string
+  dst_cabinet: string
+  dst_u_text: string
+  dst_port_name: string
+  dst_connector: string
+  dst_port_rate: string
+
+  media_warning: string
+}
+
+export interface RackDeviceSlot {
+  device_id: string
+  hostname: string
+  model: string
+  category: string
+  form_factor: string
+  role: string
+  u_start: number
+  u_end: number
+  u_height: number
+  mgmt_ip: string
+  has_conflict: boolean
+}
+
+export interface ProjectCabinet {
+  id: string
+  region: string
+  room: string
+  cabinet: string
+  total_u: number
+  sort_order: number
+  remark: string
+  used_u: number
+  device_count: number
+  has_conflict: boolean
+  conflicts: string[]
+  devices: RackDeviceSlot[]
+}
+
+export interface BatchLengthFilter {
+  dimension: 'region_pair' | 'room_pair' | 'cabinet_pair' | 'space_type' | 'link_ids'
+  endpoint_a: string
+  endpoint_b: string
+  bidirectional: boolean
+  room_scope: string
+  space_type: string
+  fiber_type: string
+  only_empty: boolean
+  link_ids: string[]
+  target_length: number | null
+}
+
+export interface OpticsBOMItem {
+  optic_type: string
+  module_class: string
+  rate: string
+  connector: string
+  total_count: number
+  rooms_summary: string
+}
+
+export interface OpticsDeviceDetailItem {
+  room: string
+  hostname: string
+  model: string
+  optic_type: string
+  count: number
+}
+
+export interface CablePurchaseBOMItem {
+  fiber_type: string
+  length_label: string
+  length_val: number | null
+  space_label: string
+  count: number
+  total_meters: number
+}
+
+export interface CrossRoomRouteItem {
+  endpoint_a: string
+  endpoint_b: string
+  fiber_type: string
+  length_label: string
+  count: number
+  total_meters: number
+  usage_summary: string
+}
+
+export interface CrossCabinetRouteItem {
+  room: string
+  cabinet_pair: string
+  fiber_type: string
+  length_label: string
+  count: number
+  total_meters: number
+}
+
+export interface BOMSummaryResponse {
+  optics_totals: OpticsBOMItem[]
+  optics_by_device: OpticsDeviceDetailItem[]
+  cable_purchase: CablePurchaseBOMItem[]
+  cross_room_routes: CrossRoomRouteItem[]
+  cross_cabinet_routes: CrossCabinetRouteItem[]
+  total_optics_count: number
+  total_cables_count: number
+  missing_length_count: number
+  media_warning_count: number
+}
+
+export interface ExcelImportReport {
+  created_count: number
+  updated_count: number
+  u_conflict_count: number
+  chassis_pending: number
+  media_warnings: string[]
+  row_errors: string[]
+}

@@ -1,0 +1,976 @@
+<template>
+  <div class="canvas-wrapper" @dragover.prevent @drop="onDropToCanvas">
+    <!-- Floating Canvas Controls -->
+    <div class="canvas-hud-top">
+      <div class="hud-left">
+        <el-switch
+          v-model="store.aggregateLinksMode"
+          active-text="聚合多线显示"
+          inactive-text="逐根展开显示"
+          size="small"
+        />
+        <el-switch v-model="showRoomFrames" active-text="区域/机房框" size="small" />
+        <el-button size="small" @click="autoLayoutByRoom">按区域/机房自动排版</el-button>
+      </div>
+      <div class="hud-right">
+        <span class="usage-legend">
+          <i class="dot peer"></i>peer-link
+          <i class="dot dad"></i>dad
+          <i class="dot stack"></i>stack-link
+          <i class="dot cross"></i>跨机房
+        </span>
+        <el-button-group size="small">
+          <el-button @click="zoomBy(-0.15)">缩小</el-button>
+          <el-button @click="fitView">居中自适应</el-button>
+          <el-button @click="zoomBy(0.15)">放大</el-button>
+        </el-button-group>
+      </div>
+    </div>
+
+    <div ref="containerRef" class="x6-stage"></div>
+
+    <div v-if="canvasDevicesCount === 0" class="canvas-empty-hint">
+      <h3>拓扑画布尚无设备</h3>
+      <p>从左侧【标准与自定义设备库】拖拽设备到此画布，或点击顶部【导入Excel】批量生成拓扑节点。</p>
+      <p class="sub">提示：从设备节点四周蓝色连接锚点拖拽到另一台设备，即可打开端口选择器建立连线。</p>
+    </div>
+
+    <!-- Clicked Edge / Aggregated Link Bundle Details Dialog -->
+    <el-dialog
+      v-model="bundleDialogVisible"
+      :title="`链路明细 (${activeBundleTitle})`"
+      width="820px"
+    >
+      <div class="bundle-bar">
+        <span>共包含 <strong>{{ activeBundleLinks.length }}</strong> 条物理端口连线</span>
+        <el-button
+          v-if="activeBundlePair"
+          type="primary"
+          size="small"
+          @click="addMoreLinksBetweenPair"
+        >
+          + 在这两台设备间继续添加连线
+        </el-button>
+      </div>
+      <el-table :data="activeBundleLinks" border stripe size="small" style="margin-top: 8px">
+        <el-table-column label="源设备 : 源端口" min-width="180">
+          <template #default="{ row }">
+            <strong>{{ row.src_hostname }}</strong> : <code>{{ row.src_port_name }}</code>
+          </template>
+        </el-table-column>
+        <el-table-column label="目的设备 : 目的端口" min-width="180">
+          <template #default="{ row }">
+            <strong>{{ row.dst_hostname }}</strong> : <code>{{ row.dst_port_name }}</code>
+          </template>
+        </el-table-column>
+        <el-table-column prop="link_usage" label="用途" width="95" align="center" />
+        <el-table-column prop="link_group" label="逻辑组" width="105" />
+        <el-table-column prop="fiber_type" label="线缆类型" min-width="140" show-overflow-tooltip />
+        <el-table-column label="长度(m)" width="80" align="center">
+          <template #default="{ row }">{{ row.cable_length ?? '未填' }}</template>
+        </el-table-column>
+        <el-table-column label="操作" width="110" align="center">
+          <template #default="{ row }">
+            <el-button link type="primary" size="small" @click="editSingleFromBundle(row)">编辑</el-button>
+            <el-button link type="danger" size="small" @click="deleteSingleFromBundle(row)">删除</el-button>
+          </template>
+        </el-table-column>
+      </el-table>
+    </el-dialog>
+  </div>
+</template>
+
+<script setup lang="ts">
+import { ref, onMounted, onBeforeUnmount, watch, computed } from 'vue'
+import { Graph } from '@antv/x6'
+import { Export } from '@antv/x6-plugin-export'
+import { Snapline } from '@antv/x6-plugin-snapline'
+import { ElMessage } from 'element-plus'
+import { useWorkspaceStore } from '@/stores/workspace'
+import { api } from '@/api/client'
+import type { ProjectDevice, ProjectLink } from '@/types/models'
+
+const emit = defineEmits<{
+  (e: 'request-drop-template', payload: { templateId: string; x: number; y: number }): void
+  (e: 'request-place-existing', payload: { deviceId: string; x: number; y: number }): void
+  (e: 'request-connect-devices', payload: { srcDeviceId: string; dstDeviceId: string }): void
+  (e: 'edit-link', link: ProjectLink): void
+}>()
+
+const store = useWorkspaceStore()
+const containerRef = ref<HTMLDivElement | null>(null)
+const showRoomFrames = ref(true)
+
+let graph: Graph | null = null
+let resizeObserver: ResizeObserver | null = null
+let posDebounceTimer: ReturnType<typeof setTimeout> | null = null
+const pendingPositions = new Map<string, { x: number; y: number }>()
+let isSyncingGraph = false
+
+const bundleDialogVisible = ref(false)
+const activeBundleTitle = ref('')
+const activeBundleLinks = ref<ProjectLink[]>([])
+const activeBundlePair = ref<{ a: string; b: string } | null>(null)
+
+const canvasDevicesCount = computed(() => store.devices.filter((d) => d.on_canvas).length)
+
+const NODE_W = 190
+const NODE_H = 74
+
+function categoryTheme(dev: ProjectDevice) {
+  if (dev.u_conflict) {
+    return { header: '#dc2626', border: '#dc2626', bg: '#fef2f2', badge: 'U冲突' }
+  }
+  if (dev.form_factor === 'chassis') {
+    return { header: '#1e3a8a', border: '#1e3a8a', bg: '#eff6ff', badge: '框式交换' }
+  }
+  switch (dev.category) {
+    case 'Firewall':
+      return { header: '#c2410c', border: '#ea580c', bg: '#fff7ed', badge: '防火墙' }
+    case 'Router':
+      return { header: '#0f766e', border: '#0d9488', bg: '#f0fdfa', badge: '路由器' }
+    case 'Server':
+      return { header: '#334155', border: '#64748b', bg: '#f8fafc', badge: '服务器' }
+    default:
+      return { header: '#1d4ed8', border: '#3b82f6', bg: '#ffffff', badge: '交换机' }
+  }
+}
+
+function makeDevicePortAttrs() {
+  const portCircle = {
+    r: 5,
+    magnet: true,
+    stroke: '#2563eb',
+    strokeWidth: 1.5,
+    fill: '#ffffff',
+    style: { cursor: 'crosshair' }
+  }
+  return {
+    groups: {
+      top: { position: 'top', attrs: { circle: portCircle } },
+      right: { position: 'right', attrs: { circle: portCircle } },
+      bottom: { position: 'bottom', attrs: { circle: portCircle } },
+      left: { position: 'left', attrs: { circle: portCircle } }
+    },
+    items: [
+      { id: 'p_top', group: 'top' },
+      { id: 'p_right', group: 'right' },
+      { id: 'p_bottom', group: 'bottom' },
+      { id: 'p_left', group: 'left' }
+    ]
+  }
+}
+
+function initGraph() {
+  if (!containerRef.value) return
+
+  graph = new Graph({
+    container: containerRef.value,
+    background: { color: '#f8fafc' },
+    grid: {
+      visible: true,
+      size: 16,
+      type: 'dot',
+      args: { color: '#cbd5e1', thickness: 1 }
+    },
+    panning: {
+      enabled: true,
+      modifiers: undefined
+    },
+    mousewheel: {
+      enabled: true,
+      zoomAtMousePosition: true,
+      minScale: 0.25,
+      maxScale: 2.5
+    },
+    connecting: {
+      allowBlank: false,
+      allowLoop: false,
+      allowNode: true,
+      allowPort: true,
+      allowEdge: false,
+      highlight: true,
+      snap: { radius: 28 },
+      createEdge() {
+        return graph!.createEdge({
+          attrs: {
+            line: {
+              stroke: '#2563eb',
+              strokeWidth: 2,
+              strokeDasharray: '5 5',
+              targetMarker: null
+            }
+          }
+        })
+      }
+    }
+  })
+
+  graph.use(new Export())
+  graph.use(new Snapline({ enabled: true }))
+
+  graph.on('node:click', ({ node }) => {
+    const data = node.getData()
+    if (data?.isRoomFrame) return
+    if (data?.deviceId) {
+      store.selectedDeviceId = data.deviceId
+    }
+  })
+
+  graph.on('blank:click', () => {
+    store.selectedDeviceId = null
+  })
+
+  graph.on('node:moved', ({ node }) => {
+    if (isSyncingGraph) return
+    const data = node.getData()
+    if (!data?.deviceId) return
+    const pos = node.getPosition()
+    pendingPositions.set(data.deviceId, { x: Math.round(pos.x), y: Math.round(pos.y) })
+    renderRoomFramesOnly()
+    scheduleFlushPositions()
+  })
+
+  graph.on('edge:connected', ({ edge }) => {
+    const srcNodeId = edge.getSourceCellId()
+    const dstNodeId = edge.getTargetCellId()
+    // Remove temporary rubber-band edge safely after X6 finishes event dispatch; real edges come from backend SSoT
+    setTimeout(() => {
+      graph?.removeEdge(edge)
+    }, 0)
+    if (srcNodeId && dstNodeId && srcNodeId !== dstNodeId && !srcNodeId.startsWith('room_frame_')) {
+      emit('request-connect-devices', { srcDeviceId: srcNodeId, dstDeviceId: dstNodeId })
+    }
+  })
+
+  graph.on('edge:click', ({ edge }) => {
+    const data = edge.getData()
+    if (!data?.linkIds?.length) return
+    const idSet = new Set<string>(data.linkIds)
+    activeBundleLinks.value = store.links.filter((l) => idSet.has(l.id))
+    activeBundleTitle.value = data.title || `${activeBundleLinks.value.length} 条连线`
+    activeBundlePair.value = data.pair || null
+    bundleDialogVisible.value = true
+  })
+
+  resizeObserver = new ResizeObserver(() => {
+    if (graph && containerRef.value) {
+      graph.resize(containerRef.value.clientWidth, containerRef.value.clientHeight)
+    }
+  })
+  resizeObserver.observe(containerRef.value)
+
+  syncGraphFromStore()
+}
+
+function scheduleFlushPositions() {
+  if (posDebounceTimer) clearTimeout(posDebounceTimer)
+  posDebounceTimer = setTimeout(async () => {
+    if (!store.currentProject || pendingPositions.size === 0) return
+    const patches = Array.from(pendingPositions.entries()).map(([id, p]) => ({
+      id,
+      on_canvas: true,
+      canvas_x: p.x,
+      canvas_y: p.y
+    }))
+    pendingPositions.clear()
+    try {
+      await api.patchPositions(store.currentProject.id, patches)
+      for (const pt of patches) {
+        const d = store.devices.find((x) => x.id === pt.id)
+        if (d) {
+          d.canvas_x = pt.canvas_x
+          d.canvas_y = pt.canvas_y
+        }
+      }
+    } catch (e: any) {
+      ElMessage.error(e.message)
+    }
+  }, 300)
+}
+
+function syncGraphFromStore() {
+  if (!graph) return
+  isSyncingGraph = true
+  try {
+    graph.clearCells()
+
+    const onCanvasDevs = store.devices.filter((d) => d.on_canvas)
+    const onCanvasSet = new Set(onCanvasDevs.map((d) => d.id))
+
+    // 1. Add device nodes
+    for (const dev of onCanvasDevs) {
+      const theme = categoryTheme(dev)
+      const isSelected = store.selectedDeviceId === dev.id
+      const locStr = [dev.cabinet, dev.u_range_text].filter(Boolean).join('·') || dev.room || '未落柜'
+      const subText = `${truncateText(dev.model, 22)} (${dev.used_ports}/${dev.total_ports})`
+
+      graph.addNode({
+        id: dev.id,
+        x: dev.canvas_x || 160,
+        y: dev.canvas_y || 140,
+        width: NODE_W,
+        height: NODE_H,
+        zIndex: 10,
+        data: { deviceId: dev.id, region: dev.region, room: dev.room },
+        ports: makeDevicePortAttrs(),
+        markup: [
+          { tagName: 'rect', selector: 'card' },
+          { tagName: 'rect', selector: 'headerBar' },
+          { tagName: 'text', selector: 'badgeText' },
+          { tagName: 'text', selector: 'locText' },
+          { tagName: 'text', selector: 'hostText' },
+          { tagName: 'text', selector: 'subText' }
+        ],
+        attrs: {
+          card: {
+            width: NODE_W,
+            height: NODE_H,
+            rx: 7,
+            ry: 7,
+            fill: theme.bg,
+            stroke: isSelected ? '#f59e0b' : theme.border,
+            strokeWidth: isSelected ? 3 : 1.6
+          },
+          headerBar: {
+            width: NODE_W,
+            height: 22,
+            rx: 6,
+            ry: 6,
+            fill: theme.header
+          },
+          badgeText: {
+            text: theme.badge,
+            refX: 8,
+            refY: 11,
+            textAnchor: 'start',
+            textVerticalAnchor: 'middle',
+            fill: '#ffffff',
+            fontSize: 10.5,
+            fontWeight: 700,
+            fontFamily: 'Microsoft YaHei, sans-serif'
+          },
+          locText: {
+            text: truncateText(locStr, 14),
+            refX: NODE_W - 8,
+            refY: 11,
+            textAnchor: 'end',
+            textVerticalAnchor: 'middle',
+            fill: '#e2e8f0',
+            fontSize: 10,
+            fontFamily: 'Consolas, Microsoft YaHei, sans-serif'
+          },
+          hostText: {
+            text: truncateText(dev.hostname, 21),
+            refX: 0.5,
+            refY: 40,
+            textAnchor: 'middle',
+            textVerticalAnchor: 'middle',
+            fill: '#0f172a',
+            fontSize: 13,
+            fontWeight: 700,
+            fontFamily: 'Microsoft YaHei, sans-serif'
+          },
+          subText: {
+            text: subText,
+            refX: 0.5,
+            refY: 59,
+            textAnchor: 'middle',
+            textVerticalAnchor: 'middle',
+            fill: '#64748b',
+            fontSize: 10.5,
+            fontFamily: 'Consolas, Microsoft YaHei, sans-serif'
+          }
+        }
+      })
+    }
+
+    // 2. Render Region / Room container frames behind nodes
+    renderRoomFramesOnly()
+
+    // 3. Render Edges (Aggregated vs Individual Parallel Physical Lines)
+    const visibleLinks = store.links.filter(
+      (l) => onCanvasSet.has(l.src_device_id) && onCanvasSet.has(l.dst_device_id)
+    )
+
+    interface EdgeDescriptor {
+      id: string
+      nodeA: string
+      nodeB: string
+      pairKey: string
+      usage: string
+      isCrossRoom: boolean
+      label: string
+      linkIds: string[]
+      title: string
+    }
+
+    const descriptors: EdgeDescriptor[] = []
+    if (store.aggregateLinksMode) {
+      const bundleMap = new Map<string, ProjectLink[]>()
+      for (const l of visibleLinks) {
+        const [a, b] = l.src_device_id < l.dst_device_id
+          ? [l.src_device_id, l.dst_device_id]
+          : [l.dst_device_id, l.src_device_id]
+        const key = `${a}||${b}||${l.link_usage}||${l.link_group || ''}`
+        const arr = bundleMap.get(key) || []
+        arr.push(l)
+        bundleMap.set(key, arr)
+      }
+
+      for (const [key, list] of bundleMap.entries()) {
+        const first = list[0]
+        const [a, b] = first.src_device_id < first.dst_device_id
+          ? [first.src_device_id, first.dst_device_id]
+          : [first.dst_device_id, first.src_device_id]
+        let label = ''
+        if (first.link_usage === 'peer-link') {
+          label = `peer-link (×${list.length})`
+        } else if (first.link_usage === 'dad') {
+          label = `DAD (×${list.length})`
+        } else if (first.link_usage === 'stack-link') {
+          label = `stack-link (×${list.length})`
+        } else if (first.link_group) {
+          label = `${first.link_group} (×${list.length})`
+        } else if (list.length > 1) {
+          label = `×${list.length} · ${first.src_port_rate}`
+        } else {
+          label = `${first.src_port_name} ↔ ${first.dst_port_name}`
+        }
+
+        descriptors.push({
+          id: `edge_${key}`,
+          nodeA: first.src_device_id,
+          nodeB: first.dst_device_id,
+          pairKey: `${a}||${b}`,
+          usage: first.link_usage,
+          isCrossRoom: first.space_type === 'cross_room',
+          label,
+          linkIds: list.map((x) => x.id),
+          title: `${first.src_hostname} ↔ ${first.dst_hostname} · ${label}`
+        })
+      }
+    } else {
+      for (const l of visibleLinks) {
+        const [a, b] = l.src_device_id < l.dst_device_id
+          ? [l.src_device_id, l.dst_device_id]
+          : [l.dst_device_id, l.src_device_id]
+        const tag = l.link_usage !== 'normal' ? `[${l.link_usage}] ` : ''
+        descriptors.push({
+          id: `edge_lnk_${l.id}`,
+          nodeA: l.src_device_id,
+          nodeB: l.dst_device_id,
+          pairKey: `${a}||${b}`,
+          usage: l.link_usage,
+          isCrossRoom: l.space_type === 'cross_room',
+          label: `${tag}${l.src_port_name} ↔ ${l.dst_port_name}`,
+          linkIds: [l.id],
+          title: `${l.src_hostname}(${l.src_port_name}) ↔ ${l.dst_hostname}(${l.dst_port_name})`
+        })
+      }
+    }
+
+    // Group descriptors by pairKey to apply clean perpendicular offset when multiple parallel edges connect the same two devices
+    const byPair = new Map<string, EdgeDescriptor[]>()
+    for (const desc of descriptors) {
+      const arr = byPair.get(desc.pairKey) || []
+      arr.push(desc)
+      byPair.set(desc.pairKey, arr)
+    }
+
+    for (const group of byPair.values()) {
+      const total = group.length
+      group.forEach((desc, idx) => {
+        const style = edgeVisualStyle(desc.usage, desc.isCrossRoom, desc.linkIds.length)
+        const vertices = computeParallelVertices(desc.nodeA, desc.nodeB, idx, total)
+
+        graph!.addEdge({
+          id: desc.id,
+          source: { cell: desc.nodeA },
+          target: { cell: desc.nodeB },
+          vertices,
+          zIndex: 6,
+          connector: { name: 'rounded', args: { radius: 8 } },
+          data: {
+            linkIds: desc.linkIds,
+            title: desc.title,
+            pair: { a: desc.nodeA, b: desc.nodeB }
+          },
+          attrs: {
+            line: {
+              stroke: style.stroke,
+              strokeWidth: style.width,
+              strokeDasharray: style.dash,
+              targetMarker: null,
+              sourceMarker: null,
+              style: { cursor: 'pointer' }
+            }
+          },
+          labels: [
+            {
+              position: 0.5,
+              attrs: {
+                label: {
+                  text: desc.label,
+                  fill: style.textColor,
+                  fontSize: 11,
+                  fontWeight: 600,
+                  fontFamily: 'Consolas, Microsoft YaHei, sans-serif'
+                },
+                body: {
+                  fill: '#ffffff',
+                  stroke: style.stroke,
+                  strokeWidth: 1,
+                  rx: 4,
+                  ry: 4,
+                  refWidth: '100%',
+                  refHeight: '100%',
+                  refWidth2: 8,
+                  refHeight2: 4,
+                  refX: -4,
+                  refY: -2
+                }
+              }
+            }
+          ]
+        })
+      })
+    }
+  } finally {
+    isSyncingGraph = false
+  }
+}
+
+function computeParallelVertices(nodeAId: string, nodeBId: string, idx: number, total: number) {
+  if (total <= 1 || !graph) return []
+  const nA = graph.getCellById(nodeAId)
+  const nB = graph.getCellById(nodeBId)
+  if (!nA || !nB || !nA.isNode() || !nB.isNode()) return []
+
+  const pA = nA.getBBox().center
+  const pB = nB.getBBox().center
+  const dx = pB.x - pA.x
+  const dy = pB.y - pA.y
+  const dist = Math.hypot(dx, dy) || 1
+  const nx = -dy / dist
+  const ny = dx / dist
+  const spacing = 26
+  const offset = (idx - (total - 1) / 2) * spacing
+  if (Math.abs(offset) < 1) return []
+  return [
+    {
+      x: Math.round((pA.x + pB.x) / 2 + nx * offset),
+      y: Math.round((pA.y + pB.y) / 2 + ny * offset)
+    }
+  ]
+}
+
+function edgeVisualStyle(usage: string, isCrossRoom: boolean, count: number) {
+  switch (usage) {
+    case 'peer-link':
+      return { stroke: '#9333ea', width: 3.6, dash: undefined, textColor: '#6b21a8' }
+    case 'dad':
+      return { stroke: '#d97706', width: 2.2, dash: '6 4', textColor: '#92400e' }
+    case 'stack-link':
+      return { stroke: '#059669', width: 3.2, dash: '9 3 2 3', textColor: '#065f46' }
+    case 'mgmt':
+    case 'console':
+      return { stroke: '#64748b', width: 1.6, dash: '4 4', textColor: '#475569' }
+    default:
+      if (isCrossRoom) {
+        return { stroke: '#dc2626', width: count > 1 ? 2.8 : 2, dash: undefined, textColor: '#991b1b' }
+      }
+      return { stroke: '#2563eb', width: count > 1 ? 2.8 : 1.9, dash: undefined, textColor: '#1e40af' }
+  }
+}
+
+function renderRoomFramesOnly() {
+  if (!graph) return
+  const existingFrames = graph.getNodes().filter((n) => n.id.startsWith('room_frame_'))
+  for (const f of existingFrames) {
+    graph.removeNode(f)
+  }
+  if (!showRoomFrames.value) return
+
+  const devNodes = graph.getNodes().filter((n) => !n.id.startsWith('room_frame_'))
+  const groups = new Map<string, { title: string; xs: number[]; ys: number[] }>()
+
+  for (const n of devNodes) {
+    const data = n.getData()
+    const room = (data?.room || '').trim()
+    if (!room) continue
+    const region = (data?.region || '').trim()
+    const title = region ? `${region} · ${room}` : room
+    const pos = n.getPosition()
+    let g = groups.get(title)
+    if (!g) {
+      g = { title, xs: [], ys: [] }
+      groups.set(title, g)
+    }
+    g.xs.push(pos.x, pos.x + NODE_W)
+    g.ys.push(pos.y, pos.y + NODE_H)
+  }
+
+  let idx = 0
+  const palette = [
+    { stroke: '#93c5fd', fill: 'rgba(219, 234, 254, 0.28)', pill: '#1d4ed8' },
+    { stroke: '#6ee7b7', fill: 'rgba(209, 250, 229, 0.28)', pill: '#047857' },
+    { stroke: '#fcd34d', fill: 'rgba(254, 243, 199, 0.28)', pill: '#b45309' },
+    { stroke: '#c4b5fd', fill: 'rgba(237, 233, 254, 0.28)', pill: '#6d28d9' }
+  ]
+
+  for (const [, g] of groups.entries()) {
+    const padX = 28
+    const padTop = 40
+    const padBot = 24
+    const minX = Math.min(...g.xs) - padX
+    const maxX = Math.max(...g.xs) + padX
+    const minY = Math.min(...g.ys) - padTop
+    const maxY = Math.max(...g.ys) + padBot
+    const c = palette[idx % palette.length]
+    idx++
+
+    graph.addNode({
+      id: `room_frame_${idx}`,
+      x: minX,
+      y: minY,
+      width: Math.max(240, maxX - minX),
+      height: Math.max(130, maxY - minY),
+      zIndex: 1,
+      movable: false,
+      selectable: false,
+      data: { isRoomFrame: true },
+      markup: [
+        { tagName: 'rect', selector: 'box' },
+        { tagName: 'text', selector: 'title' }
+      ],
+      attrs: {
+        box: {
+          width: Math.max(240, maxX - minX),
+          height: Math.max(130, maxY - minY),
+          rx: 10,
+          ry: 10,
+          fill: c.fill,
+          stroke: c.stroke,
+          strokeWidth: 2,
+          strokeDasharray: '8 5',
+          style: { pointerEvents: 'none' }
+        },
+        title: {
+          text: `[机房] ${g.title}`,
+          refX: 14,
+          refY: 18,
+          textAnchor: 'start',
+          textVerticalAnchor: 'middle',
+          fill: c.pill,
+          fontSize: 13,
+          fontWeight: 700,
+          fontFamily: 'Microsoft YaHei, sans-serif',
+          style: { pointerEvents: 'none' }
+        }
+      }
+    })
+  }
+}
+
+async function autoLayoutByRoom() {
+  if (!store.currentProject) return
+  const onCanvas = store.devices.filter((d) => d.on_canvas)
+  if (onCanvas.length === 0) return
+
+  const byRoom = new Map<string, ProjectDevice[]>()
+  for (const d of onCanvas) {
+    const k = `${d.region || '默认区域'}::${d.room || '未分配机房'}`
+    const arr = byRoom.get(k) || []
+    arr.push(d)
+    byRoom.set(k, arr)
+  }
+
+  const patches: { id: string; on_canvas: boolean; canvas_x: number; canvas_y: number }[] = []
+  let roomOriginX = 80
+  const roomOriginY = 90
+
+  for (const [, list] of byRoom.entries()) {
+    const cols = Math.min(3, Math.max(1, Math.ceil(Math.sqrt(list.length))))
+    list.forEach((d, idx) => {
+      const col = idx % cols
+      const row = Math.floor(idx / cols)
+      patches.push({
+        id: d.id,
+        on_canvas: true,
+        canvas_x: roomOriginX + col * 240,
+        canvas_y: roomOriginY + row * 135
+      })
+    })
+    roomOriginX += cols * 240 + 110
+  }
+
+  try {
+    await api.patchPositions(store.currentProject.id, patches)
+    await store.reloadProjectAll()
+    setTimeout(() => fitView(), 60)
+    ElMessage.success('已按区域与机房自动分组排版')
+  } catch (e: any) {
+    ElMessage.error(e.message)
+  }
+}
+
+function onDropToCanvas(ev: DragEvent) {
+  if (!graph || !ev.dataTransfer) return
+  const pt = graph.clientToLocal({ x: ev.clientX, y: ev.clientY })
+  const tplId = ev.dataTransfer.getData('application/lingtopo-template')
+  const existingDevId = ev.dataTransfer.getData('application/lingtopo-device')
+
+  if (tplId) {
+    emit('request-drop-template', {
+      templateId: tplId,
+      x: Math.round(pt.x - NODE_W / 2),
+      y: Math.round(pt.y - NODE_H / 2)
+    })
+  } else if (existingDevId) {
+    emit('request-place-existing', {
+      deviceId: existingDevId,
+      x: Math.round(pt.x - NODE_W / 2),
+      y: Math.round(pt.y - NODE_H / 2)
+    })
+  }
+}
+
+function zoomBy(delta: number) {
+  graph?.zoom(delta)
+}
+
+function fitView() {
+  if (!graph || canvasDevicesCount.value === 0) return
+  graph.zoomToFit({ padding: 48, maxScale: 1.2 })
+}
+
+function editSingleFromBundle(lnk: ProjectLink) {
+  bundleDialogVisible.value = false
+  emit('edit-link', lnk)
+}
+
+async function deleteSingleFromBundle(lnk: ProjectLink) {
+  if (!store.currentProject) return
+  try {
+    await api.deleteLink(store.currentProject.id, lnk.id)
+    await store.reloadProjectAll()
+    activeBundleLinks.value = activeBundleLinks.value.filter((x) => x.id !== lnk.id)
+    if (activeBundleLinks.value.length === 0) {
+      bundleDialogVisible.value = false
+    }
+    ElMessage.success('已删除该条物理连线')
+  } catch (e: any) {
+    ElMessage.error(e.message)
+  }
+}
+
+function addMoreLinksBetweenPair() {
+  if (!activeBundlePair.value) return
+  bundleDialogVisible.value = false
+  emit('request-connect-devices', {
+    srcDeviceId: activeBundlePair.value.a,
+    dstDeviceId: activeBundlePair.value.b
+  })
+}
+
+// Export helpers exposed to WorkspaceView for PNG / SVG / LLD Sheet 1 embedding / PDF
+function exportSVGString(): Promise<string> {
+  return new Promise((resolve) => {
+    if (!graph || canvasDevicesCount.value === 0) {
+      resolve('')
+      return
+    }
+    let settled = false
+    const timer = setTimeout(() => {
+      if (!settled) {
+        settled = true
+        resolve('')
+      }
+    }, 4000)
+    try {
+      graph.toSVG(
+        (svgStr: string) => {
+          if (!settled) {
+            settled = true
+            clearTimeout(timer)
+            resolve(svgStr || '')
+          }
+        },
+        { preserveDimensions: true, copyStyles: false }
+      )
+    } catch {
+      if (!settled) {
+        settled = true
+        clearTimeout(timer)
+        resolve('')
+      }
+    }
+  })
+}
+
+function exportPNGDataURL(scale = 2): Promise<string> {
+  return new Promise((resolve) => {
+    if (!graph || canvasDevicesCount.value === 0) {
+      resolve('')
+      return
+    }
+    let settled = false
+    const timer = setTimeout(() => {
+      if (!settled) {
+        settled = true
+        resolve('')
+      }
+    }, 5000)
+    try {
+      graph.toPNG(
+        (dataUri: string) => {
+          if (!settled) {
+            settled = true
+            clearTimeout(timer)
+            resolve(dataUri || '')
+          }
+        },
+        {
+          padding: 36,
+          backgroundColor: '#ffffff',
+          ratio: String(scale),
+          quality: 1,
+          copyStyles: false
+        }
+      )
+    } catch {
+      if (!settled) {
+        settled = true
+        clearTimeout(timer)
+        resolve('')
+      }
+    }
+  })
+}
+
+defineExpose({
+  fitView,
+  exportSVGString,
+  exportPNGDataURL
+})
+
+function truncateText(s: string, maxLen: number): string {
+  if (!s) return ''
+  return s.length > maxLen ? s.slice(0, maxLen - 1) + '…' : s
+}
+
+watch(
+  () => [store.devices, store.links, store.aggregateLinksMode, store.selectedDeviceId, showRoomFrames.value],
+  () => {
+    syncGraphFromStore()
+  },
+  { deep: true }
+)
+
+onMounted(() => {
+  initGraph()
+  setTimeout(() => fitView(), 120)
+})
+
+onBeforeUnmount(() => {
+  if (posDebounceTimer) clearTimeout(posDebounceTimer)
+  resizeObserver?.disconnect()
+  graph?.dispose()
+  graph = null
+})
+</script>
+
+<style scoped>
+.canvas-wrapper {
+  flex: 1;
+  position: relative;
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+}
+.x6-stage {
+  flex: 1;
+  width: 100%;
+  height: 100%;
+}
+.canvas-hud-top {
+  position: absolute;
+  top: 10px;
+  left: 12px;
+  right: 12px;
+  z-index: 8;
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  pointer-events: none;
+}
+.hud-left,
+.hud-right {
+  background: rgba(255, 255, 255, 0.92);
+  border: 1px solid #cbd5e1;
+  border-radius: 6px;
+  padding: 5px 10px;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  pointer-events: auto;
+  box-shadow: 0 2px 6px rgba(15, 23, 42, 0.06);
+}
+.usage-legend {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 11.5px;
+  color: #475569;
+}
+.dot {
+  display: inline-block;
+  width: 12px;
+  height: 3px;
+  margin-left: 4px;
+  border-radius: 2px;
+}
+.dot.peer {
+  background: #9333ea;
+  height: 4px;
+}
+.dot.dad {
+  background: #d97706;
+}
+.dot.stack {
+  background: #059669;
+}
+.dot.cross {
+  background: #dc2626;
+}
+.canvas-empty-hint {
+  position: absolute;
+  top: 50%;
+  left: 50%;
+  transform: translate(-50%, -50%);
+  text-align: center;
+  pointer-events: none;
+  background: rgba(255, 255, 255, 0.88);
+  padding: 24px 36px;
+  border-radius: 10px;
+  border: 1px dashed #cbd5e1;
+}
+.canvas-empty-hint h3 {
+  margin: 0 0 8px;
+  color: #1e293b;
+}
+.canvas-empty-hint p {
+  margin: 4px 0;
+  font-size: 13px;
+  color: #64748b;
+}
+.canvas-empty-hint .sub {
+  color: #2563eb;
+}
+.bundle-bar {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+}
+</style>
