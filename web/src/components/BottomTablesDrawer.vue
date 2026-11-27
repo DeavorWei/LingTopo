@@ -67,6 +67,10 @@
           >
             批量设长度 ({{ selectedLinkIds.length }})
           </n-button>
+          <n-button size="small" secondary type="primary" @click="$emit('restore-topology')">
+            <template #icon><Network :size="14" /></template>
+            连线表还原拓扑
+          </n-button>
           <n-button size="small" type="primary" @click="$emit('create-link')">
             <template #icon><Plus :size="14" /></template>
             新增连线
@@ -216,7 +220,8 @@ import {
   ChevronUp,
   ChevronDown,
   Maximize2,
-  Minimize2
+  Minimize2,
+  Network
 } from 'lucide-vue-next'
 import { useWorkspaceStore } from '@/stores/workspace'
 import { api } from '@/api/client'
@@ -235,6 +240,7 @@ const emit = defineEmits<{
   (e: 'create-link'): void
   (e: 'edit-link', link: ProjectLink): void
   (e: 'batch-length-selected', ids: string[]): void
+  (e: 'restore-topology'): void
 }>()
 
 const store = useWorkspaceStore()

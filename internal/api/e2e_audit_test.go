@@ -62,6 +62,7 @@ func setupTestServer(t *testing.T, logMaxBytes int64) *testEnv {
 	rackSvc := service.NewRackService(projMgr)
 	linkSvc := service.NewLinkService(projMgr)
 	excelImpSvc := service.NewExcelImportService(projMgr, devCenter)
+	topoPlanSvc := service.NewTopologyPlanService(projMgr, devCenter)
 	lldExpSvc := service.NewLLDExportService(projSvc, devSvc, linkSvc, rackSvc)
 	pdfExpSvc := service.NewPDFExportService(projSvc, cfg.ExportsDir)
 	wsHub := api.NewWSHub()
@@ -75,6 +76,7 @@ func setupTestServer(t *testing.T, logMaxBytes int64) *testEnv {
 		RackSvc:     rackSvc,
 		LinkSvc:     linkSvc,
 		ExcelImpSvc: excelImpSvc,
+		TopoPlanSvc: topoPlanSvc,
 		LLDExpSvc:   lldExpSvc,
 		PDFExpSvc:   pdfExpSvc,
 		WSHub:       wsHub,
@@ -767,6 +769,280 @@ func TestProjectSettingsInitSkipAndRenameCascade(t *testing.T) {
 	}
 	if reordered[0].Code != reversedCodes[0] || reordered[1].Code != reversedCodes[1] || reordered[2].Code != reversedCodes[2] {
 		t.Fatalf("expected reordered prefix %v, got %s,%s,%s", reversedCodes, reordered[0].Code, reordered[1].Code, reordered[2].Code)
+	}
+}
+
+// Test 4: Topology Planning Restoration from Link Table Excel
+// Covers: template download, missing-device friendly error blocking (zero dirty writes),
+// unready chassis blocking, duplicate/nonexistent port blocking, full restoration with auto-layout,
+// and 6-Sheet LLD Sheet 3 round-trip idempotent update.
+func TestTopologyRestoreFromLinkTableE2E(t *testing.T) {
+	env := setupTestServer(t, 10*1024*1024)
+	defer env.cleanup()
+
+	var proj model.ProjectRegistry
+	if code := env.doJSON(http.MethodPost, "/api/v1/projects", map[string]any{
+		"name": "连线表还原拓扑测试工程",
+	}, &proj); code != http.StatusOK {
+		t.Fatalf("create project failed: %d", code)
+	}
+
+	// Seed initial 2 devices (Core-SW01, Core-SW02) + 1 unready chassis (DR-Chassis-01)
+	u40 := 40
+	var core1, core2, chas model.ProjectDevice
+	env.doJSON(http.MethodPost, fmt.Sprintf("/api/v1/projects/%s/devices", proj.ID), map[string]any{
+		"hostname":    "Core-SW01",
+		"template_id": "builtin_huawei_s6730_h48x6c_tv2",
+		"role":        "核心交换机",
+		"region":      "核心区",
+		"room":        "3F-A机房",
+		"cabinet":     "A01",
+		"u_start":     u40,
+		"on_canvas":   false,
+	}, &core1)
+	env.doJSON(http.MethodPost, fmt.Sprintf("/api/v1/projects/%s/devices", proj.ID), map[string]any{
+		"hostname":    "Core-SW02",
+		"template_id": "builtin_huawei_s6730_h48x6c_tv2",
+		"role":        "核心交换机",
+		"region":      "核心区",
+		"room":        "3F-A机房",
+		"cabinet":     "A02",
+		"u_start":     u40,
+		"on_canvas":   false,
+	}, &core2)
+	u1 := 1
+	env.doJSON(http.MethodPost, fmt.Sprintf("/api/v1/projects/%s/devices", proj.ID), map[string]any{
+		"hostname":    "DR-Chassis-01",
+		"template_id": "builtin_chassis_4slot",
+		"role":        "灾备核心框式",
+		"region":      "灾备区",
+		"room":        "5F-B机房",
+		"cabinet":     "B01",
+		"u_start":     u1,
+	}, &chas)
+
+	// 1. Download template & verify both sheets exist
+	tplResp, err := http.Get(fmt.Sprintf("%s/api/v1/projects/%s/topology-plan/template", env.server.URL, proj.ID))
+	if err != nil || tplResp.StatusCode != http.StatusOK {
+		t.Fatalf("download template failed: err=%v status=%v", err, tplResp.StatusCode)
+	}
+	tplBytes, _ := io.ReadAll(tplResp.Body)
+	tplResp.Body.Close()
+	tplWb, err := excelize.OpenReader(bytes.NewReader(tplBytes))
+	if err != nil {
+		t.Fatalf("open template xlsx failed: %v", err)
+	}
+	tplSheets := tplWb.GetSheetList()
+	_ = tplWb.Close()
+	if len(tplSheets) != 2 || tplSheets[0] != "物理连线规划表" || tplSheets[1] != "本项目已录入设备与填写示例" {
+		t.Fatalf("unexpected template sheets: %v", tplSheets)
+	}
+
+	buildLinkExcel := func(rows [][]any) []byte {
+		f := excelize.NewFile()
+		defer func() { _ = f.Close() }()
+		sh := "物理连线规划表"
+		f.SetSheetName("Sheet1", sh)
+		headers := []string{"序号", "源设备名称", "源接口", "目的设备名称", "目的接口", "链路用途", "逻辑组/聚合号", "部件类别", "源模块型号", "目的模块型号", "光纤/线缆类型", "线缆长度(m)", "备注"}
+		for i, h := range headers {
+			col, _ := excelize.ColumnNumberToName(i + 1)
+			_ = f.SetCellValue(sh, col+"1", h)
+		}
+		for rIdx, r := range rows {
+			for cIdx, v := range r {
+				col, _ := excelize.ColumnNumberToName(cIdx + 1)
+				_ = f.SetCellValue(sh, fmt.Sprintf("%s%d", col, rIdx+2), v)
+			}
+		}
+		var buf bytes.Buffer
+		_ = f.Write(&buf)
+		return buf.Bytes()
+	}
+
+	uploadTopoPlan := func(endpoint string, xlsxBytes []byte, extra map[string]string) (int, map[string]any) {
+		var body bytes.Buffer
+		mw := multipart.NewWriter(&body)
+		fw, _ := mw.CreateFormFile("file", "links.xlsx")
+		_, _ = fw.Write(xlsxBytes)
+		for k, v := range extra {
+			_ = mw.WriteField(k, v)
+		}
+		_ = mw.Close()
+		resp, err := http.Post(fmt.Sprintf("%s/api/v1/projects/%s/topology-plan/%s", env.server.URL, proj.ID, endpoint), mw.FormDataContentType(), &body)
+		if err != nil {
+			t.Fatalf("post %s failed: %v", endpoint, err)
+		}
+		defer resp.Body.Close()
+		var out map[string]any
+		_ = json.NewDecoder(resp.Body).Decode(&out)
+		return resp.StatusCode, out
+	}
+
+	// 2. Upload link table referencing missing devices + unready chassis -> must block cleanly with friendly errors and 0 links written!
+	missingBytes := buildLinkExcel([][]any{
+		{1, "Core-SW01", "100GE1/0/1", "Core-SW02", "100GE1/0/1", "peer-link", "M-LAG-PeerLink", "", "", "", "", nil, ""},
+		{2, "Core-SW01", "10GE1/0/1", "Leaf-Missing-01", "10GE1/0/1", "normal", "Eth-Trunk1", "", "", "", "", nil, ""},
+		{3, "Leaf-Missing-01", "GE1/0/1", "Srv-Missing-02", "port1", "normal", "", "", "", "", "", 3, ""},
+		{4, "Core-SW01", "100GE1/0/3", "DR-Chassis-01", "100GE1/0/1", "normal", "", "", "", "", "", nil, ""},
+	})
+
+	prevCode, prevRaw := uploadTopoPlan("preview", missingBytes, nil)
+	if prevCode != http.StatusOK {
+		t.Fatalf("preview expected 200, got %d", prevCode)
+	}
+	prevBytes, _ := json.Marshal(prevRaw["data"])
+	var prevRes model.TopologyPlanPreviewResponse
+	_ = json.Unmarshal(prevBytes, &prevRes)
+	if prevRes.CanRestore {
+		t.Fatalf("expected CanRestore=false when missing devices and unready chassis exist")
+	}
+	if len(prevRes.MissingDevices) != 2 {
+		t.Fatalf("expected 2 missing devices (Leaf-Missing-01, Srv-Missing-02), got %+v", prevRes.MissingDevices)
+	}
+	if len(prevRes.UnreadyChassis) != 1 || prevRes.UnreadyChassis[0].Hostname != "DR-Chassis-01" {
+		t.Fatalf("expected 1 unready chassis DR-Chassis-01, got %+v", prevRes.UnreadyChassis)
+	}
+	if !strings.Contains(prevRes.SummaryMessage, "Leaf-Missing-01") || !strings.Contains(prevRes.SummaryMessage, "Srv-Missing-02") {
+		t.Fatalf("expected friendly summary listing missing devices, got: %s", prevRes.SummaryMessage)
+	}
+
+	// Attempt restore anyway -> must reject with HTTP 400 and write 0 links!
+	badRestCode, badRestRaw := uploadTopoPlan("restore", missingBytes, nil)
+	if badRestCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 rejecting restore with missing devices, got %d", badRestCode)
+	}
+	if msg, _ := badRestRaw["message"].(string); !strings.Contains(msg, "未录入系统") {
+		t.Fatalf("expected friendly 未录入系统 message, got: %s", msg)
+	}
+	var linksDuringBlock []model.ProjectLink
+	env.doJSON(http.MethodGet, fmt.Sprintf("/api/v1/projects/%s/links", proj.ID), nil, &linksDuringBlock)
+	if len(linksDuringBlock) != 0 {
+		t.Fatalf("expected 0 links written on blocked restore, got %d", len(linksDuringBlock))
+	}
+
+	// 3. Configure DR-Chassis-01 linecards and add Leaf-Missing-01 & Srv-Missing-02
+	env.doJSON(http.MethodPut, fmt.Sprintf("/api/v1/projects/%s/devices/%s/chassis-cards", proj.ID, chas.ID), map[string]any{
+		"slots": []map[string]string{{"slot_no": "1", "card_template_id": "builtin_card_36c_qsfp28"}},
+	}, &chas)
+
+	u30 := 30
+	u10 := 10
+	var leaf, srv model.ProjectDevice
+	env.doJSON(http.MethodPost, fmt.Sprintf("/api/v1/projects/%s/devices", proj.ID), map[string]any{
+		"hostname":    "Leaf-Missing-01",
+		"template_id": "builtin_sw_24ge_4x",
+		"role":        "接入交换机",
+		"region":      "核心区",
+		"room":        "3F-A机房",
+		"cabinet":     "A03",
+		"u_start":     u30,
+		"on_canvas":   false,
+	}, &leaf)
+	env.doJSON(http.MethodPost, fmt.Sprintf("/api/v1/projects/%s/devices", proj.ID), map[string]any{
+		"hostname":    "Srv-Missing-02",
+		"template_id": "builtin_srv_2u_port1_9",
+		"role":        "业务服务器",
+		"region":      "核心区",
+		"room":        "3F-A机房",
+		"cabinet":     "A03",
+		"u_start":     u10,
+		"on_canvas":   false,
+	}, &srv)
+
+	// 4. Verify nonexistent port & duplicate port in sheet are caught cleanly
+	portErrBytes := buildLinkExcel([][]any{
+		{1, "Core-SW01", "10GE1/0/99", "Leaf-Missing-01", "10GE1/0/1", "normal", "", "", "", "", "", nil, ""},
+		{2, "Core-SW01", "100GE1/0/1", "Core-SW02", "100GE1/0/1", "peer-link", "", "", "", "", "", nil, ""},
+		{3, "Core-SW01", "100GE1/0/1", "DR-Chassis-01", "100GE1/0/1", "normal", "", "", "", "", "", nil, ""},
+	})
+	_, portErrRaw := uploadTopoPlan("preview", portErrBytes, nil)
+	peBytes, _ := json.Marshal(portErrRaw["data"])
+	var peRes model.TopologyPlanPreviewResponse
+	_ = json.Unmarshal(peBytes, &peRes)
+	if peRes.CanRestore || len(peRes.RowIssues) != 2 {
+		t.Fatalf("expected 2 row issues (port_not_found + duplicate_port_in_sheet), got can=%v issues=%+v", peRes.CanRestore, peRes.RowIssues)
+	}
+
+	// 5. Upload valid complete link table (including CLI full port alias XGigabitEthernet1/0/1, zero-default blank length & explicit 5m length)
+	validBytes := buildLinkExcel([][]any{
+		{1, "Core-SW01", "100GE1/0/1", "Core-SW02", "100GE1/0/1", "peer-link", "M-LAG-PeerLink", "", "", "", "", 5, "M-LAG互联"},
+		{2, "Core-SW01", "XGigabitEthernet1/0/1", "Leaf-Missing-01", "10GE1/0/1", "normal", "Eth-Trunk1", "", "", "", "", nil, "上联"},
+		{3, "Leaf-Missing-01", "GE1/0/1", "Srv-Missing-02", "port1", "normal", "", "", "", "", "", 3, "服务器接入"},
+		{4, "Core-SW01", "100GE1/0/3", "DR-Chassis-01", "100GE1/0/1", "normal", "DR-Trunk", "", "", "", "", 200, "跨机房主干"},
+	})
+	restCode, restRaw := uploadTopoPlan("restore", validBytes, map[string]string{
+		"layout_mode":            "smart_hierarchy",
+		"replace_existing_links": "false",
+	})
+	if restCode != http.StatusOK {
+		t.Fatalf("expected 200 on valid restore, got %d: %v", restCode, restRaw)
+	}
+	resBytes, _ := json.Marshal(restRaw["data"])
+	var restRes model.TopologyRestoreResult
+	_ = json.Unmarshal(resBytes, &restRes)
+	if restRes.CreatedLinks != 4 || restRes.PlacedDevices != 5 {
+		t.Fatalf("expected 4 created links and 5 placed devices, got %+v", restRes)
+	}
+
+	// Verify links: zero-default blank length stayed nil, cross-room trunk auto-picked single-mode OS2!
+	var restoredLinks []model.ProjectLink
+	env.doJSON(http.MethodGet, fmt.Sprintf("/api/v1/projects/%s/links", proj.ID), nil, &restoredLinks)
+	if len(restoredLinks) != 4 {
+		t.Fatalf("expected 4 restored links, got %d", len(restoredLinks))
+	}
+	foundNilLen := false
+	foundCrossRoomSingleMode := false
+	for _, l := range restoredLinks {
+		if l.SrcHostname == "Core-SW01" && l.DstHostname == "Leaf-Missing-01" {
+			if l.CableLength != nil {
+				t.Fatalf("expected nil cable_length when left blank in Excel, got %v", *l.CableLength)
+			}
+			foundNilLen = true
+		}
+		if l.DstHostname == "DR-Chassis-01" {
+			if l.IsCrossRoom != "是" || !strings.Contains(l.FiberType, "OS2") {
+				t.Fatalf("expected cross_room link to auto-select OS2 single-mode fiber, got space=%s fiber=%s", l.IsCrossRoom, l.FiberType)
+			}
+			foundCrossRoomSingleMode = true
+		}
+	}
+	if !foundNilLen || !foundCrossRoomSingleMode {
+		t.Fatalf("missing expected link assertions: nilLen=%v crossRoom=%v", foundNilLen, foundCrossRoomSingleMode)
+	}
+
+	// Verify hierarchical smart layout: in 3F-A机房, Core-SW01/Core-SW02 Y < Leaf-Missing-01 Y < Srv-Missing-02 Y
+	var devsAfter []model.ProjectDevice
+	env.doJSON(http.MethodGet, fmt.Sprintf("/api/v1/projects/%s/devices", proj.ID), nil, &devsAfter)
+	devMap := make(map[string]model.ProjectDevice)
+	for _, d := range devsAfter {
+		devMap[d.Hostname] = d
+		if !d.OnCanvas {
+			t.Fatalf("expected restored device %s to be placed on_canvas=true", d.Hostname)
+		}
+	}
+	if !(devMap["Core-SW01"].CanvasY < devMap["Leaf-Missing-01"].CanvasY &&
+		devMap["Leaf-Missing-01"].CanvasY < devMap["Srv-Missing-02"].CanvasY) {
+		t.Fatalf("expected core < leaf < server Y hierarchy, got core=%.0f leaf=%.0f srv=%.0f",
+			devMap["Core-SW01"].CanvasY, devMap["Leaf-Missing-01"].CanvasY, devMap["Srv-Missing-02"].CanvasY)
+	}
+
+	// 6. Export 6-Sheet LLD and round-trip Sheet 3 back into topology-plan/preview -> idempotent update!
+	expResp, err := http.Post(fmt.Sprintf("%s/api/v1/projects/%s/export/lld", env.server.URL, proj.ID), "application/json", bytes.NewReader([]byte(`{}`)))
+	if err != nil || expResp.StatusCode != http.StatusOK {
+		t.Fatalf("export LLD failed: err=%v status=%v", err, expResp.StatusCode)
+	}
+	lldBytes, _ := io.ReadAll(expResp.Body)
+	expResp.Body.Close()
+
+	rtCode, rtRaw := uploadTopoPlan("preview", lldBytes, map[string]string{"replace_existing_links": "false"})
+	if rtCode != http.StatusOK {
+		t.Fatalf("round-trip LLD preview failed: %d", rtCode)
+	}
+	rtDataBytes, _ := json.Marshal(rtRaw["data"])
+	var rtPrev model.TopologyPlanPreviewResponse
+	_ = json.Unmarshal(rtDataBytes, &rtPrev)
+	if !rtPrev.CanRestore || rtPrev.UpdateCount != 4 || rtPrev.CreateCount != 0 || rtPrev.SheetName != "3.物理端口连线表" {
+		t.Fatalf("expected round-trip LLD Sheet 3 to match 4 existing links as updates, got %+v", rtPrev)
 	}
 }
 

@@ -260,3 +260,92 @@ type UpdateProjectSettingsRequest struct {
 	RegionRenames  map[string]string `json:"region_renames,omitempty"`
 	RoomRenames    map[string]string `json:"room_renames,omitempty"`
 }
+
+// TopologyRestoreOptions configures how a link-matrix Excel restores links and canvas layout.
+type TopologyRestoreOptions struct {
+	LayoutMode           string `json:"layout_mode"`            // smart_hierarchy | preserve_existing
+	ReplaceExistingLinks bool   `json:"replace_existing_links"` // true clears existing links before restoring
+}
+
+// MissingDeviceIssue aggregates an unentered device referenced in the uploaded link table.
+type MissingDeviceIssue struct {
+	Hostname        string   `json:"hostname"`
+	OccurrenceCount int      `json:"occurrence_count"`
+	RowNumbers      []int    `json:"row_numbers"`
+	SamplePorts     []string `json:"sample_ports"`
+}
+
+// UnreadyChassisIssue reports a chassis device that exists in the project but has not configured linecards yet.
+type UnreadyChassisIssue struct {
+	DeviceID   string `json:"device_id"`
+	Hostname   string `json:"hostname"`
+	Model      string `json:"model"`
+	RowNumbers []int  `json:"row_numbers"`
+}
+
+// LinkPlanRowIssue describes a port/row validation issue found during link-table preflight.
+type LinkPlanRowIssue struct {
+	RowNo        int    `json:"row_no"`
+	IssueType    string `json:"issue_type"` // port_not_found | duplicate_port_in_sheet | port_occupied_in_project | invalid_row
+	EndpointDesc string `json:"endpoint_desc"`
+	Message      string `json:"message"`
+}
+
+// LinkPlanPreviewItem represents one validated link row ready to be created or updated.
+type LinkPlanPreviewItem struct {
+	RowNo          int      `json:"row_no"`
+	Action         string   `json:"action"` // create | update
+	ExistingLinkID string   `json:"existing_link_id,omitempty"`
+	SrcDeviceID    string   `json:"src_device_id"`
+	SrcHostname    string   `json:"src_hostname"`
+	SrcInterfaceID string   `json:"src_interface_id"`
+	SrcPortName    string   `json:"src_port_name"`
+	SrcPortRate    string   `json:"src_port_rate"`
+	TargetSrcRate  string   `json:"target_src_rate,omitempty"`
+	DstDeviceID    string   `json:"dst_device_id"`
+	DstHostname    string   `json:"dst_hostname"`
+	DstInterfaceID string   `json:"dst_interface_id"`
+	DstPortName    string   `json:"dst_port_name"`
+	DstPortRate    string   `json:"dst_port_rate"`
+	TargetDstRate  string   `json:"target_dst_rate,omitempty"`
+	PartCategory   string   `json:"part_category"`
+	SrcOpticType   string   `json:"src_optic_type"`
+	DstOpticType   string   `json:"dst_optic_type"`
+	FiberType      string   `json:"fiber_type"`
+	CableLength    *float64 `json:"cable_length"`
+	LinkGroup      string   `json:"link_group"`
+	LinkUsage      string   `json:"link_usage"`
+	SpaceType      string   `json:"space_type"`
+	IsCrossRoom    string   `json:"is_cross_room"`
+	IsCrossCabinet string   `json:"is_cross_cabinet"`
+	Remark         string   `json:"remark"`
+}
+
+// TopologyPlanPreviewResponse is the preflight validation result before restoring topology from a link table.
+type TopologyPlanPreviewResponse struct {
+	CanRestore           bool                  `json:"can_restore"`
+	SheetName            string                `json:"sheet_name"`
+	TotalRowsParsed      int                   `json:"total_rows_parsed"`
+	ValidLinkCount       int                   `json:"valid_link_count"`
+	CreateCount          int                   `json:"create_count"`
+	UpdateCount          int                   `json:"update_count"`
+	InvolvedDeviceCount  int                   `json:"involved_device_count"`
+	NewCanvasDeviceCount int                   `json:"new_canvas_device_count"`
+	SummaryMessage       string                `json:"summary_message"`
+	MissingDevices       []MissingDeviceIssue  `json:"missing_devices"`
+	UnreadyChassis       []UnreadyChassisIssue `json:"unready_chassis"`
+	RowIssues            []LinkPlanRowIssue    `json:"row_issues"`
+	Warnings             []string              `json:"warnings"`
+	Items                []LinkPlanPreviewItem `json:"items"`
+}
+
+// TopologyRestoreResult summarizes the committed topology restoration transaction.
+type TopologyRestoreResult struct {
+	Preview           TopologyPlanPreviewResponse `json:"preview"`
+	CreatedLinks      int                         `json:"created_links"`
+	UpdatedLinks      int                         `json:"updated_links"`
+	PlacedDevices     int                         `json:"placed_devices"`
+	LayoutDevices     int                         `json:"layout_devices"`
+	RateAdjustedPorts int                         `json:"rate_adjusted_ports"`
+	SummaryMessage    string                      `json:"summary_message"`
+}

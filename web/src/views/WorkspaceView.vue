@@ -48,6 +48,11 @@
         </n-dropdown>
         <input ref="excelInputRef" type="file" accept=".xlsx" style="display: none" @change="onExcelFileChosen" />
 
+        <n-button size="small" quaternary class="top-ghost-btn accent" @click="topoRestoreVisible = true">
+          <template #icon><Network :size="14" /></template>
+          连线表还原拓扑
+        </n-button>
+
         <n-button size="small" quaternary class="top-ghost-btn" @click="openBatchLength([])">
           <template #icon><Ruler :size="14" /></template>
           批量改线长
@@ -230,6 +235,7 @@
           @create-link="openCreateLinkModal('', '')"
           @edit-link="openEditLinkModal"
           @batch-length-selected="openBatchLength"
+          @restore-topology="topoRestoreVisible = true"
         />
       </section>
 
@@ -490,6 +496,12 @@
     />
     <BatchLengthModal v-model="batchLengthVisible" :preselected-ids="batchSelectedIds" />
     <RackViewDrawer v-model="rackDrawerVisible" />
+    <TopologyRestoreModal
+      v-model="topoRestoreVisible"
+      @restored="onTopologyRestored"
+      @request-import-devices="excelInputRef?.click()"
+      @config-chassis="openChassisCardConfig"
+    />
   </div>
 </template>
 
@@ -530,7 +542,8 @@ import {
   Plus,
   X,
   Save,
-  AlertTriangle
+  AlertTriangle,
+  Network
 } from 'lucide-vue-next'
 import { useWorkspaceStore } from '@/stores/workspace'
 import { api } from '@/api/client'
@@ -541,6 +554,7 @@ import ChassisConfigModal from '@/components/ChassisConfigModal.vue'
 import LinkCreatorModal from '@/components/LinkCreatorModal.vue'
 import BatchLengthModal from '@/components/BatchLengthModal.vue'
 import RackViewDrawer from '@/components/RackViewDrawer.vue'
+import TopologyRestoreModal from '@/components/TopologyRestoreModal.vue'
 import type { DeviceTemplate, ProjectDevice, ProjectLink } from '@/types/models'
 
 defineEmits<{ (e: 'open-device-center'): void }>()
@@ -1042,14 +1056,19 @@ function openEditLinkModal(lnk: ProjectLink) {
   linkModalVisible.value = true
 }
 
-// Batch Cable Length & Rack Drawer
+// Batch Cable Length, Rack Drawer & Topology Restore
 const batchLengthVisible = ref(false)
 const batchSelectedIds = ref<string[]>([])
 const rackDrawerVisible = ref(false)
+const topoRestoreVisible = ref(false)
 
 function openBatchLength(ids: string[]) {
   batchSelectedIds.value = ids
   batchLengthVisible.value = true
+}
+
+function onTopologyRestored() {
+  setTimeout(() => canvasRef.value?.fitView(), 120)
 }
 
 // Excel Import & Exports

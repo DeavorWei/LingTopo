@@ -174,7 +174,8 @@
     <div v-if="canvasDevicesCount === 0" class="canvas-empty-hint">
       <h3>拓扑画布尚无设备</h3>
       <p>从左侧【标准/自建设备】拖拽或双击设备添加到此画布，或点击顶部【Excel 导入】批量生成。</p>
-      <p class="sub">提示：点击左侧「连线」工具后依次点选两台设备，即可在画布上直接挑选端口并连线。</p>
+      <p class="sub">规划还原：先录入设备台账后，可点击顶部「连线表还原拓扑」按连线表一键生成全网连线与分层拓扑。</p>
+      <p class="sub">连线操作：点击左侧「连线」工具后依次点选两台设备，即可在画布上直接挑选端口并连线。</p>
     </div>
 
     <!-- Centered Link Bundle Details Modal -->

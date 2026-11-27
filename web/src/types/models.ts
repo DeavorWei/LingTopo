@@ -318,3 +318,85 @@ export interface UpdateProjectSettingsPayload extends ProjectSettings {
   region_renames?: Record<string, string>
   room_renames?: Record<string, string>
 }
+
+export interface TopologyRestoreOptions {
+  layout_mode: 'smart_hierarchy' | 'preserve_existing'
+  replace_existing_links: boolean
+}
+
+export interface MissingDeviceIssue {
+  hostname: string
+  occurrence_count: number
+  row_numbers: number[]
+  sample_ports: string[]
+}
+
+export interface UnreadyChassisIssue {
+  device_id: string
+  hostname: string
+  model: string
+  row_numbers: number[]
+}
+
+export interface LinkPlanRowIssue {
+  row_no: number
+  issue_type: 'port_not_found' | 'duplicate_port_in_sheet' | 'port_occupied_in_project' | 'invalid_row' | string
+  endpoint_desc: string
+  message: string
+}
+
+export interface LinkPlanPreviewItem {
+  row_no: number
+  action: 'create' | 'update' | string
+  existing_link_id?: string
+  src_device_id: string
+  src_hostname: string
+  src_interface_id: string
+  src_port_name: string
+  src_port_rate: string
+  target_src_rate?: string
+  dst_device_id: string
+  dst_hostname: string
+  dst_interface_id: string
+  dst_port_name: string
+  dst_port_rate: string
+  target_dst_rate?: string
+  part_category: string
+  src_optic_type: string
+  dst_optic_type: string
+  fiber_type: string
+  cable_length: number | null
+  link_group: string
+  link_usage: LinkUsageType
+  space_type: 'intra_cabinet' | 'cross_cabinet' | 'cross_room' | 'unknown'
+  is_cross_room: string
+  is_cross_cabinet: string
+  remark: string
+}
+
+export interface TopologyPlanPreviewResponse {
+  can_restore: boolean
+  sheet_name: string
+  total_rows_parsed: number
+  valid_link_count: number
+  create_count: number
+  update_count: number
+  involved_device_count: number
+  new_canvas_device_count: number
+  summary_message: string
+  missing_devices: MissingDeviceIssue[]
+  unready_chassis: UnreadyChassisIssue[]
+  row_issues: LinkPlanRowIssue[]
+  warnings: string[]
+  items: LinkPlanPreviewItem[]
+}
+
+export interface TopologyRestoreResult {
+  preview: TopologyPlanPreviewResponse
+  created_links: number
+  updated_links: number
+  placed_devices: number
+  layout_devices: number
+  rate_adjusted_ports: number
+  summary_message: string
+}

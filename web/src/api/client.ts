@@ -15,6 +15,9 @@ import type {
   ProjectRegistry,
   ProjectSettings,
   SystemInfo,
+  TopologyPlanPreviewResponse,
+  TopologyRestoreOptions,
+  TopologyRestoreResult,
   UpdateProjectSettingsPayload
 } from '@/types/models'
 
@@ -224,6 +227,28 @@ export const api = {
     const fd = new FormData()
     fd.append('file', file)
     return http.post<any, ExcelImportReport>(`/projects/${pid}/excel/import`, fd)
+  },
+  downloadTopologyPlanTemplate: async (pid: string) => {
+    const resp = await axios.get(`/api/v1/projects/${pid}/topology-plan/template`, { responseType: 'blob' })
+    const name = parseContentDispositionFilename(
+      resp.headers['content-disposition'],
+      'LingTopo_连线表还原拓扑模板.xlsx'
+    )
+    triggerBlobDownload(resp.data, name)
+  },
+  previewTopologyPlan: (pid: string, file: File, opts: TopologyRestoreOptions) => {
+    const fd = new FormData()
+    fd.append('file', file)
+    fd.append('layout_mode', opts.layout_mode)
+    fd.append('replace_existing_links', opts.replace_existing_links ? 'true' : 'false')
+    return http.post<any, TopologyPlanPreviewResponse>(`/projects/${pid}/topology-plan/preview`, fd)
+  },
+  restoreTopologyPlan: (pid: string, file: File, opts: TopologyRestoreOptions) => {
+    const fd = new FormData()
+    fd.append('file', file)
+    fd.append('layout_mode', opts.layout_mode)
+    fd.append('replace_existing_links', opts.replace_existing_links ? 'true' : 'false')
+    return http.post<any, TopologyRestoreResult>(`/projects/${pid}/topology-plan/restore`, fd)
   },
   exportLLDWorkbook: async (pid: string, topologyPngDataUrl = '') => {
     const resp = await axios.post(

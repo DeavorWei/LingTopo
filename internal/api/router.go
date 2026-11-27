@@ -28,6 +28,7 @@ type ServerDeps struct {
 	RackSvc     *service.RackService
 	LinkSvc     *service.LinkService
 	ExcelImpSvc *service.ExcelImportService
+	TopoPlanSvc *service.TopologyPlanService
 	LLDExpSvc   *service.LLDExportService
 	PDFExpSvc   *service.PDFExportService
 	WSHub       *WSHub
@@ -709,6 +710,51 @@ func NewRouter(deps *ServerDeps) *gin.Engine {
 				okResp(c, report)
 			})
 
+			// Topology Restoration from Link Matrix Excel
+			proj.GET("/topology-plan/template", func(c *gin.Context) {
+				b, err := deps.TopoPlanSvc.GenerateLinkPlanTemplate(c.Param("pid"))
+				if err != nil {
+					errResp(c, http.StatusBadRequest, err)
+					return
+				}
+				c.Header("Content-Disposition", `attachment; filename="LingTopo_Topology_Link_Plan_Template.xlsx"`)
+				c.Data(http.StatusOK, "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", b)
+			})
+
+			proj.POST("/topology-plan/preview", func(c *gin.Context) {
+				fileBytes, opts, err := parseTopologyPlanUpload(c)
+				if err != nil {
+					errResp(c, http.StatusBadRequest, err)
+					return
+				}
+				preview, err := deps.TopoPlanSvc.PreviewTopologyFromExcel(c.Param("pid"), fileBytes, opts)
+				if err != nil {
+					errResp(c, http.StatusBadRequest, err)
+					return
+				}
+				okResp(c, preview)
+			})
+
+			proj.POST("/topology-plan/restore", func(c *gin.Context) {
+				fileBytes, opts, err := parseTopologyPlanUpload(c)
+				if err != nil {
+					errResp(c, http.StatusBadRequest, err)
+					return
+				}
+				pid := c.Param("pid")
+				res, err := deps.TopoPlanSvc.RestoreTopologyFromExcel(pid, fileBytes, opts)
+				if err != nil {
+					if res != nil {
+						c.JSON(http.StatusBadRequest, gin.H{"code": -1, "message": err.Error(), "data": res})
+						return
+					}
+					errResp(c, http.StatusBadRequest, err)
+					return
+				}
+				deps.WSHub.BroadcastProjectUpdate(pid, c.GetHeader("X-Client-ID"), "topology_restored", "devices", "positions", "links", "bom", "racks")
+				okResp(c, res)
+			})
+
 			proj.POST("/export/lld", func(c *gin.Context) {
 				var opts service.LLDExportOptions
 				_ = c.ShouldBindJSON(&opts)
@@ -778,4 +824,25 @@ func urlEncodeFilename(s string) string {
 		}
 	}
 	return b.String()
+}
+
+func parseTopologyPlanUpload(c *gin.Context) ([]byte, model.TopologyRestoreOptions, error) {
+	var opts model.TopologyRestoreOptions
+	fh, err := c.FormFile("file")
+	if err != nil {
+		return nil, opts, fmt.Errorf("请选择要上传的连线表 .xlsx 文件")
+	}
+	f, err := fh.Open()
+	if err != nil {
+		return nil, opts, err
+	}
+	defer f.Close()
+
+	fileBytes, err := io.ReadAll(io.LimitReader(f, 32*1024*1024))
+	if err != nil {
+		return nil, opts, err
+	}
+	opts.LayoutMode = strings.TrimSpace(c.DefaultPostForm("layout_mode", "smart_hierarchy"))
+	opts.ReplaceExistingLinks = strings.EqualFold(strings.TrimSpace(c.PostForm("replace_existing_links")), "true")
+	return fileBytes, opts, nil
 }
