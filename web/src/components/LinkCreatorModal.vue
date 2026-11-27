@@ -1,91 +1,85 @@
 <template>
-  <el-dialog
-    :model-value="modelValue"
-    @update:model-value="$emit('update:modelValue', $event)"
-    :title="editLink ? '编辑物理端口连线' : (showPortSelectors ? '创建物理端口连线' : '填写物理连线信息')"
-    :width="showPortSelectors ? 'min(1220px, 92vw)' : 'min(860px, 88vw)'"
-    top="3vh"
-    destroy-on-close
+  <n-modal
+    :show="modelValue"
+    preset="card"
+    :title="editLink ? '编辑物理端口连线' : showPortSelectors ? '创建物理端口连线' : '填写物理连线信息'"
+    :style="{ width: showPortSelectors ? 'min(1160px, 94vw)' : 'min(820px, 90vw)' }"
+    :mask-closable="false"
+    @update:show="$emit('update:modelValue', $event)"
   >
     <div class="link-modal-body">
-      <!-- Compact Pre-Selected Endpoint Summary (when ports already picked on topology canvas) -->
+      <!-- Compact Pre-Selected Endpoint Summary (when ports already picked on canvas) -->
       <div v-if="!showPortSelectors && srcDevice && dstDevice" class="preselected-endpoints">
         <div class="pre-ep">
           <span class="ep-badge src">源端</span>
           <div class="ep-info">
-            <div class="ep-host">{{ srcDevice.hostname }}</div>
+            <div class="ep-host mono">{{ srcDevice.hostname }}</div>
             <div class="ep-sub">{{ srcDevice.region || '-' }} / {{ srcDevice.room || '未设机房' }} / {{ srcDevice.cabinet || '未设机柜' }}</div>
           </div>
-          <el-tag type="primary" effect="dark" size="small" class="ep-port-tag">
+          <n-tag type="info" size="small" :bordered="false" class="mono">
             {{ primarySrcPort?.port_name || '-' }} ({{ primarySrcPort?.port_rate || '-' }})
-          </el-tag>
-          <el-dropdown
+          </n-tag>
+          <n-dropdown
             v-if="primarySrcPort && primarySrcPort.supported_rates && primarySrcPort.supported_rates.length > 1"
             trigger="click"
-            @command="(r: string) => handleSwitchPortRate(primarySrcPort!, r)"
+            :options="rateDropdownOptions(primarySrcPort)"
+            @select="(r: string) => handleSwitchPortRate(primarySrcPort!, r)"
           >
-            <span class="rate-switch-btn">切速率▾</span>
-            <template #dropdown>
-              <el-dropdown-menu>
-                <el-dropdown-item v-for="r in primarySrcPort.supported_rates" :key="r" :command="r">
-                  切换为 {{ r }}
-                </el-dropdown-item>
-              </el-dropdown-menu>
-            </template>
-          </el-dropdown>
+            <span class="rate-switch-btn">切速率 ▾</span>
+          </n-dropdown>
         </div>
 
-        <div class="pre-arrow">⟷</div>
+        <ArrowLeftRight :size="18" class="pre-arrow" />
 
         <div class="pre-ep">
           <span class="ep-badge dst">对端</span>
           <div class="ep-info">
-            <div class="ep-host">{{ dstDevice.hostname }}</div>
+            <div class="ep-host mono">{{ dstDevice.hostname }}</div>
             <div class="ep-sub">{{ dstDevice.region || '-' }} / {{ dstDevice.room || '未设机房' }} / {{ dstDevice.cabinet || '未设机柜' }}</div>
           </div>
-          <el-tag type="success" effect="dark" size="small" class="ep-port-tag">
+          <n-tag type="success" size="small" :bordered="false" class="mono">
             {{ primaryDstPort?.port_name || '-' }} ({{ primaryDstPort?.port_rate || '-' }})
-          </el-tag>
-          <el-dropdown
+          </n-tag>
+          <n-dropdown
             v-if="primaryDstPort && primaryDstPort.supported_rates && primaryDstPort.supported_rates.length > 1"
             trigger="click"
-            @command="(r: string) => handleSwitchPortRate(primaryDstPort!, r)"
+            :options="rateDropdownOptions(primaryDstPort)"
+            @select="(r: string) => handleSwitchPortRate(primaryDstPort!, r)"
           >
-            <span class="rate-switch-btn">切速率▾</span>
-            <template #dropdown>
-              <el-dropdown-menu>
-                <el-dropdown-item v-for="r in primaryDstPort.supported_rates" :key="r" :command="r">
-                  切换为 {{ r }}
-                </el-dropdown-item>
-              </el-dropdown-menu>
-            </template>
-          </el-dropdown>
+            <span class="rate-switch-btn">切速率 ▾</span>
+          </n-dropdown>
         </div>
 
-        <el-button link type="primary" size="small" @click="showPortSelectors = true">
+        <n-button text type="primary" size="small" @click="showPortSelectors = true">
           重选 / 批量多选端口 ▾
-        </el-button>
+        </n-button>
       </div>
 
-      <!-- Top Endpoint Device Selectors -->
-      <el-row v-if="showPortSelectors" :gutter="16">
-        <el-col :span="12">
+      <!-- 2-Column Endpoint Port Selectors -->
+      <n-grid v-if="showPortSelectors" :cols="2" :x-gap="16">
+        <n-gi>
           <div class="endpoint-box">
             <div class="ep-header">
               <strong>源端设备 (Source)</strong>
-              <el-select v-model="srcDeviceId" filterable size="small" style="width: 250px" @change="onSrcDeviceSelectChange">
-                <el-option
-                  v-for="d in store.devices"
-                  :key="d.id"
-                  :label="`${d.hostname} (${d.model})`"
-                  :value="d.id"
-                />
-              </el-select>
+              <n-select
+                v-model:value="srcDeviceId"
+                :options="deviceOptions"
+                filterable
+                size="small"
+                style="width: 250px"
+                @update:value="onSrcDeviceSelectChange"
+              />
             </div>
             <div v-if="srcDevice" class="ep-loc">
               位置：{{ srcDevice.region || '-' }} / {{ srcDevice.room || '未设机房' }} / {{ srcDevice.cabinet || '未设机柜' }} {{ srcDevice.u_range_text }}
             </div>
-            <el-input v-model="srcPortKeyword" size="small" placeholder="筛选源端口 (如 10GE / 100GE / port)..." clearable style="margin: 6px 0" />
+            <n-input
+              v-model:value="srcPortKeyword"
+              size="small"
+              placeholder="筛选源端口 (如 10GE / 100GE / port)..."
+              clearable
+              style="margin: 8px 0"
+            />
             <div class="port-list">
               <div
                 v-for="p in filteredSrcPorts"
@@ -98,28 +92,22 @@
                 @click="toggleSrcPort(p)"
               >
                 <div class="port-main">
-                  <el-checkbox
-                    :model-value="selectedSrcPortIds.includes(p.id)"
+                  <n-checkbox
+                    :checked="selectedSrcPortIds.includes(p.id)"
                     :disabled="isPortDisabled(p, editLink?.id)"
                     @click.stop
-                    @change="toggleSrcPort(p)"
+                    @update:checked="toggleSrcPort(p)"
                   />
-                  <span class="port-name">{{ p.port_name }}</span>
-                  <el-tag size="small" effect="plain">{{ p.connector }} · {{ p.port_rate }}</el-tag>
-                  <el-dropdown
+                  <span class="port-name mono">{{ p.port_name }}</span>
+                  <n-tag size="tiny" :bordered="false">{{ p.connector }} · {{ p.port_rate }}</n-tag>
+                  <n-dropdown
                     v-if="p.supported_rates && p.supported_rates.length > 1"
                     trigger="click"
-                    @command="(r: string) => handleSwitchPortRate(p, r)"
+                    :options="rateDropdownOptions(p)"
+                    @select="(r: string) => handleSwitchPortRate(p, r)"
                   >
-                    <span class="rate-switch-btn" @click.stop>切速率▾</span>
-                    <template #dropdown>
-                      <el-dropdown-menu>
-                        <el-dropdown-item v-for="r in p.supported_rates" :key="r" :command="r">
-                          切换为 {{ r }}
-                        </el-dropdown-item>
-                      </el-dropdown-menu>
-                    </template>
-                  </el-dropdown>
+                    <span class="rate-switch-btn" @click.stop>切速率 ▾</span>
+                  </n-dropdown>
                 </div>
                 <span v-if="p.occupied_link_id && p.occupied_link_id !== editLink?.id" class="occ-badge">
                   已占: {{ p.peer_summary }}
@@ -127,25 +115,31 @@
               </div>
             </div>
           </div>
-        </el-col>
+        </n-gi>
 
-        <el-col :span="12">
+        <n-gi>
           <div class="endpoint-box">
             <div class="ep-header">
               <strong>目的端设备 (Destination)</strong>
-              <el-select v-model="dstDeviceId" filterable size="small" style="width: 250px" @change="onDstDeviceSelectChange">
-                <el-option
-                  v-for="d in store.devices"
-                  :key="d.id"
-                  :label="`${d.hostname} (${d.model})`"
-                  :value="d.id"
-                />
-              </el-select>
+              <n-select
+                v-model:value="dstDeviceId"
+                :options="deviceOptions"
+                filterable
+                size="small"
+                style="width: 250px"
+                @update:value="onDstDeviceSelectChange"
+              />
             </div>
             <div v-if="dstDevice" class="ep-loc">
               位置：{{ dstDevice.region || '-' }} / {{ dstDevice.room || '未设机房' }} / {{ dstDevice.cabinet || '未设机柜' }} {{ dstDevice.u_range_text }}
             </div>
-            <el-input v-model="dstPortKeyword" size="small" placeholder="筛选目的端口..." clearable style="margin: 6px 0" />
+            <n-input
+              v-model:value="dstPortKeyword"
+              size="small"
+              placeholder="筛选目的端口..."
+              clearable
+              style="margin: 8px 0"
+            />
             <div class="port-list">
               <div
                 v-for="p in filteredDstPorts"
@@ -158,28 +152,22 @@
                 @click="toggleDstPort(p)"
               >
                 <div class="port-main">
-                  <el-checkbox
-                    :model-value="selectedDstPortIds.includes(p.id)"
+                  <n-checkbox
+                    :checked="selectedDstPortIds.includes(p.id)"
                     :disabled="isPortDisabled(p, editLink?.id)"
                     @click.stop
-                    @change="toggleDstPort(p)"
+                    @update:checked="toggleDstPort(p)"
                   />
-                  <span class="port-name">{{ p.port_name }}</span>
-                  <el-tag size="small" effect="plain">{{ p.connector }} · {{ p.port_rate }}</el-tag>
-                  <el-dropdown
+                  <span class="port-name mono">{{ p.port_name }}</span>
+                  <n-tag size="tiny" :bordered="false">{{ p.connector }} · {{ p.port_rate }}</n-tag>
+                  <n-dropdown
                     v-if="p.supported_rates && p.supported_rates.length > 1"
                     trigger="click"
-                    @command="(r: string) => handleSwitchPortRate(p, r)"
+                    :options="rateDropdownOptions(p)"
+                    @select="(r: string) => handleSwitchPortRate(p, r)"
                   >
-                    <span class="rate-switch-btn" @click.stop>切速率▾</span>
-                    <template #dropdown>
-                      <el-dropdown-menu>
-                        <el-dropdown-item v-for="r in p.supported_rates" :key="r" :command="r">
-                          切换为 {{ r }}
-                        </el-dropdown-item>
-                      </el-dropdown-menu>
-                    </template>
-                  </el-dropdown>
+                    <span class="rate-switch-btn" @click.stop>切速率 ▾</span>
+                  </n-dropdown>
                 </div>
                 <span v-if="p.occupied_link_id && p.occupied_link_id !== editLink?.id" class="occ-badge">
                   已占: {{ p.peer_summary }}
@@ -187,128 +175,114 @@
               </div>
             </div>
           </div>
-        </el-col>
-      </el-row>
+        </n-gi>
+      </n-grid>
 
       <!-- Real-time Space Derivation & Rate Warning Strip -->
       <div class="space-preview-strip">
-        <div>
+        <div class="space-left">
           <span>布线空间：</span>
-          <el-tag :type="spacePreview.tagType" size="small">{{ spacePreview.label }}</el-tag>
-          <span style="margin-left: 12px; font-size: 12px; color: #475569">
-            跨机房=<strong>{{ spacePreview.isCrossRoom }}</strong> ｜ 跨机柜=<strong>{{ spacePreview.isCrossCab }}</strong>
+          <n-tag :type="spacePreview.tagType" size="small" :bordered="false">{{ spacePreview.label }}</n-tag>
+          <span class="space-meta">
+            跨机房 = <strong>{{ spacePreview.isCrossRoom }}</strong> ｜ 跨机柜 = <strong>{{ spacePreview.isCrossCab }}</strong>
           </span>
         </div>
         <div v-if="rateWarning" class="rate-warn">{{ rateWarning }}</div>
-        <div v-else class="pair-count">
-          已选源端口 <strong>{{ selectedSrcPortIds.length }}</strong> 个 <-> 目的端口 <strong>{{ selectedDstPortIds.length }}</strong> 个
+        <div v-else class="pair-count tabular-nums">
+          已选源端 <strong>{{ selectedSrcPortIds.length }}</strong> 端口 ⟷ 目的端 <strong>{{ selectedDstPortIds.length }}</strong> 端口
         </div>
       </div>
 
       <!-- Link Usage, Group, Transceivers & Custom Length -->
-      <el-form :model="form" label-width="110px" size="default" style="margin-top: 12px" @submit.prevent>
-        <el-row :gutter="16">
-          <el-col :span="8">
-            <el-form-item label="链路用途" required>
-              <el-select v-model="form.link_usage" style="width: 100%" @change="onUsageChanged">
-                <el-option label="常规业务互联 (normal)" value="normal" />
-                <el-option label="★ peer-link (M-LAG核心链路)" value="peer-link" />
-                <el-option label="★ dad (双主检测心跳线)" value="dad" />
-                <el-option label="★ stack-link (交换机堆叠线)" value="stack-link" />
-                <el-option label="带外管理网连线 (mgmt)" value="mgmt" />
-                <el-option label="Console 串口线 (console)" value="console" />
-              </el-select>
-            </el-form-item>
-          </el-col>
-          <el-col :span="8">
-            <el-form-item label="逻辑组/聚合号">
-              <el-select
-                v-model="form.link_group"
-                filterable
-                allow-create
-                clearable
-                default-first-option
-                placeholder="如 Eth-Trunk1 / Bond0 (可手输)"
-                style="width: 100%"
-              >
-                <el-option label="Eth-Trunk1" value="Eth-Trunk1" />
-                <el-option label="Eth-Trunk2" value="Eth-Trunk2" />
-                <el-option label="Eth-Trunk10" value="Eth-Trunk10" />
-                <el-option label="M-LAG-PeerLink" value="M-LAG-PeerLink" />
-                <el-option label="Bond0" value="Bond0" />
-                <el-option label="Stack-1" value="Stack-1" />
-              </el-select>
-            </el-form-item>
-          </el-col>
-          <el-col :span="8">
-            <el-form-item label="可用部件方案" required>
-              <el-select v-model="selectedPartIdx" style="width: 100%" @change="applyPartOption">
-                <el-option
-                  v-for="(opt, idx) in availablePartOptions"
-                  :key="idx"
-                  :label="opt.label"
-                  :value="idx"
-                />
-              </el-select>
-            </el-form-item>
-          </el-col>
-        </el-row>
+      <n-form :model="form" label-placement="top" style="margin-top: 14px" @submit.prevent>
+        <n-grid :cols="3" :x-gap="14">
+          <n-form-item-gi label="链路用途" required>
+            <n-select v-model:value="form.link_usage" :options="usageOptions" @update:value="onUsageChanged" />
+          </n-form-item-gi>
+          <n-form-item-gi label="逻辑组 / 聚合号">
+            <n-select
+              v-model:value="form.link_group"
+              :options="linkGroupOptions"
+              filterable
+              tag
+              clearable
+              placeholder="如 Eth-Trunk1 / Bond0 (可手输)"
+            />
+          </n-form-item-gi>
+          <n-form-item-gi label="可用部件方案" required>
+            <n-select
+              v-model:value="selectedPartIdx"
+              :options="partSelectOptions"
+              @update:value="applyPartOption"
+            />
+          </n-form-item-gi>
+        </n-grid>
 
-        <el-row v-if="needsStandaloneOptic" :gutter="16">
-          <el-col :span="12">
-            <el-form-item label="源端模块型号">
-              <el-select v-model="form.src_optic_type" filterable allow-create default-first-option style="width: 100%">
-                <el-option v-for="m in opticCandidates" :key="m" :label="m" :value="m" />
-              </el-select>
-            </el-form-item>
-          </el-col>
-          <el-col :span="12">
-            <el-form-item label="目的模块型号">
-              <el-select v-model="form.dst_optic_type" filterable allow-create default-first-option style="width: 100%">
-                <el-option v-for="m in opticCandidates" :key="m" :label="m" :value="m" />
-              </el-select>
-            </el-form-item>
-          </el-col>
-        </el-row>
+        <n-grid v-if="needsStandaloneOptic" :cols="2" :x-gap="14">
+          <n-form-item-gi label="源端模块型号">
+            <n-select
+              v-model:value="form.src_optic_type"
+              :options="opticCandidates.map((m) => ({ label: m, value: m }))"
+              filterable
+              tag
+            />
+          </n-form-item-gi>
+          <n-form-item-gi label="目的模块型号">
+            <n-select
+              v-model:value="form.dst_optic_type"
+              :options="opticCandidates.map((m) => ({ label: m, value: m }))"
+              filterable
+              tag
+            />
+          </n-form-item-gi>
+        </n-grid>
 
-        <el-row :gutter="16">
-          <el-col :span="10">
-            <el-form-item label="光纤/线缆类型" required>
-              <el-select v-model="form.fiber_type" filterable allow-create default-first-option style="width: 100%">
-                <el-option v-for="c in cableCandidates" :key="c" :label="c" :value="c" />
-              </el-select>
-            </el-form-item>
-          </el-col>
-          <el-col :span="7">
-            <el-form-item label="线缆长度(米)">
-              <el-input
-                v-model="cableLengthInput"
-                clearable
-                placeholder="选填(米)"
-              />
-            </el-form-item>
-          </el-col>
-          <el-col :span="7">
-            <el-form-item label="备注">
-              <el-input v-model="form.remark" placeholder="选填链路用途说明" />
-            </el-form-item>
-          </el-col>
-        </el-row>
-      </el-form>
+        <n-grid :cols="3" :x-gap="14">
+          <n-form-item-gi label="光纤 / 线缆类型" required>
+            <n-select
+              v-model:value="form.fiber_type"
+              :options="cableCandidates.map((c) => ({ label: c, value: c }))"
+              filterable
+              tag
+            />
+          </n-form-item-gi>
+          <n-form-item-gi label="线缆长度 (米)">
+            <n-input v-model:value="cableLengthInput" clearable placeholder="选填(米)，留空待后续补充" />
+          </n-form-item-gi>
+          <n-form-item-gi label="备注">
+            <n-input v-model:value="form.remark" placeholder="选填链路用途说明" />
+          </n-form-item-gi>
+        </n-grid>
+      </n-form>
     </div>
 
     <template #footer>
-      <el-button @click="$emit('update:modelValue', false)">取消</el-button>
-      <el-button type="primary" :loading="saving" @click="submitLinks">
-        {{ editLink ? '保存连线修改' : `确认创建连线 (${Math.max(1, selectedSrcPortIds.length)} 条)` }}
-      </el-button>
+      <div class="modal-footer-end">
+        <n-button @click="$emit('update:modelValue', false)">取消</n-button>
+        <n-button type="primary" :loading="saving" @click="submitLinks">
+          {{ editLink ? '保存连线修改' : `确认创建连线 (${Math.max(1, selectedSrcPortIds.length)} 条)` }}
+        </n-button>
+      </div>
     </template>
-  </el-dialog>
+  </n-modal>
 </template>
 
 <script setup lang="ts">
 import { ref, reactive, computed, watch } from 'vue'
-import { ElMessage } from 'element-plus'
+import {
+  NModal,
+  NButton,
+  NTag,
+  NSelect,
+  NInput,
+  NCheckbox,
+  NDropdown,
+  NForm,
+  NFormItemGi,
+  NGrid,
+  useMessage
+} from 'naive-ui'
+import { ArrowLeftRight } from 'lucide-vue-next'
 import { useWorkspaceStore } from '@/stores/workspace'
 import { api } from '@/api/client'
 import type { AllowedPartOption, DeviceInterface, LinkUsageType, ProjectLink } from '@/types/models'
@@ -328,6 +302,8 @@ const emit = defineEmits<{
 }>()
 
 const store = useWorkspaceStore()
+const message = useMessage()
+
 const saving = ref(false)
 const showPortSelectors = ref(true)
 
@@ -348,7 +324,7 @@ const form = reactive<{
   src_optic_type: string
   dst_optic_type: string
   fiber_type: string
-  link_group: string
+  link_group: string | null
   link_usage: LinkUsageType
   remark: string
 }>({
@@ -356,33 +332,66 @@ const form = reactive<{
   src_optic_type: '',
   dst_optic_type: '',
   fiber_type: '',
-  link_group: '',
+  link_group: null,
   link_usage: 'normal',
   remark: ''
 })
+
+const deviceOptions = computed(() =>
+  store.devices.map((d) => ({
+    label: `${d.hostname} (${d.model})`,
+    value: d.id
+  }))
+)
+
+const usageOptions = [
+  { label: '常规业务互联 (normal)', value: 'normal' },
+  { label: '★ peer-link (M-LAG核心链路)', value: 'peer-link' },
+  { label: '★ dad (双主检测心跳线)', value: 'dad' },
+  { label: '★ stack-link (交换机堆叠线)', value: 'stack-link' },
+  { label: '带外管理网连线 (mgmt)', value: 'mgmt' },
+  { label: 'Console 串口线 (console)', value: 'console' }
+]
+
+const linkGroupOptions = [
+  { label: 'Eth-Trunk1', value: 'Eth-Trunk1' },
+  { label: 'Eth-Trunk2', value: 'Eth-Trunk2' },
+  { label: 'Eth-Trunk10', value: 'Eth-Trunk10' },
+  { label: 'M-LAG-PeerLink', value: 'M-LAG-PeerLink' },
+  { label: 'Bond0', value: 'Bond0' },
+  { label: 'Stack-1', value: 'Stack-1' }
+]
+
+function rateDropdownOptions(p: DeviceInterface) {
+  return (p.supported_rates || []).map((r) => ({ label: `切换为 ${r}`, key: r }))
+}
 
 const srcDevice = computed(() => store.devices.find((d) => d.id === srcDeviceId.value) || null)
 const dstDevice = computed(() => store.devices.find((d) => d.id === dstDeviceId.value) || null)
 
 const filteredSrcPorts = computed(() => {
   const kw = srcPortKeyword.value.trim().toLowerCase()
-  return kw ? srcPorts.value.filter((p) => p.port_name.toLowerCase().includes(kw) || p.port_rate.toLowerCase().includes(kw)) : srcPorts.value
+  return kw
+    ? srcPorts.value.filter((p) => p.port_name.toLowerCase().includes(kw) || p.port_rate.toLowerCase().includes(kw))
+    : srcPorts.value
 })
 
 const filteredDstPorts = computed(() => {
   const kw = dstPortKeyword.value.trim().toLowerCase()
-  return kw ? dstPorts.value.filter((p) => p.port_name.toLowerCase().includes(kw) || p.port_rate.toLowerCase().includes(kw)) : dstPorts.value
+  return kw
+    ? dstPorts.value.filter((p) => p.port_name.toLowerCase().includes(kw) || p.port_rate.toLowerCase().includes(kw))
+    : dstPorts.value
 })
 
 const spacePreview = computed(() => {
   const s = srcDevice.value
   const d = dstDevice.value
   if (!s || !d || !s.room?.trim() || !d.room?.trim() || !s.cabinet?.trim() || !d.cabinet?.trim()) {
-    return { type: 'unknown', label: '位置待定', isCrossRoom: '待定', isCrossCab: '待定', tagType: 'info' as const }
+    return { type: 'unknown', label: '位置待定', isCrossRoom: '待定', isCrossCab: '待定', tagType: 'default' as const }
   }
   const diffRegion = s.region?.trim() && d.region?.trim() && s.region.trim() !== d.region.trim()
   if (diffRegion || s.room.trim() !== d.room.trim()) {
-    return { type: 'cross_room', label: '跨机房互联', isCrossRoom: '是', isCrossCab: '否', tagType: 'danger' as const }
+    return { type: 'cross_room', label: '跨机房互联', isCrossRoom: '是', isCrossCab: '否', tagType: 'error' as const }
   }
   if (s.cabinet.trim() !== d.cabinet.trim()) {
     return { type: 'cross_cabinet', label: '同机房跨机柜', isCrossRoom: '否', isCrossCab: '是', tagType: 'warning' as const }
@@ -411,7 +420,12 @@ const availablePartOptions = computed<AllowedPartOption[]>(() => {
       part_category: 'optic_fiber',
       label: '光模块 + 光纤跳线',
       rate: p?.port_rate || '10G',
-      optic_models: ['10G-SFP+-SR (多模)', '10G-SFP+-LR (单模10km)', '100G-QSFP28-SR4 (MPO多模)', '100G-QSFP28-LR4 (LC单模10km)'],
+      optic_models: [
+        '10G-SFP+-SR (多模)',
+        '10G-SFP+-LR (单模10km)',
+        '100G-QSFP28-SR4 (MPO多模)',
+        '100G-QSFP28-LR4 (LC单模10km)'
+      ],
       cable_types: ['LC-LC OM3多模双芯光纤', 'LC-LC OS2单模双芯光纤', 'MPO-MPO OM4多模光纤(8/12芯)']
     },
     {
@@ -431,12 +445,18 @@ const availablePartOptions = computed<AllowedPartOption[]>(() => {
   ]
 })
 
+const partSelectOptions = computed(() =>
+  availablePartOptions.value.map((opt, idx) => ({ label: opt.label, value: idx }))
+)
+
 const currentPartOpt = computed(() => availablePartOptions.value[selectedPartIdx.value] || availablePartOptions.value[0])
-const needsStandaloneOptic = computed(() =>
-  form.part_category === 'optic_fiber' || form.part_category === 'copper_module'
+const needsStandaloneOptic = computed(
+  () => form.part_category === 'optic_fiber' || form.part_category === 'copper_module'
 )
 const opticCandidates = computed(() => currentPartOpt.value?.optic_models || [])
-const cableCandidates = computed(() => currentPartOpt.value?.cable_types || ['LC-LC OM3多模双芯光纤', 'LC-LC OS2单模双芯光纤', 'Cat6非屏蔽网线'])
+const cableCandidates = computed(
+  () => currentPartOpt.value?.cable_types || ['LC-LC OM3多模双芯光纤', 'LC-LC OS2单模双芯光纤', 'Cat6非屏蔽网线']
+)
 
 function applyPartOption() {
   const opt = currentPartOpt.value
@@ -545,9 +565,9 @@ async function handleSwitchPortRate(p: DeviceInterface, rate: string) {
   try {
     await api.switchInterfaceRate(store.currentProject.id, p.id, rate)
     p.port_rate = rate
-    ElMessage.success(`接口 ${p.port_name} 速率已切换为 ${rate}`)
+    message.success(`接口 ${p.port_name} 速率已切换为 ${rate}`)
   } catch (e: any) {
-    ElMessage.error(e.message)
+    message.error(e.message)
   }
 }
 
@@ -570,10 +590,11 @@ watch(
       form.src_optic_type = lnk.src_optic_type
       form.dst_optic_type = lnk.dst_optic_type
       form.fiber_type = lnk.fiber_type
-      form.link_group = lnk.link_group
+      form.link_group = lnk.link_group || null
       form.link_usage = lnk.link_usage
       form.remark = lnk.remark
-      cableLengthInput.value = lnk.cable_length !== null && lnk.cable_length !== undefined ? String(lnk.cable_length) : ''
+      cableLengthInput.value =
+        lnk.cable_length !== null && lnk.cable_length !== undefined ? String(lnk.cable_length) : ''
       const matchIdx = availablePartOptions.value.findIndex((o) => o.part_category === lnk.part_category)
       selectedPartIdx.value = matchIdx >= 0 ? matchIdx : 0
     } else {
@@ -590,9 +611,8 @@ watch(
         showPortSelectors.value = true
       }
       form.link_usage = 'normal'
-      form.link_group = ''
+      form.link_group = null
       form.remark = ''
-      // Strictly empty cable length by default! Never auto-assign length!
       cableLengthInput.value = ''
       selectedPartIdx.value = 0
       applyPartOption()
@@ -603,11 +623,13 @@ watch(
 async function submitLinks() {
   if (!store.currentProject) return
   if (selectedSrcPortIds.value.length === 0 || selectedDstPortIds.value.length === 0) {
-    ElMessage.warning('请在左右两侧选择源端口与目的端口')
+    message.warning('请在左右两侧选择源端口与目的端口')
     return
   }
   if (selectedSrcPortIds.value.length !== selectedDstPortIds.value.length) {
-    ElMessage.warning(`源端口已选 ${selectedSrcPortIds.value.length} 个，目的端口已选 ${selectedDstPortIds.value.length} 个，两侧数量须一致以便一对一配对连线`)
+    message.warning(
+      `源端口已选 ${selectedSrcPortIds.value.length} 个，目的端口已选 ${selectedDstPortIds.value.length} 个，两侧数量须一致以便一对一配对连线`
+    )
     return
   }
 
@@ -615,7 +637,7 @@ async function submitLinks() {
   if (cableLengthInput.value.trim() !== '') {
     const n = Number(cableLengthInput.value.trim())
     if (Number.isNaN(n) || n <= 0) {
-      ElMessage.warning('线缆长度请输入大于 0 的数字（留空则暂不设置）')
+      message.warning('线缆长度请输入大于 0 的数字（留空则暂不设置）')
       return
     }
     parsedLength = n
@@ -634,11 +656,11 @@ async function submitLinks() {
         dst_optic_type: needsStandaloneOptic.value ? form.dst_optic_type : '',
         fiber_type: form.fiber_type,
         cable_length: parsedLength,
-        link_group: form.link_group,
+        link_group: form.link_group || '',
         link_usage: form.link_usage,
         remark: form.remark
       })
-      ElMessage.success('物理连线已更新')
+      message.success('物理连线已更新')
     } else {
       const batch = selectedSrcPortIds.value.map((sIf, idx) => ({
         src_device_id: srcDeviceId.value,
@@ -650,18 +672,18 @@ async function submitLinks() {
         dst_optic_type: needsStandaloneOptic.value ? form.dst_optic_type : '',
         fiber_type: form.fiber_type,
         cable_length: parsedLength,
-        link_group: form.link_group,
+        link_group: form.link_group || '',
         link_usage: form.link_usage,
         remark: form.remark
       }))
       await api.createLinks(store.currentProject.id, batch)
-      ElMessage.success(`成功创建 ${batch.length} 条物理连线`)
+      message.success(`成功创建 ${batch.length} 条物理连线`)
     }
     await store.reloadProjectAll()
     emit('saved')
     emit('update:modelValue', false)
   } catch (e: any) {
-    ElMessage.error(e.message)
+    message.error(e.message)
   } finally {
     saving.value = false
   }
@@ -673,134 +695,166 @@ async function submitLinks() {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 10px;
-  padding: 10px 12px;
+  gap: 12px;
+  padding: 12px 14px;
   background: #f8fafc;
-  border: 1px solid #cbd5e1;
-  border-radius: 6px;
+  border: 1px solid #e2e8f0;
+  border-radius: 10px;
   flex-wrap: wrap;
 }
+
 .pre-ep {
   display: flex;
   align-items: center;
   gap: 8px;
 }
+
 .ep-badge {
   font-size: 11px;
   font-weight: 700;
-  padding: 2px 6px;
-  border-radius: 4px;
+  padding: 2px 7px;
+  border-radius: 5px;
   color: #ffffff;
 }
+
 .ep-badge.src {
   background: #2563eb;
 }
+
 .ep-badge.dst {
   background: #059669;
 }
+
 .ep-info {
   display: flex;
   flex-direction: column;
 }
+
 .ep-host {
   font-size: 13px;
   font-weight: 700;
   color: #0f172a;
 }
+
 .ep-sub {
   font-size: 11px;
   color: #64748b;
 }
-.ep-port-tag {
-  font-family: Consolas, monospace;
-  font-weight: 700;
-}
+
 .pre-arrow {
-  font-size: 16px;
-  font-weight: 700;
   color: #64748b;
 }
+
 .endpoint-box {
-  border: 1px solid #cbd5e1;
-  border-radius: 6px;
-  padding: 10px;
+  border: 1px solid #e2e8f0;
+  border-radius: 10px;
+  padding: 12px;
   background: #f8fafc;
 }
+
 .ep-header {
   display: flex;
   justify-content: space-between;
   align-items: center;
+  gap: 8px;
 }
+
 .ep-loc {
   font-size: 12px;
   color: #64748b;
-  margin-top: 4px;
+  margin-top: 5px;
 }
+
 .port-list {
-  height: 300px;
+  height: 260px;
   overflow-y: auto;
   background: #ffffff;
   border: 1px solid #e2e8f0;
-  border-radius: 4px;
+  border-radius: 8px;
   padding: 4px;
 }
+
 .port-item {
   display: flex;
   justify-content: space-between;
   align-items: center;
   padding: 5px 8px;
-  border-radius: 4px;
+  border-radius: 6px;
   cursor: pointer;
   font-size: 12.5px;
-  border-bottom: 1px solid #f8fafc;
+  transition: background 0.12s;
 }
+
 .port-item:hover:not(.disabled) {
   background: #eff6ff;
 }
+
 .port-item.selected {
   background: #dbeafe;
   font-weight: 600;
 }
+
 .port-item.disabled {
-  opacity: 0.55;
+  opacity: 0.5;
   cursor: not-allowed;
-  background: #f1f5f9;
+  background: #f8fafc;
 }
+
 .port-main {
   display: flex;
   align-items: center;
   gap: 8px;
 }
-.port-name {
-  font-family: Consolas, monospace;
-}
+
 .rate-switch-btn {
   font-size: 11px;
   color: #2563eb;
   cursor: pointer;
-  padding: 1px 4px;
+  padding: 1px 5px;
+  border-radius: 4px;
 }
+
+.rate-switch-btn:hover {
+  background: #eff6ff;
+}
+
 .occ-badge {
   font-size: 11px;
   color: #dc2626;
 }
+
 .space-preview-strip {
   display: flex;
   justify-content: space-between;
   align-items: center;
-  margin-top: 10px;
-  padding: 8px 12px;
+  margin-top: 12px;
+  padding: 9px 14px;
   background: #f1f5f9;
-  border-radius: 6px;
-  font-size: 13px;
+  border-radius: 8px;
+  font-size: 12.5px;
+  flex-wrap: wrap;
+  gap: 8px;
 }
+
+.space-left {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.space-meta {
+  color: #475569;
+  margin-left: 6px;
+}
+
 .rate-warn {
   color: #b45309;
   font-size: 12px;
   font-weight: 600;
 }
+
 .pair-count {
   font-size: 12.5px;
-  color: #1e40af;
+  color: #1d4ed8;
 }
 </style>

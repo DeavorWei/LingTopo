@@ -1,56 +1,53 @@
 <template>
-  <el-dialog
-    :model-value="modelValue"
-    @update:model-value="onDialogVisibilityChange"
+  <n-modal
+    :show="modelValue"
+    preset="card"
     :title="initMode ? '项目初始化设置 — 规划区域与机房' : '项目设置'"
-    width="min(1020px, 90vw)"
-    top="4vh"
-    :close-on-click-modal="!initMode"
-    destroy-on-close
+    style="width: min(940px, 92vw)"
+    :mask-closable="!initMode"
+    @update:show="onDialogVisibilityChange"
   >
     <div v-if="initMode" class="init-banner">
       <strong>欢迎进入新项目</strong>
       <span>可预设本项目的区域与机房，或点击「跳过，稍后设置」。</span>
     </div>
 
-    <div v-loading="loadingData" class="settings-body">
-      <el-tabs v-if="!initMode" v-model="activeTab" class="settings-tabs">
-        <el-tab-pane label="区域与机房设置" name="space" />
-        <el-tab-pane label="项目基础信息" name="meta" />
-      </el-tabs>
+    <n-spin :show="loadingData">
+      <n-tabs v-if="!initMode" v-model:value="activeTab" type="line" style="margin-bottom: 12px">
+        <n-tab name="space">区域与机房设置</n-tab>
+        <n-tab name="meta">项目基础信息</n-tab>
+      </n-tabs>
 
       <!-- Tab 1: Regions & Rooms -->
       <div v-show="initMode || activeTab === 'space'" class="space-panel">
         <!-- Regions Section -->
         <section class="cfg-card">
           <div class="cfg-head">
-            <div>
-              <strong>1. 项目区域 (Region)</strong>
-            </div>
+            <strong>1. 项目区域 (Region)</strong>
             <div class="preset-row">
               <span class="preset-lbl">快捷添加：</span>
-              <el-button
+              <n-button
                 v-for="preset in regionPresets"
                 :key="preset"
-                size="small"
-                plain
+                size="tiny"
+                secondary
                 :disabled="hasRegion(preset)"
                 @click="quickAddRegion(preset)"
               >
                 + {{ preset }}
-              </el-button>
+              </n-button>
             </div>
           </div>
 
           <div class="add-row">
-            <el-input
-              v-model="newRegionInput"
+            <n-input
+              v-model:value="newRegionInput"
               size="small"
               placeholder="输入自定义区域名称，如 生产核心区、办公接入区、DMZ区..."
               clearable
               @keyup.enter="addRegion"
             />
-            <el-button size="small" type="primary" @click="addRegion">添加区域</el-button>
+            <n-button size="small" type="primary" @click="addRegion">添加区域</n-button>
           </div>
 
           <div v-if="regionItems.length === 0" class="empty-hint">
@@ -58,22 +55,22 @@
           </div>
           <div v-else class="region-list">
             <div v-for="(item, idx) in regionItems" :key="item.uid" class="region-row">
-              <el-input
-                v-model="item.name"
+              <n-input
+                v-model:value="item.name"
                 size="small"
                 placeholder="区域名称"
                 style="flex: 1"
-                @change="onRegionNameEdited(item)"
+                @update:value="() => onRegionNameEdited(item)"
               />
-              <el-button
-                size="small"
+              <n-button
+                size="tiny"
                 :type="defaultRegion === item.name.trim() ? 'success' : 'default'"
-                plain
+                secondary
                 @click="toggleDefaultRegion(item.name.trim())"
               >
                 {{ defaultRegion === item.name.trim() ? '★ 默认区域' : '设为默认' }}
-              </el-button>
-              <el-button size="small" type="danger" link @click="removeRegion(idx)">删除</el-button>
+              </n-button>
+              <n-button size="tiny" type="error" text @click="removeRegion(idx)">删除</n-button>
             </div>
           </div>
         </section>
@@ -81,82 +78,49 @@
         <!-- Rooms Section -->
         <section class="cfg-card">
           <div class="cfg-head">
-            <div>
-              <strong>2. 机房规划 (Room)</strong>
-            </div>
+            <strong>2. 机房规划 (Room)</strong>
           </div>
 
           <div class="add-row">
-            <el-input
-              v-model="newRoomName"
+            <n-input
+              v-model:value="newRoomName"
               size="small"
               placeholder="机房名称，如 3F-A机房、1F弱电间..."
               style="flex: 1.2"
               clearable
               @keyup.enter="addRoom"
             />
-            <el-select
-              v-model="newRoomRegion"
+            <n-select
+              v-model:value="newRoomRegion"
+              :options="regionSelectOptions"
               size="small"
               clearable
               filterable
-              allow-create
+              tag
               placeholder="关联区域 (选填)"
               style="flex: 1"
-            >
-              <el-option v-for="r in currentRegionNames" :key="r" :label="r" :value="r" />
-            </el-select>
-            <el-input
-              v-model="newRoomRemark"
+            />
+            <n-input
+              v-model:value="newRoomRemark"
               size="small"
               placeholder="备注 (选填)"
               style="flex: 0.9"
               clearable
               @keyup.enter="addRoom"
             />
-            <el-button size="small" type="primary" @click="addRoom">添加机房</el-button>
+            <n-button size="small" type="primary" @click="addRoom">添加机房</n-button>
           </div>
 
-          <el-table v-if="roomItems.length > 0" :data="roomItems" border size="small" max-height="300" style="margin-top: 8px">
-            <el-table-column label="机房名称" min-width="170">
-              <template #default="{ row }">
-                <el-input v-model="row.name" size="small" placeholder="机房名称" />
-              </template>
-            </el-table-column>
-            <el-table-column label="所属区域" min-width="160">
-              <template #default="{ row }">
-                <el-select
-                  v-model="row.region"
-                  size="small"
-                  clearable
-                  filterable
-                  allow-create
-                  placeholder="未指定"
-                  style="width: 100%"
-                >
-                  <el-option v-for="r in currentRegionNames" :key="r" :label="r" :value="r" />
-                </el-select>
-              </template>
-            </el-table-column>
-            <el-table-column label="备注" min-width="140">
-              <template #default="{ row }">
-                <el-input v-model="row.remark" size="small" placeholder="选填" />
-              </template>
-            </el-table-column>
-            <el-table-column label="操作" width="145" align="center">
-              <template #default="{ row, $index }">
-                <el-button
-                  link
-                  size="small"
-                  :type="defaultRoom === row.name.trim() ? 'success' : 'primary'"
-                  @click="toggleDefaultRoom(row.name.trim())"
-                >
-                  {{ defaultRoom === row.name.trim() ? '★默认' : '设默认' }}
-                </el-button>
-                <el-button link size="small" type="danger" @click="removeRoom($index)">删除</el-button>
-              </template>
-            </el-table-column>
-          </el-table>
+          <n-data-table
+            v-if="roomItems.length > 0"
+            :columns="roomColumns"
+            :data="roomItems"
+            :row-key="(r: EditableRoom) => r.uid"
+            size="small"
+            :bordered="true"
+            :max-height="260"
+            style="margin-top: 10px"
+          />
           <div v-else class="empty-hint">
             暂未配置机房，请填写机房名称后点击「添加机房」。
           </div>
@@ -165,68 +129,85 @@
         <!-- Default location summary -->
         <section class="default-strip">
           <span class="def-lbl">新建设备默认位置：</span>
-          <el-select v-model="defaultRegion" size="small" clearable placeholder="不预设默认区域" style="width: 185px">
-            <el-option v-for="r in currentRegionNames" :key="r" :label="r" :value="r" />
-          </el-select>
-          <el-select v-model="defaultRoom" size="small" clearable placeholder="不预设默认机房" style="width: 185px">
-            <el-option v-for="rm in currentRoomNames" :key="rm" :label="rm" :value="rm" />
-          </el-select>
+          <n-select
+            v-model:value="defaultRegion"
+            :options="regionSelectOptions"
+            size="small"
+            clearable
+            placeholder="不预设默认区域"
+            style="width: 195px"
+          />
+          <n-select
+            v-model:value="defaultRoom"
+            :options="roomSelectOptions"
+            size="small"
+            clearable
+            placeholder="不预设默认机房"
+            style="width: 195px"
+          />
         </section>
       </div>
 
       <!-- Tab 2: Project Basic Meta -->
       <div v-if="!initMode && activeTab === 'meta'" class="meta-panel">
-        <el-form :model="metaForm" label-width="95px" @submit.prevent>
-          <el-form-item label="项目名称" required>
-            <el-input v-model="metaForm.name" placeholder="工程项目名称" />
-          </el-form-item>
-          <el-row :gutter="12">
-            <el-col :span="12">
-              <el-form-item label="项目编号">
-                <el-input v-model="metaForm.project_code" placeholder="如 PRJ-2026-001" />
-              </el-form-item>
-            </el-col>
-            <el-col :span="12">
-              <el-form-item label="文档版本">
-                <el-input v-model="metaForm.version" placeholder="v1.0" />
-              </el-form-item>
-            </el-col>
-          </el-row>
-          <el-row :gutter="12">
-            <el-col :span="12">
-              <el-form-item label="客户/单位">
-                <el-input v-model="metaForm.customer" placeholder="选填，输出至 LLD 封皮" />
-              </el-form-item>
-            </el-col>
-            <el-col :span="12">
-              <el-form-item label="设计人">
-                <el-input v-model="metaForm.author" placeholder="选填" />
-              </el-form-item>
-            </el-col>
-          </el-row>
-          <el-form-item label="项目备注">
-            <el-input v-model="metaForm.description" type="textarea" :rows="3" placeholder="选填项目背景说明" />
-          </el-form-item>
-        </el-form>
+        <n-form :model="metaForm" label-placement="top" @submit.prevent>
+          <n-form-item label="项目名称" required>
+            <n-input v-model:value="metaForm.name" placeholder="工程项目名称" />
+          </n-form-item>
+          <n-grid :cols="2" :x-gap="16">
+            <n-form-item-gi label="项目编号">
+              <n-input v-model:value="metaForm.project_code" placeholder="如 PRJ-2026-001" />
+            </n-form-item-gi>
+            <n-form-item-gi label="文档版本">
+              <n-input v-model:value="metaForm.version" placeholder="v1.0" />
+            </n-form-item-gi>
+            <n-form-item-gi label="客户 / 单位">
+              <n-input v-model:value="metaForm.customer" placeholder="选填，输出至 LLD 封皮" />
+            </n-form-item-gi>
+            <n-form-item-gi label="设计人">
+              <n-input v-model:value="metaForm.author" placeholder="选填" />
+            </n-form-item-gi>
+          </n-grid>
+          <n-form-item label="项目备注" :show-feedback="false">
+            <n-input v-model:value="metaForm.description" type="textarea" :rows="3" placeholder="选填项目背景说明" />
+          </n-form-item>
+        </n-form>
       </div>
-    </div>
+    </n-spin>
 
     <template #footer>
-      <template v-if="initMode">
-        <el-button :loading="saving" @click="skipInitSetup">跳过，稍后设置</el-button>
-        <el-button type="primary" :loading="saving" @click="saveSettings">保存并开始设计</el-button>
-      </template>
-      <template v-else>
-        <el-button @click="$emit('update:modelValue', false)">取消</el-button>
-        <el-button type="primary" :loading="saving" @click="saveSettings">保存项目设置</el-button>
-      </template>
+      <div class="modal-footer-end">
+        <template v-if="initMode">
+          <n-button :loading="saving" @click="skipInitSetup">跳过，稍后设置</n-button>
+          <n-button type="primary" :loading="saving" @click="saveSettings">保存并开始设计</n-button>
+        </template>
+        <template v-else>
+          <n-button @click="$emit('update:modelValue', false)">取消</n-button>
+          <n-button type="primary" :loading="saving" @click="saveSettings">保存项目设置</n-button>
+        </template>
+      </div>
     </template>
-  </el-dialog>
+  </n-modal>
 </template>
 
 <script setup lang="ts">
-import { ref, reactive, computed, watch } from 'vue'
-import { ElMessage } from 'element-plus'
+import { ref, reactive, computed, watch, h } from 'vue'
+import {
+  NModal,
+  NSpin,
+  NTabs,
+  NTab,
+  NButton,
+  NInput,
+  NSelect,
+  NDataTable,
+  NForm,
+  NFormItem,
+  NFormItemGi,
+  NGrid,
+  useMessage,
+  type DataTableColumns
+} from 'naive-ui'
 import { useWorkspaceStore } from '@/stores/workspace'
 import { api } from '@/api/client'
 import type { ProjectSettings } from '@/types/models'
@@ -241,7 +222,7 @@ interface EditableRoom {
   uid: number
   originalName: string
   name: string
-  region: string
+  region: string | null
   remark: string
 }
 
@@ -257,6 +238,8 @@ const emit = defineEmits<{
 }>()
 
 const store = useWorkspaceStore()
+const message = useMessage()
+
 const activeTab = ref<'space' | 'meta'>('space')
 const loadingData = ref(false)
 const saving = ref(false)
@@ -267,13 +250,13 @@ const regionPresets = ['生产核心区', '业务汇聚区', '办公接入区', 
 
 const regionItems = ref<EditableRegion[]>([])
 const roomItems = ref<EditableRoom[]>([])
-const defaultRegion = ref('')
-const defaultRoom = ref('')
+const defaultRegion = ref<string | null>(null)
+const defaultRoom = ref<string | null>(null)
 const loadedSnapshot = ref<ProjectSettings | null>(null)
 
 const newRegionInput = ref('')
 const newRoomName = ref('')
-const newRoomRegion = ref('')
+const newRoomRegion = ref<string | null>(null)
 const newRoomRemark = ref('')
 
 const metaForm = reactive({
@@ -313,6 +296,87 @@ const currentRoomNames = computed(() => {
   return out
 })
 
+const regionSelectOptions = computed(() => currentRegionNames.value.map((r) => ({ label: r, value: r })))
+const roomSelectOptions = computed(() => currentRoomNames.value.map((rm) => ({ label: rm, value: rm })))
+
+const roomColumns = computed<DataTableColumns<EditableRoom>>(() => [
+  {
+    title: '机房名称',
+    key: 'name',
+    minWidth: 165,
+    render: (row) =>
+      h(NInput, {
+        value: row.name,
+        size: 'small',
+        placeholder: '机房名称',
+        'onUpdate:value': (v: string) => {
+          row.name = v
+        }
+      })
+  },
+  {
+    title: '所属区域',
+    key: 'region',
+    minWidth: 165,
+    render: (row) =>
+      h(NSelect, {
+        value: row.region,
+        options: regionSelectOptions.value,
+        size: 'small',
+        clearable: true,
+        filterable: true,
+        tag: true,
+        placeholder: '未指定',
+        'onUpdate:value': (v: string | null) => {
+          row.region = v
+        }
+      })
+  },
+  {
+    title: '备注',
+    key: 'remark',
+    minWidth: 140,
+    render: (row) =>
+      h(NInput, {
+        value: row.remark,
+        size: 'small',
+        placeholder: '选填',
+        'onUpdate:value': (v: string) => {
+          row.remark = v
+        }
+      })
+  },
+  {
+    title: '操作',
+    key: 'actions',
+    width: 145,
+    align: 'center',
+    render: (row, index) =>
+      h('div', { style: 'display: flex; gap: 10px; justify-content: center;' }, [
+        h(
+          NButton,
+          {
+            text: true,
+            size: 'small',
+            type: defaultRoom.value === row.name.trim() ? 'success' : 'primary',
+            onClick: () => toggleDefaultRoom(row.name.trim())
+          },
+          { default: () => (defaultRoom.value === row.name.trim() ? '★默认' : '设默认') }
+        ),
+        h(
+          NButton,
+          {
+            text: true,
+            size: 'small',
+            type: 'error',
+            onClick: () => removeRoom(index)
+          },
+          { default: () => '删除' }
+        )
+      ])
+  }
+])
+
 function hasRegion(name: string): boolean {
   return currentRegionNames.value.includes(name)
 }
@@ -326,7 +390,7 @@ function addRegion() {
   const val = newRegionInput.value.trim()
   if (!val) return
   if (hasRegion(val)) {
-    ElMessage.warning(`区域 [${val}] 已存在`)
+    message.warning(`区域 [${val}] 已存在`)
     return
   }
   regionItems.value.push({ uid: uidSeq++, originalName: '', name: val })
@@ -337,7 +401,6 @@ function onRegionNameEdited(item: EditableRegion) {
   const trimmed = item.name.trim()
   if (!trimmed) return
   if (item.originalName && item.originalName !== trimmed) {
-    // Also update room region dropdown bindings if they referenced the old name
     for (const rm of roomItems.value) {
       if (rm.region === item.originalName) {
         rm.region = trimmed
@@ -352,26 +415,26 @@ function onRegionNameEdited(item: EditableRegion) {
 function removeRegion(idx: number) {
   const [removed] = regionItems.value.splice(idx, 1)
   if (removed && defaultRegion.value === removed.name.trim()) {
-    defaultRegion.value = ''
+    defaultRegion.value = null
   }
 }
 
 function toggleDefaultRegion(name: string) {
   if (!name) return
-  defaultRegion.value = defaultRegion.value === name ? '' : name
+  defaultRegion.value = defaultRegion.value === name ? null : name
 }
 
 function addRoom() {
   const name = newRoomName.value.trim()
   if (!name) {
-    ElMessage.warning('请输入机房名称')
+    message.warning('请输入机房名称')
     return
   }
   if (currentRoomNames.value.includes(name)) {
-    ElMessage.warning(`机房 [${name}] 已存在`)
+    message.warning(`机房 [${name}] 已存在`)
     return
   }
-  const reg = newRoomRegion.value.trim()
+  const reg = (newRoomRegion.value || '').trim()
   if (reg && !hasRegion(reg)) {
     regionItems.value.push({ uid: uidSeq++, originalName: '', name: reg })
   }
@@ -379,7 +442,7 @@ function addRoom() {
     uid: uidSeq++,
     originalName: '',
     name,
-    region: reg,
+    region: reg || null,
     remark: newRoomRemark.value.trim()
   })
   newRoomName.value = ''
@@ -389,13 +452,13 @@ function addRoom() {
 function removeRoom(idx: number) {
   const [removed] = roomItems.value.splice(idx, 1)
   if (removed && defaultRoom.value === removed.name.trim()) {
-    defaultRoom.value = ''
+    defaultRoom.value = null
   }
 }
 
 function toggleDefaultRoom(name: string) {
   if (!name) return
-  defaultRoom.value = defaultRoom.value === name ? '' : name
+  defaultRoom.value = defaultRoom.value === name ? null : name
 }
 
 watch(
@@ -406,7 +469,7 @@ watch(
     activeTab.value = 'space'
     newRegionInput.value = ''
     newRoomName.value = ''
-    newRoomRegion.value = ''
+    newRoomRegion.value = null
     newRoomRemark.value = ''
     loadingData.value = true
     try {
@@ -425,11 +488,11 @@ watch(
         uid: uidSeq++,
         originalName: rm.name,
         name: rm.name,
-        region: rm.region || '',
+        region: rm.region || null,
         remark: rm.remark || ''
       }))
-      defaultRegion.value = settings.default_region || ''
-      defaultRoom.value = settings.default_room || ''
+      defaultRegion.value = settings.default_region || null
+      defaultRoom.value = settings.default_room || null
 
       if (proj) {
         metaForm.name = proj.name
@@ -440,7 +503,7 @@ watch(
         metaForm.description = proj.description
       }
     } catch (e: any) {
-      ElMessage.error(`读取项目设置失败: ${e.message}`)
+      message.error(`读取项目设置失败: ${e.message}`)
     } finally {
       loadingData.value = false
     }
@@ -468,11 +531,10 @@ function buildRenames() {
 async function saveSettings() {
   if (!effectivePid.value) return
   if (!props.initMode && activeTab.value === 'meta' && !metaForm.name.trim()) {
-    ElMessage.warning('项目名称不能为空')
+    message.warning('项目名称不能为空')
     return
   }
 
-  // Include any un-submitted text typed in the add inputs so user doesn't lose it on direct Save
   if (newRegionInput.value.trim()) {
     addRegion()
   }
@@ -485,7 +547,7 @@ async function saveSettings() {
   const rooms = roomItems.value
     .map((rm) => ({
       name: rm.name.trim(),
-      region: rm.region.trim(),
+      region: (rm.region || '').trim(),
       remark: rm.remark.trim()
     }))
     .filter((rm) => {
@@ -502,8 +564,8 @@ async function saveSettings() {
     const savedSettings = await api.updateProjectSettings(pid, {
       regions,
       rooms,
-      default_region: defaultRegion.value,
-      default_room: defaultRoom.value,
+      default_region: defaultRegion.value || '',
+      default_room: defaultRoom.value || '',
       setup_completed: true,
       region_renames: regionRenames,
       room_renames: roomRenames
@@ -527,9 +589,9 @@ async function saveSettings() {
     actionTakenInInit = true
     emit('saved')
     emit('update:modelValue', false)
-    ElMessage.success(props.initMode ? '项目区域与机房初始化完成' : '项目设置已保存并同步')
+    message.success(props.initMode ? '项目区域与机房初始化完成' : '项目设置已保存并同步')
   } catch (e: any) {
-    ElMessage.error(e.message)
+    message.error(e.message)
   } finally {
     saving.value = false
   }
@@ -559,9 +621,9 @@ async function skipInitSetup() {
     }
     actionTakenInInit = true
     emit('update:modelValue', false)
-    ElMessage.info('已跳过初始化设置，可随时在顶部「项目设置」中配置区域与机房')
+    message.info('已跳过初始化设置，可随时在顶部「项目设置」中配置区域与机房')
   } catch (e: any) {
-    ElMessage.error(e.message)
+    message.error(e.message)
   } finally {
     saving.value = false
   }
@@ -580,101 +642,106 @@ function onDialogVisibilityChange(val: boolean) {
 .init-banner {
   background: #eff6ff;
   border: 1px solid #bfdbfe;
-  border-radius: 6px;
+  border-radius: 8px;
   padding: 10px 14px;
-  margin-bottom: 12px;
+  margin-bottom: 14px;
   font-size: 13px;
   color: #1e3a8a;
   line-height: 1.5;
   display: flex;
   flex-direction: column;
-  gap: 4px;
+  gap: 2px;
 }
-.settings-tabs {
-  margin-bottom: 8px;
-}
+
 .space-panel {
   display: flex;
   flex-direction: column;
   gap: 12px;
 }
+
 .cfg-card {
   border: 1px solid #e2e8f0;
-  border-radius: 8px;
-  padding: 12px;
+  border-radius: 10px;
+  padding: 12px 14px;
   background: #f8fafc;
 }
+
 .cfg-head {
   display: flex;
   justify-content: space-between;
   align-items: center;
   flex-wrap: wrap;
   gap: 8px;
-  margin-bottom: 8px;
+  margin-bottom: 10px;
   font-size: 13.5px;
   color: #0f172a;
 }
-.cfg-sub {
-  font-size: 11.5px;
-  color: #64748b;
-  margin-left: 8px;
-}
+
 .preset-row {
   display: flex;
   align-items: center;
   flex-wrap: wrap;
-  gap: 4px;
+  gap: 6px;
 }
+
 .preset-lbl {
   font-size: 11.5px;
   color: #64748b;
 }
+
 .add-row {
   display: flex;
   gap: 8px;
   align-items: center;
 }
+
 .empty-hint {
-  margin-top: 8px;
+  margin-top: 10px;
   font-size: 12px;
   color: #94a3b8;
   text-align: center;
-  padding: 10px;
+  padding: 12px;
   background: #ffffff;
-  border-radius: 4px;
+  border-radius: 6px;
   border: 1px dashed #cbd5e1;
 }
+
 .region-list {
-  margin-top: 8px;
+  margin-top: 10px;
   display: grid;
   grid-template-columns: repeat(2, 1fr);
   gap: 8px;
-  max-height: 220px;
+  max-height: 200px;
   overflow-y: auto;
 }
+
 .region-row {
   display: flex;
   align-items: center;
   gap: 6px;
   background: #ffffff;
-  padding: 5px 8px;
+  padding: 6px 10px;
   border: 1px solid #e2e8f0;
-  border-radius: 6px;
+  border-radius: 8px;
 }
+
 .default-strip {
   display: flex;
   align-items: center;
   gap: 10px;
   background: #f1f5f9;
-  padding: 8px 12px;
-  border-radius: 6px;
+  padding: 10px 14px;
+  border-radius: 8px;
+  flex-wrap: wrap;
 }
+
 .def-lbl {
   font-size: 12.5px;
   font-weight: 600;
   color: #334155;
 }
+
 .meta-panel {
-  padding: 6px 4px;
+  padding: 4px 2px;
 }
 </style>

@@ -1,14 +1,5 @@
 import { createApp } from 'vue'
 import { createPinia } from 'pinia'
-import ElementPlus from 'element-plus'
-import zhCn from 'element-plus/es/locale/lang/zh-cn'
-import 'element-plus/dist/index.css'
-
-import VxeUI from 'vxe-pc-ui'
-import 'vxe-pc-ui/lib/style.css'
-import VxeTable from 'vxe-table'
-import 'vxe-table/lib/style.css'
-
 import App from './App.vue'
 import { feLogger } from './utils/fe_logger'
 import './style.css'
@@ -17,7 +8,4 @@ feLogger.initGlobalHandlers()
 
 const app = createApp(App)
 app.use(createPinia())
-app.use(ElementPlus, { locale: zhCn })
-app.use(VxeUI)
-app.use(VxeTable)
 app.mount('#app')

@@ -7,19 +7,26 @@
     @drop="onDropToCanvas"
     @mousemove="onWrapperMouseMove"
   >
-    <!-- Floating Canvas Controls -->
+    <!-- Floating Glassmorphic Canvas Controls -->
     <div class="canvas-hud-top">
-      <div class="hud-left">
-        <el-switch
-          v-model="store.aggregateLinksMode"
-          active-text="聚合多线显示"
-          inactive-text="逐根展开显示"
-          size="small"
-        />
-        <el-switch v-model="showRoomFrames" active-text="区域/机房框" size="small" />
-        <el-button size="small" @click="autoLayoutByRoom">按区域/机房自动排版</el-button>
+      <div class="hud-pill">
+        <div class="hud-switch-item">
+          <n-switch v-model:value="store.aggregateLinksMode" size="small" />
+          <span>聚合多线</span>
+        </div>
+        <div class="hud-sep"></div>
+        <div class="hud-switch-item">
+          <n-switch v-model:value="showRoomFrames" size="small" />
+          <span>区域/机房框</span>
+        </div>
+        <div class="hud-sep"></div>
+        <n-button size="tiny" secondary type="primary" @click="autoLayoutByRoom">
+          <template #icon><LayoutGrid :size="13" /></template>
+          按机房自动排版
+        </n-button>
       </div>
-      <div class="hud-right">
+
+      <div class="hud-pill">
         <span class="usage-legend">
           <i class="dot normal"></i>普通
           <i class="dot peer"></i>peer-link
@@ -27,56 +34,76 @@
           <i class="dot stack"></i>stack-link
           <i class="dot cross"></i>跨机房
         </span>
-        <el-button-group size="small">
-          <el-button @click="zoomBy(-0.15)">缩小</el-button>
-          <el-button @click="fitView">居中自适应</el-button>
-          <el-button @click="zoomBy(0.15)">放大</el-button>
-        </el-button-group>
+        <div class="hud-sep"></div>
+        <n-button-group size="tiny">
+          <n-tooltip trigger="hover">
+            <template #trigger>
+              <n-button @click="zoomBy(-0.15)">
+                <template #icon><ZoomOut :size="14" /></template>
+              </n-button>
+            </template>
+            缩小画布
+          </n-tooltip>
+          <n-button @click="fitView">
+            <template #icon><Maximize2 :size="13" /></template>
+            自适应
+          </n-button>
+          <n-tooltip trigger="hover">
+            <template #trigger>
+              <n-button @click="zoomBy(0.15)">
+                <template #icon><ZoomIn :size="14" /></template>
+              </n-button>
+            </template>
+            放大画布
+          </n-tooltip>
+        </n-button-group>
       </div>
     </div>
 
-    <!-- Left Floating eNSP-Style Tool Strip -->
+    <!-- Left Floating Tool Strip -->
     <div class="canvas-tool-strip">
-      <button
-        class="tool-btn"
-        :class="{ active: interactionMode === 'select' }"
-        title="选择/拖拽移动节点 (Esc)"
-        @click="setInteractionMode('select')"
-      >
-        <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2">
-          <path d="M5 3l14 9-6 1.5L10.5 20 5 3z" />
-        </svg>
-        <span>选择</span>
-      </button>
-      <button
-        class="tool-btn"
-        :class="{ active: interactionMode === 'connect' }"
-        title="点击设备选择端口并连线"
-        @click="setInteractionMode(interactionMode === 'connect' ? 'select' : 'connect')"
-      >
-        <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2.2">
-          <line x1="4" y1="20" x2="20" y2="4" />
-          <circle cx="4" cy="20" r="2.2" fill="currentColor" />
-          <circle cx="20" cy="4" r="2.2" fill="currentColor" />
-        </svg>
-        <span>连线</span>
-      </button>
+      <n-tooltip placement="right" trigger="hover">
+        <template #trigger>
+          <button
+            class="tool-btn"
+            :class="{ active: interactionMode === 'select' }"
+            @click="setInteractionMode('select')"
+          >
+            <MousePointer2 :size="16" />
+            <span>选择</span>
+          </button>
+        </template>
+        选择与拖拽移动节点 (Esc)
+      </n-tooltip>
+      <n-tooltip placement="right" trigger="hover">
+        <template #trigger>
+          <button
+            class="tool-btn"
+            :class="{ active: interactionMode === 'connect' }"
+            @click="setInteractionMode(interactionMode === 'connect' ? 'select' : 'connect')"
+          >
+            <Cable :size="16" />
+            <span>连线</span>
+          </button>
+        </template>
+        点击设备选择端口并创建连线
+      </n-tooltip>
     </div>
 
     <!-- Connect Mode Status Banner -->
     <div v-if="interactionMode === 'connect'" class="connect-mode-banner">
       <template v-if="!pendingSrc">
-        <span>连线模式：请点击<strong>源设备</strong>弹出接口列表选择起始端口</span>
+        <span>连线模式：请点击 <strong>源设备</strong> 选择起始端口</span>
       </template>
       <template v-else>
         <span>
           已选源端：<strong>{{ pendingSrc.hostname }}</strong> (<code>{{ pendingSrc.portName }}</code>) →
-          请点击<strong>目标设备</strong>选择对端端口
+          请点击 <strong>目标设备</strong> 选择对端端口
         </span>
       </template>
-      <el-button link size="small" style="color: #93c5fd; margin-left: 8px" @click="cancelConnectFlow(true)">
+      <n-button text size="tiny" style="color: #93c5fd; margin-left: 10px" @click="cancelConnectFlow(true)">
         取消 (Esc)
-      </el-button>
+      </n-button>
     </div>
 
     <div ref="containerRef" class="x6-stage"></div>
@@ -96,7 +123,7 @@
       <circle :cx="rubberBandLine.x2" :cy="rubberBandLine.y2" r="3.5" fill="#2563eb" />
     </svg>
 
-    <!-- eNSP-Style Dark Floating On-Canvas Port Picker -->
+    <!-- Sleek Dark Floating On-Canvas Port Picker -->
     <div
       v-if="portPicker.visible"
       class="canvas-port-picker"
@@ -108,7 +135,9 @@
         <span class="pp-title">
           {{ portPicker.hostname }} · {{ portPicker.step === 'src' ? '选择源接口' : '选择对端接口' }}
         </span>
-        <button class="pp-close" title="关闭" @click="closePortPicker">✕</button>
+        <button class="pp-close" title="关闭" @click="closePortPicker">
+          <X :size="14" />
+        </button>
       </div>
       <div v-if="portPicker.ports.length > 10" class="pp-search">
         <input
@@ -144,65 +173,107 @@
 
     <div v-if="canvasDevicesCount === 0" class="canvas-empty-hint">
       <h3>拓扑画布尚无设备</h3>
-      <p>从左侧【标准/自建设备】拖拽设备到此画布，或点击顶部【Excel 导入】批量生成拓扑节点。</p>
-      <p class="sub">提示：点击左侧「连线」工具后依次点选两台设备即可在画布上直接挑选端口并连线。</p>
+      <p>从左侧【标准/自建设备】拖拽或双击设备添加到此画布，或点击顶部【Excel 导入】批量生成。</p>
+      <p class="sub">提示：点击左侧「连线」工具后依次点选两台设备，即可在画布上直接挑选端口并连线。</p>
     </div>
 
-    <!-- Clicked Edge / Aggregated Link Bundle Details Dialog -->
-    <el-dialog
-      v-model="bundleDialogVisible"
+    <!-- Centered Link Bundle Details Modal -->
+    <n-modal
+      v-model:show="bundleDialogVisible"
+      preset="card"
       :title="`链路明细 (${activeBundleTitle})`"
-      width="min(1120px, 92vw)"
-      top="4vh"
+      style="width: min(1040px, 92vw)"
     >
       <div class="bundle-bar">
         <span>共包含 <strong>{{ activeBundleLinks.length }}</strong> 条物理端口连线</span>
-        <el-button
+        <n-button
           v-if="activeBundlePair"
           type="primary"
           size="small"
           @click="addMoreLinksBetweenPair"
         >
-          + 在这两台设备间继续添加连线
-        </el-button>
+          <template #icon><Plus :size="14" /></template>
+          在这两台设备间继续添加连线
+        </n-button>
       </div>
-      <el-table :data="activeBundleLinks" border stripe size="small" style="margin-top: 8px">
-        <el-table-column label="源设备 : 源端口" min-width="180">
-          <template #default="{ row }">
-            <strong>{{ row.src_hostname }}</strong> : <code>{{ row.src_port_name }}</code>
-          </template>
-        </el-table-column>
-        <el-table-column label="目的设备 : 目的端口" min-width="180">
-          <template #default="{ row }">
-            <strong>{{ row.dst_hostname }}</strong> : <code>{{ row.dst_port_name }}</code>
-          </template>
-        </el-table-column>
-        <el-table-column prop="link_usage" label="用途" width="95" align="center" />
-        <el-table-column prop="link_group" label="逻辑组" width="105" />
-        <el-table-column prop="fiber_type" label="线缆类型" min-width="140" show-overflow-tooltip />
-        <el-table-column label="长度(m)" width="80" align="center">
-          <template #default="{ row }">{{ row.cable_length ?? '未填' }}</template>
-        </el-table-column>
-        <el-table-column label="操作" width="110" align="center">
-          <template #default="{ row }">
-            <el-button link type="primary" size="small" @click="editSingleFromBundle(row)">编辑</el-button>
-            <el-button link type="danger" size="small" @click="deleteSingleFromBundle(row)">删除</el-button>
-          </template>
-        </el-table-column>
-      </el-table>
-    </el-dialog>
+      <n-data-table
+        :columns="bundleColumns"
+        :data="activeBundleLinks"
+        :row-key="(r: ProjectLink) => r.id"
+        size="small"
+        :bordered="true"
+        :single-line="false"
+        max-height="420"
+        style="margin-top: 12px"
+      />
+    </n-modal>
   </div>
 </template>
 
 <script setup lang="ts">
-import { ref, reactive, onMounted, onBeforeUnmount, watch, computed } from 'vue'
+import { ref, reactive, onMounted, onBeforeUnmount, watch, computed, h } from 'vue'
 import { Graph, Edge } from '@antv/x6'
 import { Export } from '@antv/x6-plugin-export'
 import { Snapline } from '@antv/x6-plugin-snapline'
-import { ElMessage } from 'element-plus'
+import {
+  NSwitch,
+  NButton,
+  NButtonGroup,
+  NTooltip,
+  NModal,
+  NDataTable,
+  NTag,
+  useMessage,
+  type DataTableColumns
+} from 'naive-ui'
+import { LayoutGrid, ZoomIn, ZoomOut, Maximize2, MousePointer2, Cable, X, Plus } from 'lucide-vue-next'
 import { useWorkspaceStore } from '@/stores/workspace'
 import { api } from '@/api/client'
 import type { DeviceInterface, ProjectDevice, ProjectLink } from '@/types/models'
+
+const message = useMessage()
+
+const bundleColumns: DataTableColumns<ProjectLink> = [
+  {
+    title: '源设备 : 源端口',
+    key: 'src',
+    minWidth: 180,
+    render: (row) => h('span', [h('strong', row.src_hostname), ' : ', h('code', row.src_port_name)])
+  },
+  {
+    title: '目的设备 : 目的端口',
+    key: 'dst',
+    minWidth: 180,
+    render: (row) => h('span', [h('strong', row.dst_hostname), ' : ', h('code', row.dst_port_name)])
+  },
+  {
+    title: '用途',
+    key: 'link_usage',
+    width: 100,
+    align: 'center',
+    render: (row) => h(NTag, { size: 'small', bordered: false }, { default: () => row.link_usage })
+  },
+  { title: '逻辑组', key: 'link_group', width: 110, ellipsis: { tooltip: true } },
+  { title: '线缆类型', key: 'fiber_type', minWidth: 150, ellipsis: { tooltip: true } },
+  {
+    title: '长度(m)',
+    key: 'cable_length',
+    width: 85,
+    align: 'center',
+    render: (row) => (row.cable_length !== null ? `${row.cable_length}m` : '未填')
+  },
+  {
+    title: '操作',
+    key: 'actions',
+    width: 115,
+    align: 'center',
+    render: (row) =>
+      h('div', { style: 'display: flex; gap: 10px; justify-content: center;' }, [
+        h(NButton, { text: true, type: 'primary', size: 'small', onClick: () => editSingleFromBundle(row) }, { default: () => '编辑' }),
+        h(NButton, { text: true, type: 'error', size: 'small', onClick: () => deleteSingleFromBundle(row) }, { default: () => '删除' })
+      ])
+  }
+]
 
 const emit = defineEmits<{
   (e: 'request-drop-template', payload: { templateId: string; x: number; y: number }): void
@@ -375,7 +446,7 @@ async function openPortPickerForNode(deviceId: string, step: 'src' | 'dst') {
       portPicker.ports = list || []
     }
   } catch (e: any) {
-    ElMessage.error(`加载设备接口失败: ${e.message}`)
+    message.error(`加载设备接口失败: ${e.message}`)
     closePortPicker()
   } finally {
     portPicker.loading = false
@@ -683,7 +754,7 @@ function scheduleFlushPositions() {
         }
       }
     } catch (e: any) {
-      ElMessage.error(e.message)
+      message.error(e.message)
     }
   }, 300)
 }
@@ -1314,9 +1385,9 @@ async function autoLayoutByRoom() {
     await api.patchPositions(store.currentProject.id, patches)
     await store.reloadProjectAll()
     setTimeout(() => fitView(), 60)
-    ElMessage.success('已按区域与机房自动分组排版')
+    message.success('已按区域与机房自动分组排版')
   } catch (e: any) {
-    ElMessage.error(e.message)
+    message.error(e.message)
   }
 }
 
@@ -1364,9 +1435,9 @@ async function deleteSingleFromBundle(lnk: ProjectLink) {
     if (activeBundleLinks.value.length === 0) {
       bundleDialogVisible.value = false
     }
-    ElMessage.success('已删除该条物理连线')
+    message.success('已删除该条物理连线')
   } catch (e: any) {
-    ElMessage.error(e.message)
+    message.error(e.message)
   }
 }
 
@@ -1507,7 +1578,7 @@ onBeforeUnmount(() => {
 }
 .canvas-hud-top {
   position: absolute;
-  top: 10px;
+  top: 12px;
   left: 12px;
   right: 12px;
   z-index: 8;
@@ -1515,18 +1586,31 @@ onBeforeUnmount(() => {
   justify-content: space-between;
   align-items: center;
   pointer-events: none;
+  gap: 12px;
 }
-.hud-left,
-.hud-right {
-  background: rgba(255, 255, 255, 0.92);
-  border: 1px solid #cbd5e1;
-  border-radius: 6px;
+.hud-pill {
+  background: rgba(255, 255, 255, 0.9);
+  backdrop-filter: blur(10px);
+  border: 1px solid #e2e8f0;
+  border-radius: 10px;
   padding: 5px 10px;
   display: flex;
   align-items: center;
-  gap: 12px;
+  gap: 10px;
   pointer-events: auto;
-  box-shadow: 0 2px 6px rgba(15, 23, 42, 0.06);
+  box-shadow: 0 4px 14px rgba(15, 23, 42, 0.08);
+  font-size: 12px;
+  color: #334155;
+}
+.hud-switch-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+.hud-sep {
+  width: 1px;
+  height: 16px;
+  background: #e2e8f0;
 }
 .canvas-tool-strip {
   position: absolute;

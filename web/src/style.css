@@ -1,3 +1,19 @@
+:root {
+  --lt-bg: #f4f6fa;
+  --lt-surface: #ffffff;
+  --lt-surface-muted: #f8fafc;
+  --lt-border: #e2e8f0;
+  --lt-border-strong: #cbd5e1;
+  --lt-text: #0f172a;
+  --lt-text-secondary: #475569;
+  --lt-text-muted: #64748b;
+  --lt-primary: #2563eb;
+  --lt-primary-soft: #eff6ff;
+  --lt-topbar-bg: #0f172a;
+  --lt-topbar-border: #1e293b;
+  --lt-mono: 'JetBrains Mono', 'Cascadia Code', Consolas, Monaco, monospace;
+}
+
 * {
   box-sizing: border-box;
 }
@@ -9,44 +25,110 @@ body,
   padding: 0;
   width: 100%;
   height: 100%;
-  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Microsoft YaHei", Roboto, sans-serif;
-  color: #0f172a;
-  background: #f1f5f9;
+  font-family: 'Inter', 'PingFang SC', 'Microsoft YaHei', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto,
+    sans-serif;
+  color: var(--lt-text);
+  background: var(--lt-bg);
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
 }
 
-code {
-  font-family: Consolas, Monaco, monospace;
+code,
+.mono {
+  font-family: var(--lt-mono);
 }
 
-/* Ergonomic dialog layout across all modals */
-.el-dialog {
-  border-radius: 10px !important;
-  max-height: 92vh;
-  display: flex;
-  flex-direction: column;
-  padding: 0 !important;
-  overflow: hidden;
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
 }
 
-.el-dialog__header {
-  padding: 16px 24px 12px !important;
+/* Custom sleek scrollbars */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: #cbd5e1;
+  border-radius: 999px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: #94a3b8;
+}
+
+/* =========================================================
+   Centered, Ergonomic Modal & Dialog Layout (Naive UI)
+   Ensures EVERY modal & dialog is strictly viewport-centered
+   with frosted backdrop, sticky header/footer, and smooth scroll
+   ========================================================= */
+.n-modal-mask {
+  background-color: rgba(15, 23, 42, 0.48) !important;
+  backdrop-filter: blur(4px);
+}
+
+.n-modal-container .n-modal-scroll-content {
+  display: flex !important;
+  align-items: center !important;
+  justify-content: center !important;
+  min-height: 100% !important;
+  padding: 20px !important;
+}
+
+.n-modal {
+  margin: auto !important;
+  max-height: calc(100vh - 40px) !important;
+  display: flex !important;
+  flex-direction: column !important;
+  border-radius: 14px !important;
+  overflow: hidden !important;
+}
+
+.n-modal.n-card {
+  max-height: calc(100vh - 40px) !important;
+}
+
+.n-modal.n-card > .n-card-header {
+  padding: 16px 22px !important;
   border-bottom: 1px solid #e2e8f0;
-  margin-right: 0 !important;
+  background: #ffffff;
+  flex-shrink: 0;
 }
 
-.el-dialog__title {
-  font-weight: 700;
-  font-size: 16px !important;
+.n-modal.n-card > .n-card-header .n-card-header__main {
+  font-weight: 600;
+  font-size: 16px;
   color: #0f172a;
 }
 
-.el-dialog__body {
-  padding: 18px 24px !important;
-  overflow-y: auto;
-  flex: 1;
+.n-modal.n-card > .n-card__content {
+  padding: 18px 22px !important;
+  overflow-y: auto !important;
+  flex: 1 1 auto;
+  min-height: 0;
 }
 
-.el-dialog__footer {
-  padding: 12px 24px 16px !important;
+.n-modal.n-card > .n-card__footer {
+  padding: 14px 22px !important;
   border-top: 1px solid #e2e8f0;
+  background: #f8fafc;
+  flex-shrink: 0;
+}
+
+.modal-footer-end {
+  display: flex;
+  justify-content: flex-end;
+  align-items: center;
+  gap: 10px;
+}
+
+.modal-footer-between {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 12px;
 }

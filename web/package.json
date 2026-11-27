@@ -14,14 +14,11 @@
     "@antv/x6-plugin-history": "^2.2.4",
     "@antv/x6-plugin-selection": "^2.2.2",
     "@antv/x6-plugin-snapline": "^2.1.7",
-    "@element-plus/icons-vue": "^2.3.1",
     "axios": "^1.7.9",
-    "element-plus": "^2.9.4",
+    "lucide-vue-next": "^1.0.0",
+    "naive-ui": "^2.45.3",
     "pinia": "^2.3.1",
-    "vue": "^3.5.13",
-    "vxe-pc-ui": "^4.3.63",
-    "vxe-table": "^4.10.3",
-    "xe-utils": "^3.5.32"
+    "vue": "^3.5.13"
   },
   "devDependencies": {
     "@types/node": "^22.10.2",
