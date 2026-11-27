@@ -126,6 +126,7 @@ func (s *ProjectService) CreateProject(req *model.ProjectRegistry) (*model.Proje
 		Version:     req.Version,
 		Description: req.Description,
 	})
+	_, _ = pdb.Exec(`INSERT INTO project_meta(key, value) VALUES('settings_setup_completed', '0') ON CONFLICT(key) DO UPDATE SET value=excluded.value`)
 	_ = pdb.Close()
 
 	_, err = s.globalDB.Exec(`
@@ -433,4 +434,289 @@ func copyFile(src, dst string) error {
 func sanitizeFilename(name string) string {
 	replacer := strings.NewReplacer("/", "_", "\\", "_", ":", "_", "*", "_", "?", "_", "\"", "_", "<", "_", ">", "_", "|", "_")
 	return strings.TrimSpace(replacer.Replace(name))
+}
+
+// GetProjectSettings reads project-level region/room settings from project_meta and merges any locations already used by devices/cabinets.
+func (s *ProjectService) GetProjectSettings(projectID string) (*model.ProjectSettings, error) {
+	pdb, err := s.projMgr.GetProjectDB(projectID)
+	if err != nil {
+		return nil, err
+	}
+
+	meta := make(map[string]string)
+	rows, err := pdb.Query(`SELECT key, value FROM project_meta WHERE key LIKE 'settings_%'`)
+	if err != nil {
+		return nil, err
+	}
+	for rows.Next() {
+		var k, v string
+		if rows.Scan(&k, &v) == nil {
+			meta[k] = v
+		}
+	}
+	rows.Close()
+
+	settings := &model.ProjectSettings{
+		Regions:       []string{},
+		Rooms:         []model.ProjectRoomItem{},
+		DefaultRegion: strings.TrimSpace(meta["settings_default_region"]),
+		DefaultRoom:   strings.TrimSpace(meta["settings_default_room"]),
+	}
+
+	if raw := strings.TrimSpace(meta["settings_regions_json"]); raw != "" {
+		_ = json.Unmarshal([]byte(raw), &settings.Regions)
+	}
+	if raw := strings.TrimSpace(meta["settings_rooms_json"]); raw != "" {
+		_ = json.Unmarshal([]byte(raw), &settings.Rooms)
+	}
+
+	regionSet := make(map[string]bool)
+	var cleanRegions []string
+	addRegion := func(r string) {
+		r = strings.TrimSpace(r)
+		if r == "" || r == "默认区域" || regionSet[r] {
+			return
+		}
+		regionSet[r] = true
+		cleanRegions = append(cleanRegions, r)
+	}
+	for _, r := range settings.Regions {
+		addRegion(r)
+	}
+
+	roomSet := make(map[string]bool)
+	var cleanRooms []model.ProjectRoomItem
+	addRoom := func(name, region, remark string) {
+		name = strings.TrimSpace(name)
+		region = strings.TrimSpace(region)
+		if region == "默认区域" {
+			region = ""
+		}
+		if name == "" || roomSet[name] {
+			return
+		}
+		roomSet[name] = true
+		if region != "" {
+			addRegion(region)
+		}
+		cleanRooms = append(cleanRooms, model.ProjectRoomItem{
+			Name:   name,
+			Region: region,
+			Remark: strings.TrimSpace(remark),
+		})
+	}
+	for _, rm := range settings.Rooms {
+		addRoom(rm.Name, rm.Region, rm.Remark)
+	}
+
+	// Merge distinct regions/rooms already present on devices or cabinets
+	dRows, err := pdb.Query(`SELECT DISTINCT TRIM(region), TRIM(room) FROM project_devices WHERE TRIM(region) != '' OR TRIM(room) != ''`)
+	if err == nil {
+		for dRows.Next() {
+			var reg, rm string
+			if dRows.Scan(&reg, &rm) == nil {
+				addRegion(reg)
+				if rm != "" {
+					addRoom(rm, reg, "")
+				}
+			}
+		}
+		dRows.Close()
+	}
+	cRows, err := pdb.Query(`SELECT DISTINCT TRIM(region), TRIM(room) FROM project_cabinets WHERE TRIM(region) != '' OR TRIM(room) != ''`)
+	if err == nil {
+		for cRows.Next() {
+			var reg, rm string
+			if cRows.Scan(&reg, &rm) == nil {
+				addRegion(reg)
+				if rm != "" {
+					addRoom(rm, reg, "")
+				}
+			}
+		}
+		cRows.Close()
+	}
+
+	if cleanRegions == nil {
+		cleanRegions = []string{}
+	}
+	if cleanRooms == nil {
+		cleanRooms = []model.ProjectRoomItem{}
+	}
+	settings.Regions = cleanRegions
+	settings.Rooms = cleanRooms
+
+	if rawFlag, exists := meta["settings_setup_completed"]; exists {
+		settings.SetupCompleted = rawFlag == "1" || strings.EqualFold(rawFlag, "true")
+	} else {
+		var devCount int
+		_ = pdb.QueryRow(`SELECT COUNT(*) FROM project_devices`).Scan(&devCount)
+		settings.SetupCompleted = devCount > 0 || len(cleanRegions) > 0 || len(cleanRooms) > 0
+	}
+
+	return settings, nil
+}
+
+// UpdateProjectSettings persists project-level region/room definitions and cascades renames to devices, cabinets, and links.
+func (s *ProjectService) UpdateProjectSettings(projectID string, req model.UpdateProjectSettingsRequest) (*model.ProjectSettings, error) {
+	pdb, err := s.projMgr.GetProjectDB(projectID)
+	if err != nil {
+		return nil, err
+	}
+
+	regionSet := make(map[string]bool)
+	regions := []string{}
+	addRegion := func(r string) {
+		r = strings.TrimSpace(r)
+		if r == "" || regionSet[r] {
+			return
+		}
+		regionSet[r] = true
+		regions = append(regions, r)
+	}
+	for _, r := range req.Regions {
+		addRegion(r)
+	}
+
+	roomSet := make(map[string]bool)
+	rooms := []model.ProjectRoomItem{}
+	for _, rm := range req.Rooms {
+		name := strings.TrimSpace(rm.Name)
+		if name == "" || roomSet[name] {
+			continue
+		}
+		reg := strings.TrimSpace(rm.Region)
+		if reg != "" {
+			addRegion(reg)
+		}
+		roomSet[name] = true
+		rooms = append(rooms, model.ProjectRoomItem{
+			Name:   name,
+			Region: reg,
+			Remark: strings.TrimSpace(rm.Remark),
+		})
+	}
+
+	defaultRegion := strings.TrimSpace(req.DefaultRegion)
+	if defaultRegion != "" && !regionSet[defaultRegion] {
+		defaultRegion = ""
+	}
+	defaultRoom := strings.TrimSpace(req.DefaultRoom)
+	if defaultRoom != "" && !roomSet[defaultRoom] {
+		defaultRoom = ""
+	}
+
+	tx, err := pdb.Begin()
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	renamed := false
+	now := time.Now().Format("2006-01-02 15:04:05")
+
+	for oldName, newName := range req.RegionRenames {
+		oldClean := strings.TrimSpace(oldName)
+		newClean := strings.TrimSpace(newName)
+		if oldClean == "" || newClean == "" || oldClean == newClean {
+			continue
+		}
+		renamed = true
+		if _, err := tx.Exec(`UPDATE project_devices SET region = ?, updated_at = ? WHERE TRIM(region) = ?`, newClean, now, oldClean); err != nil {
+			return nil, err
+		}
+		if _, err := tx.Exec(`UPDATE OR IGNORE project_cabinets SET region = ? WHERE TRIM(region) = ?`, newClean, oldClean); err != nil {
+			return nil, err
+		}
+		if _, err := tx.Exec(`DELETE FROM project_cabinets WHERE TRIM(region) = ?`, oldClean); err != nil {
+			return nil, err
+		}
+	}
+
+	for oldName, newName := range req.RoomRenames {
+		oldClean := strings.TrimSpace(oldName)
+		newClean := strings.TrimSpace(newName)
+		if oldClean == "" || newClean == "" || oldClean == newClean {
+			continue
+		}
+		renamed = true
+		if _, err := tx.Exec(`UPDATE project_devices SET room = ?, updated_at = ? WHERE TRIM(room) = ?`, newClean, now, oldClean); err != nil {
+			return nil, err
+		}
+		if _, err := tx.Exec(`UPDATE OR IGNORE project_cabinets SET room = ? WHERE TRIM(room) = ?`, newClean, oldClean); err != nil {
+			return nil, err
+		}
+		if _, err := tx.Exec(`DELETE FROM project_cabinets WHERE TRIM(room) = ?`, oldClean); err != nil {
+			return nil, err
+		}
+	}
+
+	if renamed {
+		if err := recalculateAllLinksSpaceTx(tx, now); err != nil {
+			return nil, err
+		}
+	}
+
+	regionsJSON, _ := json.Marshal(regions)
+	roomsJSON, _ := json.Marshal(rooms)
+	setupStr := "0"
+	if req.SetupCompleted {
+		setupStr = "1"
+	}
+
+	pairs := map[string]string{
+		"settings_regions_json":    string(regionsJSON),
+		"settings_rooms_json":      string(roomsJSON),
+		"settings_default_region":  defaultRegion,
+		"settings_default_room":    defaultRoom,
+		"settings_setup_completed": setupStr,
+	}
+	for k, v := range pairs {
+		if _, err := tx.Exec(`INSERT INTO project_meta(key, value) VALUES(?, ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value`, k, v); err != nil {
+			return nil, err
+		}
+	}
+
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+
+	logger.Info("project_svc", "Updated project settings proj=%s regions=%d rooms=%d setup_completed=%s",
+		projectID, len(regions), len(rooms), setupStr)
+	return s.GetProjectSettings(projectID)
+}
+
+func recalculateAllLinksSpaceTx(tx *sql.Tx, now string) error {
+	rows, err := tx.Query(`
+		SELECT l.id, sd.region, sd.room, sd.cabinet, dd.region, dd.room, dd.cabinet
+		FROM project_links l
+		JOIN project_devices sd ON l.src_device_id = sd.id
+		JOIN project_devices dd ON l.dst_device_id = dd.id
+	`)
+	if err != nil {
+		return err
+	}
+	type item struct {
+		id, sr, srm, sc, dr, drm, dc string
+	}
+	var list []item
+	for rows.Next() {
+		var it item
+		if err := rows.Scan(&it.id, &it.sr, &it.srm, &it.sc, &it.dr, &it.drm, &it.dc); err != nil {
+			rows.Close()
+			return err
+		}
+		list = append(list, it)
+	}
+	rows.Close()
+
+	for _, it := range list {
+		sp, cr, cc := ComputeSpaceClassification(it.sr, it.srm, it.sc, it.dr, it.drm, it.dc)
+		if _, err := tx.Exec(`
+			UPDATE project_links SET space_type=?, is_cross_room=?, is_cross_cabinet=?, updated_at=? WHERE id=?
+		`, sp, cr, cc, now, it.id); err != nil {
+			return err
+		}
+	}
+	return nil
 }

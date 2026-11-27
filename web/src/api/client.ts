@@ -13,7 +13,9 @@ import type {
   ProjectDevice,
   ProjectLink,
   ProjectRegistry,
-  SystemInfo
+  ProjectSettings,
+  SystemInfo,
+  UpdateProjectSettingsPayload
 } from '@/types/models'
 
 export const CLIENT_ID = 'tab_' + Math.random().toString(36).slice(2, 10)
@@ -86,6 +88,9 @@ export const api = {
   createProject: (payload: Partial<ProjectRegistry>) => http.post<any, ProjectRegistry>('/projects', payload),
   updateProject: (pid: string, payload: Partial<ProjectRegistry>) =>
     http.put<any, ProjectRegistry>(`/projects/${pid}`, payload),
+  getProjectSettings: (pid: string) => http.get<any, ProjectSettings>(`/projects/${pid}/settings`),
+  updateProjectSettings: (pid: string, payload: UpdateProjectSettingsPayload) =>
+    http.put<any, ProjectSettings>(`/projects/${pid}/settings`, payload),
   cloneProject: (pid: string, newName: string) =>
     http.post<any, ProjectRegistry>(`/projects/${pid}/clone`, { new_name: newName }),
   deleteProject: (pid: string) => http.delete<any, { deleted: boolean }>(`/projects/${pid}`),

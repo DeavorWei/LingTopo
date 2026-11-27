@@ -62,6 +62,7 @@
           <div class="card-footer">
             <el-button type="primary" size="small" @click="store.openProject(p.id)">进入拓扑工作台</el-button>
             <div class="card-links">
+              <el-button link size="small" @click="openProjectSettings(p)">区域/机房</el-button>
               <el-button link size="small" @click="openEditDialog(p)">编辑信息</el-button>
               <el-button link size="small" @click="handleClone(p)">克隆</el-button>
               <el-button link size="small" type="primary" @click="api.downloadProjectFile(p.id)">导出.ltopo</el-button>
@@ -113,6 +114,12 @@
         </el-button>
       </template>
     </el-dialog>
+
+    <ProjectSettingsModal
+      v-model="settingsModalVisible"
+      :target-project-id="settingsTargetId"
+      @saved="store.refreshProjects()"
+    />
   </div>
 </template>
 
@@ -121,6 +128,7 @@ import { ref, reactive } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { useWorkspaceStore } from '@/stores/workspace'
 import { api } from '@/api/client'
+import ProjectSettingsModal from '@/components/ProjectSettingsModal.vue'
 import type { ProjectRegistry } from '@/types/models'
 
 defineEmits<{ (e: 'open-device-center'): void }>()
@@ -130,6 +138,13 @@ const importInputRef = ref<HTMLInputElement | null>(null)
 const projDialogVisible = ref(false)
 const submitting = ref(false)
 const editingId = ref<string | null>(null)
+const settingsModalVisible = ref(false)
+const settingsTargetId = ref('')
+
+function openProjectSettings(p: ProjectRegistry) {
+  settingsTargetId.value = p.id
+  settingsModalVisible.value = true
+}
 
 const projForm = reactive({
   name: '',

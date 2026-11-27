@@ -233,3 +233,30 @@ type BOMSummaryResponse struct {
 	MissingLengthCount int                      `json:"missing_length_count"`
 	MediaWarningCount  int                      `json:"media_warning_count"`
 }
+
+// ProjectRoomItem represents a configured server room within a project, optionally bound to a region.
+type ProjectRoomItem struct {
+	Name   string `json:"name"`
+	Region string `json:"region"`
+	Remark string `json:"remark"`
+}
+
+// ProjectSettings stores project-level spatial planning (regions & rooms) and initialization state in project_meta.
+type ProjectSettings struct {
+	Regions        []string          `json:"regions"`
+	Rooms          []ProjectRoomItem `json:"rooms"`
+	DefaultRegion  string            `json:"default_region"`
+	DefaultRoom    string            `json:"default_room"`
+	SetupCompleted bool              `json:"setup_completed"`
+}
+
+// UpdateProjectSettingsRequest updates project-level regions/rooms and cascades renames across devices, cabinets, and links.
+type UpdateProjectSettingsRequest struct {
+	Regions        []string          `json:"regions"`
+	Rooms          []ProjectRoomItem `json:"rooms"`
+	DefaultRegion  string            `json:"default_region"`
+	DefaultRoom    string            `json:"default_room"`
+	SetupCompleted bool              `json:"setup_completed"`
+	RegionRenames  map[string]string `json:"region_renames,omitempty"`
+	RoomRenames    map[string]string `json:"room_renames,omitempty"`
+}

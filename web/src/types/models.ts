@@ -299,3 +299,22 @@ export interface ExcelImportReport {
   media_warnings: string[]
   row_errors: string[]
 }
+
+export interface ProjectRoomItem {
+  name: string
+  region: string
+  remark: string
+}
+
+export interface ProjectSettings {
+  regions: string[]
+  rooms: ProjectRoomItem[]
+  default_region: string
+  default_room: string
+  setup_completed: boolean
+}
+
+export interface UpdateProjectSettingsPayload extends ProjectSettings {
+  region_renames?: Record<string, string>
+  room_renames?: Record<string, string>
+}

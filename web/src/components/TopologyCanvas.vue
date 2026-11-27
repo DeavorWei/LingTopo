@@ -1,5 +1,12 @@
 <template>
-  <div class="canvas-wrapper" @dragover.prevent @drop="onDropToCanvas">
+  <div
+    ref="wrapperRef"
+    class="canvas-wrapper"
+    :class="{ 'connect-cursor': interactionMode === 'connect' }"
+    @dragover.prevent
+    @drop="onDropToCanvas"
+    @mousemove="onWrapperMouseMove"
+  >
     <!-- Floating Canvas Controls -->
     <div class="canvas-hud-top">
       <div class="hud-left">
@@ -14,6 +21,7 @@
       </div>
       <div class="hud-right">
         <span class="usage-legend">
+          <i class="dot normal"></i>普通
           <i class="dot peer"></i>peer-link
           <i class="dot dad"></i>dad
           <i class="dot stack"></i>stack-link
@@ -27,12 +35,117 @@
       </div>
     </div>
 
+    <!-- Left Floating eNSP-Style Tool Strip -->
+    <div class="canvas-tool-strip">
+      <button
+        class="tool-btn"
+        :class="{ active: interactionMode === 'select' }"
+        title="选择/拖拽移动节点 (Esc)"
+        @click="setInteractionMode('select')"
+      >
+        <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2">
+          <path d="M5 3l14 9-6 1.5L10.5 20 5 3z" />
+        </svg>
+        <span>选择</span>
+      </button>
+      <button
+        class="tool-btn"
+        :class="{ active: interactionMode === 'connect' }"
+        title="点击设备选择端口并连线"
+        @click="setInteractionMode(interactionMode === 'connect' ? 'select' : 'connect')"
+      >
+        <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2.2">
+          <line x1="4" y1="20" x2="20" y2="4" />
+          <circle cx="4" cy="20" r="2.2" fill="currentColor" />
+          <circle cx="20" cy="4" r="2.2" fill="currentColor" />
+        </svg>
+        <span>连线</span>
+      </button>
+    </div>
+
+    <!-- Connect Mode Status Banner -->
+    <div v-if="interactionMode === 'connect'" class="connect-mode-banner">
+      <template v-if="!pendingSrc">
+        <span>连线模式：请点击<strong>源设备</strong>弹出接口列表选择起始端口</span>
+      </template>
+      <template v-else>
+        <span>
+          已选源端：<strong>{{ pendingSrc.hostname }}</strong> (<code>{{ pendingSrc.portName }}</code>) →
+          请点击<strong>目标设备</strong>选择对端端口
+        </span>
+      </template>
+      <el-button link size="small" style="color: #93c5fd; margin-left: 8px" @click="cancelConnectFlow(true)">
+        取消 (Esc)
+      </el-button>
+    </div>
+
     <div ref="containerRef" class="x6-stage"></div>
+
+    <!-- Live Rubber-band Preview Line while pending source port -->
+    <svg v-if="rubberBandLine" class="connect-preview-overlay">
+      <line
+        :x1="rubberBandLine.x1"
+        :y1="rubberBandLine.y1"
+        :x2="rubberBandLine.x2"
+        :y2="rubberBandLine.y2"
+        stroke="#2563eb"
+        stroke-width="2"
+        stroke-dasharray="6 4"
+      />
+      <circle :cx="rubberBandLine.x1" :cy="rubberBandLine.y1" r="3.5" fill="#f59e0b" />
+      <circle :cx="rubberBandLine.x2" :cy="rubberBandLine.y2" r="3.5" fill="#2563eb" />
+    </svg>
+
+    <!-- eNSP-Style Dark Floating On-Canvas Port Picker -->
+    <div
+      v-if="portPicker.visible"
+      class="canvas-port-picker"
+      :style="{ left: `${portPicker.x}px`, top: `${portPicker.y}px` }"
+      @mousedown.stop
+      @click.stop
+    >
+      <div class="pp-header">
+        <span class="pp-title">
+          {{ portPicker.hostname }} · {{ portPicker.step === 'src' ? '选择源接口' : '选择对端接口' }}
+        </span>
+        <button class="pp-close" title="关闭" @click="closePortPicker">✕</button>
+      </div>
+      <div v-if="portPicker.ports.length > 10" class="pp-search">
+        <input
+          v-model="portPicker.keyword"
+          type="text"
+          class="pp-search-input"
+          placeholder="筛选接口名 / 速率..."
+        />
+      </div>
+      <div v-if="portPicker.loading" class="pp-loading">加载接口列表...</div>
+      <div v-else-if="filteredPickerPorts.length === 0" class="pp-empty">暂无匹配接口</div>
+      <div v-else class="pp-list">
+        <div
+          v-for="p in filteredPickerPorts"
+          :key="p.id"
+          class="pp-item"
+          :class="{ disabled: !!p.occupied_link_id }"
+          @click="onSelectPortFromPicker(p)"
+        >
+          <span class="pp-port-left">
+            <svg class="pp-jack-icon" viewBox="0 0 16 16" width="14" height="14">
+              <rect x="1.5" y="2.5" width="13" height="11" rx="1.5" fill="none" stroke="currentColor" stroke-width="1.3" />
+              <rect x="4" y="4.5" width="8" height="4.5" fill="currentColor" opacity="0.85" />
+              <rect x="5.8" y="9" width="4.4" height="2.3" fill="currentColor" opacity="0.85" />
+            </svg>
+            <span class="pp-port-name">{{ p.port_name }}</span>
+          </span>
+          <span v-if="p.occupied_link_id" class="pp-occ">已占</span>
+          <span v-else class="pp-rate">{{ p.port_rate }}</span>
+        </div>
+      </div>
+    </div>
 
     <div v-if="canvasDevicesCount === 0" class="canvas-empty-hint">
       <h3>拓扑画布尚无设备</h3>
-      <p>从左侧【标准与自定义设备库】拖拽设备到此画布，或点击顶部【导入Excel】批量生成拓扑节点。</p>
-      <p class="sub">提示：从设备节点四周蓝色连接锚点拖拽到另一台设备，即可打开端口选择器建立连线。</p>
+      <p>从左侧【标准/自建设备】拖拽设备到此画布，或点击顶部【Excel 导入】批量生成拓扑节点。</p>
+      <p class="sub">提示：点击左侧「连线」工具后依次点选两台设备即可在画布上直接挑选端口并连线。</p>
     </div>
 
     <!-- Clicked Edge / Aggregated Link Bundle Details Dialog -->
@@ -81,25 +194,35 @@
 </template>
 
 <script setup lang="ts">
-import { ref, onMounted, onBeforeUnmount, watch, computed } from 'vue'
-import { Graph } from '@antv/x6'
+import { ref, reactive, onMounted, onBeforeUnmount, watch, computed } from 'vue'
+import { Graph, Edge } from '@antv/x6'
 import { Export } from '@antv/x6-plugin-export'
 import { Snapline } from '@antv/x6-plugin-snapline'
 import { ElMessage } from 'element-plus'
 import { useWorkspaceStore } from '@/stores/workspace'
 import { api } from '@/api/client'
-import type { ProjectDevice, ProjectLink } from '@/types/models'
+import type { DeviceInterface, ProjectDevice, ProjectLink } from '@/types/models'
 
 const emit = defineEmits<{
   (e: 'request-drop-template', payload: { templateId: string; x: number; y: number }): void
   (e: 'request-place-existing', payload: { deviceId: string; x: number; y: number }): void
-  (e: 'request-connect-devices', payload: { srcDeviceId: string; dstDeviceId: string }): void
+  (
+    e: 'request-connect-devices',
+    payload: {
+      srcDeviceId: string
+      srcInterfaceId?: string
+      dstDeviceId: string
+      dstInterfaceId?: string
+    }
+  ): void
   (e: 'edit-link', link: ProjectLink): void
 }>()
 
 const store = useWorkspaceStore()
+const wrapperRef = ref<HTMLDivElement | null>(null)
 const containerRef = ref<HTMLDivElement | null>(null)
 const showRoomFrames = ref(true)
+const interactionMode = ref<'select' | 'connect'>('select')
 
 let graph: Graph | null = null
 let resizeObserver: ResizeObserver | null = null
@@ -112,10 +235,211 @@ const activeBundleTitle = ref('')
 const activeBundleLinks = ref<ProjectLink[]>([])
 const activeBundlePair = ref<{ a: string; b: string } | null>(null)
 
+const pendingSrc = ref<{
+  deviceId: string
+  hostname: string
+  interfaceId: string
+  portName: string
+  portRate: string
+} | null>(null)
+const queuedDstDeviceId = ref<string | null>(null)
+const pointerPos = ref<{ x: number; y: number } | null>(null)
+
+const portPicker = reactive<{
+  visible: boolean
+  deviceId: string
+  hostname: string
+  step: 'src' | 'dst'
+  x: number
+  y: number
+  loading: boolean
+  keyword: string
+  ports: DeviceInterface[]
+}>({
+  visible: false,
+  deviceId: '',
+  hostname: '',
+  step: 'src',
+  x: 0,
+  y: 0,
+  loading: false,
+  keyword: '',
+  ports: []
+})
+
+const filteredPickerPorts = computed(() => {
+  const kw = portPicker.keyword.trim().toLowerCase()
+  if (!kw) return portPicker.ports
+  return portPicker.ports.filter(
+    (p) => p.port_name.toLowerCase().includes(kw) || p.port_rate.toLowerCase().includes(kw)
+  )
+})
+
+const rubberBandLine = computed(() => {
+  if (!pendingSrc.value || !pointerPos.value || !graph || !wrapperRef.value) return null
+  const n = graph.getCellById(pendingSrc.value.deviceId)
+  if (!n || !n.isNode()) return null
+  const center = n.getBBox().center
+  const gPt = graph.localToGraph(center)
+  return {
+    x1: gPt.x,
+    y1: gPt.y,
+    x2: pointerPos.value.x,
+    y2: pointerPos.value.y
+  }
+})
+
 const canvasDevicesCount = computed(() => store.devices.filter((d) => d.on_canvas).length)
 
 const NODE_W = 190
 const NODE_H = 74
+
+function setInteractionMode(mode: 'select' | 'connect') {
+  interactionMode.value = mode
+  if (mode === 'select') {
+    cancelConnectFlow(false)
+  } else {
+    closePortPicker()
+    setAllPortMagnetsOpacity(0)
+  }
+}
+
+function cancelConnectFlow(exitConnectMode = false) {
+  pendingSrc.value = null
+  queuedDstDeviceId.value = null
+  closePortPicker()
+  if (exitConnectMode) {
+    interactionMode.value = 'select'
+  }
+  refreshNodeHighlights()
+}
+
+function closePortPicker() {
+  portPicker.visible = false
+  portPicker.deviceId = ''
+  portPicker.keyword = ''
+  portPicker.ports = []
+  refreshNodeHighlights()
+}
+
+function refreshNodeHighlights() {
+  if (!graph) return
+  const activeDevId = portPicker.visible ? portPicker.deviceId : pendingSrc.value?.deviceId || ''
+  for (const node of graph.getNodes()) {
+    const data = node.getData()
+    if (!data?.deviceId) continue
+    const dev = store.devices.find((d) => d.id === data.deviceId)
+    if (!dev) continue
+    const theme = categoryTheme(dev)
+    const isHighlighted = store.selectedDeviceId === dev.id || activeDevId === dev.id
+    node.attr('card/stroke', isHighlighted ? '#f59e0b' : theme.border)
+    node.attr('card/strokeWidth', isHighlighted ? 3.2 : 1.6)
+  }
+}
+
+async function openPortPickerForNode(deviceId: string, step: 'src' | 'dst') {
+  if (!graph || !wrapperRef.value || !store.currentProject) return
+  const dev = store.devices.find((d) => d.id === deviceId)
+  const node = graph.getCellById(deviceId)
+  if (!dev || !node || !node.isNode()) return
+
+  const bbox = node.getBBox()
+  const rightTop = graph.localToGraph(bbox.x + bbox.width + 10, bbox.y)
+  const leftTop = graph.localToGraph(bbox.x - 230, bbox.y)
+  const stageW = wrapperRef.value.clientWidth || 800
+  const stageH = wrapperRef.value.clientHeight || 500
+
+  let px = rightTop.x
+  if (px + 225 > stageW - 12 && leftTop.x >= 12) {
+    px = leftTop.x
+  }
+  px = Math.max(12, Math.min(px, stageW - 230))
+  const py = Math.max(52, Math.min(rightTop.y, stageH - 290))
+
+  portPicker.visible = true
+  portPicker.deviceId = deviceId
+  portPicker.hostname = dev.hostname
+  portPicker.step = step
+  portPicker.x = Math.round(px)
+  portPicker.y = Math.round(py)
+  portPicker.keyword = ''
+  portPicker.loading = true
+  portPicker.ports = []
+  refreshNodeHighlights()
+
+  try {
+    const list = await api.listDeviceInterfaces(store.currentProject.id, deviceId)
+    // Ensure still opening for the same device
+    if (portPicker.visible && portPicker.deviceId === deviceId) {
+      portPicker.ports = list || []
+    }
+  } catch (e: any) {
+    ElMessage.error(`加载设备接口失败: ${e.message}`)
+    closePortPicker()
+  } finally {
+    portPicker.loading = false
+  }
+}
+
+function onSelectPortFromPicker(port: DeviceInterface) {
+  if (port.occupied_link_id) return
+  const devId = portPicker.deviceId
+  const hostname = portPicker.hostname
+
+  if (portPicker.step === 'src') {
+    pendingSrc.value = {
+      deviceId: devId,
+      hostname,
+      interfaceId: port.id,
+      portName: port.port_name,
+      portRate: port.port_rate
+    }
+    const nextDst = queuedDstDeviceId.value
+    queuedDstDeviceId.value = null
+    closePortPicker()
+    if (nextDst && nextDst !== devId) {
+      void openPortPickerForNode(nextDst, 'dst')
+    } else {
+      refreshNodeHighlights()
+    }
+    return
+  }
+
+  // step === 'dst'
+  if (!pendingSrc.value) {
+    closePortPicker()
+    return
+  }
+  const src = pendingSrc.value
+  pendingSrc.value = null
+  queuedDstDeviceId.value = null
+  closePortPicker()
+  emit('request-connect-devices', {
+    srcDeviceId: src.deviceId,
+    srcInterfaceId: src.interfaceId,
+    dstDeviceId: devId,
+    dstInterfaceId: port.id
+  })
+}
+
+function onWrapperMouseMove(ev: MouseEvent) {
+  if (!pendingSrc.value || !wrapperRef.value) return
+  const rect = wrapperRef.value.getBoundingClientRect()
+  pointerPos.value = {
+    x: ev.clientX - rect.left,
+    y: ev.clientY - rect.top
+  }
+}
+
+function onGlobalKeyDown(ev: KeyboardEvent) {
+  if (ev.key === 'Escape') {
+    if (portPicker.visible || pendingSrc.value) {
+      cancelConnectFlow(false)
+    } else if (interactionMode.value === 'connect') {
+      setInteractionMode('select')
+    }
+  }
+}
 
 function categoryTheme(dev: ProjectDevice) {
   if (dev.u_conflict) {
@@ -143,6 +467,7 @@ function makeDevicePortAttrs() {
     stroke: '#2563eb',
     strokeWidth: 1.5,
     fill: '#ffffff',
+    opacity: 0,
     style: { cursor: 'crosshair' }
   }
   return {
@@ -158,6 +483,21 @@ function makeDevicePortAttrs() {
       { id: 'p_bottom', group: 'bottom' },
       { id: 'p_left', group: 'left' }
     ]
+  }
+}
+
+function setNodeMagnetsOpacity(node: any, opacity: number) {
+  if (!node?.getPorts) return
+  for (const pt of node.getPorts()) {
+    node.portProp(pt.id, 'attrs/circle/opacity', opacity)
+  }
+}
+
+function setAllPortMagnetsOpacity(opacity: number) {
+  if (!graph) return
+  for (const node of graph.getNodes()) {
+    if (node.getData()?.isRoomFrame) continue
+    setNodeMagnetsOpacity(node, opacity)
   }
 }
 
@@ -182,6 +522,9 @@ function initGraph() {
       zoomAtMousePosition: true,
       minScale: 0.25,
       maxScale: 2.5
+    },
+    interacting: {
+      nodeMovable: () => interactionMode.value === 'select'
     },
     connecting: {
       allowBlank: false,
@@ -209,16 +552,59 @@ function initGraph() {
   graph.use(new Export())
   graph.use(new Snapline({ enabled: true }))
 
+  graph.on('node:mouseenter', ({ node }) => {
+    if (interactionMode.value !== 'select' || node.getData()?.isRoomFrame) return
+    setNodeMagnetsOpacity(node, 1)
+  })
+
+  graph.on('node:mouseleave', ({ node }) => {
+    if (node.getData()?.isRoomFrame) return
+    setNodeMagnetsOpacity(node, 0)
+  })
+
   graph.on('node:click', ({ node }) => {
     const data = node.getData()
-    if (data?.isRoomFrame) return
-    if (data?.deviceId) {
-      store.selectedDeviceId = data.deviceId
+    if (data?.isRoomFrame || !data?.deviceId) return
+    if (interactionMode.value === 'connect') {
+      if (!pendingSrc.value) {
+        void openPortPickerForNode(data.deviceId, 'src')
+      } else if (pendingSrc.value.deviceId === data.deviceId) {
+        // Re-open source port picker if clicking the same source device
+        void openPortPickerForNode(data.deviceId, 'src')
+      } else {
+        void openPortPickerForNode(data.deviceId, 'dst')
+      }
+      return
     }
+    store.selectedDeviceId = data.deviceId
   })
 
   graph.on('blank:click', () => {
+    if (portPicker.visible) {
+      closePortPicker()
+      return
+    }
+    if (pendingSrc.value) {
+      pendingSrc.value = null
+      refreshNodeHighlights()
+      return
+    }
     store.selectedDeviceId = null
+  })
+
+  graph.on('translate', () => {
+    if (portPicker.visible) closePortPicker()
+  })
+
+  graph.on('scale', () => {
+    if (portPicker.visible) closePortPicker()
+  })
+
+  graph.on('node:change:position', ({ node }) => {
+    if (isSyncingGraph) return
+    const data = node.getData()
+    if (!data?.deviceId) return
+    updateParallelEdgesForNode(node)
   })
 
   graph.on('node:moved', ({ node }) => {
@@ -239,7 +625,9 @@ function initGraph() {
       graph?.removeEdge(edge)
     }, 0)
     if (srcNodeId && dstNodeId && srcNodeId !== dstNodeId && !srcNodeId.startsWith('room_frame_')) {
-      emit('request-connect-devices', { srcDeviceId: srcNodeId, dstDeviceId: dstNodeId })
+      pendingSrc.value = null
+      queuedDstDeviceId.value = dstNodeId
+      void openPortPickerForNode(srcNodeId, 'src')
     }
   })
 
@@ -251,6 +639,16 @@ function initGraph() {
     activeBundleTitle.value = data.title || `${activeBundleLinks.value.length} 条连线`
     activeBundlePair.value = data.pair || null
     bundleDialogVisible.value = true
+  })
+
+  graph.on('edge:dblclick', ({ edge }) => {
+    const data = edge.getData()
+    if (!data?.linkIds?.length || data.linkIds.length !== 1) return
+    const lnk = store.links.find((l) => l.id === data.linkIds[0])
+    if (lnk) {
+      bundleDialogVisible.value = false
+      emit('edit-link', lnk)
+    }
   })
 
   resizeObserver = new ResizeObserver(() => {
@@ -289,6 +687,211 @@ function scheduleFlushPositions() {
   }, 300)
 }
 
+interface PairParallelMetrics {
+  nx: number
+  ny: number
+  spacing: number
+  dotDist: number
+  portDist: number
+}
+
+function computePairParallelMetrics(pairA: string, pairB: string, total: number): PairParallelMetrics {
+  if (!graph) {
+    return { nx: 0, ny: 1, spacing: 18, dotDist: 7, portDist: 32 }
+  }
+  const nA = graph.getCellById(pairA)
+  const nB = graph.getCellById(pairB)
+  if (!nA || !nB || !nA.isNode() || !nB.isNode()) {
+    return { nx: 0, ny: 1, spacing: 18, dotDist: 7, portDist: 32 }
+  }
+  const cA = nA.getBBox().center
+  const cB = nB.getBBox().center
+  const dx = cB.x - cA.x
+  const dy = cB.y - cA.y
+  const dist = Math.hypot(dx, dy) || 1
+  const nx = -dy / dist
+  const ny = dx / dist
+
+  const projHalfSpan = Math.abs(nx) * (NODE_W / 2 - 12) + Math.abs(ny) * (NODE_H / 2 - 9)
+  const spacing = total <= 1 ? 0 : Math.min(22, Math.max(12, (projHalfSpan * 2) / (total - 1)))
+
+  const segLen = Math.max(24, dist - 110)
+  const dotDist = Math.round(Math.min(10, Math.max(5, segLen * 0.1)))
+  const portDist = Math.round(Math.min(44, Math.max(18, segLen * 0.25)))
+
+  return { nx, ny, spacing, dotDist, portDist }
+}
+
+function buildIndividualLinkLabels(
+  srcPortName: string,
+  dstPortName: string,
+  dotColor: string,
+  textColor: string,
+  dotDist: number,
+  portDist: number
+) {
+  return [
+    {
+      position: { distance: dotDist },
+      markup: [{ tagName: 'circle', selector: 'dot' }],
+      attrs: {
+        dot: {
+          r: 2.8,
+          fill: dotColor,
+          stroke: '#ffffff',
+          strokeWidth: 0.8
+        }
+      }
+    },
+    {
+      position: {
+        distance: portDist,
+        offset: 0,
+        options: { keepGradient: true, ensureLegibility: true }
+      },
+      markup: [{ tagName: 'text', selector: 'txt' }],
+      attrs: {
+        txt: {
+          text: srcPortName,
+          x: 0,
+          y: -6,
+          textAnchor: 'middle',
+          textVerticalAnchor: 'bottom',
+          fill: textColor,
+          stroke: '#f8fafc',
+          strokeWidth: 3,
+          paintOrder: 'stroke',
+          fontSize: 10.5,
+          fontWeight: 700,
+          fontFamily: 'Consolas, Microsoft YaHei, sans-serif'
+        }
+      }
+    },
+    {
+      position: {
+        distance: -portDist,
+        offset: 0,
+        options: { keepGradient: true, ensureLegibility: true }
+      },
+      markup: [{ tagName: 'text', selector: 'txt' }],
+      attrs: {
+        txt: {
+          text: dstPortName,
+          x: 0,
+          y: -6,
+          textAnchor: 'middle',
+          textVerticalAnchor: 'bottom',
+          fill: textColor,
+          stroke: '#f8fafc',
+          strokeWidth: 3,
+          paintOrder: 'stroke',
+          fontSize: 10.5,
+          fontWeight: 700,
+          fontFamily: 'Consolas, Microsoft YaHei, sans-serif'
+        }
+      }
+    },
+    {
+      position: { distance: -dotDist },
+      markup: [{ tagName: 'circle', selector: 'dot' }],
+      attrs: {
+        dot: {
+          r: 2.8,
+          fill: dotColor,
+          stroke: '#ffffff',
+          strokeWidth: 0.8
+        }
+      }
+    }
+  ]
+}
+
+function buildAggregatedEdgeLabel(label: string, textColor: string, strokeColor: string) {
+  return [
+    {
+      position: 0.5,
+      attrs: {
+        label: {
+          text: label,
+          fill: textColor,
+          fontSize: 11,
+          fontWeight: 600,
+          fontFamily: 'Consolas, Microsoft YaHei, sans-serif'
+        },
+        body: {
+          fill: '#ffffff',
+          stroke: strokeColor,
+          strokeWidth: 1,
+          rx: 4,
+          ry: 4,
+          refWidth: '100%',
+          refHeight: '100%',
+          refWidth2: 8,
+          refHeight2: 4,
+          refX: -4,
+          refY: -2
+        }
+      }
+    }
+  ]
+}
+
+function updateParallelEdgesForNode(node: any) {
+  if (!graph) return
+  const connected = graph.getConnectedEdges(node)
+  if (!connected.length) return
+
+  const pairKeys = new Set<string>()
+  for (const edge of connected) {
+    const pk = edge.getData()?.pairKey
+    if (pk) pairKeys.add(pk)
+  }
+  if (pairKeys.size === 0) return
+
+  const allEdges = graph.getEdges()
+  graph.batchUpdate('drag-parallel-edges', () => {
+    for (const pk of pairKeys) {
+      const group: Edge[] = allEdges.filter((e) => e.getData()?.pairKey === pk)
+      if (!group.length) continue
+      group.sort((a, b) => (a.getData()?.pairIdx ?? 0) - (b.getData()?.pairIdx ?? 0))
+
+      const firstData = group[0].getData()
+      const total = group.length
+      const metrics = computePairParallelMetrics(firstData.pairA, firstData.pairB, total)
+
+      group.forEach((edge, idx) => {
+        const d = edge.getData()
+        const offset = (idx - (total - 1) / 2) * metrics.spacing
+        const ox = Math.round(metrics.nx * offset * 10) / 10
+        const oy = Math.round(metrics.ny * offset * 10) / 10
+
+        edge.setSource({
+          cell: d.nodeA,
+          anchor: { name: 'center', args: { dx: ox, dy: oy } },
+          connectionPoint: 'bbox'
+        })
+        edge.setTarget({
+          cell: d.nodeB,
+          anchor: { name: 'center', args: { dx: ox, dy: oy } },
+          connectionPoint: 'bbox'
+        })
+        if (d.isIndividual) {
+          edge.setLabels(
+            buildIndividualLinkLabels(
+              d.srcPortName,
+              d.dstPortName,
+              d.strokeColor,
+              d.textColor,
+              metrics.dotDist,
+              metrics.portDist
+            )
+          )
+        }
+      })
+    }
+  })
+}
+
 function syncGraphFromStore() {
   if (!graph) return
   isSyncingGraph = true
@@ -297,11 +900,12 @@ function syncGraphFromStore() {
 
     const onCanvasDevs = store.devices.filter((d) => d.on_canvas)
     const onCanvasSet = new Set(onCanvasDevs.map((d) => d.id))
+    const activeHighlightId = portPicker.visible ? portPicker.deviceId : pendingSrc.value?.deviceId || ''
 
     // 1. Add device nodes
     for (const dev of onCanvasDevs) {
       const theme = categoryTheme(dev)
-      const isSelected = store.selectedDeviceId === dev.id
+      const isSelected = store.selectedDeviceId === dev.id || activeHighlightId === dev.id
       const locStr = [dev.cabinet, dev.u_range_text].filter(Boolean).join('·') || dev.room || '未落柜'
       const subText = `${truncateText(dev.model, 22)} (${dev.used_ports}/${dev.total_ports})`
 
@@ -330,7 +934,7 @@ function syncGraphFromStore() {
             ry: 7,
             fill: theme.bg,
             stroke: isSelected ? '#f59e0b' : theme.border,
-            strokeWidth: isSelected ? 3 : 1.6
+            strokeWidth: isSelected ? 3.2 : 1.6
           },
           headerBar: {
             width: NODE_W,
@@ -388,7 +992,7 @@ function syncGraphFromStore() {
     // 2. Render Region / Room container frames behind nodes
     renderRoomFramesOnly()
 
-    // 3. Render Edges (Aggregated vs Individual Parallel Physical Lines)
+    // 3. Render Edges (Individual Parallel eNSP-Style Lines vs Aggregated Bundles)
     const visibleLinks = store.links.filter(
       (l) => onCanvasSet.has(l.src_device_id) && onCanvasSet.has(l.dst_device_id)
     )
@@ -397,9 +1001,14 @@ function syncGraphFromStore() {
       id: string
       nodeA: string
       nodeB: string
+      pairA: string
+      pairB: string
       pairKey: string
       usage: string
       isCrossRoom: boolean
+      isIndividual: boolean
+      srcPortName: string
+      dstPortName: string
       label: string
       linkIds: string[]
       title: string
@@ -442,9 +1051,14 @@ function syncGraphFromStore() {
           id: `edge_${key}`,
           nodeA: first.src_device_id,
           nodeB: first.dst_device_id,
+          pairA: a,
+          pairB: b,
           pairKey: `${a}||${b}`,
           usage: first.link_usage,
           isCrossRoom: first.space_type === 'cross_room',
+          isIndividual: false,
+          srcPortName: first.src_port_name,
+          dstPortName: first.dst_port_name,
           label,
           linkIds: list.map((x) => x.id),
           title: `${first.src_hostname} ↔ ${first.dst_hostname} · ${label}`
@@ -455,22 +1069,26 @@ function syncGraphFromStore() {
         const [a, b] = l.src_device_id < l.dst_device_id
           ? [l.src_device_id, l.dst_device_id]
           : [l.dst_device_id, l.src_device_id]
-        const tag = l.link_usage !== 'normal' ? `[${l.link_usage}] ` : ''
         descriptors.push({
           id: `edge_lnk_${l.id}`,
           nodeA: l.src_device_id,
           nodeB: l.dst_device_id,
+          pairA: a,
+          pairB: b,
           pairKey: `${a}||${b}`,
           usage: l.link_usage,
           isCrossRoom: l.space_type === 'cross_room',
-          label: `${tag}${l.src_port_name} ↔ ${l.dst_port_name}`,
+          isIndividual: true,
+          srcPortName: l.src_port_name,
+          dstPortName: l.dst_port_name,
+          label: `${l.src_port_name} ↔ ${l.dst_port_name}`,
           linkIds: [l.id],
           title: `${l.src_hostname}(${l.src_port_name}) ↔ ${l.dst_hostname}(${l.dst_port_name})`
         })
       }
     }
 
-    // Group descriptors by pairKey to apply clean perpendicular offset when multiple parallel edges connect the same two devices
+    // Group descriptors by undirected canonical pairKey so parallel lines never overlap regardless of direction
     const byPair = new Map<string, EdgeDescriptor[]>()
     for (const desc of descriptors) {
       const arr = byPair.get(desc.pairKey) || []
@@ -479,22 +1097,58 @@ function syncGraphFromStore() {
     }
 
     for (const group of byPair.values()) {
+      group.sort((x, y) => x.srcPortName.localeCompare(y.srcPortName) || x.id.localeCompare(y.id))
       const total = group.length
+      const metrics = computePairParallelMetrics(group[0].pairA, group[0].pairB, total)
+
       group.forEach((desc, idx) => {
-        const style = edgeVisualStyle(desc.usage, desc.isCrossRoom, desc.linkIds.length)
-        const vertices = computeParallelVertices(desc.nodeA, desc.nodeB, idx, total)
+        const style = edgeVisualStyle(desc.usage, desc.isCrossRoom, desc.linkIds.length, desc.isIndividual)
+        const offset = (idx - (total - 1) / 2) * metrics.spacing
+        const ox = Math.round(metrics.nx * offset * 10) / 10
+        const oy = Math.round(metrics.ny * offset * 10) / 10
+
+        const labels = desc.isIndividual
+          ? buildIndividualLinkLabels(
+              desc.srcPortName,
+              desc.dstPortName,
+              style.stroke,
+              style.textColor,
+              metrics.dotDist,
+              metrics.portDist
+            )
+          : buildAggregatedEdgeLabel(desc.label, style.textColor, style.stroke)
 
         graph!.addEdge({
           id: desc.id,
-          source: { cell: desc.nodeA },
-          target: { cell: desc.nodeB },
-          vertices,
+          source: {
+            cell: desc.nodeA,
+            anchor: { name: 'center', args: { dx: ox, dy: oy } },
+            connectionPoint: 'bbox'
+          },
+          target: {
+            cell: desc.nodeB,
+            anchor: { name: 'center', args: { dx: ox, dy: oy } },
+            connectionPoint: 'bbox'
+          },
+          vertices: [],
+          router: { name: 'normal' },
+          connector: { name: 'normal' },
           zIndex: 6,
-          connector: { name: 'rounded', args: { radius: 8 } },
           data: {
             linkIds: desc.linkIds,
             title: desc.title,
-            pair: { a: desc.nodeA, b: desc.nodeB }
+            pair: { a: desc.nodeA, b: desc.nodeB },
+            pairKey: desc.pairKey,
+            pairA: desc.pairA,
+            pairB: desc.pairB,
+            pairIdx: idx,
+            nodeA: desc.nodeA,
+            nodeB: desc.nodeB,
+            isIndividual: desc.isIndividual,
+            srcPortName: desc.srcPortName,
+            dstPortName: desc.dstPortName,
+            strokeColor: style.stroke,
+            textColor: style.textColor
           },
           attrs: {
             line: {
@@ -506,33 +1160,7 @@ function syncGraphFromStore() {
               style: { cursor: 'pointer' }
             }
           },
-          labels: [
-            {
-              position: 0.5,
-              attrs: {
-                label: {
-                  text: desc.label,
-                  fill: style.textColor,
-                  fontSize: 11,
-                  fontWeight: 600,
-                  fontFamily: 'Consolas, Microsoft YaHei, sans-serif'
-                },
-                body: {
-                  fill: '#ffffff',
-                  stroke: style.stroke,
-                  strokeWidth: 1,
-                  rx: 4,
-                  ry: 4,
-                  refWidth: '100%',
-                  refHeight: '100%',
-                  refWidth2: 8,
-                  refHeight2: 4,
-                  refX: -4,
-                  refY: -2
-                }
-              }
-            }
-          ]
+          labels
         })
       })
     }
@@ -541,46 +1169,22 @@ function syncGraphFromStore() {
   }
 }
 
-function computeParallelVertices(nodeAId: string, nodeBId: string, idx: number, total: number) {
-  if (total <= 1 || !graph) return []
-  const nA = graph.getCellById(nodeAId)
-  const nB = graph.getCellById(nodeBId)
-  if (!nA || !nB || !nA.isNode() || !nB.isNode()) return []
-
-  const pA = nA.getBBox().center
-  const pB = nB.getBBox().center
-  const dx = pB.x - pA.x
-  const dy = pB.y - pA.y
-  const dist = Math.hypot(dx, dy) || 1
-  const nx = -dy / dist
-  const ny = dx / dist
-  const spacing = 26
-  const offset = (idx - (total - 1) / 2) * spacing
-  if (Math.abs(offset) < 1) return []
-  return [
-    {
-      x: Math.round((pA.x + pB.x) / 2 + nx * offset),
-      y: Math.round((pA.y + pB.y) / 2 + ny * offset)
-    }
-  ]
-}
-
-function edgeVisualStyle(usage: string, isCrossRoom: boolean, count: number) {
+function edgeVisualStyle(usage: string, isCrossRoom: boolean, count: number, isIndividual: boolean) {
   switch (usage) {
     case 'peer-link':
-      return { stroke: '#9333ea', width: 3.6, dash: undefined, textColor: '#6b21a8' }
+      return { stroke: '#7e22ce', width: isIndividual ? 2.2 : 3.4, dash: undefined, textColor: '#6b21a8' }
     case 'dad':
-      return { stroke: '#d97706', width: 2.2, dash: '6 4', textColor: '#92400e' }
+      return { stroke: '#d97706', width: 1.8, dash: '6 4', textColor: '#92400e' }
     case 'stack-link':
-      return { stroke: '#059669', width: 3.2, dash: '9 3 2 3', textColor: '#065f46' }
+      return { stroke: '#059669', width: isIndividual ? 2.2 : 3.2, dash: '9 3 2 3', textColor: '#065f46' }
     case 'mgmt':
     case 'console':
-      return { stroke: '#64748b', width: 1.6, dash: '4 4', textColor: '#475569' }
+      return { stroke: '#64748b', width: 1.5, dash: '4 4', textColor: '#475569' }
     default:
       if (isCrossRoom) {
-        return { stroke: '#dc2626', width: count > 1 ? 2.8 : 2, dash: undefined, textColor: '#991b1b' }
+        return { stroke: '#dc2626', width: isIndividual ? 1.8 : count > 1 ? 2.8 : 2, dash: undefined, textColor: '#991b1b' }
       }
-      return { stroke: '#2563eb', width: count > 1 ? 2.8 : 1.9, dash: undefined, textColor: '#1e40af' }
+      return { stroke: '#1e293b', width: isIndividual ? 1.7 : count > 1 ? 2.8 : 1.9, dash: undefined, textColor: '#0f172a' }
   }
 }
 
@@ -767,11 +1371,10 @@ async function deleteSingleFromBundle(lnk: ProjectLink) {
 
 function addMoreLinksBetweenPair() {
   if (!activeBundlePair.value) return
+  const pair = activeBundlePair.value
   bundleDialogVisible.value = false
-  emit('request-connect-devices', {
-    srcDeviceId: activeBundlePair.value.a,
-    dstDeviceId: activeBundlePair.value.b
-  })
+  queuedDstDeviceId.value = pair.b
+  void openPortPickerForNode(pair.a, 'src')
 }
 
 // Export helpers exposed to WorkspaceView for PNG / SVG / LLD Sheet 1 embedding / PDF
@@ -781,6 +1384,7 @@ function exportSVGString(): Promise<string> {
       resolve('')
       return
     }
+    setAllPortMagnetsOpacity(0)
     let settled = false
     const timer = setTimeout(() => {
       if (!settled) {
@@ -815,6 +1419,7 @@ function exportPNGDataURL(scale = 2): Promise<string> {
       resolve('')
       return
     }
+    setAllPortMagnetsOpacity(0)
     let settled = false
     const timer = setTimeout(() => {
       if (!settled) {
@@ -870,10 +1475,12 @@ watch(
 
 onMounted(() => {
   initGraph()
+  window.addEventListener('keydown', onGlobalKeyDown)
   setTimeout(() => fitView(), 120)
 })
 
 onBeforeUnmount(() => {
+  window.removeEventListener('keydown', onGlobalKeyDown)
   if (posDebounceTimer) clearTimeout(posDebounceTimer)
   resizeObserver?.disconnect()
   graph?.dispose()
@@ -888,6 +1495,9 @@ onBeforeUnmount(() => {
   overflow: hidden;
   display: flex;
   flex-direction: column;
+}
+.canvas-wrapper.connect-cursor :deep(.x6-graph-svg) {
+  cursor: crosshair;
 }
 .x6-stage {
   flex: 1;
@@ -917,6 +1527,191 @@ onBeforeUnmount(() => {
   pointer-events: auto;
   box-shadow: 0 2px 6px rgba(15, 23, 42, 0.06);
 }
+.canvas-tool-strip {
+  position: absolute;
+  top: 56px;
+  left: 12px;
+  z-index: 12;
+  background: rgba(255, 255, 255, 0.96);
+  border: 1px solid #cbd5e1;
+  border-radius: 8px;
+  padding: 4px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  box-shadow: 0 3px 10px rgba(15, 23, 42, 0.08);
+}
+.tool-btn {
+  width: 44px;
+  height: 44px;
+  border: 1px solid transparent;
+  background: transparent;
+  border-radius: 6px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 2px;
+  cursor: pointer;
+  color: #334155;
+  font-size: 10.5px;
+  transition: all 0.15s;
+}
+.tool-btn:hover {
+  background: #f1f5f9;
+  color: #1d4ed8;
+}
+.tool-btn.active {
+  background: #eff6ff;
+  border-color: #3b82f6;
+  color: #1d4ed8;
+  font-weight: 700;
+}
+.connect-mode-banner {
+  position: absolute;
+  top: 54px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 15;
+  background: rgba(15, 23, 42, 0.9);
+  color: #f8fafc;
+  padding: 6px 14px;
+  border-radius: 999px;
+  font-size: 12px;
+  display: flex;
+  align-items: center;
+  box-shadow: 0 4px 12px rgba(15, 23, 42, 0.25);
+}
+.connect-mode-banner code {
+  color: #38bdf8;
+  font-family: Consolas, monospace;
+}
+.connect-preview-overlay {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  pointer-events: none;
+  z-index: 11;
+}
+.canvas-port-picker {
+  position: absolute;
+  z-index: 30;
+  width: 222px;
+  background: #263238;
+  color: #f1f5f9;
+  border-radius: 6px;
+  border: 1px solid #37474f;
+  box-shadow: 0 10px 26px rgba(15, 23, 42, 0.42);
+  overflow: hidden;
+  user-select: none;
+}
+.pp-header {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  padding: 7px 10px;
+  background: #1e272c;
+  border-bottom: 1px solid #37474f;
+  font-size: 12px;
+  font-weight: 700;
+}
+.pp-title {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.pp-close {
+  border: none;
+  background: transparent;
+  color: #94a3b8;
+  cursor: pointer;
+  font-size: 12px;
+  padding: 0 2px;
+}
+.pp-close:hover {
+  color: #ffffff;
+}
+.pp-search {
+  padding: 5px 8px;
+  background: #1e272c;
+  border-bottom: 1px solid #37474f;
+}
+.pp-search-input {
+  width: 100%;
+  box-sizing: border-box;
+  background: #2e3b42;
+  border: 1px solid #455a64;
+  border-radius: 4px;
+  color: #f8fafc;
+  font-size: 11.5px;
+  padding: 3px 7px;
+  outline: none;
+}
+.pp-search-input:focus {
+  border-color: #38bdf8;
+}
+.pp-loading,
+.pp-empty {
+  padding: 16px 10px;
+  text-align: center;
+  font-size: 12px;
+  color: #94a3b8;
+}
+.pp-list {
+  max-height: 256px;
+  overflow-y: auto;
+  padding: 4px 0;
+}
+.pp-list::-webkit-scrollbar {
+  width: 6px;
+}
+.pp-list::-webkit-scrollbar-thumb {
+  background: #455a64;
+  border-radius: 3px;
+}
+.pp-item {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  padding: 5px 10px;
+  font-size: 12px;
+  cursor: pointer;
+  transition: background 0.1s;
+}
+.pp-item:hover:not(.disabled) {
+  background: #37474f;
+  color: #ffffff;
+}
+.pp-item.disabled {
+  opacity: 0.42;
+  cursor: not-allowed;
+}
+.pp-port-left {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+}
+.pp-jack-icon {
+  flex-shrink: 0;
+  color: #cbd5e1;
+}
+.pp-port-name {
+  font-family: Consolas, Arial, sans-serif;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.pp-rate {
+  font-size: 10.5px;
+  color: #94a3b8;
+  font-family: Consolas, monospace;
+}
+.pp-occ {
+  font-size: 10.5px;
+  color: #fca5a5;
+}
 .usage-legend {
   display: flex;
   align-items: center;
@@ -931,8 +1726,11 @@ onBeforeUnmount(() => {
   margin-left: 4px;
   border-radius: 2px;
 }
+.dot.normal {
+  background: #1e293b;
+}
 .dot.peer {
-  background: #9333ea;
+  background: #7e22ce;
   height: 4px;
 }
 .dot.dad {

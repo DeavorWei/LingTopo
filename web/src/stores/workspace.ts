@@ -11,6 +11,7 @@ import type {
   ProjectDevice,
   ProjectLink,
   ProjectRegistry,
+  ProjectSettings,
   SystemInfo
 } from '@/types/models'
 
@@ -28,6 +29,13 @@ export const useWorkspaceStore = defineStore('workspace', () => {
   const devices = ref<ProjectDevice[]>([])
   const links = ref<ProjectLink[]>([])
   const racks = ref<ProjectCabinet[]>([])
+  const projectSettings = ref<ProjectSettings>({
+    regions: [],
+    rooms: [],
+    default_region: '',
+    default_room: '',
+    setup_completed: true
+  })
   const bom = ref<BOMSummaryResponse>({
     optics_totals: [],
     optics_by_device: [],
@@ -42,7 +50,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
 
   // UI selection & display toggles
   const selectedDeviceId = ref<string | null>(null)
-  const aggregateLinksMode = ref<boolean>(true)
+  const aggregateLinksMode = ref<boolean>(false)
   const loadingProject = ref<boolean>(false)
 
   let ws: WebSocket | null = null
@@ -67,19 +75,44 @@ export const useWorkspaceStore = defineStore('workspace', () => {
   })
 
   const uniqueRegions = computed(() => {
-    const s = new Set<string>()
-    for (const d of devices.value) {
-      if (d.region?.trim()) s.add(d.region.trim())
+    const seen = new Set<string>()
+    const out: string[] = []
+    const add = (val?: string) => {
+      const v = val?.trim()
+      if (!v || v === '默认区域' || seen.has(v)) return
+      seen.add(v)
+      out.push(v)
     }
-    return Array.from(s).sort()
+    for (const r of projectSettings.value.regions || []) add(r)
+    for (const rm of projectSettings.value.rooms || []) add(rm.region)
+    for (const d of devices.value) add(d.region)
+    for (const rk of racks.value) add(rk.region)
+    return out
   })
 
   const uniqueRooms = computed(() => {
-    const s = new Set<string>()
-    for (const d of devices.value) {
-      if (d.room?.trim()) s.add(d.room.trim())
+    const seen = new Set<string>()
+    const out: string[] = []
+    const add = (val?: string) => {
+      const v = val?.trim()
+      if (!v || seen.has(v)) return
+      seen.add(v)
+      out.push(v)
     }
-    return Array.from(s).sort()
+    for (const rm of projectSettings.value.rooms || []) add(rm.name)
+    for (const d of devices.value) add(d.room)
+    for (const rk of racks.value) add(rk.room)
+    return out
+  })
+
+  const roomRegionMap = computed(() => {
+    const m: Record<string, string> = {}
+    for (const rm of projectSettings.value.rooms || []) {
+      if (rm.name?.trim() && rm.region?.trim()) {
+        m[rm.name.trim()] = rm.region.trim()
+      }
+    }
+    return m
   })
 
   const uniqueCabinets = computed(() => {
@@ -141,23 +174,45 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     devices.value = []
     links.value = []
     racks.value = []
+    projectSettings.value = {
+      regions: [],
+      rooms: [],
+      default_region: '',
+      default_room: '',
+      setup_completed: true
+    }
     sendWSSubscribe('')
     void refreshProjects()
+  }
+
+  async function refreshCurrentProjectMeta() {
+    if (!currentProject.value) return
+    const proj = await api.getProject(currentProject.value.id, false)
+    currentProject.value = proj
+    await refreshProjects()
   }
 
   async function reloadProjectAll(pid?: string) {
     const targetId = pid || currentProject.value?.id
     if (!targetId) return
-    const [devs, lnks, rks, bomRes] = await Promise.all([
+    const [devs, lnks, rks, bomRes, settingsRes] = await Promise.all([
       api.listDevices(targetId),
       api.listLinks(targetId),
       api.listRacks(targetId),
-      api.getBOMSummary(targetId)
+      api.getBOMSummary(targetId),
+      api.getProjectSettings(targetId)
     ])
     devices.value = devs || []
     links.value = lnks || []
     racks.value = rks || []
     bom.value = bomRes
+    projectSettings.value = settingsRes || {
+      regions: [],
+      rooms: [],
+      default_region: '',
+      default_room: '',
+      setup_completed: true
+    }
   }
 
   function connectWebSocket() {
@@ -225,6 +280,8 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     links,
     racks,
     bom,
+    projectSettings,
+    roomRegionMap,
     selectedDeviceId,
     selectedDevice,
     aggregateLinksMode,
@@ -238,6 +295,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     refreshDeviceCenter,
     openProject,
     closeCurrentProject,
+    refreshCurrentProjectMeta,
     reloadProjectAll
   }
 })

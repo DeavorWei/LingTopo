@@ -617,6 +617,142 @@ func TestEndToEndMultiProjectTopologyAndLLD(t *testing.T) {
 	}
 }
 
+// Test 3: Project-Level Region/Room Settings, Init Setup Prompt & Skip, and Rename SSoT Cascade
+func TestProjectSettingsInitSkipAndRenameCascade(t *testing.T) {
+	env := setupTestServer(t, 10*1024*1024)
+	defer env.cleanup()
+
+	var proj model.ProjectRegistry
+	if code := env.doJSON(http.MethodPost, "/api/v1/projects", map[string]any{
+		"name": "区域机房设置测试项目",
+	}, &proj); code != http.StatusOK {
+		t.Fatalf("create project failed: %d", code)
+	}
+
+	// 1. Fresh project should have setup_completed == false so UI shows init prompt
+	var initialSettings model.ProjectSettings
+	env.doJSON(http.MethodGet, fmt.Sprintf("/api/v1/projects/%s/settings", proj.ID), nil, &initialSettings)
+	if initialSettings.SetupCompleted {
+		t.Fatalf("expected new empty project to have setup_completed=false")
+	}
+
+	// 2. Skip init setup -> setup_completed becomes true
+	var skipped model.ProjectSettings
+	env.doJSON(http.MethodPut, fmt.Sprintf("/api/v1/projects/%s/settings", proj.ID), model.UpdateProjectSettingsRequest{
+		Regions:        []string{},
+		Rooms:          []model.ProjectRoomItem{},
+		SetupCompleted: true,
+	}, &skipped)
+	if !skipped.SetupCompleted {
+		t.Fatalf("expected setup_completed=true after skip")
+	}
+
+	// 3. Configure regions & rooms and set defaults
+	var configured model.ProjectSettings
+	env.doJSON(http.MethodPut, fmt.Sprintf("/api/v1/projects/%s/settings", proj.ID), model.UpdateProjectSettingsRequest{
+		Regions: []string{"核心区", "灾备区"},
+		Rooms: []model.ProjectRoomItem{
+			{Name: "1F机房", Region: "核心区", Remark: "主机房"},
+			{Name: "2F机房", Region: "灾备区", Remark: "备机房"},
+		},
+		DefaultRegion:  "核心区",
+		DefaultRoom:    "1F机房",
+		SetupCompleted: true,
+	}, &configured)
+	if len(configured.Regions) != 2 || len(configured.Rooms) != 2 || configured.DefaultRoom != "1F机房" {
+		t.Fatalf("unexpected configured settings: %+v", configured)
+	}
+
+	// 4. Create two devices in different rooms and link them
+	u1 := 1
+	var dev1, dev2 model.ProjectDevice
+	env.doJSON(http.MethodPost, fmt.Sprintf("/api/v1/projects/%s/devices", proj.ID), map[string]any{
+		"hostname":    "SW-A",
+		"template_id": "builtin_sw_24ge_4x",
+		"region":      "核心区",
+		"room":        "1F机房",
+		"cabinet":     "C01",
+		"u_start":     u1,
+	}, &dev1)
+	env.doJSON(http.MethodPost, fmt.Sprintf("/api/v1/projects/%s/devices", proj.ID), map[string]any{
+		"hostname":    "SW-B",
+		"template_id": "builtin_sw_24ge_4x",
+		"region":      "灾备区",
+		"room":        "2F机房",
+		"cabinet":     "C02",
+		"u_start":     u1,
+	}, &dev2)
+
+	var ifs1, ifs2 []model.DeviceInterface
+	env.doJSON(http.MethodGet, fmt.Sprintf("/api/v1/projects/%s/devices/%s/interfaces", proj.ID, dev1.ID), nil, &ifs1)
+	env.doJSON(http.MethodGet, fmt.Sprintf("/api/v1/projects/%s/devices/%s/interfaces", proj.ID, dev2.ID), nil, &ifs2)
+
+	env.doJSON(http.MethodPost, fmt.Sprintf("/api/v1/projects/%s/links", proj.ID), map[string]any{
+		"links": []map[string]any{{
+			"src_device_id":    dev1.ID,
+			"src_interface_id": ifs1[0].ID,
+			"dst_device_id":    dev2.ID,
+			"dst_interface_id": ifs2[0].ID,
+			"part_category":    "rj45_cable",
+			"fiber_type":       "Cat6非屏蔽网线",
+			"link_usage":       "normal",
+		}},
+	}, nil)
+
+	// 5. Rename "核心区" -> "生产区" and "1F机房" -> "A1机房" -> verify devices, racks, and links cascade!
+	var renamed model.ProjectSettings
+	env.doJSON(http.MethodPut, fmt.Sprintf("/api/v1/projects/%s/settings", proj.ID), model.UpdateProjectSettingsRequest{
+		Regions: []string{"生产区", "灾备区"},
+		Rooms: []model.ProjectRoomItem{
+			{Name: "A1机房", Region: "生产区", Remark: "主机房"},
+			{Name: "2F机房", Region: "灾备区", Remark: "备机房"},
+		},
+		DefaultRegion:  "生产区",
+		DefaultRoom:    "A1机房",
+		SetupCompleted: true,
+		RegionRenames:  map[string]string{"核心区": "生产区"},
+		RoomRenames:    map[string]string{"1F机房": "A1机房"},
+	}, &renamed)
+
+	var devsAfter []model.ProjectDevice
+	env.doJSON(http.MethodGet, fmt.Sprintf("/api/v1/projects/%s/devices", proj.ID), nil, &devsAfter)
+	foundRenamed := false
+	for _, d := range devsAfter {
+		if d.ID == dev1.ID {
+			if d.Region != "生产区" || d.Room != "A1机房" {
+				t.Fatalf("expected dev1 cascaded to 生产区/A1机房, got %s/%s", d.Region, d.Room)
+			}
+			foundRenamed = true
+		}
+	}
+	if !foundRenamed {
+		t.Fatalf("dev1 not found after rename")
+	}
+
+	var racksAfter []model.ProjectCabinet
+	env.doJSON(http.MethodGet, fmt.Sprintf("/api/v1/projects/%s/racks", proj.ID), nil, &racksAfter)
+	hasA1Rack := false
+	for _, rk := range racksAfter {
+		if rk.Region == "生产区" && rk.Room == "A1机房" && rk.Cabinet == "C01" {
+			hasA1Rack = true
+		}
+	}
+	if !hasA1Rack {
+		t.Fatalf("expected cabinet C01 to cascade to 生产区/A1机房, got %+v", racksAfter)
+	}
+
+	// 6. Clone project and verify settings are preserved
+	var cloned model.ProjectRegistry
+	env.doJSON(http.MethodPost, fmt.Sprintf("/api/v1/projects/%s/clone", proj.ID), map[string]string{
+		"new_name": "克隆项目",
+	}, &cloned)
+	var clonedSettings model.ProjectSettings
+	env.doJSON(http.MethodGet, fmt.Sprintf("/api/v1/projects/%s/settings", cloned.ID), nil, &clonedSettings)
+	if !clonedSettings.SetupCompleted || clonedSettings.DefaultRoom != "A1机房" {
+		t.Fatalf("expected cloned project settings preserved, got %+v", clonedSettings)
+	}
+}
+
 func makeSamplePNGDataURL() string {
 	img := image.NewRGBA(image.Rect(0, 0, 120, 60))
 	for y := 0; y < 60; y++ {

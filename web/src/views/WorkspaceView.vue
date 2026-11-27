@@ -15,6 +15,9 @@
             <el-option v-for="p in store.projects" :key="p.id" :label="p.name" :value="p.id" />
           </el-select>
         </div>
+        <el-button size="small" plain @click="openProjectSettingsModal(false)">
+          ⚙️ 项目设置 ({{ store.uniqueRegions.length }}区/{{ store.uniqueRooms.length }}机房)
+        </el-button>
         <el-button size="small" type="primary" plain @click="$emit('open-device-center')">
           全局设备中心
         </el-button>
@@ -267,16 +270,30 @@
         <el-row :gutter="12">
           <el-col :span="12">
             <el-form-item label="所属区域">
-              <el-select v-model="addDevForm.region" filterable allow-create default-first-option clearable style="width: 100%">
-                <el-option label="生产核心区" value="生产核心区" />
-                <el-option label="办公接入区" value="办公接入区" />
+              <el-select
+                v-model="addDevForm.region"
+                filterable
+                allow-create
+                default-first-option
+                clearable
+                placeholder="选择或输入区域"
+                style="width: 100%"
+              >
                 <el-option v-for="r in store.uniqueRegions" :key="r" :label="r" :value="r" />
               </el-select>
             </el-form-item>
           </el-col>
           <el-col :span="12">
             <el-form-item label="所属机房">
-              <el-select v-model="addDevForm.room" filterable allow-create default-first-option clearable style="width: 100%">
+              <el-select
+                v-model="addDevForm.room"
+                filterable
+                allow-create
+                default-first-option
+                clearable
+                placeholder="选择或输入机房"
+                style="width: 100%"
+              >
                 <el-option v-for="r in store.uniqueRooms" :key="r" :label="r" :value="r" />
               </el-select>
             </el-form-item>
@@ -326,11 +343,17 @@
     </el-dialog>
 
     <!-- Modals & Drawers -->
+    <ProjectSettingsModal
+      v-model="projectSettingsVisible"
+      :init-mode="projectSettingsInitMode"
+    />
     <ChassisConfigModal v-model="chassisModalVisible" :device="chassisTargetDevice" />
     <LinkCreatorModal
       v-model="linkModalVisible"
       :initial-src-device-id="linkSrcDevId"
+      :initial-src-interface-id="linkSrcIfId"
       :initial-dst-device-id="linkDstDevId"
+      :initial-dst-interface-id="linkDstIfId"
       :edit-link="editingLink"
     />
     <BatchLengthModal v-model="batchLengthVisible" :preselected-ids="batchSelectedIds" />
@@ -345,6 +368,7 @@ import { useWorkspaceStore } from '@/stores/workspace'
 import { api } from '@/api/client'
 import TopologyCanvas from '@/components/TopologyCanvas.vue'
 import BottomTablesDrawer from '@/components/BottomTablesDrawer.vue'
+import ProjectSettingsModal from '@/components/ProjectSettingsModal.vue'
 import ChassisConfigModal from '@/components/ChassisConfigModal.vue'
 import LinkCreatorModal from '@/components/LinkCreatorModal.vue'
 import BatchLengthModal from '@/components/BatchLengthModal.vue'
@@ -519,7 +543,7 @@ const addDevForm = reactive<{
   template_id: '',
   hostname: '',
   role: '',
-  region: '生产核心区',
+  region: '',
   room: '',
   cabinet: '',
   u_start: undefined,
@@ -530,6 +554,45 @@ const addDevForm = reactive<{
   canvas_x: 200,
   canvas_y: 160
 })
+
+// Project Settings & Init Prompt
+const projectSettingsVisible = ref(false)
+const projectSettingsInitMode = ref(false)
+
+function openProjectSettingsModal(initMode = false) {
+  projectSettingsInitMode.value = initMode
+  projectSettingsVisible.value = true
+}
+
+watch(
+  [() => store.currentProject?.id, () => store.loadingProject],
+  ([pid, loading]) => {
+    if (!loading && pid && !store.projectSettings.setup_completed && !projectSettingsVisible.value) {
+      openProjectSettingsModal(true)
+    }
+  },
+  { immediate: true }
+)
+
+watch(
+  () => addDevForm.room,
+  (room) => {
+    const mappedRegion = room ? store.roomRegionMap[room.trim()] : ''
+    if (mappedRegion && !addDevForm.region?.trim()) {
+      addDevForm.region = mappedRegion
+    }
+  }
+)
+
+watch(
+  () => inspForm.room,
+  (room) => {
+    const mappedRegion = room ? store.roomRegionMap[room.trim()] : ''
+    if (mappedRegion && !inspForm.region?.trim()) {
+      inspForm.region = mappedRegion
+    }
+  }
+)
 
 function suggestHostname(category: string, isChassis: boolean): string {
   const prefix = isChassis
@@ -552,6 +615,14 @@ function openAddDeviceDialog(tpl: DeviceTemplate, x: number, y: number, onCanvas
   addDevForm.template_id = tpl.id
   addDevForm.hostname = suggestHostname(tpl.category, tpl.form_factor === 'chassis')
   addDevForm.role = tpl.category === 'Server' ? '业务服务器' : tpl.category === 'Firewall' ? '安全防火墙' : '交换机'
+  const defRoom = store.projectSettings.default_room || store.uniqueRooms[0] || ''
+  const defRegion =
+    store.projectSettings.default_region ||
+    (defRoom ? store.roomRegionMap[defRoom] : '') ||
+    store.uniqueRegions[0] ||
+    ''
+  addDevForm.region = defRegion
+  addDevForm.room = defRoom
   addDevForm.u_start = undefined
   addDevForm.u_height = tpl.u_height
   addDevForm.mgmt_ip = ''
@@ -674,22 +745,36 @@ function openChassisCardConfig(dev: ProjectDevice) {
 // Link Creator / Editor
 const linkModalVisible = ref(false)
 const linkSrcDevId = ref('')
+const linkSrcIfId = ref('')
 const linkDstDevId = ref('')
+const linkDstIfId = ref('')
 const editingLink = ref<ProjectLink | null>(null)
 
-function openCreateLinkModal(srcId: string, dstId: string) {
+function openCreateLinkModal(srcId: string, dstId: string, srcIfId = '', dstIfId = '') {
   if (store.devices.length < 2) {
     ElMessage.warning('项目中至少需要有 2 台设备才能创建互联连线')
     return
   }
   editingLink.value = null
   linkSrcDevId.value = srcId
+  linkSrcIfId.value = srcIfId
   linkDstDevId.value = dstId
+  linkDstIfId.value = dstIfId
   linkModalVisible.value = true
 }
 
-function onCanvasRequestConnect({ srcDeviceId, dstDeviceId }: { srcDeviceId: string; dstDeviceId: string }) {
-  openCreateLinkModal(srcDeviceId, dstDeviceId)
+function onCanvasRequestConnect({
+  srcDeviceId,
+  srcInterfaceId = '',
+  dstDeviceId,
+  dstInterfaceId = ''
+}: {
+  srcDeviceId: string
+  srcInterfaceId?: string
+  dstDeviceId: string
+  dstInterfaceId?: string
+}) {
+  openCreateLinkModal(srcDeviceId, dstDeviceId, srcInterfaceId, dstInterfaceId)
 }
 
 function openEditLinkModal(lnk: ProjectLink) {

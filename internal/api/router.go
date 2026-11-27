@@ -344,6 +344,31 @@ func NewRouter(deps *ServerDeps) *gin.Engine {
 				okResp(c, p)
 			})
 
+			proj.GET("/settings", func(c *gin.Context) {
+				settings, err := deps.ProjectSvc.GetProjectSettings(c.Param("pid"))
+				if err != nil {
+					errResp(c, http.StatusBadRequest, err)
+					return
+				}
+				okResp(c, settings)
+			})
+
+			proj.PUT("/settings", func(c *gin.Context) {
+				var req model.UpdateProjectSettingsRequest
+				if err := c.ShouldBindJSON(&req); err != nil {
+					errResp(c, http.StatusBadRequest, err)
+					return
+				}
+				pid := c.Param("pid")
+				updated, err := deps.ProjectSvc.UpdateProjectSettings(pid, req)
+				if err != nil {
+					errResp(c, http.StatusBadRequest, err)
+					return
+				}
+				deps.WSHub.BroadcastProjectUpdate(pid, c.GetHeader("X-Client-ID"), "project_settings_updated", "project", "devices", "links", "bom", "racks")
+				okResp(c, updated)
+			})
+
 			proj.POST("/clone", func(c *gin.Context) {
 				var req struct {
 					NewName string `json:"new_name"`

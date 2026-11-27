@@ -2,14 +2,73 @@
   <el-dialog
     :model-value="modelValue"
     @update:model-value="$emit('update:modelValue', $event)"
-    :title="editLink ? '编辑物理端口连线' : '创建物理端口连线 (支持多口成对批量连线)'"
-    width="940px"
+    :title="editLink ? '编辑物理端口连线' : (showPortSelectors ? '创建物理端口连线 (支持多口成对批量连线)' : '填写物理连线信息')"
+    :width="showPortSelectors ? '940px' : '680px'"
     top="4vh"
     destroy-on-close
   >
     <div class="link-modal-body">
+      <!-- Compact Pre-Selected Endpoint Summary (when ports already picked on topology canvas) -->
+      <div v-if="!showPortSelectors && srcDevice && dstDevice" class="preselected-endpoints">
+        <div class="pre-ep">
+          <span class="ep-badge src">源端</span>
+          <div class="ep-info">
+            <div class="ep-host">{{ srcDevice.hostname }}</div>
+            <div class="ep-sub">{{ srcDevice.region || '-' }} / {{ srcDevice.room || '未设机房' }} / {{ srcDevice.cabinet || '未设机柜' }}</div>
+          </div>
+          <el-tag type="primary" effect="dark" size="small" class="ep-port-tag">
+            {{ primarySrcPort?.port_name || '-' }} ({{ primarySrcPort?.port_rate || '-' }})
+          </el-tag>
+          <el-dropdown
+            v-if="primarySrcPort && primarySrcPort.supported_rates && primarySrcPort.supported_rates.length > 1"
+            trigger="click"
+            @command="(r: string) => handleSwitchPortRate(primarySrcPort!, r)"
+          >
+            <span class="rate-switch-btn">切速率▾</span>
+            <template #dropdown>
+              <el-dropdown-menu>
+                <el-dropdown-item v-for="r in primarySrcPort.supported_rates" :key="r" :command="r">
+                  切换为 {{ r }}
+                </el-dropdown-item>
+              </el-dropdown-menu>
+            </template>
+          </el-dropdown>
+        </div>
+
+        <div class="pre-arrow">⟷</div>
+
+        <div class="pre-ep">
+          <span class="ep-badge dst">对端</span>
+          <div class="ep-info">
+            <div class="ep-host">{{ dstDevice.hostname }}</div>
+            <div class="ep-sub">{{ dstDevice.region || '-' }} / {{ dstDevice.room || '未设机房' }} / {{ dstDevice.cabinet || '未设机柜' }}</div>
+          </div>
+          <el-tag type="success" effect="dark" size="small" class="ep-port-tag">
+            {{ primaryDstPort?.port_name || '-' }} ({{ primaryDstPort?.port_rate || '-' }})
+          </el-tag>
+          <el-dropdown
+            v-if="primaryDstPort && primaryDstPort.supported_rates && primaryDstPort.supported_rates.length > 1"
+            trigger="click"
+            @command="(r: string) => handleSwitchPortRate(primaryDstPort!, r)"
+          >
+            <span class="rate-switch-btn">切速率▾</span>
+            <template #dropdown>
+              <el-dropdown-menu>
+                <el-dropdown-item v-for="r in primaryDstPort.supported_rates" :key="r" :command="r">
+                  切换为 {{ r }}
+                </el-dropdown-item>
+              </el-dropdown-menu>
+            </template>
+          </el-dropdown>
+        </div>
+
+        <el-button link type="primary" size="small" @click="showPortSelectors = true">
+          重选 / 批量多选端口 ▾
+        </el-button>
+      </div>
+
       <!-- Top Endpoint Device Selectors -->
-      <el-row :gutter="16">
+      <el-row v-if="showPortSelectors" :gutter="16">
         <el-col :span="12">
           <div class="endpoint-box">
             <div class="ep-header">
@@ -257,7 +316,9 @@ import type { AllowedPartOption, DeviceInterface, LinkUsageType, ProjectLink } f
 const props = defineProps<{
   modelValue: boolean
   initialSrcDeviceId?: string
+  initialSrcInterfaceId?: string
   initialDstDeviceId?: string
+  initialDstInterfaceId?: string
   editLink?: ProjectLink | null
 }>()
 
@@ -268,6 +329,7 @@ const emit = defineEmits<{
 
 const store = useWorkspaceStore()
 const saving = ref(false)
+const showPortSelectors = ref(true)
 
 const srcDeviceId = ref('')
 const dstDeviceId = ref('')
@@ -497,6 +559,7 @@ watch(
     dstPortKeyword.value = ''
 
     if (props.editLink) {
+      showPortSelectors.value = true
       const lnk = props.editLink
       srcDeviceId.value = lnk.src_device_id
       dstDeviceId.value = lnk.dst_device_id
@@ -517,8 +580,15 @@ watch(
       srcDeviceId.value = props.initialSrcDeviceId || store.devices[0]?.id || ''
       dstDeviceId.value = props.initialDstDeviceId || store.devices[1]?.id || store.devices[0]?.id || ''
       await Promise.all([loadSrcInterfaces(), loadDstInterfaces()])
-      selectedSrcPortIds.value = []
-      selectedDstPortIds.value = []
+      if (props.initialSrcInterfaceId && props.initialDstInterfaceId) {
+        selectedSrcPortIds.value = [props.initialSrcInterfaceId]
+        selectedDstPortIds.value = [props.initialDstInterfaceId]
+        showPortSelectors.value = false
+      } else {
+        selectedSrcPortIds.value = []
+        selectedDstPortIds.value = []
+        showPortSelectors.value = true
+      }
       form.link_usage = 'normal'
       form.link_group = ''
       form.remark = ''
@@ -599,6 +669,57 @@ async function submitLinks() {
 </script>
 
 <style scoped>
+.preselected-endpoints {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 10px 12px;
+  background: #f8fafc;
+  border: 1px solid #cbd5e1;
+  border-radius: 6px;
+  flex-wrap: wrap;
+}
+.pre-ep {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.ep-badge {
+  font-size: 11px;
+  font-weight: 700;
+  padding: 2px 6px;
+  border-radius: 4px;
+  color: #ffffff;
+}
+.ep-badge.src {
+  background: #2563eb;
+}
+.ep-badge.dst {
+  background: #059669;
+}
+.ep-info {
+  display: flex;
+  flex-direction: column;
+}
+.ep-host {
+  font-size: 13px;
+  font-weight: 700;
+  color: #0f172a;
+}
+.ep-sub {
+  font-size: 11px;
+  color: #64748b;
+}
+.ep-port-tag {
+  font-family: Consolas, monospace;
+  font-weight: 700;
+}
+.pre-arrow {
+  font-size: 16px;
+  font-weight: 700;
+  color: #64748b;
+}
 .endpoint-box {
   border: 1px solid #cbd5e1;
   border-radius: 6px;
