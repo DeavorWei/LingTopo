@@ -136,9 +136,12 @@ func (s *ExcelImportService) GenerateDeviceImportTemplate() ([]byte, error) {
 	return buf.Bytes(), nil
 }
 
-var uRangeParseRegex = regexp.MustCompile(`(?i)^U?\s*(\d+)(?:\s*[-~至]\s*U?\s*(\d+))?$`)
+var (
+	uRangeParseRegex  = regexp.MustCompile(`(?i)^(?:U\s*(\d+)|(\d+)\s*U?)(?:\s*[-~至]\s*(?:U\s*(\d+)|(\d+)\s*U?))?$`)
+	uHeightParseRegex = regexp.MustCompile(`(?i)^(\d+)\s*U?$`)
+)
 
-// ParseUText parses "40", "U40", "U40-U41", "40-43" into uStart and optional inferred height.
+// ParseUText parses "1", "1U", "1u", "U40", "U40-U41", "40U-41U", "40-43" (case-insensitive) into uStart and optional inferred height.
 func ParseUText(raw string) (uStart *int, inferredHeight int, err error) {
 	s := strings.TrimSpace(raw)
 	if s == "" || s == "-" || s == "待定" {
@@ -146,20 +149,49 @@ func ParseUText(raw string) (uStart *int, inferredHeight int, err error) {
 	}
 	m := uRangeParseRegex.FindStringSubmatch(s)
 	if len(m) == 0 {
-		return nil, 0, fmt.Errorf("无法解析 U 位格式 [%s]（示例: 40 或 U40-U41）", raw)
+		return nil, 0, fmt.Errorf("无法解析 U 位格式 [%s]（示例: 1、1U、1u、U40 或 U40-U41）", raw)
 	}
-	v1, _ := strconv.Atoi(m[1])
-	if v1 <= 0 {
+	v1Str := m[1]
+	if v1Str == "" {
+		v1Str = m[2]
+	}
+	v1, err := strconv.Atoi(v1Str)
+	if err != nil || v1 <= 0 {
 		return nil, 0, fmt.Errorf("起始 U 位必须大于 0")
 	}
-	if m[2] != "" {
-		v2, _ := strconv.Atoi(m[2])
+	v2Str := m[3]
+	if v2Str == "" {
+		v2Str = m[4]
+	}
+	if v2Str != "" {
+		v2, err := strconv.Atoi(v2Str)
+		if err != nil || v2 <= 0 {
+			return nil, 0, fmt.Errorf("起始 U 位必须大于 0")
+		}
 		if v2 < v1 {
 			v1, v2 = v2, v1
 		}
 		return &v1, v2 - v1 + 1, nil
 	}
 	return &v1, 0, nil
+}
+
+// ParseUHeightText parses "1", "1U", "1u" (case-insensitive) into an explicit U height.
+// Returns 0 without error when blank or placeholder ("-", "待定").
+func ParseUHeightText(raw string) (int, error) {
+	s := strings.TrimSpace(raw)
+	if s == "" || s == "-" || s == "待定" {
+		return 0, nil
+	}
+	m := uHeightParseRegex.FindStringSubmatch(s)
+	if len(m) == 0 {
+		return 0, fmt.Errorf("无法解析占用 U 高格式 [%s]（示例: 1、1U、1u）", raw)
+	}
+	v, err := strconv.Atoi(m[1])
+	if err != nil || v <= 0 {
+		return 0, fmt.Errorf("占用 U 高必须大于 0")
+	}
+	return v, nil
 }
 
 // ImportDevicesExcel performs incremental Upsert by hostname (compatible with both import template and exported LLD Sheet 2).
@@ -270,7 +302,11 @@ func (s *ExcelImportService) ImportDevicesExcel(projectID string, fileBytes []by
 			report.RowErrors = append(report.RowErrors, fmt.Sprintf("第 %d 行 [%s]：%v", excelRowNo, hostname, uErr))
 			continue
 		}
-		explicitH, _ := strconv.Atoi(uHeightRaw)
+		explicitH, hErr := ParseUHeightText(uHeightRaw)
+		if hErr != nil {
+			report.RowErrors = append(report.RowErrors, fmt.Sprintf("第 %d 行 [%s]：%v", excelRowNo, hostname, hErr))
+			continue
+		}
 
 		// Ensure cabinet exists if room & cabinet specified
 		if room != "" && cabinet != "" {
