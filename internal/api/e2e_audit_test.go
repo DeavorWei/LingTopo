@@ -751,6 +751,23 @@ func TestProjectSettingsInitSkipAndRenameCascade(t *testing.T) {
 	if !clonedSettings.SetupCompleted || clonedSettings.DefaultRoom != "A1机房" {
 		t.Fatalf("expected cloned project settings preserved, got %+v", clonedSettings)
 	}
+
+	// 7. Reorder standard interface types and verify sort order persists
+	var ifTypes []model.InterfaceTypeDict
+	env.doJSON(http.MethodGet, "/api/v1/device-center/interface-types", nil, &ifTypes)
+	if len(ifTypes) < 3 {
+		t.Fatalf("expected >=3 interface types, got %d", len(ifTypes))
+	}
+	reversedCodes := []string{ifTypes[2].Code, ifTypes[1].Code, ifTypes[0].Code}
+	var reordered []model.InterfaceTypeDict
+	if code := env.doJSON(http.MethodPut, "/api/v1/device-center/interface-types/reorder", map[string]any{
+		"codes": reversedCodes,
+	}, &reordered); code != http.StatusOK {
+		t.Fatalf("reorder interface types failed: %d", code)
+	}
+	if reordered[0].Code != reversedCodes[0] || reordered[1].Code != reversedCodes[1] || reordered[2].Code != reversedCodes[2] {
+		t.Fatalf("expected reordered prefix %v, got %s,%s,%s", reversedCodes, reordered[0].Code, reordered[1].Code, reordered[2].Code)
+	}
 }
 
 func makeSamplePNGDataURL() string {

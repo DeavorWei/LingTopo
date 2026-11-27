@@ -65,6 +65,59 @@ func (s *DeviceCenterService) GetInterfaceTypeMap() (map[string]model.InterfaceT
 	return m, nil
 }
 
+// ReorderInterfaceTypes updates sort_order in interface_type_dict according to the provided code sequence.
+func (s *DeviceCenterService) ReorderInterfaceTypes(codes []string) ([]model.InterfaceTypeDict, error) {
+	if len(codes) == 0 {
+		return nil, fmt.Errorf("接口类型排序列表不能为空")
+	}
+
+	tx, err := s.globalDB.Begin()
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	seen := make(map[string]bool)
+	order := 10
+	for _, raw := range codes {
+		code := strings.TrimSpace(raw)
+		if code == "" || seen[code] {
+			continue
+		}
+		seen[code] = true
+		if _, err := tx.Exec(`UPDATE interface_type_dict SET sort_order = ? WHERE code = ?`, order, code); err != nil {
+			return nil, err
+		}
+		order += 10
+	}
+
+	// Ensure any codes not included in the payload stay ordered after the provided list
+	rows, err := tx.Query(`SELECT code FROM interface_type_dict ORDER BY sort_order ASC, code ASC`)
+	if err != nil {
+		return nil, err
+	}
+	var remaining []string
+	for rows.Next() {
+		var code string
+		if rows.Scan(&code) == nil && !seen[code] {
+			remaining = append(remaining, code)
+		}
+	}
+	rows.Close()
+	for _, code := range remaining {
+		if _, err := tx.Exec(`UPDATE interface_type_dict SET sort_order = ? WHERE code = ?`, order, code); err != nil {
+			return nil, err
+		}
+		order += 10
+	}
+
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+	logger.Info("device_center", "Reordered %d interface types", len(seen))
+	return s.ListInterfaceTypes()
+}
+
 // ListTemplates queries all device templates (builtin + custom) in global.db.
 func (s *DeviceCenterService) ListTemplates(category, formFactor, keyword string) ([]model.DeviceTemplate, error) {
 	query := `

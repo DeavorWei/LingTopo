@@ -107,6 +107,8 @@ export const api = {
 
   // Global Device Center
   listInterfaceTypes: () => http.get<any, InterfaceTypeDict[]>('/device-center/interface-types'),
+  reorderInterfaceTypes: (codes: string[]) =>
+    http.put<any, InterfaceTypeDict[]>('/device-center/interface-types/reorder', { codes }),
   listTemplates: (params?: { category?: string; form_factor?: string; keyword?: string }) =>
     http.get<any, DeviceTemplate[]>('/device-center/templates', { params }),
   createTemplate: (payload: Partial<DeviceTemplate>) =>

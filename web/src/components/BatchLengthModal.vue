@@ -2,21 +2,18 @@
   <el-dialog
     :model-value="modelValue"
     @update:model-value="$emit('update:modelValue', $event)"
-    title="批量调整线缆长度 (按区域对 / 机房对 / 机柜对 / 空间分类)"
-    width="880px"
+    title="批量调整线缆长度"
+    width="min(1160px, 92vw)"
+    top="3vh"
     destroy-on-close
   >
-    <div class="batch-tip">
-      遵循“零默认猜测”原则，线缆长度完全由用户自定义。您可按 <strong>A区域 ↔ B区域</strong>、<strong>A机房 ↔ B机房</strong> 等维度一键统一设置或修改长度，修改后实时联动更新线缆采购 BOM。
-    </div>
-
-    <el-form :model="filter" label-width="115px" style="margin-top: 12px" @submit.prevent>
+    <el-form :model="filter" label-width="115px" @submit.prevent>
       <el-form-item label="批量筛选维度">
         <el-radio-group v-model="filter.dimension" @change="runPreview">
-          <el-radio-button value="room_pair">按机房对 (A机房 ↔ B机房)</el-radio-button>
-          <el-radio-button value="region_pair">按区域对 (A区域 ↔ B区域)</el-radio-button>
-          <el-radio-button value="cabinet_pair">按机柜对 (A01 ↔ A02)</el-radio-button>
-          <el-radio-button value="space_type">按空间分类 (柜内/跨柜/跨机房)</el-radio-button>
+          <el-radio-button value="room_pair">按机房对</el-radio-button>
+          <el-radio-button value="region_pair">按区域对</el-radio-button>
+          <el-radio-button value="cabinet_pair">按机柜对</el-radio-button>
+          <el-radio-button value="space_type">按空间分类</el-radio-button>
           <el-radio-button v-if="preselectedIds && preselectedIds.length > 0" value="link_ids">
             已勾选连线 ({{ preselectedIds.length }} 条)
           </el-radio-button>
@@ -132,9 +129,9 @@
     </el-form>
 
     <div class="preview-title">
-      实时命中预览：共匹配 <strong>{{ previewLinks.length }}</strong> 条物理连线
+      命中预览：共 <strong>{{ previewLinks.length }}</strong> 条物理连线
     </div>
-    <el-table :data="previewLinks" border size="small" height="240">
+    <el-table :data="previewLinks" border size="small" height="340">
       <el-table-column label="源位置 / 设备 / 端口" min-width="230">
         <template #default="{ row }">
           {{ row.src_room }}-{{ row.src_cabinet }} · <strong>{{ row.src_hostname }}</strong> ({{ row.src_port_name }})

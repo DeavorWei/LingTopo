@@ -196,6 +196,23 @@ func NewRouter(deps *ServerDeps) *gin.Engine {
 				okResp(c, list)
 			})
 
+			dc.PUT("/interface-types/reorder", func(c *gin.Context) {
+				var req struct {
+					Codes []string `json:"codes"`
+				}
+				if err := c.ShouldBindJSON(&req); err != nil {
+					errResp(c, http.StatusBadRequest, err)
+					return
+				}
+				list, err := deps.DevCenter.ReorderInterfaceTypes(req.Codes)
+				if err != nil {
+					errResp(c, http.StatusBadRequest, err)
+					return
+				}
+				deps.WSHub.BroadcastProjectUpdate("", c.GetHeader("X-Client-ID"), "interface_types_reordered", "device_center")
+				okResp(c, list)
+			})
+
 			dc.GET("/templates", func(c *gin.Context) {
 				list, err := deps.DevCenter.ListTemplates(
 					c.Query("category"),

@@ -152,7 +152,8 @@
     <el-dialog
       v-model="bundleDialogVisible"
       :title="`链路明细 (${activeBundleTitle})`"
-      width="820px"
+      width="min(1120px, 92vw)"
+      top="4vh"
     >
       <div class="bundle-bar">
         <span>共包含 <strong>{{ activeBundleLinks.length }}</strong> 条物理端口连线</span>

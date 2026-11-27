@@ -76,9 +76,8 @@
           <el-tab-pane label="标准/自建设备" name="fixed">
             <div class="palette-inner">
               <el-input v-model="paletteSearch" size="small" clearable placeholder="筛选设备型号..." />
-              <div class="drag-tip">拖拽机型至右侧画布即可实例化上架</div>
 
-              <div class="tpl-list">
+              <div class="tpl-list" style="margin-top: 8px">
                 <div
                   v-for="tpl in filteredPaletteTemplates"
                   :key="tpl.id"
@@ -104,9 +103,6 @@
 
           <el-tab-pane label="框式交换机" name="chassis">
             <div class="palette-inner">
-              <div class="drag-tip">
-                框式交换机须<strong>先在本项目新增并配置板卡</strong>，解锁后再拖入拓扑画布：
-              </div>
               <el-button type="primary" size="small" style="width: 100%" @click="openNewChassisInstanceModal">
                 + 在本项目新增框式交换机
               </el-button>
@@ -231,7 +227,7 @@
 
           <div class="insp-actions">
             <el-button type="primary" size="small" style="flex: 1" @click="saveInspectorDevice">
-              保存属性 (自动重算连线)
+              保存属性
             </el-button>
             <el-button
               v-if="store.selectedDevice.form_factor === 'chassis'"
@@ -250,8 +246,9 @@
     <!-- Add / Edit Device Instance Modal -->
     <el-dialog
       v-model="devModalVisible"
-      :title="editingDevId ? '编辑设备位置与属性' : (addDevForm.isChassis ? '新增框式交换机实例 (下一步配置板卡)' : '上架新设备实例')"
-      width="560px"
+      :title="editingDevId ? '编辑设备位置与属性' : (addDevForm.isChassis ? '新增框式交换机实例' : '上架新设备实例')"
+      width="min(780px, 90vw)"
+      top="5vh"
     >
       <el-form :model="addDevForm" label-width="95px" @submit.prevent>
         <el-form-item v-if="!editingDevId" label="设备型号" required>

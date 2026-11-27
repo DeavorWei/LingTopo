@@ -17,3 +17,36 @@ body,
 code {
   font-family: Consolas, Monaco, monospace;
 }
+
+/* Ergonomic dialog layout across all modals */
+.el-dialog {
+  border-radius: 10px !important;
+  max-height: 92vh;
+  display: flex;
+  flex-direction: column;
+  padding: 0 !important;
+  overflow: hidden;
+}
+
+.el-dialog__header {
+  padding: 16px 24px 12px !important;
+  border-bottom: 1px solid #e2e8f0;
+  margin-right: 0 !important;
+}
+
+.el-dialog__title {
+  font-weight: 700;
+  font-size: 16px !important;
+  color: #0f172a;
+}
+
+.el-dialog__body {
+  padding: 18px 24px !important;
+  overflow-y: auto;
+  flex: 1;
+}
+
+.el-dialog__footer {
+  padding: 12px 24px 16px !important;
+  border-top: 1px solid #e2e8f0;
+}

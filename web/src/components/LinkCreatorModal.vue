@@ -2,9 +2,9 @@
   <el-dialog
     :model-value="modelValue"
     @update:model-value="$emit('update:modelValue', $event)"
-    :title="editLink ? '编辑物理端口连线' : (showPortSelectors ? '创建物理端口连线 (支持多口成对批量连线)' : '填写物理连线信息')"
-    :width="showPortSelectors ? '940px' : '680px'"
-    top="4vh"
+    :title="editLink ? '编辑物理端口连线' : (showPortSelectors ? '创建物理端口连线' : '填写物理连线信息')"
+    :width="showPortSelectors ? 'min(1220px, 92vw)' : 'min(860px, 88vw)'"
+    top="3vh"
     destroy-on-close
   >
     <div class="link-modal-body">
@@ -193,7 +193,7 @@
       <!-- Real-time Space Derivation & Rate Warning Strip -->
       <div class="space-preview-strip">
         <div>
-          <span>实时空间推导（互斥口径）：</span>
+          <span>布线空间：</span>
           <el-tag :type="spacePreview.tagType" size="small">{{ spacePreview.label }}</el-tag>
           <span style="margin-left: 12px; font-size: 12px; color: #475569">
             跨机房=<strong>{{ spacePreview.isCrossRoom }}</strong> ｜ 跨机柜=<strong>{{ spacePreview.isCrossCab }}</strong>
@@ -284,7 +284,7 @@
               <el-input
                 v-model="cableLengthInput"
                 clearable
-                placeholder="选填(不默认赋值，可批量改)"
+                placeholder="选填(米)"
               />
             </el-form-item>
           </el-col>
@@ -737,7 +737,7 @@ async function submitLinks() {
   margin-top: 4px;
 }
 .port-list {
-  height: 210px;
+  height: 300px;
   overflow-y: auto;
   background: #ffffff;
   border: 1px solid #e2e8f0;

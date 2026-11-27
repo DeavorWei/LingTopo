@@ -219,7 +219,7 @@
       <!-- Tab 3: Optics BOM -->
       <div v-if="activeTab === 'optics'" class="bom-split">
         <div class="bom-col">
-          <div class="bom-sub-title">表 4-1：光模块/光电模块总需求汇总 (自动剔除电口与DAC/AOC)</div>
+          <div class="bom-sub-title">表 4-1：光模块/光电模块总需求汇总</div>
           <el-table :data="store.bom.optics_totals" border size="small" height="calc(100% - 28px)">
             <el-table-column type="index" width="50" label="#" align="center" />
             <el-table-column prop="optic_type" label="模块型号/规格" min-width="190" />
@@ -243,7 +243,7 @@
       <!-- Tab 4: Cables & Cross-Room BOM -->
       <div v-if="activeTab === 'cables'" class="bom-split">
         <div class="bom-col">
-          <div class="bom-sub-title">表 5-1：线缆采购汇总表 (类型 + 自定义长度 + 空间场景)</div>
+          <div class="bom-sub-title">表 5-1：线缆采购汇总表</div>
           <el-table :data="store.bom.cable_purchase" border size="small" height="calc(100% - 28px)">
             <el-table-column prop="fiber_type" label="光纤/网线/成品缆类型" min-width="180" />
             <el-table-column prop="length_label" label="长度规格" width="105" align="center" />

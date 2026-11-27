@@ -3,16 +3,11 @@
     :model-value="modelValue"
     @update:model-value="$emit('update:modelValue', $event)"
     :title="device ? `配置框式交换机槽位板卡 —— ${device.hostname} (${device.model})` : '框式交换机板卡配置'"
-    width="780px"
+    width="min(1080px, 90vw)"
+    top="4vh"
     destroy-on-close
   >
     <div v-if="device" class="chassis-body">
-      <div class="chassis-tip">
-        <span>
-          提示：请为业务槽位选配业务板卡。系统会自动将板卡端口前缀中的 <code>{slot}</code> 替换为槽位号生成物理端口；配置至少 1 块板卡后即可解锁放入拓扑画布。
-        </span>
-      </div>
-
       <div class="batch-fill-bar">
         <span>快捷批量插卡：将板卡</span>
         <el-select v-model="batchCardId" placeholder="选择业务板卡型号" size="small" style="width: 260px">
@@ -31,7 +26,7 @@
         </el-button>
       </div>
 
-      <el-table :data="slotRows" border stripe size="small" style="margin-top: 12px" max-height="380">
+      <el-table :data="slotRows" border stripe size="small" style="margin-top: 12px" max-height="480">
         <el-table-column label="槽位编号" width="110" align="center">
           <template #default="{ row }">
             <strong>Slot {{ row.slot_no }}</strong>
@@ -60,7 +55,7 @@
       </el-table>
 
       <div class="summary-bar">
-        已选配 <strong>{{ configuredCount }}</strong> 个业务槽位，预计生成业务端口 <strong>{{ totalGeneratedPorts }}</strong> 个（另含主控固定管理口）。
+        已选配 <strong>{{ configuredCount }}</strong> 个业务槽位，预计生成业务端口 <strong>{{ totalGeneratedPorts }}</strong> 个。
       </div>
     </div>
 

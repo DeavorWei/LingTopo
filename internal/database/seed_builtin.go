@@ -31,8 +31,7 @@ func SeedBuiltinData(db *sql.DB) error {
 			port_role=excluded.port_role,
 			default_prefix=excluded.default_prefix,
 			description=excluded.description,
-			allowed_parts_json=excluded.allowed_parts_json,
-			sort_order=excluded.sort_order
+			allowed_parts_json=excluded.allowed_parts_json
 	`)
 	if err != nil {
 		return err

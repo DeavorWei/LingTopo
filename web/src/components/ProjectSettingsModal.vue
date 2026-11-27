@@ -3,16 +3,14 @@
     :model-value="modelValue"
     @update:model-value="onDialogVisibilityChange"
     :title="initMode ? '项目初始化设置 — 规划区域与机房' : '项目设置'"
-    width="760px"
-    top="6vh"
+    width="min(1020px, 90vw)"
+    top="4vh"
     :close-on-click-modal="!initMode"
     destroy-on-close
   >
     <div v-if="initMode" class="init-banner">
-      <strong>欢迎进入新项目！</strong>
-      <span>
-        建议先设置本项目的【区域】和【机房】（如 生产核心区 / 1F核心机房），后续上架设备、机柜规划与拓扑分组可直接选用。您也可以点击「跳过，稍后设置」，随时在工作台顶部「项目设置」中维护。
-      </span>
+      <strong>欢迎进入新项目</strong>
+      <span>可预设本项目的区域与机房，或点击「跳过，稍后设置」。</span>
     </div>
 
     <div v-loading="loadingData" class="settings-body">
@@ -28,7 +26,6 @@
           <div class="cfg-head">
             <div>
               <strong>1. 项目区域 (Region)</strong>
-              <span class="cfg-sub">用于逻辑分区规划与跨区域主干统计</span>
             </div>
             <div class="preset-row">
               <span class="preset-lbl">快捷添加：</span>
@@ -86,7 +83,6 @@
           <div class="cfg-head">
             <div>
               <strong>2. 机房规划 (Room)</strong>
-              <span class="cfg-sub">支持关联所属区域；重命名后自动同步到设备、机柜与连线</span>
             </div>
           </div>
 
@@ -121,7 +117,7 @@
             <el-button size="small" type="primary" @click="addRoom">添加机房</el-button>
           </div>
 
-          <el-table v-if="roomItems.length > 0" :data="roomItems" border size="small" max-height="220" style="margin-top: 8px">
+          <el-table v-if="roomItems.length > 0" :data="roomItems" border size="small" max-height="300" style="margin-top: 8px">
             <el-table-column label="机房名称" min-width="170">
               <template #default="{ row }">
                 <el-input v-model="row.name" size="small" placeholder="机房名称" />
@@ -653,7 +649,7 @@ function onDialogVisibilityChange(val: boolean) {
   display: grid;
   grid-template-columns: repeat(2, 1fr);
   gap: 8px;
-  max-height: 165px;
+  max-height: 220px;
   overflow-y: auto;
 }
 .region-row {

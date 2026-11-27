@@ -74,7 +74,7 @@
     </main>
 
     <!-- Create / Edit Project Modal -->
-    <el-dialog v-model="projDialogVisible" :title="editingId ? '编辑项目信息' : '新建独立工程项目'" width="540px">
+    <el-dialog v-model="projDialogVisible" :title="editingId ? '编辑项目信息' : '新建独立工程项目'" width="min(720px, 90vw)" top="5vh">
       <el-form :model="projForm" label-width="95px" @submit.prevent>
         <el-form-item label="项目名称" required>
           <el-input v-model="projForm.name" placeholder="如：某数据中心一期核心网络建设" />

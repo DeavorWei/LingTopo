@@ -2,8 +2,8 @@
   <el-drawer
     :model-value="modelValue"
     @update:model-value="$emit('update:modelValue', $event)"
-    title="机柜立面排布预览 (Rack 图 · 与导出 LLD Sheet 6 实时同源)"
-    size="78%"
+    title="机柜立面图"
+    size="86%"
     destroy-on-close
   >
     <div v-if="store.racks.length === 0" class="rack-empty">
