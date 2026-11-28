@@ -1,9 +1,11 @@
 import { defineStore } from 'pinia'
-import { ref, computed } from 'vue'
+import { ref, computed, watch } from 'vue'
 import { api, CLIENT_ID } from '@/api/client'
 import { feLogger } from '@/utils/fe_logger'
 import type {
   BOMSummaryResponse,
+  CanvasAnnotation,
+  CanvasViewport,
   DeviceTemplate,
   FiberTypeDict,
   HealthCheckSummary,
@@ -34,6 +36,8 @@ export const useWorkspaceStore = defineStore('workspace', () => {
   const devices = ref<ProjectDevice[]>([])
   const links = ref<ProjectLink[]>([])
   const racks = ref<ProjectCabinet[]>([])
+  const annotations = ref<CanvasAnnotation[]>([])
+  const savedViewport = ref<CanvasViewport | null>(null)
   const healthReport = ref<HealthCheckSummary | null>(null)
   const projectSettings = ref<ProjectSettings>({
     regions: [],
@@ -57,7 +61,10 @@ export const useWorkspaceStore = defineStore('workspace', () => {
 
   // UI selection & display toggles
   const selectedDeviceId = ref<string | null>(null)
-  const aggregateLinksMode = ref<boolean>(false)
+  const selectedDeviceIds = ref<string[]>([])
+  const savedAggMode =
+    typeof window !== 'undefined' ? window.localStorage.getItem('lingtopo_agg_links') === '1' : false
+  const aggregateLinksMode = ref<boolean>(savedAggMode)
   const loadingProject = ref<boolean>(false)
 
   let ws: WebSocket | null = null
@@ -207,9 +214,12 @@ export const useWorkspaceStore = defineStore('workspace', () => {
   function closeCurrentProject() {
     currentProject.value = null
     selectedDeviceId.value = null
+    selectedDeviceIds.value = []
     devices.value = []
     links.value = []
     racks.value = []
+    annotations.value = []
+    savedViewport.value = null
     healthReport.value = null
     projectSettings.value = {
       regions: [],
@@ -235,19 +245,22 @@ export const useWorkspaceStore = defineStore('workspace', () => {
   async function reloadProjectAll(pid?: string) {
     const targetId = pid || currentProject.value?.id
     if (!targetId) return
-    const [devs, lnks, rks, bomRes, settingsRes, hcRes] = await Promise.all([
+    const [devs, lnks, rks, bomRes, settingsRes, hcRes, canvasRes] = await Promise.all([
       api.listDevices(targetId),
       api.listLinks(targetId),
       api.listRacks(targetId),
       api.getBOMSummary(targetId),
       api.getProjectSettings(targetId),
-      api.runHealthCheck(targetId).catch(() => null)
+      api.runHealthCheck(targetId).catch(() => null),
+      api.getCanvasState(targetId).catch(() => ({ viewport: null, annotations: [] }))
     ])
     devices.value = devs || []
     links.value = lnks || []
     racks.value = rks || []
     bom.value = bomRes
     healthReport.value = hcRes
+    annotations.value = canvasRes?.annotations || []
+    savedViewport.value = canvasRes?.viewport || null
     projectSettings.value = settingsRes || {
       regions: [],
       rooms: [],
@@ -259,6 +272,16 @@ export const useWorkspaceStore = defineStore('workspace', () => {
       hostname_regex: ''
     }
   }
+
+  watch(aggregateLinksMode, (val) => {
+    if (typeof window !== 'undefined') {
+      try {
+        window.localStorage.setItem('lingtopo_agg_links', val ? '1' : '0')
+      } catch {
+        // ignore storage errors
+      }
+    }
+  })
 
   function connectWebSocket() {
     if (typeof window === 'undefined') return
@@ -328,6 +351,8 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     projectChassisDevices,
     links,
     racks,
+    annotations,
+    savedViewport,
     bom,
     healthReport,
     healthErrorCount,
@@ -335,6 +360,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     projectSettings,
     roomRegionMap,
     selectedDeviceId,
+    selectedDeviceIds,
     selectedDevice,
     aggregateLinksMode,
     loadingProject,

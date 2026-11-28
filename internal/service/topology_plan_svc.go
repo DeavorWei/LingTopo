@@ -51,6 +51,7 @@ type planDeviceRecord struct {
 	FormFactor   string
 	Model        string
 	Role         string
+	Tier         string
 	Region       string
 	Room         string
 	Cabinet      string
@@ -912,7 +913,7 @@ func loadProjectPlanSnapshot(q dbQuerier) (
 	err error,
 ) {
 	dRows, err := q.Query(`
-		SELECT id, hostname, category, form_factor, model, role, region, room, cabinet,
+		SELECT id, hostname, category, form_factor, model, role, tier, region, room, cabinet,
 		       chassis_ready, on_canvas, canvas_x, canvas_y
 		FROM project_devices
 		ORDER BY region ASC, room ASC, hostname ASC
@@ -924,7 +925,7 @@ func loadProjectPlanSnapshot(q dbQuerier) (
 		var d planDeviceRecord
 		var cr, oc int
 		if err := dRows.Scan(
-			&d.ID, &d.Hostname, &d.Category, &d.FormFactor, &d.Model, &d.Role,
+			&d.ID, &d.Hostname, &d.Category, &d.FormFactor, &d.Model, &d.Role, &d.Tier,
 			&d.Region, &d.Room, &d.Cabinet, &cr, &oc, &d.CanvasX, &d.CanvasY,
 		); err != nil {
 			dRows.Close()
@@ -1798,6 +1799,26 @@ func roomGroupKey(region, room string) string {
 }
 
 func classifyDeviceTier(d planDeviceRecord, degree int) int {
+	explicitTier := strings.ToLower(strings.TrimSpace(d.Tier))
+	if explicitTier != "" {
+		switch {
+		case strings.Contains(explicitTier, "出口"), strings.Contains(explicitTier, "边界"),
+			strings.Contains(explicitTier, "防火墙"), strings.Contains(explicitTier, "路由"),
+			explicitTier == "fw", explicitTier == "rt", explicitTier == "border":
+			return 0
+		case strings.Contains(explicitTier, "核心"), strings.Contains(explicitTier, "core"), strings.Contains(explicitTier, "spine"):
+			return 1
+		case strings.Contains(explicitTier, "汇聚"), strings.Contains(explicitTier, "agg"), strings.Contains(explicitTier, "dist"):
+			return 2
+		case strings.Contains(explicitTier, "接入"), strings.Contains(explicitTier, "access"),
+			strings.Contains(explicitTier, "leaf"), strings.Contains(explicitTier, "tor"):
+			return 3
+		case strings.Contains(explicitTier, "服务器"), strings.Contains(explicitTier, "存储"),
+			strings.Contains(explicitTier, "server"), strings.Contains(explicitTier, "storage"):
+			return 4
+		}
+	}
+
 	role := strings.ToLower(strings.TrimSpace(d.Role))
 	host := strings.ToLower(strings.TrimSpace(d.Hostname))
 	cat := strings.ToLower(strings.TrimSpace(d.Category))

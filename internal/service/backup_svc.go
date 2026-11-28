@@ -249,6 +249,7 @@ type recycleDeviceRow struct {
 	OnCanvas             int     `json:"on_canvas"`
 	CanvasX              float64 `json:"canvas_x"`
 	CanvasY              float64 `json:"canvas_y"`
+	CanvasColor          string  `json:"canvas_color"`
 	Remark               string  `json:"remark"`
 	CreatedAt            string  `json:"created_at"`
 	UpdatedAt            string  `json:"updated_at"`
@@ -315,12 +316,12 @@ func SnapshotDeviceToRecycleBinTx(tx *sql.Tx, deviceID string) error {
 	err := tx.QueryRow(`
 		SELECT id, hostname, template_id, template_snapshot_json, vendor, category, form_factor, model,
 		       role, tier, status, serial_no, region, room, cabinet, u_start, u_height, mgmt_ip,
-		       chassis_ready, on_canvas, canvas_x, canvas_y, remark, created_at, updated_at
+		       chassis_ready, on_canvas, canvas_x, canvas_y, canvas_color, remark, created_at, updated_at
 		FROM project_devices WHERE id = ?
 	`, deviceID).Scan(
 		&d.ID, &d.Hostname, &d.TemplateID, &d.TemplateSnapshotJSON, &d.Vendor, &d.Category, &d.FormFactor, &d.Model,
 		&d.Role, &d.Tier, &d.Status, &d.SerialNo, &d.Region, &d.Room, &d.Cabinet, &uStart, &d.UHeight, &d.MgmtIP,
-		&d.ChassisReady, &d.OnCanvas, &d.CanvasX, &d.CanvasY, &d.Remark, &d.CreatedAt, &d.UpdatedAt,
+		&d.ChassisReady, &d.OnCanvas, &d.CanvasX, &d.CanvasY, &d.CanvasColor, &d.Remark, &d.CreatedAt, &d.UpdatedAt,
 	)
 	if err == sql.ErrNoRows {
 		return nil
@@ -534,11 +535,11 @@ func (s *BackupService) RestoreRecycleBinItem(projectID, itemID string) (*model.
 			INSERT INTO project_devices (
 				id, hostname, template_id, template_snapshot_json, vendor, category, form_factor, model,
 				role, tier, status, serial_no, region, room, cabinet, u_start, u_height, mgmt_ip,
-				chassis_ready, on_canvas, canvas_x, canvas_y, remark, created_at, updated_at
-			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+				chassis_ready, on_canvas, canvas_x, canvas_y, canvas_color, remark, created_at, updated_at
+			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		`, d.ID, d.Hostname, d.TemplateID, d.TemplateSnapshotJSON, d.Vendor, d.Category, d.FormFactor, d.Model,
 			d.Role, d.Tier, emptyFallback(d.Status, "new"), d.SerialNo, d.Region, d.Room, d.Cabinet, d.UStart, maxIntLocal(1, d.UHeight), d.MgmtIP,
-			d.ChassisReady, d.OnCanvas, d.CanvasX, d.CanvasY, d.Remark, d.CreatedAt, now); err != nil {
+			d.ChassisReady, d.OnCanvas, d.CanvasX, d.CanvasY, d.CanvasColor, d.Remark, d.CreatedAt, now); err != nil {
 			return nil, fmt.Errorf("恢复设备记录失败: %w", err)
 		}
 		for _, c := range snap.Cards {

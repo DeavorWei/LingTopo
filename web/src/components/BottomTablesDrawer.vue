@@ -221,7 +221,7 @@
 </template>
 
 <script setup lang="ts">
-import { ref, computed, h } from 'vue'
+import { ref, computed, h, watch } from 'vue'
 import { NInput, NButton, NDataTable, NTag, NTooltip, useMessage, useDialog, type DataTableColumns } from 'naive-ui'
 import {
   Server,
@@ -255,18 +255,47 @@ const emit = defineEmits<{
   (e: 'edit-link', link: ProjectLink): void
   (e: 'batch-length-selected', ids: string[]): void
   (e: 'restore-topology'): void
+  (e: 'focus-device', deviceId: string): void
 }>()
 
 const store = useWorkspaceStore()
 const message = useMessage()
 const dialog = useDialog()
 
-const activeTab = ref<'devices' | 'links' | 'optics' | 'cables'>('links')
-const collapsed = ref(false)
-const drawerHeight = ref(270)
+const DRAWER_PREFS_KEY = 'lingtopo_drawer_prefs_v1'
+function loadDrawerPrefs() {
+  if (typeof window === 'undefined') return { tab: 'links' as const, collapsed: false, height: 270 }
+  try {
+    const raw = window.localStorage.getItem(DRAWER_PREFS_KEY)
+    if (!raw) return { tab: 'links' as const, collapsed: false, height: 270 }
+    const p = JSON.parse(raw)
+    return {
+      tab: (['devices', 'links', 'optics', 'cables'].includes(p.tab) ? p.tab : 'links') as 'devices' | 'links' | 'optics' | 'cables',
+      collapsed: !!p.collapsed,
+      height: typeof p.height === 'number' && p.height >= 200 ? p.height : 270
+    }
+  } catch {
+    return { tab: 'links' as const, collapsed: false, height: 270 }
+  }
+}
+const initDrawerPrefs = loadDrawerPrefs()
+
+const activeTab = ref<'devices' | 'links' | 'optics' | 'cables'>(initDrawerPrefs.tab)
+const collapsed = ref(initDrawerPrefs.collapsed)
+const drawerHeight = ref(initDrawerPrefs.height)
 const deviceSearch = ref('')
 const linkSearch = ref('')
 const selectedLinkIds = ref<string[]>([])
+
+watch([activeTab, collapsed, drawerHeight], ([t, c, hVal]) => {
+  if (typeof window !== 'undefined') {
+    try {
+      window.localStorage.setItem(DRAWER_PREFS_KEY, JSON.stringify({ tab: t, collapsed: c, height: hVal }))
+    } catch {
+      // ignore storage quota errors
+    }
+  }
+})
 
 const tableBodyMaxHeight = computed(() => Math.max(140, drawerHeight.value - 90))
 
@@ -325,6 +354,9 @@ function deviceRowProps(row: ProjectDevice) {
     style: 'cursor: pointer',
     onClick: () => {
       store.selectedDeviceId = row.id
+      if (row.on_canvas) {
+        emit('focus-device', row.id)
+      }
     }
   }
 }
@@ -371,6 +403,13 @@ const deviceColumns = computed<DataTableColumns<ProjectDevice>>(() => [
   },
   { title: '角色', key: 'role', width: 105, ellipsis: { tooltip: true } },
   {
+    title: '层级',
+    key: 'tier',
+    width: 82,
+    align: 'center',
+    render: (row) => (row.tier ? h(NTag, { size: 'small', bordered: false }, { default: () => row.tier }) : '-')
+  },
+  {
     title: '状态',
     key: 'status',
     width: 86,
@@ -398,7 +437,7 @@ const deviceColumns = computed<DataTableColumns<ProjectDevice>>(() => [
   { title: '管理IP', key: 'mgmt_ip', width: 125, className: 'mono' },
   {
     title: '画布/板卡状态',
-    key: 'status',
+    key: 'canvas_status',
     width: 125,
     align: 'center',
     render: (row) => {

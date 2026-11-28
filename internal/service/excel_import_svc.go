@@ -61,8 +61,8 @@ func (s *ExcelImportService) GenerateDeviceImportTemplate() ([]byte, error) {
 		},
 	})
 
-	headers := []string{"序号", "区域", "机房", "机柜", "起始U位", "占用U高", "设备名称", "设备角色", "设备型号", "设备状态", "序列号", "管理IP", "备注"}
-	widths := []float64{8, 16, 18, 12, 12, 10, 24, 16, 36, 12, 22, 18, 28}
+	headers := []string{"序号", "区域", "机房", "机柜", "起始U位", "占用U高", "设备名称", "设备角色", "设备型号", "设备状态", "序列号", "网络层级", "管理IP", "备注"}
+	widths := []float64{8, 16, 18, 12, 12, 10, 24, 16, 36, 12, 22, 12, 18, 28}
 	for i, h := range headers {
 		col, _ := excelize.ColumnNumberToName(i + 1)
 		cell := col + "1"
@@ -74,9 +74,9 @@ func (s *ExcelImportService) GenerateDeviceImportTemplate() ([]byte, error) {
 
 	// Sample example rows
 	samples := [][]any{
-		{1, "生产核心区", "3F-A机房", "A01", 40, 1, "DC-Core-SW01", "核心交换机", "S6730-H48X6C-TV2", "新增", "", "10.0.0.11", "M-LAG主设备"},
-		{2, "生产核心区", "3F-A机房", "A02", 40, 1, "DC-Core-SW02", "核心交换机", "S6730-H48X6C-TV2", "新增", "", "10.0.0.12", "M-LAG备设备"},
-		{3, "生产核心区", "3F-A机房", "A01", 20, 2, "App-Server-01", "业务服务器", "2U通用机架服务器 (port1-9)", "利旧", "SN20260001", "10.0.1.21", ""},
+		{1, "生产核心区", "3F-A机房", "A01", 40, 1, "DC-Core-SW01", "核心交换机", "S6730-H48X6C-TV2", "新增", "", "核心", "10.0.0.11", "M-LAG主设备"},
+		{2, "生产核心区", "3F-A机房", "A02", 40, 1, "DC-Core-SW02", "核心交换机", "S6730-H48X6C-TV2", "新增", "", "核心", "10.0.0.12", "M-LAG备设备"},
+		{3, "生产核心区", "3F-A机房", "A01", 20, 2, "App-Server-01", "业务服务器", "2U通用机架服务器 (port1-9)", "利旧", "SN20260001", "服务器", "10.0.1.21", ""},
 	}
 	for rIdx, row := range samples {
 		rowNum := rIdx + 2
@@ -299,6 +299,7 @@ func (s *ExcelImportService) ImportDevicesExcel(projectID string, fileBytes []by
 		uRaw := getCell(row, "起始U位", "U位", "U位区间", "U位区间(如U40-U41)")
 		uHeightRaw := getCell(row, "占用U高")
 		role := getCell(row, "设备角色")
+		tier := getCell(row, "网络层级", "层级")
 		statusRaw := getCell(row, "设备状态", "状态")
 		serialNo := getCell(row, "序列号", "SN", "设备序列号")
 		mgmtIP := getCell(row, "管理IP")
@@ -340,10 +341,10 @@ func (s *ExcelImportService) ImportDevicesExcel(projectID string, fileBytes []by
 		}
 
 		// Check if hostname already exists in project -> Upsert (preserve coordinates, chassis cards, and links!)
-		var existingID, existingStatus, existingSN string
+		var existingID, existingStatus, existingSN, existingTier string
 		var existingHeight int
-		qErr := tx.QueryRow(`SELECT id, u_height, status, serial_no FROM project_devices WHERE LOWER(hostname) = LOWER(?)`, hostname).
-			Scan(&existingID, &existingHeight, &existingStatus, &existingSN)
+		qErr := tx.QueryRow(`SELECT id, u_height, status, serial_no, tier FROM project_devices WHERE LOWER(hostname) = LOWER(?)`, hostname).
+			Scan(&existingID, &existingHeight, &existingStatus, &existingSN, &existingTier)
 		if qErr == nil {
 			finalH := existingHeight
 			if explicitH > 0 {
@@ -365,12 +366,16 @@ func (s *ExcelImportService) ImportDevicesExcel(projectID string, fileBytes []by
 			if finalSN == "" {
 				finalSN = existingSN
 			}
+			finalTier := tier
+			if finalTier == "" {
+				finalTier = existingTier
+			}
 			_, err = tx.Exec(`
 				UPDATE project_devices SET
-					hostname=?, role=?, status=?, serial_no=?, region=?, room=?, cabinet=?, u_start=?, u_height=?,
+					hostname=?, role=?, tier=?, status=?, serial_no=?, region=?, room=?, cabinet=?, u_start=?, u_height=?,
 					mgmt_ip=?, remark=?, updated_at=?
 				WHERE id=?
-			`, hostname, role, finalStatus, finalSN, region, room, cabinet, uStart, finalH, mgmtIP, remark, now, existingID)
+			`, hostname, role, finalTier, finalStatus, finalSN, region, room, cabinet, uStart, finalH, mgmtIP, remark, now, existingID)
 			if err != nil {
 				report.RowErrors = append(report.RowErrors, fmt.Sprintf("第 %d 行 [%s] 更新失败: %v", excelRowNo, hostname, err))
 				continue
@@ -433,11 +438,11 @@ func (s *ExcelImportService) ImportDevicesExcel(projectID string, fileBytes []by
 		_, err = tx.Exec(`
 			INSERT INTO project_devices (
 				id, hostname, template_id, template_snapshot_json, vendor, category, form_factor, model,
-				role, status, serial_no, region, room, cabinet, u_start, u_height, mgmt_ip, chassis_ready, on_canvas,
+				role, tier, status, serial_no, region, room, cabinet, u_start, u_height, mgmt_ip, chassis_ready, on_canvas,
 				canvas_x, canvas_y, remark, created_at, updated_at
-			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		`, devID, hostname, tpl.ID, string(snapBytes), tpl.Vendor, tpl.Category, tpl.FormFactor, tpl.Model,
-			role, finalNewStatus, serialNo, region, room, cabinet, uStart, finalH, mgmtIP, boolToInt(chassisReady), boolToInt(onCanvas),
+			role, tier, finalNewStatus, serialNo, region, room, cabinet, uStart, finalH, mgmtIP, boolToInt(chassisReady), boolToInt(onCanvas),
 			cx, cy, remark, now, now)
 		if err != nil {
 			report.RowErrors = append(report.RowErrors, fmt.Sprintf("第 %d 行 [%s] 入库失败: %v", excelRowNo, hostname, err))

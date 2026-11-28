@@ -169,6 +169,7 @@ export const api = {
       on_canvas?: boolean
       canvas_x?: number
       canvas_y?: number
+      canvas_color?: string
       remark?: string
     }
   ) => http.post<any, ProjectDevice>(`/projects/${pid}/devices`, payload),
@@ -190,6 +191,7 @@ export const api = {
       on_canvas?: boolean
       canvas_x?: number
       canvas_y?: number
+      canvas_color?: string
       remark?: string
     }
   ) =>
@@ -202,6 +204,16 @@ export const api = {
     pid: string,
     positions: { id: string; on_canvas: boolean; canvas_x: number; canvas_y: number }[]
   ) => http.patch<any, { updated: number }>(`/projects/${pid}/devices/positions`, { positions }),
+  batchUpdateDeviceColors: (pid: string, deviceIds: string[], canvasColor: string) =>
+    http.patch<any, { updated: number }>(`/projects/${pid}/devices/colors`, {
+      device_ids: deviceIds,
+      canvas_color: canvasColor
+    }),
+  cloneDevice: (pid: string, deviceId: string, offsetX = 40, offsetY = 40) =>
+    http.post<any, ProjectDevice>(`/projects/${pid}/devices/${deviceId}/clone`, {
+      offset_x: offsetX,
+      offset_y: offsetY
+    }),
   listDeviceInterfaces: (pid: string, deviceId: string) =>
     http.get<any, DeviceInterface[]>(`/projects/${pid}/devices/${deviceId}/interfaces`),
   switchInterfaceRate: (pid: string, interfaceId: string, portRate: string) =>
@@ -304,5 +316,16 @@ export const api = {
     http.post<any, RestoreRecycleResult>(`/projects/${pid}/recycle-bin/${encodeURIComponent(rid)}/restore`),
   purgeRecycleBinItem: (pid: string, rid: string) =>
     http.delete<any, { deleted: boolean }>(`/projects/${pid}/recycle-bin/${encodeURIComponent(rid)}`),
-  emptyRecycleBin: (pid: string) => http.delete<any, { emptied: boolean }>(`/projects/${pid}/recycle-bin`)
+  emptyRecycleBin: (pid: string) => http.delete<any, { emptied: boolean }>(`/projects/${pid}/recycle-bin`),
+
+  // Canvas Viewport & D5 Annotations / External Schematic Nodes
+  getCanvasState: (pid: string) => http.get<any, import('@/types/models').CanvasState>(`/projects/${pid}/canvas/state`),
+  saveCanvasViewport: (pid: string, vp: { tx: number; ty: number; zoom: number }) =>
+    http.put<any, { saved: boolean }>(`/projects/${pid}/canvas/viewport`, vp),
+  createAnnotation: (pid: string, payload: Partial<import('@/types/models').CanvasAnnotation>) =>
+    http.post<any, import('@/types/models').CanvasAnnotation>(`/projects/${pid}/canvas/annotations`, payload),
+  updateAnnotation: (pid: string, aid: string, payload: Partial<import('@/types/models').CanvasAnnotation>) =>
+    http.put<any, import('@/types/models').CanvasAnnotation>(`/projects/${pid}/canvas/annotations/${aid}`, payload),
+  deleteAnnotation: (pid: string, aid: string) =>
+    http.delete<any, { deleted: boolean }>(`/projects/${pid}/canvas/annotations/${aid}`)
 }

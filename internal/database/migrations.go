@@ -95,6 +95,15 @@ func MigrateProjectDB(db *sql.DB, dbPath string) error {
 		}
 	}
 
+	if curVer < 3 {
+		if err := addColumnIfMissing(tx, "project_devices", "canvas_color", "TEXT NOT NULL DEFAULT ''"); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(projectV3DDL); err != nil {
+			return fmt.Errorf("迁移工程表结构至 v3 失败: %w", err)
+		}
+	}
+
 	if err := tx.Commit(); err != nil {
 		return err
 	}

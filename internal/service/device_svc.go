@@ -4,7 +4,9 @@ import (
 	"database/sql"
 	"encoding/json"
 	"fmt"
+	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -41,29 +43,31 @@ type CreateDeviceRequest struct {
 	UStart     *int    `json:"u_start"`
 	UHeight    int     `json:"u_height"`
 	MgmtIP     string  `json:"mgmt_ip"`
-	OnCanvas   bool    `json:"on_canvas"`
-	CanvasX    float64 `json:"canvas_x"`
-	CanvasY    float64 `json:"canvas_y"`
-	Remark     string  `json:"remark"`
+	OnCanvas    bool    `json:"on_canvas"`
+	CanvasX     float64 `json:"canvas_x"`
+	CanvasY     float64 `json:"canvas_y"`
+	CanvasColor string  `json:"canvas_color"`
+	Remark      string  `json:"remark"`
 }
 
 // UpdateDeviceRequest defines editable fields of a ProjectDevice.
 type UpdateDeviceRequest struct {
-	Hostname string   `json:"hostname"`
-	Role     string   `json:"role"`
-	Tier     string   `json:"tier"`
-	Status   string   `json:"status"`
-	SerialNo string   `json:"serial_no"`
-	Region   string   `json:"region"`
-	Room     string   `json:"room"`
-	Cabinet  string   `json:"cabinet"`
-	UStart   *int     `json:"u_start"`
-	UHeight  int      `json:"u_height"`
-	MgmtIP   string   `json:"mgmt_ip"`
-	OnCanvas *bool    `json:"on_canvas"`
-	CanvasX  *float64 `json:"canvas_x"`
-	CanvasY  *float64 `json:"canvas_y"`
-	Remark   string   `json:"remark"`
+	Hostname    string   `json:"hostname"`
+	Role        string   `json:"role"`
+	Tier        string   `json:"tier"`
+	Status      string   `json:"status"`
+	SerialNo    string   `json:"serial_no"`
+	Region      string   `json:"region"`
+	Room        string   `json:"room"`
+	Cabinet     string   `json:"cabinet"`
+	UStart      *int     `json:"u_start"`
+	UHeight     int      `json:"u_height"`
+	MgmtIP      string   `json:"mgmt_ip"`
+	OnCanvas    *bool    `json:"on_canvas"`
+	CanvasX     *float64 `json:"canvas_x"`
+	CanvasY     *float64 `json:"canvas_y"`
+	CanvasColor *string  `json:"canvas_color"`
+	Remark      string   `json:"remark"`
 }
 
 // NormalizeDeviceStatus validates and normalizes device lifecycle status ("new", "reused", "relocated", "retired").
@@ -110,7 +114,7 @@ func (s *DeviceService) ListDevices(projectID string) ([]model.ProjectDevice, er
 	rows, err := pdb.Query(`
 		SELECT d.id, d.hostname, d.template_id, d.template_snapshot_json, d.vendor, d.category,
 		       d.form_factor, d.model, d.role, d.tier, d.status, d.serial_no, d.region, d.room, d.cabinet, d.u_start, d.u_height,
-		       d.mgmt_ip, d.chassis_ready, d.on_canvas, d.canvas_x, d.canvas_y, d.remark,
+		       d.mgmt_ip, d.chassis_ready, d.on_canvas, d.canvas_x, d.canvas_y, d.canvas_color, d.remark,
 		       d.created_at, d.updated_at,
 		       (SELECT COUNT(*) FROM device_interfaces i WHERE i.device_id = d.id) AS total_ports,
 		       (SELECT COUNT(*) FROM device_interfaces i WHERE i.device_id = d.id AND i.occupied_link_id IS NOT NULL) AS used_ports
@@ -131,7 +135,7 @@ func (s *DeviceService) ListDevices(projectID string) ([]model.ProjectDevice, er
 		if err := rows.Scan(
 			&d.ID, &d.Hostname, &d.TemplateID, &d.TemplateSnapshotJSON, &d.Vendor, &d.Category,
 			&d.FormFactor, &d.Model, &d.Role, &d.Tier, &d.Status, &d.SerialNo, &d.Region, &d.Room, &d.Cabinet, &uStart, &d.UHeight,
-			&d.MgmtIP, &chassisReady, &onCanvas, &d.CanvasX, &d.CanvasY, &d.Remark,
+			&d.MgmtIP, &chassisReady, &onCanvas, &d.CanvasX, &d.CanvasY, &d.CanvasColor, &d.Remark,
 			&d.CreatedAt, &d.UpdatedAt, &d.TotalPorts, &d.UsedPorts,
 		); err != nil {
 			return nil, err
@@ -275,17 +279,22 @@ func (s *DeviceService) CreateDevice(projectID string, req CreateDeviceRequest) 
 		return nil, statusErr
 	}
 
+	canvasColor, colorErr := normalizeOptionalHexColor(req.CanvasColor)
+	if colorErr != nil {
+		return nil, colorErr
+	}
+
 	_, err = tx.Exec(`
 		INSERT INTO project_devices (
 			id, hostname, template_id, template_snapshot_json, vendor, category, form_factor, model,
 			role, tier, status, serial_no, region, room, cabinet, u_start, u_height, mgmt_ip, chassis_ready, on_canvas,
-			canvas_x, canvas_y, remark, created_at, updated_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+			canvas_x, canvas_y, canvas_color, remark, created_at, updated_at
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 	`, devID, req.Hostname, tpl.ID, string(snapBytes), tpl.Vendor, tpl.Category, tpl.FormFactor, tpl.Model,
 		strings.TrimSpace(req.Role), strings.TrimSpace(req.Tier), devStatus, strings.TrimSpace(req.SerialNo),
 		strings.TrimSpace(req.Region), strings.TrimSpace(req.Room), strings.TrimSpace(req.Cabinet),
 		req.UStart, uHeight, strings.TrimSpace(req.MgmtIP), boolToInt(chassisReady), boolToInt(onCanvas),
-		req.CanvasX, req.CanvasY, strings.TrimSpace(req.Remark), now, now)
+		req.CanvasX, req.CanvasY, canvasColor, strings.TrimSpace(req.Remark), now, now)
 	if err != nil {
 		return nil, fmt.Errorf("写入设备实例失败: %w", err)
 	}
@@ -458,13 +467,13 @@ func (s *DeviceService) UpdateDevice(projectID, deviceID string, req UpdateDevic
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	var formFactor, curStatus string
+	var formFactor, curStatus, curColor string
 	var chassisReady, curOnCanvas, curUHeight int
 	var curX, curY float64
 	err = tx.QueryRow(`
-		SELECT form_factor, chassis_ready, on_canvas, canvas_x, canvas_y, u_height, status
+		SELECT form_factor, chassis_ready, on_canvas, canvas_x, canvas_y, canvas_color, u_height, status
 		FROM project_devices WHERE id = ?
-	`, deviceID).Scan(&formFactor, &chassisReady, &curOnCanvas, &curX, &curY, &curUHeight, &curStatus)
+	`, deviceID).Scan(&formFactor, &chassisReady, &curOnCanvas, &curX, &curY, &curColor, &curUHeight, &curStatus)
 	if err == sql.ErrNoRows {
 		return nil, fmt.Errorf("设备不存在")
 	}
@@ -524,15 +533,24 @@ func (s *DeviceService) UpdateDevice(projectID, deviceID string, req UpdateDevic
 		devStatus = "new"
 	}
 
+	canvasColor := curColor
+	if req.CanvasColor != nil {
+		var colorErr error
+		canvasColor, colorErr = normalizeOptionalHexColor(*req.CanvasColor)
+		if colorErr != nil {
+			return nil, colorErr
+		}
+	}
+
 	now := time.Now().Format("2006-01-02 15:04:05")
 	_, err = tx.Exec(`
 		UPDATE project_devices SET
 			hostname=?, role=?, tier=?, status=?, serial_no=?, region=?, room=?, cabinet=?, u_start=?, u_height=?,
-			mgmt_ip=?, on_canvas=?, canvas_x=?, canvas_y=?, remark=?, updated_at=?
+			mgmt_ip=?, on_canvas=?, canvas_x=?, canvas_y=?, canvas_color=?, remark=?, updated_at=?
 		WHERE id=?
 	`, req.Hostname, strings.TrimSpace(req.Role), strings.TrimSpace(req.Tier), devStatus, strings.TrimSpace(req.SerialNo),
 		strings.TrimSpace(req.Region), strings.TrimSpace(req.Room), strings.TrimSpace(req.Cabinet), req.UStart, uHeight,
-		strings.TrimSpace(req.MgmtIP), boolToInt(onCanvas), canvasX, canvasY,
+		strings.TrimSpace(req.MgmtIP), boolToInt(onCanvas), canvasX, canvasY, canvasColor,
 		strings.TrimSpace(req.Remark), now, deviceID)
 	if err != nil {
 		return nil, err
@@ -754,4 +772,170 @@ func boolToInt(b bool) int {
 		return 1
 	}
 	return 0
+}
+
+var hexColorPattern = regexp.MustCompile(`^#(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{6})$`)
+
+func normalizeOptionalHexColor(raw string) (string, error) {
+	c := strings.TrimSpace(raw)
+	if c == "" {
+		return "", nil
+	}
+	if !hexColorPattern.MatchString(c) {
+		return "", fmt.Errorf("无效的颜色代码 [%s]，请使用 #RRGGBB 或 #RGB 格式", raw)
+	}
+	return strings.ToLower(c), nil
+}
+
+// BatchUpdateDeviceColors sets or clears canvas_color across multiple selected devices atomically.
+func (s *DeviceService) BatchUpdateDeviceColors(projectID string, deviceIDs []string, color string) error {
+	if len(deviceIDs) == 0 {
+		return nil
+	}
+	normColor, err := normalizeOptionalHexColor(color)
+	if err != nil {
+		return err
+	}
+	pdb, err := s.projMgr.GetProjectDB(projectID)
+	if err != nil {
+		return err
+	}
+	tx, err := pdb.Begin()
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	now := time.Now().Format("2006-01-02 15:04:05")
+	for _, id := range deviceIDs {
+		if strings.TrimSpace(id) == "" {
+			continue
+		}
+		if _, err := tx.Exec(`UPDATE project_devices SET canvas_color = ?, updated_at = ? WHERE id = ?`, normColor, now, id); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
+}
+
+// CloneDevice duplicates an existing device (including chassis cards & expanded ports, excluding occupied links and U-slot to avoid conflicts).
+func (s *DeviceService) CloneDevice(projectID, sourceDeviceID string, offsetX, offsetY float64) (*model.ProjectDevice, error) {
+	src, err := s.GetDevice(projectID, sourceDeviceID)
+	if err != nil {
+		return nil, err
+	}
+	pdb, err := s.projMgr.GetProjectDB(projectID)
+	if err != nil {
+		return nil, err
+	}
+
+	var snapJSON string
+	if err := pdb.QueryRow(`SELECT template_snapshot_json FROM project_devices WHERE id = ?`, sourceDeviceID).Scan(&snapJSON); err != nil {
+		return nil, err
+	}
+
+	existingNames := make(map[string]bool)
+	rows, err := pdb.Query(`SELECT hostname FROM project_devices`)
+	if err != nil {
+		return nil, err
+	}
+	for rows.Next() {
+		var h string
+		if rows.Scan(&h) == nil {
+			existingNames[strings.ToLower(strings.TrimSpace(h))] = true
+		}
+	}
+	rows.Close()
+
+	newHost := generateNextCloneHostname(src.Hostname, existingNames)
+	if offsetX == 0 && offsetY == 0 {
+		offsetX = 40
+		offsetY = 40
+	}
+
+	tx, err := pdb.Begin()
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	devID := "dev_" + strings.ReplaceAll(uuid.NewString()[:12], "-", "")
+	now := time.Now().Format("2006-01-02 15:04:05")
+	_, err = tx.Exec(`
+		INSERT INTO project_devices (
+			id, hostname, template_id, template_snapshot_json, vendor, category, form_factor, model,
+			role, tier, status, serial_no, region, room, cabinet, u_start, u_height, mgmt_ip,
+			chassis_ready, on_canvas, canvas_x, canvas_y, canvas_color, remark, created_at, updated_at
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', ?, ?, ?, NULL, ?, '', ?, ?, ?, ?, ?, ?, ?, ?)
+	`, devID, newHost, src.TemplateID, snapJSON, src.Vendor, src.Category, src.FormFactor, src.Model,
+		src.Role, src.Tier, emptyFallback(src.Status, "new"), src.Region, src.Room, src.Cabinet, maxInt(1, src.UHeight),
+		boolToInt(src.ChassisReady), boolToInt(src.ChassisReady), src.CanvasX+offsetX, src.CanvasY+offsetY,
+		src.CanvasColor, src.Remark, now, now)
+	if err != nil {
+		return nil, fmt.Errorf("复制设备失败: %w", err)
+	}
+
+	if src.FormFactor == "chassis" {
+		for _, cc := range src.ChassisCards {
+			pgJSON, _ := json.Marshal(cc.PortGroups)
+			ccID := "cc_" + strings.ReplaceAll(uuid.NewString()[:12], "-", "")
+			if _, err := tx.Exec(`
+				INSERT INTO device_chassis_cards (id, device_id, slot_no, card_template_id, card_model, port_groups_json)
+				VALUES (?, ?, ?, ?, ?, ?)
+			`, ccID, devID, cc.SlotNo, cc.CardTemplateID, cc.CardModel, string(pgJSON)); err != nil {
+				return nil, err
+			}
+			expanded, expErr := ExpandPortGroups(cc.PortGroups, cc.SlotNo)
+			if expErr != nil {
+				return nil, expErr
+			}
+			if err := insertExpandedInterfacesTx(tx, devID, expanded); err != nil {
+				return nil, err
+			}
+		}
+	} else {
+		var tpl model.DeviceTemplate
+		if json.Unmarshal([]byte(snapJSON), &tpl) == nil {
+			expanded, expErr := ExpandPortGroups(tpl.PortGroups, "")
+			if expErr != nil {
+				return nil, expErr
+			}
+			if err := insertExpandedInterfacesTx(tx, devID, expanded); err != nil {
+				return nil, err
+			}
+		}
+	}
+
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+	logger.Info("device_svc", "Cloned device proj=%s src=%s -> id=%s host=%s", projectID, sourceDeviceID, devID, newHost)
+	return s.GetDevice(projectID, devID)
+}
+
+var trailingDigitsRegex = regexp.MustCompile(`^(.*?)(\d+)$`)
+
+func generateNextCloneHostname(base string, existingLower map[string]bool) string {
+	trimmed := strings.TrimSpace(base)
+	if m := trailingDigitsRegex.FindStringSubmatch(trimmed); len(m) == 3 {
+		prefix := m[1]
+		numStr := m[2]
+		width := len(numStr)
+		val, err := strconv.Atoi(numStr)
+		if err == nil {
+			for step := 1; step <= 999; step++ {
+				cand := fmt.Sprintf("%s%0*d", prefix, width, val+step)
+				if !existingLower[strings.ToLower(cand)] {
+					return cand
+				}
+			}
+		}
+	}
+	for step := 1; step <= 999; step++ {
+		cand := fmt.Sprintf("%s-Copy%d", trimmed, step)
+		if !existingLower[strings.ToLower(cand)] {
+			return cand
+		}
+	}
+	return trimmed + "-" + uuid.NewString()[:4]
 }

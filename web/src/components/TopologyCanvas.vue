@@ -2,7 +2,7 @@
   <div
     ref="wrapperRef"
     class="canvas-wrapper"
-    :class="{ 'connect-cursor': interactionMode === 'connect' }"
+    :class="{ 'connect-cursor': interactionMode === 'connect', 'dark-stage': themeColors.isDark }"
     @dragover.prevent
     @drop="onDropToCanvas"
     @mousemove="onWrapperMouseMove"
@@ -10,40 +10,184 @@
     <!-- Floating Glassmorphic Canvas Controls -->
     <div class="canvas-hud-top">
       <div class="hud-pill">
-        <div class="hud-switch-item">
-          <n-switch v-model:value="store.aggregateLinksMode" size="small" />
-          <span>聚合多线</span>
-        </div>
-        <div class="hud-sep"></div>
-        <div class="hud-switch-item">
-          <n-switch v-model:value="showRoomFrames" size="small" />
-          <span>区域/机房框</span>
-        </div>
-        <div class="hud-sep"></div>
-        <n-button size="tiny" secondary type="primary" @click="autoLayoutByRegion">
-          <template #icon><Layers :size="13" /></template>
-          按区域自动排版
-        </n-button>
+        <!-- Node Style Quick Toggle (#6 + D7) -->
         <n-tooltip trigger="hover" placement="bottom">
           <template #trigger>
-            <n-button size="tiny" secondary type="primary" @click="onRoomLayoutBtnClick">
-              <template #icon><LayoutGrid :size="13" /></template>
-              按机房自动排版
+            <n-button
+              size="tiny"
+              :type="prefs.nodeStyle === 'compact' ? 'primary' : 'default'"
+              secondary
+              @click="toggleNodeStyle"
+            >
+              <template #icon><Monitor :size="13" /></template>
+              {{ prefs.nodeStyle === 'compact' ? '紧凑图标' : '经典卡片' }}
             </n-button>
           </template>
-          单击：在区域排版基础上按机房排版；双击：仅按机房排版
+          切换「紧凑图标(信息外置)」或「经典设备卡片」风格
         </n-tooltip>
+
+        <!-- Display Fields & Layer Settings Popover (#6 + D7 + D4) -->
+        <n-popover trigger="click" placement="bottom-start" :width="300">
+          <template #trigger>
+            <n-button size="tiny" secondary>
+              <template #icon><SlidersHorizontal :size="13" /></template>
+              显示设置
+            </n-button>
+          </template>
+          <div class="pop-section">
+            <div class="pop-title-row">
+              <span>节点外置信息字段</span>
+              <div class="pop-preset-btns">
+                <button type="button" class="mini-chip" @click="applyFieldPreset('minimal')">极简</button>
+                <button type="button" class="mini-chip" @click="applyFieldPreset('standard')">标准</button>
+                <button type="button" class="mini-chip" @click="applyFieldPreset('full')">全量</button>
+              </div>
+            </div>
+            <div class="pop-check-grid">
+              <n-checkbox v-model:checked="prefs.labelFields.hostname" size="small">设备名称</n-checkbox>
+              <n-checkbox v-model:checked="prefs.labelFields.model" size="small">设备型号</n-checkbox>
+              <n-checkbox v-model:checked="prefs.labelFields.location" size="small">机柜/U位</n-checkbox>
+              <n-checkbox v-model:checked="prefs.labelFields.ports" size="small">端口占用条</n-checkbox>
+              <n-checkbox v-model:checked="prefs.labelFields.mgmt_ip" size="small">管理 IP</n-checkbox>
+              <n-checkbox v-model:checked="prefs.labelFields.role" size="small">设备角色</n-checkbox>
+              <n-checkbox v-model:checked="prefs.labelFields.tier" size="small">网络层级</n-checkbox>
+              <n-checkbox v-model:checked="prefs.labelFields.status" size="small">状态角标</n-checkbox>
+            </div>
+            <div class="pop-divider"></div>
+            <div class="pop-title-row"><span>画布视图与辅助图层</span></div>
+            <div class="pop-toggle-list">
+              <div class="pop-toggle-item">
+                <span>聚合平行多线</span>
+                <n-switch v-model:value="store.aggregateLinksMode" size="small" />
+              </div>
+              <div class="pop-toggle-item">
+                <span>区域 / 机房 / 层级框</span>
+                <n-switch v-model:value="prefs.showRoomFrames" size="small" />
+              </div>
+              <div class="pop-toggle-item">
+                <span>M-LAG / 堆叠高可用域框</span>
+                <n-switch v-model:value="prefs.showDomainFrames" size="small" />
+              </div>
+              <div class="pop-toggle-item">
+                <span>选中设备高亮邻居</span>
+                <n-switch v-model:value="prefs.neighborHighlight" size="small" />
+              </div>
+              <div class="pop-toggle-item">
+                <span>右下角导航小地图</span>
+                <n-switch v-model:value="prefs.showMiniMap" size="small" />
+              </div>
+            </div>
+          </div>
+        </n-popover>
+
+        <!-- Canvas Background Theme & Grid Popover (#6) -->
+        <n-popover trigger="click" placement="bottom-start" :width="268">
+          <template #trigger>
+            <n-button size="tiny" secondary>
+              <template #icon><Palette :size="13" /></template>
+              画布样式
+            </n-button>
+          </template>
+          <div class="pop-section">
+            <div class="pop-title-row"><span>画布底色主题</span></div>
+            <div class="theme-grid">
+              <button
+                v-for="t in themeOptions"
+                :key="t.id"
+                type="button"
+                class="theme-card-btn"
+                :class="{ active: prefs.canvasTheme === t.id }"
+                @click="prefs.canvasTheme = t.id"
+              >
+                <span class="theme-swatch" :style="{ background: t.bg, borderColor: t.gridColor }"></span>
+                <span>{{ t.label }}</span>
+              </button>
+            </div>
+            <div class="custom-bg-row">
+              <span>自定义底色：</span>
+              <input
+                v-model="prefs.customBgColor"
+                type="color"
+                class="color-picker-native"
+                @input="prefs.canvasTheme = 'custom'"
+              />
+              <code class="hex-lbl">{{ prefs.canvasTheme === 'custom' ? prefs.customBgColor : themeColors.bg }}</code>
+            </div>
+            <div class="pop-divider"></div>
+            <div class="pop-title-row"><span>网格样式</span></div>
+            <n-radio-group v-model:value="prefs.gridMode" size="small" style="width: 100%">
+              <n-radio-button value="dot">点阵</n-radio-button>
+              <n-radio-button value="mesh">方格</n-radio-button>
+              <n-radio-button value="none">无网格</n-radio-button>
+            </n-radio-group>
+          </div>
+        </n-popover>
+
+        <div class="hud-sep"></div>
+
+        <!-- Auto Layout Menu (Region / Region+Room / Room / Tier C6+D4) -->
+        <n-dropdown trigger="click" :options="layoutMenuOptions" @select="handleLayoutCommand">
+          <n-button size="tiny" secondary type="primary">
+            <template #icon><Layers :size="13" /></template>
+            自动排版
+            <ChevronDown :size="12" style="margin-left: 3px" />
+          </n-button>
+        </n-dropdown>
       </div>
 
+      <!-- Right HUD: Search, Usage Filter Legend, Undo/Redo, Zoom -->
       <div class="hud-pill">
-        <span class="usage-legend">
-          <i class="dot normal"></i>普通
-          <i class="dot peer"></i>peer-link
-          <i class="dot dad"></i>dad
-          <i class="dot stack"></i>stack-link
-          <i class="dot cross"></i>跨机房
-        </span>
+        <n-select
+          ref="searchSelectRef"
+          :value="null"
+          :options="searchDeviceOptions"
+          filterable
+          clearable
+          size="tiny"
+          placeholder="定位设备 (Ctrl+F)"
+          class="hud-search-select"
+          @update:value="onSearchSelectDevice"
+        >
+          <template #arrow><Search :size="12" /></template>
+        </n-select>
+
         <div class="hud-sep"></div>
+
+        <span class="usage-legend">
+          <button
+            v-for="lg in usageLegendItems"
+            :key="lg.key"
+            type="button"
+            class="legend-btn"
+            :class="{ active: usageFilter === lg.key, dimmed: usageFilter && usageFilter !== lg.key }"
+            :title="`点击仅高亮「${lg.label}」连线`"
+            @click="toggleUsageFilter(lg.key)"
+          >
+            <i class="dot" :class="lg.cls"></i>{{ lg.label }}
+          </button>
+        </span>
+
+        <div class="hud-sep"></div>
+
+        <n-button-group size="tiny">
+          <n-tooltip trigger="hover">
+            <template #trigger>
+              <n-button :disabled="!canUndo" @click="doUndo">
+                <template #icon><Undo2 :size="13" /></template>
+              </n-button>
+            </template>
+            撤销拖拽移动 (Ctrl+Z)
+          </n-tooltip>
+          <n-tooltip trigger="hover">
+            <template #trigger>
+              <n-button :disabled="!canRedo" @click="doRedo">
+                <template #icon><Redo2 :size="13" /></template>
+              </n-button>
+            </template>
+            重做移动 (Ctrl+Shift+Z)
+          </n-tooltip>
+        </n-button-group>
+
         <n-button-group size="tiny">
           <n-tooltip trigger="hover">
             <template #trigger>
@@ -69,6 +213,52 @@
       </div>
     </div>
 
+    <!-- Multi-Select Floating Action Bar (D2 + #6 Node Color) -->
+    <div v-if="store.selectedDeviceIds.length >= 2" class="multi-select-bar" @mousedown.stop @click.stop>
+      <span class="ms-count">已选中 <strong>{{ store.selectedDeviceIds.length }}</strong> 台设备</span>
+      <div class="hud-sep"></div>
+      <n-button-group size="tiny">
+        <n-button title="左对齐" @click="alignSelectedNodes('left')">左对齐</n-button>
+        <n-button title="水平居中对齐" @click="alignSelectedNodes('centerH')">水平居中</n-button>
+        <n-button title="右对齐" @click="alignSelectedNodes('right')">右对齐</n-button>
+        <n-button title="顶对齐" @click="alignSelectedNodes('top')">顶对齐</n-button>
+        <n-button title="垂直居中对齐" @click="alignSelectedNodes('centerV')">垂直居中</n-button>
+        <n-button title="底对齐" @click="alignSelectedNodes('bottom')">底对齐</n-button>
+      </n-button-group>
+      <n-button-group v-if="store.selectedDeviceIds.length >= 3" size="tiny">
+        <n-button @click="distributeSelectedNodes('h')">水平等距</n-button>
+        <n-button @click="distributeSelectedNodes('v')">垂直等距</n-button>
+      </n-button-group>
+      <div class="hud-sep"></div>
+      <n-popover trigger="click" placement="bottom">
+        <template #trigger>
+          <n-button size="tiny" secondary>
+            <template #icon><Palette :size="12" /></template>
+            改底色
+          </n-button>
+        </template>
+        <div class="batch-color-grid">
+          <button
+            v-for="p in NODE_COLOR_PRESETS"
+            :key="p.label"
+            type="button"
+            class="batch-color-btn"
+            :style="{ background: p.preview }"
+            :title="p.label"
+            @click="applyBatchDeviceColor(p.value)"
+          />
+        </div>
+      </n-popover>
+      <n-button size="tiny" secondary @click="cloneSelectedDevices">
+        <template #icon><Copy :size="12" /></template>
+        复制
+      </n-button>
+      <n-button size="tiny" secondary type="error" @click="removeSelectedFromCanvas">
+        <template #icon><Trash2 :size="12" /></template>
+        移出画布
+      </n-button>
+    </div>
+
     <!-- Left Floating Tool Strip -->
     <div class="canvas-tool-strip">
       <n-tooltip placement="right" trigger="hover">
@@ -82,7 +272,20 @@
             <span>选择</span>
           </button>
         </template>
-        选择与拖拽移动节点 (Esc)
+        选择与拖拽画布/节点 (Esc)
+      </n-tooltip>
+      <n-tooltip placement="right" trigger="hover">
+        <template #trigger>
+          <button
+            class="tool-btn"
+            :class="{ active: interactionMode === 'box_select' }"
+            @click="setInteractionMode(interactionMode === 'box_select' ? 'select' : 'box_select')"
+          >
+            <BoxSelect :size="16" />
+            <span>框选</span>
+          </button>
+        </template>
+        拉框多选设备进行对齐、等距或批量改色
       </n-tooltip>
       <n-tooltip placement="right" trigger="hover">
         <template #trigger>
@@ -96,6 +299,25 @@
           </button>
         </template>
         点击设备选择端口并创建连线
+      </n-tooltip>
+      <div class="strip-sep"></div>
+      <n-tooltip placement="right" trigger="hover">
+        <template #trigger>
+          <button class="tool-btn" @click="openNewAnnotationModal('text')">
+            <StickyNote :size="16" />
+            <span>标注</span>
+          </button>
+        </template>
+        添加文字标注或说明框（不计入 BOM）
+      </n-tooltip>
+      <n-tooltip placement="right" trigger="hover">
+        <template #trigger>
+          <button class="tool-btn" @click="openNewAnnotationModal('cloud')">
+            <Cloud :size="16" />
+            <span>外部</span>
+          </button>
+        </template>
+        添加云端 / 互联网 / 客户现网外部示意节点
       </n-tooltip>
     </div>
 
@@ -116,6 +338,35 @@
     </div>
 
     <div ref="containerRef" class="x6-stage"></div>
+
+    <!-- Interactive SVG MiniMap (D6) -->
+    <div v-if="prefs.showMiniMap && canvasDevicesCount > 0" class="canvas-minimap" @mousedown="onMiniMapMouseDown">
+      <svg :viewBox="miniMapData.viewBox" class="minimap-svg">
+        <rect
+          v-for="item in miniMapData.nodes"
+          :key="item.id"
+          :x="item.x"
+          :y="item.y"
+          :width="item.w"
+          :height="item.h"
+          :rx="4"
+          :fill="item.selected ? '#f59e0b' : item.color"
+          opacity="0.85"
+        />
+        <rect
+          v-if="miniMapData.vpRect"
+          :x="miniMapData.vpRect.x"
+          :y="miniMapData.vpRect.y"
+          :width="miniMapData.vpRect.w"
+          :height="miniMapData.vpRect.h"
+          fill="rgba(37, 99, 235, 0.14)"
+          stroke="#2563eb"
+          stroke-width="18"
+          vector-effect="non-scaling-stroke"
+        />
+      </svg>
+      <span class="minimap-badge">小地图</span>
+    </div>
 
     <!-- Live Rubber-band Preview Line while pending source port -->
     <svg v-if="rubberBandLine" class="connect-preview-overlay">
@@ -180,11 +431,57 @@
       </div>
     </div>
 
-    <div v-if="canvasDevicesCount === 0" class="canvas-empty-hint">
+    <!-- D8 Right-Click Context Menu -->
+    <div
+      v-if="ctxMenu.visible"
+      class="canvas-ctx-menu"
+      :style="{ left: `${ctxMenu.x}px`, top: `${ctxMenu.y}px` }"
+      @mousedown.stop
+      @click.stop
+    >
+      <template v-if="ctxMenu.kind === 'device' && ctxDevice">
+        <div class="ctx-header">{{ ctxDevice.hostname }}</div>
+        <button class="ctx-item" @click="ctxAction('connect')">发起连线</button>
+        <button class="ctx-item" @click="ctxAction('port_panel')">端口面板视图</button>
+        <button class="ctx-item" @click="ctxAction('edit')">编辑设备属性</button>
+        <button v-if="ctxDevice.form_factor === 'chassis'" class="ctx-item" @click="ctxAction('chassis')">配置槽位板卡</button>
+        <button class="ctx-item" @click="ctxAction('clone')">复制设备 (Ctrl+D)</button>
+        <div class="ctx-sub-label">节点底色：</div>
+        <div class="ctx-color-strip">
+          <button
+            v-for="p in NODE_COLOR_PRESETS.slice(0, 7)"
+            :key="p.label"
+            class="ctx-color-dot"
+            :style="{ background: p.preview }"
+            :title="p.label"
+            @click="ctxSetColor(p.value)"
+          />
+        </div>
+        <div class="ctx-sep"></div>
+        <button class="ctx-item" @click="ctxAction('remove_canvas')">从画布移除（保留台账）</button>
+        <button class="ctx-item danger" @click="ctxAction('delete_device')">删除设备（移入回收站）</button>
+      </template>
+
+      <template v-else-if="ctxMenu.kind === 'annotation' && ctxAnnotation">
+        <div class="ctx-header">{{ ctxAnnotation.title || '画布标注' }}</div>
+        <button class="ctx-item" @click="ctxEditAnnotation">编辑标注属性</button>
+        <button class="ctx-item danger" @click="ctxDeleteAnnotation">删除标注</button>
+      </template>
+
+      <template v-else>
+        <button class="ctx-item" @click="ctxAddAnnotationAt('text')">在此添加文字标注</button>
+        <button class="ctx-item" @click="ctxAddAnnotationAt('box')">在此添加区域说明框</button>
+        <button class="ctx-item" @click="ctxAddAnnotationAt('cloud')">在此添加外部云/现网节点</button>
+        <div class="ctx-sep"></div>
+        <button class="ctx-item" @click="fitView(); closeContextMenu()">自适应全图视角</button>
+      </template>
+    </div>
+
+    <div v-if="canvasDevicesCount === 0 && store.annotations.length === 0" class="canvas-empty-hint">
       <h3>拓扑画布尚无设备</h3>
       <p>从左侧【标准/自建设备】拖拽或双击设备添加到此画布，或点击顶部【Excel 导入】批量生成。</p>
       <p class="sub">规划还原：先录入设备台账后，可点击顶部「连线表还原拓扑」按连线表一键生成全网连线与分层拓扑。</p>
-      <p class="sub">连线操作：点击左侧「连线」工具后依次点选两台设备，即可在画布上直接挑选端口并连线。</p>
+      <p class="sub">快捷视图：上方支持一键切换「紧凑图标 / 经典卡片」与画布底色主题，左侧「标注/外部」可添加云网示意。</p>
     </div>
 
     <!-- Centered Link Bundle Details Modal -->
@@ -217,6 +514,14 @@
         style="margin-top: 12px"
       />
     </n-modal>
+
+    <CanvasAnnotationModal
+      v-model="annModalVisible"
+      :initial-kind="annModalKind"
+      :initial-x="annModalX"
+      :initial-y="annModalY"
+      :edit-annotation="editingAnnotation"
+    />
   </div>
 </template>
 
@@ -225,6 +530,8 @@ import { ref, reactive, onMounted, onBeforeUnmount, watch, computed, h } from 'v
 import { Graph, Edge } from '@antv/x6'
 import { Export } from '@antv/x6-plugin-export'
 import { Snapline } from '@antv/x6-plugin-snapline'
+import { History } from '@antv/x6-plugin-history'
+import { Selection } from '@antv/x6-plugin-selection'
 import {
   NSwitch,
   NButton,
@@ -233,15 +540,64 @@ import {
   NModal,
   NDataTable,
   NTag,
+  NPopover,
+  NCheckbox,
+  NRadioGroup,
+  NRadioButton,
+  NDropdown,
+  NSelect,
   useMessage,
+  useDialog,
   type DataTableColumns
 } from 'naive-ui'
-import { Layers, LayoutGrid, ZoomIn, ZoomOut, Maximize2, MousePointer2, Cable, X, Plus } from 'lucide-vue-next'
+import {
+  Layers,
+  ZoomIn,
+  ZoomOut,
+  Maximize2,
+  MousePointer2,
+  BoxSelect,
+  Cable,
+  StickyNote,
+  Cloud,
+  X,
+  Plus,
+  SlidersHorizontal,
+  Palette,
+  Undo2,
+  Redo2,
+  Search,
+  Copy,
+  Trash2,
+  Monitor,
+  ChevronDown
+} from 'lucide-vue-next'
 import { useWorkspaceStore } from '@/stores/workspace'
 import { api } from '@/api/client'
-import type { DeviceInterface, ProjectDevice, ProjectLink } from '@/types/models'
+import CanvasAnnotationModal from '@/components/CanvasAnnotationModal.vue'
+import {
+  CANVAS_THEMES,
+  CARD_NODE_BASE_H,
+  CARD_NODE_W,
+  COMPACT_ICON_H,
+  COMPACT_ICON_W,
+  NODE_COLOR_PRESETS,
+  buildCompactExternalLines,
+  computeNodeTotalBounds,
+  darkenHex,
+  deviceShortCode,
+  deviceStatusPrefix,
+  formatCanvasCabinetUText,
+  isLightHex,
+  loadCanvasPreferences,
+  resolveCanvasTheme,
+  saveCanvasPreferences,
+  type CanvasPreferences
+} from '@/utils/canvas_theme'
+import type { CanvasAnnotation, CanvasAnnotationKind, DeviceInterface, ProjectDevice, ProjectLink } from '@/types/models'
 
 const message = useMessage()
+const dialog = useDialog()
 
 const bundleColumns: DataTableColumns<ProjectLink> = [
   {
@@ -298,39 +654,273 @@ const emit = defineEmits<{
     }
   ): void
   (e: 'edit-link', link: ProjectLink): void
+  (e: 'edit-device', dev: ProjectDevice): void
+  (e: 'open-port-panel', dev: ProjectDevice): void
+  (e: 'config-chassis', dev: ProjectDevice): void
 }>()
 
 const store = useWorkspaceStore()
 const wrapperRef = ref<HTMLDivElement | null>(null)
 const containerRef = ref<HTMLDivElement | null>(null)
-const showRoomFrames = ref(true)
-const frameGroupMode = ref<'room' | 'region' | 'region_room' | 'room_only'>('room')
-const interactionMode = ref<'select' | 'connect'>('select')
+const searchSelectRef = ref<any>(null)
+
+const prefs = reactive<CanvasPreferences>(loadCanvasPreferences())
+watch(
+  prefs,
+  (val) => {
+    saveCanvasPreferences(val)
+  },
+  { deep: true }
+)
+
+const themeColors = computed(() => resolveCanvasTheme(prefs.canvasTheme, prefs.customBgColor))
+const themeOptions = computed(() => Object.values(CANVAS_THEMES))
+
+const interactionMode = ref<'select' | 'box_select' | 'connect'>('select')
+const usageFilter = ref<string>('')
+const canUndo = ref(false)
+const canRedo = ref(false)
+const viewportTick = ref(0)
 
 let graph: Graph | null = null
 let resizeObserver: ResizeObserver | null = null
 let posDebounceTimer: ReturnType<typeof setTimeout> | null = null
-let roomLayoutClickTimer: ReturnType<typeof setTimeout> | null = null
+let viewportDebounceTimer: ReturnType<typeof setTimeout> | null = null
+let restoredProjectId = ''
 const pendingPositions = new Map<string, { x: number; y: number }>()
 let isSyncingGraph = false
 
-function onRoomLayoutBtnClick() {
-  if (roomLayoutClickTimer) {
-    clearTimeout(roomLayoutClickTimer)
-    roomLayoutClickTimer = null
-    void autoLayoutByRoomOnly()
-    return
+const layoutMenuOptions = [
+  { label: '按网络层级自动排版 (逻辑组网图)', key: 'tier' },
+  { label: '按区域自动分组排版', key: 'region' },
+  { label: '按区域 + 机房自动分组排版', key: 'region_room' },
+  { label: '仅按机房自动分组排版', key: 'room_only' }
+]
+
+const usageLegendItems = [
+  { key: 'normal', label: '普通', cls: 'normal' },
+  { key: 'peer-link', label: 'peer-link', cls: 'peer' },
+  { key: 'dad', label: 'dad', cls: 'dad' },
+  { key: 'stack-link', label: 'stack-link', cls: 'stack' },
+  { key: 'cross_room', label: '跨机房', cls: 'cross' }
+]
+
+const searchDeviceOptions = computed(() =>
+  store.devices
+    .filter((d) => d.on_canvas)
+    .map((d) => ({
+      label: `${d.hostname} (${d.model}${d.mgmt_ip ? ' · ' + d.mgmt_ip : ''})`,
+      value: d.id
+    }))
+)
+
+function toggleNodeStyle() {
+  prefs.nodeStyle = prefs.nodeStyle === 'compact' ? 'card' : 'compact'
+}
+
+function applyFieldPreset(mode: 'minimal' | 'standard' | 'full') {
+  if (mode === 'minimal') {
+    prefs.labelFields = {
+      hostname: true,
+      model: false,
+      location: false,
+      ports: false,
+      mgmt_ip: false,
+      role: false,
+      tier: false,
+      status: true
+    }
+  } else if (mode === 'standard') {
+    prefs.labelFields = {
+      hostname: true,
+      model: false,
+      location: true,
+      ports: true,
+      mgmt_ip: false,
+      role: false,
+      tier: false,
+      status: true
+    }
+  } else {
+    prefs.labelFields = {
+      hostname: true,
+      model: true,
+      location: true,
+      ports: true,
+      mgmt_ip: true,
+      role: true,
+      tier: true,
+      status: true
+    }
   }
-  roomLayoutClickTimer = setTimeout(() => {
-    roomLayoutClickTimer = null
-    void autoLayoutByRegionThenRoom()
-  }, 250)
+}
+
+function toggleUsageFilter(key: string) {
+  usageFilter.value = usageFilter.value === key ? '' : key
+}
+
+function handleLayoutCommand(key: string) {
+  if (key === 'region') void autoLayoutByRegion()
+  else if (key === 'region_room') void autoLayoutByRegionThenRoom()
+  else if (key === 'room_only') void autoLayoutByRoomOnly()
+  else if (key === 'tier') void autoLayoutByTier()
+}
+
+function onSearchSelectDevice(deviceId: string | null) {
+  if (!deviceId) return
+  focusDevice(deviceId)
+}
+
+function focusDevice(deviceId: string) {
+  if (!graph) return
+  store.selectedDeviceId = deviceId
+  store.selectedDeviceIds = [deviceId]
+  const cell = graph.getCellById(deviceId)
+  if (cell && cell.isNode()) {
+    graph.cleanSelection?.()
+    graph.select?.(cell)
+    graph.centerCell(cell)
+    refreshNodeHighlights()
+  }
 }
 
 const bundleDialogVisible = ref(false)
 const activeBundleTitle = ref('')
 const activeBundleLinks = ref<ProjectLink[]>([])
 const activeBundlePair = ref<{ a: string; b: string } | null>(null)
+
+const annModalVisible = ref(false)
+const annModalKind = ref<CanvasAnnotationKind>('text')
+const annModalX = ref(180)
+const annModalY = ref(120)
+const editingAnnotation = ref<CanvasAnnotation | null>(null)
+
+function openNewAnnotationModal(kind: CanvasAnnotationKind, x?: number, y?: number) {
+  editingAnnotation.value = null
+  annModalKind.value = kind
+  if (x !== undefined && y !== undefined) {
+    annModalX.value = x
+    annModalY.value = y
+  } else if (graph && containerRef.value) {
+    const pt = graph.clientToLocal({
+      x: containerRef.value.getBoundingClientRect().left + containerRef.value.clientWidth * 0.45,
+      y: containerRef.value.getBoundingClientRect().top + containerRef.value.clientHeight * 0.35
+    })
+    annModalX.value = Math.round(pt.x)
+    annModalY.value = Math.round(pt.y)
+  }
+  annModalVisible.value = true
+}
+
+const ctxMenu = reactive<{
+  visible: boolean
+  x: number
+  y: number
+  localX: number
+  localY: number
+  kind: 'device' | 'annotation' | 'blank'
+  targetId: string
+}>({
+  visible: false,
+  x: 0,
+  y: 0,
+  localX: 160,
+  localY: 120,
+  kind: 'blank',
+  targetId: ''
+})
+
+const ctxDevice = computed(() =>
+  ctxMenu.kind === 'device' ? store.devices.find((d) => d.id === ctxMenu.targetId) || null : null
+)
+const ctxAnnotation = computed(() =>
+  ctxMenu.kind === 'annotation' ? store.annotations.find((a) => a.id === ctxMenu.targetId) || null : null
+)
+
+function closeContextMenu() {
+  ctxMenu.visible = false
+}
+
+function openContextMenuAt(clientX: number, clientY: number, kind: 'device' | 'annotation' | 'blank', targetId = '') {
+  if (!wrapperRef.value || !graph) return
+  const rect = wrapperRef.value.getBoundingClientRect()
+  const localPt = graph.clientToLocal({ x: clientX, y: clientY })
+  const menuW = 190
+  const menuH = kind === 'device' ? 260 : 120
+  ctxMenu.x = Math.max(8, Math.min(clientX - rect.left, rect.width - menuW - 8))
+  ctxMenu.y = Math.max(8, Math.min(clientY - rect.top, rect.height - menuH - 8))
+  ctxMenu.localX = Math.round(localPt.x)
+  ctxMenu.localY = Math.round(localPt.y)
+  ctxMenu.kind = kind
+  ctxMenu.targetId = targetId
+  ctxMenu.visible = true
+}
+
+async function ctxAction(act: 'connect' | 'port_panel' | 'edit' | 'chassis' | 'clone' | 'remove_canvas' | 'delete_device') {
+  const dev = ctxDevice.value
+  closeContextMenu()
+  if (!dev || !store.currentProject) return
+  if (act === 'connect') {
+    setInteractionMode('connect')
+    void openPortPickerForNode(dev.id, 'src')
+  } else if (act === 'port_panel') {
+    emit('open-port-panel', dev)
+  } else if (act === 'edit') {
+    emit('edit-device', dev)
+  } else if (act === 'chassis') {
+    emit('config-chassis', dev)
+  } else if (act === 'clone') {
+    await cloneDeviceList([dev.id])
+  } else if (act === 'remove_canvas') {
+    await api.patchPositions(store.currentProject.id, [{ id: dev.id, on_canvas: false, canvas_x: dev.canvas_x, canvas_y: dev.canvas_y }])
+    await store.reloadProjectAll()
+    message.success(`已将 [${dev.hostname}] 移出画布`)
+  } else if (act === 'delete_device') {
+    dialog.warning({
+      title: '删除设备',
+      content: `确认删除设备 [${dev.hostname}] 及其关联连线吗？（可通过回收站恢复）`,
+      positiveText: '确认删除',
+      negativeText: '取消',
+      onPositiveClick: async () => {
+        await api.deleteDevice(store.currentProject!.id, dev.id)
+        if (store.selectedDeviceId === dev.id) store.selectedDeviceId = null
+        await store.reloadProjectAll()
+        message.success('设备已移入回收站')
+      }
+    })
+  }
+}
+
+async function ctxSetColor(color: string) {
+  const dev = ctxDevice.value
+  closeContextMenu()
+  if (!dev || !store.currentProject) return
+  await api.batchUpdateDeviceColors(store.currentProject.id, [dev.id], color)
+  await store.reloadProjectAll()
+}
+
+function ctxEditAnnotation() {
+  const ann = ctxAnnotation.value
+  closeContextMenu()
+  if (!ann) return
+  editingAnnotation.value = ann
+  annModalVisible.value = true
+}
+
+async function ctxDeleteAnnotation() {
+  const ann = ctxAnnotation.value
+  closeContextMenu()
+  if (!ann || !store.currentProject) return
+  await api.deleteAnnotation(store.currentProject.id, ann.id)
+  await store.reloadProjectAll()
+  message.success('已删除标注')
+}
+
+function ctxAddAnnotationAt(kind: CanvasAnnotationKind) {
+  const { localX, localY } = ctxMenu
+  closeContextMenu()
+  openNewAnnotationModal(kind, localX, localY)
+}
 
 const pendingSrc = ref<{
   deviceId: string
@@ -388,8 +978,6 @@ const rubberBandLine = computed(() => {
 
 const canvasDevicesCount = computed(() => store.devices.filter((d) => d.on_canvas).length)
 
-const NODE_W = 190
-const NODE_H = 74
 const HOST_LINE_H = 16
 const HOST_MAX_PX = 168
 
@@ -439,35 +1027,39 @@ function wrapHostnameLines(hostname: string): string[] {
   return out.length > 0 ? out : [raw]
 }
 
-function getDeviceNodeLayout(hostname: string) {
-  const lines = wrapHostnameLines(hostname)
-  const extraH = Math.max(0, lines.length - 1) * HOST_LINE_H
+function getCardNodeLayout(dev: ProjectDevice) {
+  const lines = wrapHostnameLines(dev.hostname)
+  const extraHostH = Math.max(0, lines.length - 1) * HOST_LINE_H
+  const extraIpRole = (prefs.labelFields.mgmt_ip && dev.mgmt_ip) || (prefs.labelFields.role && dev.role) || (prefs.labelFields.tier && dev.tier) ? 14 : 0
   return {
     text: lines.join('\n'),
-    nodeH: NODE_H + extraH,
-    hostRefY: 40 + extraH / 2,
-    subRefY: 59 + extraH
+    nodeH: CARD_NODE_BASE_H + extraHostH + extraIpRole,
+    hostRefY: 40 + extraHostH / 2,
+    subRefY: 59 + extraHostH,
+    extraRefY: 74 + extraHostH
   }
 }
 
-function formatCanvasCabinetUText(dev: ProjectDevice): string {
-  if (dev.u_start !== null && dev.u_start !== undefined && dev.u_start > 0) {
-    const h = Math.max(1, dev.u_height || 1)
-    return h <= 1 ? `${dev.u_start}U` : `${dev.u_start}U-${dev.u_start + h - 1}U`
-  }
-  if (dev.u_range_text) {
-    return dev.u_range_text.replace(/\bU(\d+)\b/gi, '$1U')
-  }
-  return ''
+function currentNodeWidth(): number {
+  return prefs.nodeStyle === 'compact' ? COMPACT_ICON_W : CARD_NODE_W
 }
 
-function setInteractionMode(mode: 'select' | 'connect') {
+function setInteractionMode(mode: 'select' | 'box_select' | 'connect') {
   interactionMode.value = mode
-  if (mode === 'select') {
+  if (mode !== 'connect') {
     cancelConnectFlow(false)
   } else {
     closePortPicker()
     setAllPortMagnetsOpacity(0)
+  }
+  if (graph) {
+    if (mode === 'box_select') {
+      graph.disablePanning()
+      graph.enableRubberband?.()
+    } else {
+      graph.disableRubberband?.()
+      graph.enablePanning()
+    }
   }
 }
 
@@ -476,7 +1068,7 @@ function cancelConnectFlow(exitConnectMode = false) {
   queuedDstDeviceId.value = null
   closePortPicker()
   if (exitConnectMode) {
-    interactionMode.value = 'select'
+    setInteractionMode('select')
   }
   refreshNodeHighlights()
 }
@@ -489,18 +1081,88 @@ function closePortPicker() {
   refreshNodeHighlights()
 }
 
+function categoryTheme(dev: ProjectDevice) {
+  let base: { header: string; border: string; bg: string; badge: string; textDark: string }
+  if (dev.u_conflict) {
+    base = { header: '#dc2626', border: '#dc2626', bg: '#fef2f2', badge: 'U冲突', textDark: '#991b1b' }
+  } else if (dev.form_factor === 'chassis') {
+    base = { header: '#1e3a8a', border: '#1e3a8a', bg: '#eff6ff', badge: '框式交换', textDark: '#1e3a8a' }
+  } else {
+    switch (dev.category) {
+      case 'Firewall':
+        base = { header: '#c2410c', border: '#ea580c', bg: '#fff7ed', badge: '防火墙', textDark: '#9a3412' }
+        break
+      case 'Router':
+        base = { header: '#0f766e', border: '#0d9488', bg: '#f0fdfa', badge: '路由器', textDark: '#115e59' }
+        break
+      case 'Server':
+        base = { header: '#334155', border: '#64748b', bg: '#f8fafc', badge: '服务器', textDark: '#1e293b' }
+        break
+      default:
+        base = { header: '#1d4ed8', border: '#3b82f6', bg: '#eff6ff', badge: '交换机', textDark: '#1e3a8a' }
+        break
+    }
+  }
+
+  const custom = (dev.canvas_color || '').trim()
+  if (custom && /^#[0-9a-fA-F]{3,6}$/.test(custom)) {
+    const light = isLightHex(custom)
+    return {
+      header: light ? darkenHex(custom, 0.48) : darkenHex(custom, 0.2),
+      border: dev.u_conflict ? '#dc2626' : light ? darkenHex(custom, 0.36) : custom,
+      bg: custom,
+      badge: base.badge,
+      textDark: light ? '#0f172a' : '#f8fafc',
+      isLightBg: light
+    }
+  }
+  return { ...base, isLightBg: true }
+}
+
 function refreshNodeHighlights() {
   if (!graph) return
   const activeDevId = portPicker.visible ? portPicker.deviceId : pendingSrc.value?.deviceId || ''
+  const selectedSet = new Set(store.selectedDeviceIds)
+  if (store.selectedDeviceId) selectedSet.add(store.selectedDeviceId)
+
+  // D3 neighbor highlight set
+  let neighborSet: Set<string> | null = null
+  const primaryId = store.selectedDeviceId
+  if (prefs.neighborHighlight && primaryId) {
+    neighborSet = new Set([primaryId])
+    for (const l of store.links) {
+      if (l.src_device_id === primaryId) neighborSet.add(l.dst_device_id)
+      if (l.dst_device_id === primaryId) neighborSet.add(l.src_device_id)
+    }
+  }
+
   for (const node of graph.getNodes()) {
     const data = node.getData()
     if (!data?.deviceId) continue
     const dev = store.devices.find((d) => d.id === data.deviceId)
     if (!dev) continue
     const theme = categoryTheme(dev)
-    const isHighlighted = store.selectedDeviceId === dev.id || activeDevId === dev.id
+    const isHighlighted = selectedSet.has(dev.id) || activeDevId === dev.id
     node.attr('card/stroke', isHighlighted ? '#f59e0b' : theme.border)
-    node.attr('card/strokeWidth', isHighlighted ? 3.2 : 1.6)
+    node.attr('card/strokeWidth', isHighlighted ? 3.2 : 1.8)
+    const dimmed = neighborSet !== null && !neighborSet.has(dev.id)
+    node.attr('.', { opacity: dimmed ? 0.22 : 1 })
+  }
+
+  for (const edge of graph.getEdges()) {
+    const edata = edge.getData()
+    if (edata?.isSchematic) continue
+    const srcId = edata?.nodeA
+    const dstId = edata?.nodeB
+    let edgeDimmed = false
+    if (neighborSet !== null && primaryId) {
+      edgeDimmed = srcId !== primaryId && dstId !== primaryId
+    }
+    if (usageFilter.value) {
+      const matchUsage = usageFilter.value === 'cross_room' ? edata?.isCrossRoom : edata?.usage === usageFilter.value
+      if (!matchUsage) edgeDimmed = true
+    }
+    edge.attr('line/opacity', edgeDimmed ? 0.16 : 1)
   }
 }
 
@@ -536,7 +1198,6 @@ async function openPortPickerForNode(deviceId: string, step: 'src' | 'dst') {
 
   try {
     const list = await api.listDeviceInterfaces(store.currentProject.id, deviceId)
-    // Ensure still opening for the same device
     if (portPicker.visible && portPicker.deviceId === deviceId) {
       portPicker.ports = list || []
     }
@@ -572,7 +1233,6 @@ function onSelectPortFromPicker(port: DeviceInterface) {
     return
   }
 
-  // step === 'dst'
   if (!pendingSrc.value) {
     closePortPicker()
     return
@@ -598,32 +1258,97 @@ function onWrapperMouseMove(ev: MouseEvent) {
   }
 }
 
-function onGlobalKeyDown(ev: KeyboardEvent) {
-  if (ev.key === 'Escape') {
-    if (portPicker.visible || pendingSrc.value) {
-      cancelConnectFlow(false)
-    } else if (interactionMode.value === 'connect') {
-      setInteractionMode('select')
-    }
-  }
+function updateUndoRedoFlags() {
+  if (!graph) return
+  canUndo.value = graph.canUndo?.() || false
+  canRedo.value = graph.canRedo?.() || false
 }
 
-function categoryTheme(dev: ProjectDevice) {
-  if (dev.u_conflict) {
-    return { header: '#dc2626', border: '#dc2626', bg: '#fef2f2', badge: 'U冲突' }
+function doUndo() {
+  if (!graph || !graph.canUndo?.()) return
+  graph.undo()
+  syncMovedPositionsAfterHistory()
+}
+
+function doRedo() {
+  if (!graph || !graph.canRedo?.()) return
+  graph.redo()
+  syncMovedPositionsAfterHistory()
+}
+
+function syncMovedPositionsAfterHistory() {
+  if (!graph) return
+  for (const n of graph.getNodes()) {
+    const data = n.getData()
+    if (!data?.deviceId) continue
+    const pos = n.getPosition()
+    const rx = Math.round(pos.x)
+    const ry = Math.round(pos.y)
+    const dev = store.devices.find((d) => d.id === data.deviceId)
+    if (dev && (Math.round(dev.canvas_x) !== rx || Math.round(dev.canvas_y) !== ry)) {
+      pendingPositions.set(data.deviceId, { x: rx, y: ry })
+      updateParallelEdgesForNode(n)
+    }
   }
-  if (dev.form_factor === 'chassis') {
-    return { header: '#1e3a8a', border: '#1e3a8a', bg: '#eff6ff', badge: '框式交换' }
+  renderFrameOverlays()
+  scheduleFlushPositions()
+  updateUndoRedoFlags()
+  viewportTick.value++
+}
+
+function onGlobalKeyDown(ev: KeyboardEvent) {
+  const target = ev.target as HTMLElement | null
+  if (
+    target &&
+    (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.tagName === 'SELECT' || target.isContentEditable)
+  ) {
+    return
   }
-  switch (dev.category) {
-    case 'Firewall':
-      return { header: '#c2410c', border: '#ea580c', bg: '#fff7ed', badge: '防火墙' }
-    case 'Router':
-      return { header: '#0f766e', border: '#0d9488', bg: '#f0fdfa', badge: '路由器' }
-    case 'Server':
-      return { header: '#334155', border: '#64748b', bg: '#f8fafc', badge: '服务器' }
-    default:
-      return { header: '#1d4ed8', border: '#3b82f6', bg: '#ffffff', badge: '交换机' }
+
+  if (ev.key === 'Escape') {
+    closeContextMenu()
+    if (portPicker.visible || pendingSrc.value) {
+      cancelConnectFlow(false)
+    } else if (interactionMode.value !== 'select') {
+      setInteractionMode('select')
+    }
+    return
+  }
+
+  const ctrlOrMeta = ev.ctrlKey || ev.metaKey
+  if (ctrlOrMeta && ev.key.toLowerCase() === 'z') {
+    ev.preventDefault()
+    if (ev.shiftKey) doRedo()
+    else doUndo()
+    return
+  }
+  if (ctrlOrMeta && ev.key.toLowerCase() === 'y') {
+    ev.preventDefault()
+    doRedo()
+    return
+  }
+  if (ctrlOrMeta && ev.key.toLowerCase() === 'f') {
+    ev.preventDefault()
+    searchSelectRef.value?.focus?.()
+    return
+  }
+  if (ctrlOrMeta && ev.key.toLowerCase() === 'a') {
+    ev.preventDefault()
+    if (!graph) return
+    const devNodes = graph.getNodes().filter((n) => Boolean(n.getData()?.deviceId))
+    graph.resetSelection?.(devNodes)
+    return
+  }
+  if (ctrlOrMeta && ev.key.toLowerCase() === 'd') {
+    if (store.selectedDeviceIds.length > 0) {
+      ev.preventDefault()
+      void cloneSelectedDevices()
+    }
+    return
+  }
+  if (ev.key === 'Delete' && store.selectedDeviceIds.length > 0 && !annModalVisible.value && !bundleDialogVisible.value) {
+    ev.preventDefault()
+    void removeSelectedFromCanvas()
   }
 }
 
@@ -663,35 +1388,48 @@ function setNodeMagnetsOpacity(node: any, opacity: number) {
 function setAllPortMagnetsOpacity(opacity: number) {
   if (!graph) return
   for (const node of graph.getNodes()) {
-    if (node.getData()?.isRoomFrame) continue
+    if (!node.getData()?.deviceId) continue
     setNodeMagnetsOpacity(node, opacity)
+  }
+}
+
+function applyGraphThemeAndGrid() {
+  if (!graph) return
+  const th = themeColors.value
+  graph.drawBackground?.({ color: th.bg })
+  if (prefs.gridMode === 'none') {
+    graph.hideGrid?.()
+  } else {
+    graph.drawGrid?.({
+      type: prefs.gridMode === 'mesh' ? 'mesh' : 'dot',
+      args: { color: th.gridColor, thickness: 1 }
+    })
+    graph.showGrid?.()
   }
 }
 
 function initGraph() {
   if (!containerRef.value) return
+  const th = themeColors.value
 
   graph = new Graph({
     container: containerRef.value,
-    background: { color: '#f8fafc' },
+    background: { color: th.bg },
     grid: {
-      visible: true,
+      visible: prefs.gridMode !== 'none',
       size: 16,
-      type: 'dot',
-      args: { color: '#cbd5e1', thickness: 1 }
+      type: prefs.gridMode === 'mesh' ? 'mesh' : 'dot',
+      args: { color: th.gridColor, thickness: 1 }
     },
-    panning: {
-      enabled: true,
-      modifiers: undefined
-    },
+    panning: { enabled: true },
     mousewheel: {
       enabled: true,
       zoomAtMousePosition: true,
-      minScale: 0.25,
+      minScale: 0.2,
       maxScale: 2.5
     },
     interacting: {
-      nodeMovable: () => interactionMode.value === 'select'
+      nodeMovable: () => interactionMode.value !== 'connect'
     },
     connecting: {
       allowBlank: false,
@@ -718,25 +1456,65 @@ function initGraph() {
 
   graph.use(new Export())
   graph.use(new Snapline({ enabled: true }))
+  graph.use(
+    new History({
+      enabled: true,
+      ignoreAdd: true,
+      ignoreRemove: true,
+      beforeAddCommand: (event, args: any) => {
+        if (isSyncingGraph) return false
+        if (event === 'cell:change:*') {
+          if (args?.key !== 'position') return false
+          const d = args?.cell?.getData?.()
+          if (!d?.deviceId && !d?.annotationId) return false
+        }
+        return true
+      }
+    })
+  )
+  graph.use(
+    new Selection({
+      enabled: true,
+      multiple: true,
+      rubberband: false,
+      movable: true,
+      showNodeSelectionBox: true,
+      filter: (cell) => Boolean(cell.isNode() && cell.getData()?.deviceId)
+    })
+  )
+
+  graph.on('history:change', () => {
+    updateUndoRedoFlags()
+  })
+
+  graph.on('selection:changed', ({ selected }) => {
+    const devIds = selected.map((c) => c.getData()?.deviceId).filter((id): id is string => Boolean(id))
+    store.selectedDeviceIds = devIds
+    if (devIds.length === 1) {
+      store.selectedDeviceId = devIds[0]
+    } else if (devIds.length === 0) {
+      store.selectedDeviceId = null
+    }
+    refreshNodeHighlights()
+  })
 
   graph.on('node:mouseenter', ({ node }) => {
-    if (interactionMode.value !== 'select' || node.getData()?.isRoomFrame) return
+    if (interactionMode.value === 'connect' || !node.getData()?.deviceId) return
     setNodeMagnetsOpacity(node, 1)
   })
 
   graph.on('node:mouseleave', ({ node }) => {
-    if (node.getData()?.isRoomFrame) return
+    if (!node.getData()?.deviceId) return
     setNodeMagnetsOpacity(node, 0)
   })
 
   graph.on('node:click', ({ node }) => {
+    closeContextMenu()
     const data = node.getData()
-    if (data?.isRoomFrame || !data?.deviceId) return
+    if (data?.annotationId) return
+    if (!data?.deviceId) return
     if (interactionMode.value === 'connect') {
-      if (!pendingSrc.value) {
-        void openPortPickerForNode(data.deviceId, 'src')
-      } else if (pendingSrc.value.deviceId === data.deviceId) {
-        // Re-open source port picker if clicking the same source device
+      if (!pendingSrc.value || pendingSrc.value.deviceId === data.deviceId) {
         void openPortPickerForNode(data.deviceId, 'src')
       } else {
         void openPortPickerForNode(data.deviceId, 'dst')
@@ -744,9 +1522,46 @@ function initGraph() {
       return
     }
     store.selectedDeviceId = data.deviceId
+    if (!store.selectedDeviceIds.includes(data.deviceId)) {
+      store.selectedDeviceIds = [data.deviceId]
+    }
+    refreshNodeHighlights()
+  })
+
+  graph.on('node:dblclick', ({ node }) => {
+    const data = node.getData()
+    if (data?.annotationId) {
+      const ann = store.annotations.find((a) => a.id === data.annotationId)
+      if (ann) {
+        editingAnnotation.value = ann
+        annModalVisible.value = true
+      }
+      return
+    }
+    if (data?.deviceId && interactionMode.value !== 'connect') {
+      const dev = store.devices.find((d) => d.id === data.deviceId)
+      if (dev) emit('open-port-panel', dev)
+    }
+  })
+
+  graph.on('node:contextmenu', ({ e, node }) => {
+    e.preventDefault()
+    const data = node.getData()
+    if (data?.deviceId) {
+      store.selectedDeviceId = data.deviceId
+      openContextMenuAt(e.clientX, e.clientY, 'device', data.deviceId)
+    } else if (data?.annotationId) {
+      openContextMenuAt(e.clientX, e.clientY, 'annotation', data.annotationId)
+    }
+  })
+
+  graph.on('blank:contextmenu', ({ e }) => {
+    e.preventDefault()
+    openContextMenuAt(e.clientX, e.clientY, 'blank')
   })
 
   graph.on('blank:click', () => {
+    closeContextMenu()
     if (portPicker.visible) {
       closePortPicker()
       return
@@ -757,41 +1572,68 @@ function initGraph() {
       return
     }
     store.selectedDeviceId = null
+    store.selectedDeviceIds = []
+    refreshNodeHighlights()
   })
 
   graph.on('translate', () => {
     if (portPicker.visible) closePortPicker()
+    closeContextMenu()
+    viewportTick.value++
+    scheduleSaveViewport()
   })
 
   graph.on('scale', () => {
     if (portPicker.visible) closePortPicker()
+    closeContextMenu()
+    viewportTick.value++
+    scheduleSaveViewport()
   })
 
   graph.on('node:change:position', ({ node }) => {
     if (isSyncingGraph) return
     const data = node.getData()
-    if (!data?.deviceId) return
-    updateParallelEdgesForNode(node)
+    if (data?.deviceId) {
+      updateParallelEdgesForNode(node)
+    }
   })
 
   graph.on('node:moved', ({ node }) => {
     if (isSyncingGraph) return
     const data = node.getData()
+    if (data?.annotationId && store.currentProject) {
+      const ann = store.annotations.find((a) => a.id === data.annotationId)
+      if (ann) {
+        const pos = node.getPosition()
+        void api
+          .updateAnnotation(store.currentProject.id, ann.id, {
+            x: Math.round(pos.x),
+            y: Math.round(pos.y)
+          })
+          .then((updated) => {
+            const idx = store.annotations.findIndex((x) => x.id === updated.id)
+            if (idx >= 0) store.annotations[idx] = updated
+          })
+      }
+      return
+    }
     if (!data?.deviceId) return
     const pos = node.getPosition()
     pendingPositions.set(data.deviceId, { x: Math.round(pos.x), y: Math.round(pos.y) })
-    renderRoomFramesOnly()
+    renderFrameOverlays()
     scheduleFlushPositions()
+    viewportTick.value++
   })
 
   graph.on('edge:connected', ({ edge }) => {
     const srcNodeId = edge.getSourceCellId()
     const dstNodeId = edge.getTargetCellId()
-    // Remove temporary rubber-band edge safely after X6 finishes event dispatch; real edges come from backend SSoT
     setTimeout(() => {
       graph?.removeEdge(edge)
     }, 0)
-    if (srcNodeId && dstNodeId && srcNodeId !== dstNodeId && !srcNodeId.startsWith('room_frame_')) {
+    const srcCell = srcNodeId ? graph?.getCellById(srcNodeId) : null
+    const dstCell = dstNodeId ? graph?.getCellById(dstNodeId) : null
+    if (srcCell?.getData()?.deviceId && dstCell?.getData()?.deviceId && srcNodeId !== dstNodeId) {
       pendingSrc.value = null
       queuedDstDeviceId.value = dstNodeId
       void openPortPickerForNode(srcNodeId, 'src')
@@ -799,7 +1641,16 @@ function initGraph() {
   })
 
   graph.on('edge:click', ({ edge }) => {
+    closeContextMenu()
     const data = edge.getData()
+    if (data?.isSchematic) {
+      const ann = store.annotations.find((a) => a.id === data.annotationId)
+      if (ann) {
+        editingAnnotation.value = ann
+        annModalVisible.value = true
+      }
+      return
+    }
     if (!data?.linkIds?.length) return
     const idSet = new Set<string>(data.linkIds)
     activeBundleLinks.value = store.links.filter((l) => idSet.has(l.id))
@@ -810,6 +1661,7 @@ function initGraph() {
 
   graph.on('edge:dblclick', ({ edge }) => {
     const data = edge.getData()
+    if (data?.isSchematic) return
     if (!data?.linkIds?.length || data.linkIds.length !== 1) return
     const lnk = store.links.find((l) => l.id === data.linkIds[0])
     if (lnk) {
@@ -821,6 +1673,7 @@ function initGraph() {
   resizeObserver = new ResizeObserver(() => {
     if (graph && containerRef.value) {
       graph.resize(containerRef.value.clientWidth, containerRef.value.clientHeight)
+      viewportTick.value++
     }
   })
   resizeObserver.observe(containerRef.value)
@@ -854,6 +1707,146 @@ function scheduleFlushPositions() {
   }, 300)
 }
 
+function scheduleSaveViewport() {
+  if (isSyncingGraph || !graph || !store.currentProject) return
+  if (viewportDebounceTimer) clearTimeout(viewportDebounceTimer)
+  viewportDebounceTimer = setTimeout(() => {
+    if (!graph || !store.currentProject) return
+    const tr = graph.translate()
+    const zoom = graph.zoom()
+    if (zoom >= 0.1 && zoom <= 5.0) {
+      void api.saveCanvasViewport(store.currentProject.id, {
+        tx: Math.round(tr.tx * 10) / 10,
+        ty: Math.round(tr.ty * 10) / 10,
+        zoom: Math.round(zoom * 1000) / 1000
+      })
+    }
+  }, 600)
+}
+
+async function alignSelectedNodes(mode: 'left' | 'centerH' | 'right' | 'top' | 'centerV' | 'bottom') {
+  if (!graph || !store.currentProject) return
+  const nodes = store.selectedDeviceIds
+    .map((id) => graph!.getCellById(id))
+    .filter((c): c is any => Boolean(c && c.isNode()))
+  if (nodes.length < 2) return
+
+  const boxes = nodes.map((n) => ({ node: n, ...n.getBBox() }))
+  const minX = Math.min(...boxes.map((b) => b.x))
+  const maxRight = Math.max(...boxes.map((b) => b.x + b.width))
+  const minY = Math.min(...boxes.map((b) => b.y))
+  const maxBottom = Math.max(...boxes.map((b) => b.y + b.height))
+  const midX = (minX + maxRight) / 2
+  const midY = (minY + maxBottom) / 2
+
+  const patches: { id: string; on_canvas: boolean; canvas_x: number; canvas_y: number }[] = []
+  graph.batchUpdate('align-nodes', () => {
+    for (const b of boxes) {
+      let nx = b.x
+      let ny = b.y
+      if (mode === 'left') nx = minX
+      else if (mode === 'right') nx = maxRight - b.width
+      else if (mode === 'centerH') nx = Math.round(midX - b.width / 2)
+      else if (mode === 'top') ny = minY
+      else if (mode === 'bottom') ny = maxBottom - b.height
+      else if (mode === 'centerV') ny = Math.round(midY - b.height / 2)
+      b.node.position(nx, ny)
+      updateParallelEdgesForNode(b.node)
+      patches.push({ id: b.node.id, on_canvas: true, canvas_x: Math.round(nx), canvas_y: Math.round(ny) })
+    }
+  })
+  renderFrameOverlays()
+  await api.patchPositions(store.currentProject.id, patches)
+  for (const pt of patches) {
+    const dev = store.devices.find((x) => x.id === pt.id)
+    if (dev) {
+      dev.canvas_x = pt.canvas_x
+      dev.canvas_y = pt.canvas_y
+    }
+  }
+}
+
+async function distributeSelectedNodes(axis: 'h' | 'v') {
+  if (!graph || !store.currentProject) return
+  const nodes = store.selectedDeviceIds
+    .map((id) => graph!.getCellById(id))
+    .filter((c): c is any => Boolean(c && c.isNode()))
+  if (nodes.length < 3) return
+
+  const items = nodes.map((n) => ({ node: n, box: n.getBBox() }))
+  items.sort((a, b) => (axis === 'h' ? a.box.x - b.box.x : a.box.y - b.box.y))
+  const first = items[0].box
+  const last = items[items.length - 1].box
+
+  const patches: { id: string; on_canvas: boolean; canvas_x: number; canvas_y: number }[] = []
+  graph.batchUpdate('distribute-nodes', () => {
+    if (axis === 'h') {
+      const span = last.x - first.x
+      const step = span / (items.length - 1)
+      items.forEach((it, i) => {
+        const nx = Math.round(first.x + i * step)
+        it.node.position(nx, it.box.y)
+        updateParallelEdgesForNode(it.node)
+        patches.push({ id: it.node.id, on_canvas: true, canvas_x: nx, canvas_y: Math.round(it.box.y) })
+      })
+    } else {
+      const span = last.y - first.y
+      const step = span / (items.length - 1)
+      items.forEach((it, i) => {
+        const ny = Math.round(first.y + i * step)
+        it.node.position(it.box.x, ny)
+        updateParallelEdgesForNode(it.node)
+        patches.push({ id: it.node.id, on_canvas: true, canvas_x: Math.round(it.box.x), canvas_y: ny })
+      })
+    }
+  })
+  renderFrameOverlays()
+  await api.patchPositions(store.currentProject.id, patches)
+}
+
+async function applyBatchDeviceColor(color: string) {
+  if (!store.currentProject || store.selectedDeviceIds.length === 0) return
+  try {
+    await api.batchUpdateDeviceColors(store.currentProject.id, store.selectedDeviceIds, color)
+    await store.reloadProjectAll()
+    message.success('已更新选中设备节点底色')
+  } catch (e: any) {
+    message.error(e.message)
+  }
+}
+
+async function cloneSelectedDevices() {
+  await cloneDeviceList(store.selectedDeviceIds.length > 0 ? store.selectedDeviceIds : store.selectedDeviceId ? [store.selectedDeviceId] : [])
+}
+
+async function cloneDeviceList(ids: string[]) {
+  if (!store.currentProject || ids.length === 0) return
+  try {
+    let createdCount = 0
+    for (const id of ids) {
+      await api.cloneDevice(store.currentProject.id, id, 45, 45)
+      createdCount++
+    }
+    await store.reloadProjectAll()
+    message.success(`已复制 ${createdCount} 台设备`)
+  } catch (e: any) {
+    message.error(e.message)
+  }
+}
+
+async function removeSelectedFromCanvas() {
+  if (!store.currentProject || store.selectedDeviceIds.length === 0) return
+  const patches = store.selectedDeviceIds.map((id) => {
+    const dev = store.devices.find((d) => d.id === id)
+    return { id, on_canvas: false, canvas_x: dev?.canvas_x || 0, canvas_y: dev?.canvas_y || 0 }
+  })
+  await api.patchPositions(store.currentProject.id, patches)
+  store.selectedDeviceIds = []
+  store.selectedDeviceId = null
+  await store.reloadProjectAll()
+  message.success(`已将 ${patches.length} 台设备移出画布`)
+}
+
 interface PairParallelMetrics {
   nx: number
   ny: number
@@ -871,21 +1864,24 @@ function computePairParallelMetrics(pairA: string, pairB: string, total: number)
   if (!nA || !nB || !nA.isNode() || !nB.isNode()) {
     return { nx: 0, ny: 1, spacing: 18, dotDist: 7, portDist: 32 }
   }
-  const cA = nA.getBBox().center
-  const cB = nB.getBBox().center
+  const bA = nA.getBBox()
+  const bB = nB.getBBox()
+  const cA = bA.center
+  const cB = bB.center
   const dx = cB.x - cA.x
   const dy = cB.y - cA.y
   const dist = Math.hypot(dx, dy) || 1
   const nx = -dy / dist
   const ny = dx / dist
 
-  const halfH = Math.min(nA.getBBox().height, nB.getBBox().height) / 2
-  const projHalfSpan = Math.abs(nx) * (NODE_W / 2 - 12) + Math.abs(ny) * Math.max(20, halfH - 9)
-  const spacing = total <= 1 ? 0 : Math.min(22, Math.max(12, (projHalfSpan * 2) / (total - 1)))
+  const halfW = Math.min(bA.width, bB.width) / 2
+  const halfH = Math.min(bA.height, bB.height) / 2
+  const projHalfSpan = Math.abs(nx) * Math.max(14, halfW - 8) + Math.abs(ny) * Math.max(14, halfH - 8)
+  const spacing = total <= 1 ? 0 : Math.min(20, Math.max(10, (projHalfSpan * 2) / (total - 1)))
 
-  const segLen = Math.max(24, dist - 110)
+  const segLen = Math.max(24, dist - (prefs.nodeStyle === 'compact' ? 60 : 110))
   const dotDist = Math.round(Math.min(10, Math.max(5, segLen * 0.1)))
-  const portDist = Math.round(Math.min(44, Math.max(18, segLen * 0.25)))
+  const portDist = Math.round(Math.min(42, Math.max(16, segLen * 0.25)))
 
   return { nx, ny, spacing, dotDist, portDist }
 }
@@ -898,25 +1894,17 @@ function buildIndividualLinkLabels(
   dotDist: number,
   portDist: number
 ) {
+  const halo = themeColors.value.labelHalo
   return [
     {
       position: { distance: dotDist },
       markup: [{ tagName: 'circle', selector: 'dot' }],
       attrs: {
-        dot: {
-          r: 2.8,
-          fill: dotColor,
-          stroke: '#ffffff',
-          strokeWidth: 0.8
-        }
+        dot: { r: 2.8, fill: dotColor, stroke: '#ffffff', strokeWidth: 0.8 }
       }
     },
     {
-      position: {
-        distance: portDist,
-        offset: 0,
-        options: { keepGradient: true, ensureLegibility: true }
-      },
+      position: { distance: portDist, offset: 0, options: { keepGradient: true, ensureLegibility: true } },
       markup: [{ tagName: 'text', selector: 'txt' }],
       attrs: {
         txt: {
@@ -926,7 +1914,7 @@ function buildIndividualLinkLabels(
           textAnchor: 'middle',
           textVerticalAnchor: 'bottom',
           fill: textColor,
-          stroke: '#f8fafc',
+          stroke: halo,
           strokeWidth: 3,
           paintOrder: 'stroke',
           fontSize: 10.5,
@@ -936,11 +1924,7 @@ function buildIndividualLinkLabels(
       }
     },
     {
-      position: {
-        distance: -portDist,
-        offset: 0,
-        options: { keepGradient: true, ensureLegibility: true }
-      },
+      position: { distance: -portDist, offset: 0, options: { keepGradient: true, ensureLegibility: true } },
       markup: [{ tagName: 'text', selector: 'txt' }],
       attrs: {
         txt: {
@@ -950,7 +1934,7 @@ function buildIndividualLinkLabels(
           textAnchor: 'middle',
           textVerticalAnchor: 'bottom',
           fill: textColor,
-          stroke: '#f8fafc',
+          stroke: halo,
           strokeWidth: 3,
           paintOrder: 'stroke',
           fontSize: 10.5,
@@ -963,31 +1947,27 @@ function buildIndividualLinkLabels(
       position: { distance: -dotDist },
       markup: [{ tagName: 'circle', selector: 'dot' }],
       attrs: {
-        dot: {
-          r: 2.8,
-          fill: dotColor,
-          stroke: '#ffffff',
-          strokeWidth: 0.8
-        }
+        dot: { r: 2.8, fill: dotColor, stroke: '#ffffff', strokeWidth: 0.8 }
       }
     }
   ]
 }
 
 function buildAggregatedEdgeLabel(label: string, textColor: string, strokeColor: string) {
+  const isDark = themeColors.value.isDark
   return [
     {
       position: 0.5,
       attrs: {
         label: {
           text: label,
-          fill: textColor,
+          fill: isDark ? '#f8fafc' : textColor,
           fontSize: 11,
           fontWeight: 600,
           fontFamily: 'Consolas, Microsoft YaHei, sans-serif'
         },
         body: {
-          fill: '#ffffff',
+          fill: isDark ? '#1e293b' : '#ffffff',
           stroke: strokeColor,
           strokeWidth: 1,
           rx: 4,
@@ -1003,6 +1983,8 @@ function buildAggregatedEdgeLabel(label: string, textColor: string, strokeColor:
     }
   ]
 }
+
+const CARD_CONN_POINT = { name: 'boundary', args: { selector: 'card' } } as const
 
 function updateParallelEdgesForNode(node: any) {
   if (!graph) return
@@ -1036,12 +2018,12 @@ function updateParallelEdgesForNode(node: any) {
         edge.setSource({
           cell: d.nodeA,
           anchor: { name: 'center', args: { dx: ox, dy: oy } },
-          connectionPoint: 'bbox'
+          connectionPoint: CARD_CONN_POINT
         })
         edge.setTarget({
           cell: d.nodeB,
           anchor: { name: 'center', args: { dx: ox, dy: oy } },
-          connectionPoint: 'bbox'
+          connectionPoint: CARD_CONN_POINT
         })
         if (d.isIndividual) {
           edge.setLabels(
@@ -1060,120 +2042,351 @@ function updateParallelEdgesForNode(node: any) {
   })
 }
 
+function addDeviceNodeToGraph(dev: ProjectDevice, isSelected: boolean) {
+  if (!graph) return
+  const theme = categoryTheme(dev)
+  const canvasTh = themeColors.value
+  const isDashedStatus = dev.status === 'reused' || dev.status === 'relocated' || dev.status === 'retired'
+  const portRatio = dev.total_ports > 0 ? Math.min(1, dev.used_ports / dev.total_ports) : 0
+  const barColor = portRatio >= 0.9 ? '#ef4444' : portRatio >= 0.6 ? '#f59e0b' : '#22c55e'
+
+  if (prefs.nodeStyle === 'compact') {
+    const extLines = buildCompactExternalLines(dev, prefs.labelFields)
+    const shortCode = deviceShortCode(dev)
+    const barMaxW = COMPACT_ICON_W - 14
+    const barFillW = Math.max(portRatio > 0 ? 4 : 0, Math.round(barMaxW * portRatio))
+
+    const markup: any[] = [
+      { tagName: 'rect', selector: 'card' },
+      { tagName: 'rect', selector: 'accentStrip' },
+      { tagName: 'text', selector: 'codeText' }
+    ]
+    const attrs: Record<string, any> = {
+      card: {
+        width: COMPACT_ICON_W,
+        height: COMPACT_ICON_H,
+        rx: 10,
+        ry: 10,
+        fill: theme.bg,
+        stroke: isSelected ? '#f59e0b' : theme.border,
+        strokeWidth: isSelected ? 3.2 : 1.8,
+        strokeDasharray: isDashedStatus ? '6 3' : undefined
+      },
+      accentStrip: {
+        x: 1.5,
+        y: 1.5,
+        width: COMPACT_ICON_W - 3,
+        height: 7,
+        rx: 6,
+        ry: 6,
+        fill: theme.header
+      },
+      codeText: {
+        text: shortCode,
+        refX: 0.5,
+        refY: prefs.labelFields.ports ? 26 : 29,
+        textAnchor: 'middle',
+        textVerticalAnchor: 'middle',
+        fill: theme.isLightBg ? theme.textDark : '#ffffff',
+        fontSize: shortCode.length >= 3 ? 15 : 17,
+        fontWeight: 800,
+        fontFamily: 'Consolas, Microsoft YaHei, sans-serif'
+      }
+    }
+
+    if (dev.u_conflict) {
+      markup.push({ tagName: 'circle', selector: 'conflictDot' })
+      attrs.conflictDot = { cx: COMPACT_ICON_W - 9, cy: 14, r: 4, fill: '#ef4444', stroke: '#ffffff', strokeWidth: 1.2 }
+    }
+
+    if (prefs.labelFields.ports) {
+      markup.push({ tagName: 'rect', selector: 'portTrack' }, { tagName: 'rect', selector: 'portBar' })
+      attrs.portTrack = {
+        x: 7,
+        y: COMPACT_ICON_H - 9,
+        width: barMaxW,
+        height: 4,
+        rx: 2,
+        fill: theme.isLightBg ? 'rgba(15,23,42,0.12)' : 'rgba(255,255,255,0.22)'
+      }
+      attrs.portBar = {
+        x: 7,
+        y: COMPACT_ICON_H - 9,
+        width: barFillW,
+        height: 4,
+        rx: 2,
+        fill: barColor
+      }
+    }
+
+    extLines.forEach((line, i) => {
+      const sel = `extLine${i}`
+      markup.push({ tagName: 'text', selector: sel })
+      attrs[sel] = {
+        text: line,
+        x: COMPACT_ICON_W / 2,
+        y: COMPACT_ICON_H + 14 + i * 15,
+        textAnchor: 'middle',
+        textVerticalAnchor: 'middle',
+        fill: i === 0 ? canvasTh.textPrimary : canvasTh.textSecondary,
+        stroke: canvasTh.labelHalo,
+        strokeWidth: 3.5,
+        paintOrder: 'stroke',
+        fontSize: i === 0 ? 11.5 : 10.5,
+        fontWeight: i === 0 ? 700 : 500,
+        fontFamily: i === 0 ? 'Microsoft YaHei, sans-serif' : 'Consolas, Microsoft YaHei, sans-serif'
+      }
+    })
+
+    graph.addNode({
+      id: dev.id,
+      x: dev.canvas_x || 160,
+      y: dev.canvas_y || 140,
+      width: COMPACT_ICON_W,
+      height: COMPACT_ICON_H,
+      zIndex: 10,
+      data: { deviceId: dev.id, region: dev.region, room: dev.room, tier: dev.tier || '' },
+      ports: makeDevicePortAttrs(),
+      markup,
+      attrs
+    })
+    return
+  }
+
+  // Classic Card Mode (supports custom colors + optional fields)
+  const layout = getCardNodeLayout(dev)
+  const statusTag = prefs.labelFields.status && deviceStatusPrefix(dev.status) ? `${deviceStatusPrefix(dev.status)} ` : ''
+  const uLabel = formatCanvasCabinetUText(dev)
+  const locStr = prefs.labelFields.location ? [dev.cabinet, uLabel].filter(Boolean).join('·') || dev.room || '未落柜' : ''
+
+  const subParts: string[] = []
+  if (prefs.labelFields.model) subParts.push(truncateText(dev.model, 20))
+  if (prefs.labelFields.ports) subParts.push(`${dev.used_ports}/${dev.total_ports}口`)
+  const extraParts: string[] = []
+  if (prefs.labelFields.mgmt_ip && dev.mgmt_ip) extraParts.push(dev.mgmt_ip)
+  if (prefs.labelFields.tier && dev.tier) extraParts.push(dev.tier)
+  if (prefs.labelFields.role && dev.role) extraParts.push(dev.role)
+
+  const markup: any[] = [
+    { tagName: 'rect', selector: 'card' },
+    { tagName: 'rect', selector: 'headerBar' },
+    { tagName: 'text', selector: 'badgeText' },
+    { tagName: 'text', selector: 'locText' },
+    { tagName: 'text', selector: 'hostText' },
+    { tagName: 'text', selector: 'subText' }
+  ]
+  const barW = Math.round((CARD_NODE_W - 20) * portRatio)
+  const attrs: Record<string, any> = {
+    card: {
+      width: CARD_NODE_W,
+      height: layout.nodeH,
+      rx: 7,
+      ry: 7,
+      fill: theme.bg,
+      stroke: isSelected ? '#f59e0b' : theme.border,
+      strokeWidth: isSelected ? 3.2 : 1.6,
+      strokeDasharray: isDashedStatus ? '6 3' : undefined
+    },
+    headerBar: { width: CARD_NODE_W, height: 22, rx: 6, ry: 6, fill: theme.header },
+    badgeText: {
+      text: `${statusTag}${theme.badge}`,
+      refX: 8,
+      refY: 11,
+      textAnchor: 'start',
+      textVerticalAnchor: 'middle',
+      fill: '#ffffff',
+      fontSize: 10.5,
+      fontWeight: 700,
+      fontFamily: 'Microsoft YaHei, sans-serif'
+    },
+    locText: {
+      text: truncateText(locStr, 18),
+      refX: CARD_NODE_W - 8,
+      refY: 11,
+      textAnchor: 'end',
+      textVerticalAnchor: 'middle',
+      fill: '#e2e8f0',
+      fontSize: 10,
+      fontFamily: 'Consolas, Microsoft YaHei, sans-serif'
+    },
+    hostText: {
+      text: prefs.labelFields.hostname ? layout.text : dev.model,
+      lineHeight: `${HOST_LINE_H}px`,
+      refX: 0.5,
+      refY: layout.hostRefY,
+      textAnchor: 'middle',
+      textVerticalAnchor: 'middle',
+      fill: theme.isLightBg ? '#0f172a' : '#f8fafc',
+      fontSize: 13,
+      fontWeight: 700,
+      fontFamily: 'Microsoft YaHei, sans-serif'
+    },
+    subText: {
+      text: subParts.join(' · '),
+      refX: 0.5,
+      refY: layout.subRefY,
+      textAnchor: 'middle',
+      textVerticalAnchor: 'middle',
+      fill: theme.isLightBg ? '#475569' : '#cbd5e1',
+      fontSize: 10.5,
+      fontFamily: 'Consolas, Microsoft YaHei, sans-serif'
+    }
+  }
+
+  if (extraParts.length > 0) {
+    markup.push({ tagName: 'text', selector: 'extraText' })
+    attrs.extraText = {
+      text: truncateText(extraParts.join(' · '), 28),
+      refX: 0.5,
+      refY: layout.extraRefY,
+      textAnchor: 'middle',
+      textVerticalAnchor: 'middle',
+      fill: theme.isLightBg ? '#64748b' : '#cbd5e1',
+      fontSize: 10,
+      fontFamily: 'Consolas, Microsoft YaHei, sans-serif'
+    }
+  }
+  if (prefs.labelFields.ports) {
+    markup.push({ tagName: 'rect', selector: 'portTrack' }, { tagName: 'rect', selector: 'portBar' })
+    attrs.portTrack = {
+      x: 10,
+      y: layout.nodeH - 6,
+      width: CARD_NODE_W - 20,
+      height: 3,
+      rx: 1.5,
+      fill: theme.isLightBg ? '#e2e8f0' : 'rgba(255,255,255,0.2)'
+    }
+    attrs.portBar = {
+      x: 10,
+      y: layout.nodeH - 6,
+      width: barW,
+      height: 3,
+      rx: 1.5,
+      fill: barColor
+    }
+  }
+
+  graph.addNode({
+    id: dev.id,
+    x: dev.canvas_x || 160,
+    y: dev.canvas_y || 140,
+    width: CARD_NODE_W,
+    height: layout.nodeH,
+    zIndex: 10,
+    data: { deviceId: dev.id, region: dev.region, room: dev.room, tier: dev.tier || '' },
+    ports: makeDevicePortAttrs(),
+    markup,
+    attrs
+  })
+}
+
+function addAnnotationNodeAndEdge(ann: CanvasAnnotation, onCanvasSet: Set<string>) {
+  if (!graph) return
+  const w = Math.max(80, ann.width || 160)
+  const h = Math.max(36, ann.height || 54)
+  const bg = ann.bg_color || (ann.kind === 'box' ? 'rgba(241, 245, 249, 0.5)' : '#eff6ff')
+  const border = ann.border_color || (ann.kind === 'existing_net' ? '#64748b' : '#3b82f6')
+  const txtColor = ann.text_color || '#0f172a'
+  const isExternal = ann.kind === 'cloud' || ann.kind === 'internet' || ann.kind === 'isp' || ann.kind === 'existing_net'
+
+  const markup: any[] = [
+    { tagName: 'rect', selector: 'box' },
+    { tagName: 'text', selector: 'titleText' }
+  ]
+  const attrs: Record<string, any> = {
+    box: {
+      width: w,
+      height: h,
+      rx: ann.kind === 'cloud' || ann.kind === 'internet' ? 24 : 8,
+      ry: ann.kind === 'cloud' || ann.kind === 'internet' ? 24 : 8,
+      fill: bg,
+      stroke: border,
+      strokeWidth: ann.kind === 'text' ? 1 : 1.8,
+      strokeDasharray: ann.kind === 'box' || ann.kind === 'existing_net' ? '6 4' : undefined
+    },
+    titleText: {
+      text: isExternal ? `[外部] ${ann.title}` : ann.title || ann.content,
+      refX: ann.kind === 'box' ? 12 : 0.5,
+      refY: ann.kind === 'box' ? 16 : ann.content && ann.title ? h / 2 - 8 : h / 2,
+      textAnchor: ann.kind === 'box' ? 'start' : 'middle',
+      textVerticalAnchor: 'middle',
+      fill: txtColor,
+      fontSize: 12,
+      fontWeight: 700,
+      fontFamily: 'Microsoft YaHei, sans-serif'
+    }
+  }
+
+  if (ann.content && ann.title) {
+    markup.push({ tagName: 'text', selector: 'subText' })
+    attrs.subText = {
+      text: truncateText(ann.content, 36),
+      refX: ann.kind === 'box' ? 12 : 0.5,
+      refY: ann.kind === 'box' ? 36 : h / 2 + 12,
+      textAnchor: ann.kind === 'box' ? 'start' : 'middle',
+      textVerticalAnchor: 'middle',
+      fill: txtColor,
+      opacity: 0.8,
+      fontSize: 10.5,
+      fontFamily: 'Microsoft YaHei, sans-serif'
+    }
+  }
+
+  graph.addNode({
+    id: `ann_node_${ann.id}`,
+    x: ann.x,
+    y: ann.y,
+    width: w,
+    height: h,
+    zIndex: ann.kind === 'box' ? 4 : 11,
+    data: { annotationId: ann.id },
+    markup,
+    attrs
+  })
+
+  if (ann.linked_device_id && onCanvasSet.has(ann.linked_device_id)) {
+    graph.addEdge({
+      id: `ann_edge_${ann.id}`,
+      source: { cell: `ann_node_${ann.id}`, connectionPoint: { name: 'boundary', args: { selector: 'box' } } },
+      target: { cell: ann.linked_device_id, connectionPoint: CARD_CONN_POINT },
+      zIndex: 5,
+      data: { isSchematic: true, annotationId: ann.id },
+      attrs: {
+        line: {
+          stroke: '#64748b',
+          strokeWidth: 1.6,
+          strokeDasharray: '6 4',
+          targetMarker: { name: 'classic', size: 6 }
+        }
+      },
+      labels: ann.link_label ? buildAggregatedEdgeLabel(ann.link_label, '#475569', '#64748b') : []
+    })
+  }
+}
+
 function syncGraphFromStore() {
   if (!graph) return
   isSyncingGraph = true
   try {
+    applyGraphThemeAndGrid()
     graph.clearCells()
 
     const onCanvasDevs = store.devices.filter((d) => d.on_canvas)
     const onCanvasSet = new Set(onCanvasDevs.map((d) => d.id))
     const activeHighlightId = portPicker.visible ? portPicker.deviceId : pendingSrc.value?.deviceId || ''
+    const selectedSet = new Set(store.selectedDeviceIds)
+    if (store.selectedDeviceId) selectedSet.add(store.selectedDeviceId)
 
-    // 1. Add device nodes
     for (const dev of onCanvasDevs) {
-      const theme = categoryTheme(dev)
-      const isSelected = store.selectedDeviceId === dev.id || activeHighlightId === dev.id
-      const uLabel = formatCanvasCabinetUText(dev)
-      const locStr = [dev.cabinet, uLabel].filter(Boolean).join('·') || dev.room || '未落柜'
-      const subText = `${truncateText(dev.model, 22)} (${dev.used_ports}/${dev.total_ports})`
-      const layout = getDeviceNodeLayout(dev.hostname)
-      const statusTag =
-        dev.status === 'reused'
-          ? '[利旧] '
-          : dev.status === 'relocated'
-            ? '[搬迁] '
-            : dev.status === 'retired'
-              ? '[退网] '
-              : ''
-      const isDashedStatus = dev.status === 'reused' || dev.status === 'relocated' || dev.status === 'retired'
-
-      graph.addNode({
-        id: dev.id,
-        x: dev.canvas_x || 160,
-        y: dev.canvas_y || 140,
-        width: NODE_W,
-        height: layout.nodeH,
-        zIndex: 10,
-        data: { deviceId: dev.id, region: dev.region, room: dev.room },
-        ports: makeDevicePortAttrs(),
-        markup: [
-          { tagName: 'rect', selector: 'card' },
-          { tagName: 'rect', selector: 'headerBar' },
-          { tagName: 'text', selector: 'badgeText' },
-          { tagName: 'text', selector: 'locText' },
-          { tagName: 'text', selector: 'hostText' },
-          { tagName: 'text', selector: 'subText' }
-        ],
-        attrs: {
-          card: {
-            width: NODE_W,
-            height: layout.nodeH,
-            rx: 7,
-            ry: 7,
-            fill: theme.bg,
-            stroke: isSelected ? '#f59e0b' : theme.border,
-            strokeWidth: isSelected ? 3.2 : 1.6,
-            strokeDasharray: isDashedStatus ? '6 3' : undefined
-          },
-          headerBar: {
-            width: NODE_W,
-            height: 22,
-            rx: 6,
-            ry: 6,
-            fill: theme.header
-          },
-          badgeText: {
-            text: `${statusTag}${theme.badge}`,
-            refX: 8,
-            refY: 11,
-            textAnchor: 'start',
-            textVerticalAnchor: 'middle',
-            fill: '#ffffff',
-            fontSize: 10.5,
-            fontWeight: 700,
-            fontFamily: 'Microsoft YaHei, sans-serif'
-          },
-          locText: {
-            text: truncateText(locStr, 18),
-            refX: NODE_W - 8,
-            refY: 11,
-            textAnchor: 'end',
-            textVerticalAnchor: 'middle',
-            fill: '#e2e8f0',
-            fontSize: 10,
-            fontFamily: 'Consolas, Microsoft YaHei, sans-serif'
-          },
-          hostText: {
-            text: layout.text,
-            lineHeight: `${HOST_LINE_H}px`,
-            refX: 0.5,
-            refY: layout.hostRefY,
-            textAnchor: 'middle',
-            textVerticalAnchor: 'middle',
-            fill: '#0f172a',
-            fontSize: 13,
-            fontWeight: 700,
-            fontFamily: 'Microsoft YaHei, sans-serif'
-          },
-          subText: {
-            text: subText,
-            refX: 0.5,
-            refY: layout.subRefY,
-            textAnchor: 'middle',
-            textVerticalAnchor: 'middle',
-            fill: '#64748b',
-            fontSize: 10.5,
-            fontFamily: 'Consolas, Microsoft YaHei, sans-serif'
-          }
-        }
-      })
+      addDeviceNodeToGraph(dev, selectedSet.has(dev.id) || activeHighlightId === dev.id)
     }
 
-    // 2. Render Region / Room container frames behind nodes
-    renderRoomFramesOnly()
+    for (const ann of store.annotations) {
+      addAnnotationNodeAndEdge(ann, onCanvasSet)
+    }
 
-    // 3. Render Edges (Individual Parallel eNSP-Style Lines vs Aggregated Bundles)
+    renderFrameOverlays()
+
     const visibleLinks = store.links.filter(
       (l) => onCanvasSet.has(l.src_device_id) && onCanvasSet.has(l.dst_device_id)
     )
@@ -1199,9 +2412,7 @@ function syncGraphFromStore() {
     if (store.aggregateLinksMode) {
       const bundleMap = new Map<string, ProjectLink[]>()
       for (const l of visibleLinks) {
-        const [a, b] = l.src_device_id < l.dst_device_id
-          ? [l.src_device_id, l.dst_device_id]
-          : [l.dst_device_id, l.src_device_id]
+        const [a, b] = l.src_device_id < l.dst_device_id ? [l.src_device_id, l.dst_device_id] : [l.dst_device_id, l.src_device_id]
         const key = `${a}||${b}||${l.link_usage}||${l.link_group || ''}`
         const arr = bundleMap.get(key) || []
         arr.push(l)
@@ -1210,23 +2421,14 @@ function syncGraphFromStore() {
 
       for (const [key, list] of bundleMap.entries()) {
         const first = list[0]
-        const [a, b] = first.src_device_id < first.dst_device_id
-          ? [first.src_device_id, first.dst_device_id]
-          : [first.dst_device_id, first.src_device_id]
+        const [a, b] = first.src_device_id < first.dst_device_id ? [first.src_device_id, first.dst_device_id] : [first.dst_device_id, first.src_device_id]
         let label = ''
-        if (first.link_usage === 'peer-link') {
-          label = `peer-link (×${list.length})`
-        } else if (first.link_usage === 'dad') {
-          label = `DAD (×${list.length})`
-        } else if (first.link_usage === 'stack-link') {
-          label = `stack-link (×${list.length})`
-        } else if (first.link_group) {
-          label = `${first.link_group} (×${list.length})`
-        } else if (list.length > 1) {
-          label = `×${list.length} · ${first.src_port_rate}`
-        } else {
-          label = `${first.src_port_name} ↔ ${first.dst_port_name}`
-        }
+        if (first.link_usage === 'peer-link') label = `peer-link (×${list.length})`
+        else if (first.link_usage === 'dad') label = `DAD (×${list.length})`
+        else if (first.link_usage === 'stack-link') label = `stack-link (×${list.length})`
+        else if (first.link_group) label = `${first.link_group} (×${list.length})`
+        else if (list.length > 1) label = `×${list.length} · ${first.src_port_rate}`
+        else label = `${first.src_port_name} ↔ ${first.dst_port_name}`
 
         descriptors.push({
           id: `edge_${key}`,
@@ -1247,9 +2449,7 @@ function syncGraphFromStore() {
       }
     } else {
       for (const l of visibleLinks) {
-        const [a, b] = l.src_device_id < l.dst_device_id
-          ? [l.src_device_id, l.dst_device_id]
-          : [l.dst_device_id, l.src_device_id]
+        const [a, b] = l.src_device_id < l.dst_device_id ? [l.src_device_id, l.dst_device_id] : [l.dst_device_id, l.src_device_id]
         descriptors.push({
           id: `edge_lnk_${l.id}`,
           nodeA: l.src_device_id,
@@ -1269,7 +2469,6 @@ function syncGraphFromStore() {
       }
     }
 
-    // Group descriptors by undirected canonical pairKey so parallel lines never overlap regardless of direction
     const byPair = new Map<string, EdgeDescriptor[]>()
     for (const desc of descriptors) {
       const arr = byPair.get(desc.pairKey) || []
@@ -1289,28 +2488,13 @@ function syncGraphFromStore() {
         const oy = Math.round(metrics.ny * offset * 10) / 10
 
         const labels = desc.isIndividual
-          ? buildIndividualLinkLabels(
-              desc.srcPortName,
-              desc.dstPortName,
-              style.stroke,
-              style.textColor,
-              metrics.dotDist,
-              metrics.portDist
-            )
+          ? buildIndividualLinkLabels(desc.srcPortName, desc.dstPortName, style.stroke, style.textColor, metrics.dotDist, metrics.portDist)
           : buildAggregatedEdgeLabel(desc.label, style.textColor, style.stroke)
 
         graph!.addEdge({
           id: desc.id,
-          source: {
-            cell: desc.nodeA,
-            anchor: { name: 'center', args: { dx: ox, dy: oy } },
-            connectionPoint: 'bbox'
-          },
-          target: {
-            cell: desc.nodeB,
-            anchor: { name: 'center', args: { dx: ox, dy: oy } },
-            connectionPoint: 'bbox'
-          },
+          source: { cell: desc.nodeA, anchor: { name: 'center', args: { dx: ox, dy: oy } }, connectionPoint: CARD_CONN_POINT },
+          target: { cell: desc.nodeB, anchor: { name: 'center', args: { dx: ox, dy: oy } }, connectionPoint: CARD_CONN_POINT },
           vertices: [],
           router: { name: 'normal' },
           connector: { name: 'normal' },
@@ -1325,6 +2509,8 @@ function syncGraphFromStore() {
             pairIdx: idx,
             nodeA: desc.nodeA,
             nodeB: desc.nodeB,
+            usage: desc.usage,
+            isCrossRoom: desc.isCrossRoom,
             isIndividual: desc.isIndividual,
             srcPortName: desc.srcPortName,
             dstPortName: desc.dstPortName,
@@ -1345,27 +2531,45 @@ function syncGraphFromStore() {
         })
       })
     }
+
+    refreshNodeHighlights()
+    graph.cleanHistory?.()
+    updateUndoRedoFlags()
+
+    const pid = store.currentProject?.id || ''
+    if (pid && pid !== restoredProjectId && onCanvasDevs.length > 0) {
+      restoredProjectId = pid
+      const vp = store.savedViewport
+      if (vp && vp.zoom >= 0.1) {
+        graph.zoomTo(vp.zoom)
+        graph.translate(vp.tx, vp.ty)
+      } else {
+        setTimeout(() => fitView(), 60)
+      }
+    }
+    viewportTick.value++
   } finally {
     isSyncingGraph = false
   }
 }
 
 function edgeVisualStyle(usage: string, isCrossRoom: boolean, count: number, isIndividual: boolean) {
+  const th = themeColors.value
   switch (usage) {
     case 'peer-link':
-      return { stroke: '#7e22ce', width: isIndividual ? 2.2 : 3.4, dash: undefined, textColor: '#6b21a8' }
+      return { stroke: '#9333ea', width: isIndividual ? 2.2 : 3.4, dash: undefined, textColor: th.isDark ? '#d8b4fe' : '#6b21a8' }
     case 'dad':
-      return { stroke: '#d97706', width: 1.8, dash: '6 4', textColor: '#92400e' }
+      return { stroke: '#d97706', width: 1.8, dash: '6 4', textColor: th.isDark ? '#fcd34d' : '#92400e' }
     case 'stack-link':
-      return { stroke: '#059669', width: isIndividual ? 2.2 : 3.2, dash: '9 3 2 3', textColor: '#065f46' }
+      return { stroke: '#059669', width: isIndividual ? 2.2 : 3.2, dash: '9 3 2 3', textColor: th.isDark ? '#6ee7b7' : '#065f46' }
     case 'mgmt':
     case 'console':
-      return { stroke: '#64748b', width: 1.5, dash: '4 4', textColor: '#475569' }
+      return { stroke: '#64748b', width: 1.5, dash: '4 4', textColor: th.isDark ? '#cbd5e1' : '#475569' }
     default:
       if (isCrossRoom) {
-        return { stroke: '#dc2626', width: isIndividual ? 1.8 : count > 1 ? 2.8 : 2, dash: undefined, textColor: '#991b1b' }
+        return { stroke: '#ef4444', width: isIndividual ? 1.8 : count > 1 ? 2.8 : 2, dash: undefined, textColor: th.isDark ? '#fca5a5' : '#991b1b' }
       }
-      return { stroke: '#1e293b', width: isIndividual ? 1.7 : count > 1 ? 2.8 : 1.9, dash: undefined, textColor: '#0f172a' }
+      return { stroke: th.normalEdgeStroke, width: isIndividual ? 1.7 : count > 1 ? 2.8 : 1.9, dash: undefined, textColor: th.normalEdgeText }
   }
 }
 
@@ -1379,31 +2583,29 @@ function resolveDeviceRegion(data: { region?: string; room?: string }): string {
 }
 
 function classifyDeviceTier(dev: ProjectDevice, degree: number): number {
+  const explicitTier = (dev.tier || '').toLowerCase().trim()
+  if (explicitTier) {
+    if (explicitTier.includes('出口') || explicitTier.includes('边界') || explicitTier.includes('防火墙') || explicitTier.includes('路由') || explicitTier === 'fw' || explicitTier === 'rt') return 0
+    if (explicitTier.includes('核心') || explicitTier.includes('core') || explicitTier.includes('spine')) return 1
+    if (explicitTier.includes('汇聚') || explicitTier.includes('agg') || explicitTier.includes('dist')) return 2
+    if (explicitTier.includes('接入') || explicitTier.includes('access') || explicitTier.includes('leaf') || explicitTier.includes('tor')) return 3
+    if (explicitTier.includes('服务器') || explicitTier.includes('存储') || explicitTier.includes('server') || explicitTier.includes('storage')) return 4
+  }
+
   const role = (dev.role || '').toLowerCase()
   const host = (dev.hostname || '').toLowerCase()
   const cat = (dev.category || '').toLowerCase()
   const text = `${role} ${host}`
 
-  if (cat === 'router' || cat === 'firewall' || text.includes('出口') || text.includes('边界') || text.includes('fw') || text.includes('rt')) {
-    return 0
-  }
-  if (dev.form_factor === 'chassis' || text.includes('核心') || text.includes('core') || text.includes('spine')) {
-    return 1
-  }
-  if (text.includes('汇聚') || text.includes('agg') || text.includes('dist')) {
-    return 2
-  }
-  if (cat === 'server' || cat === 'storage' || text.includes('服务器') || text.includes('srv') || text.includes('存储')) {
-    return 4
-  }
-  if (text.includes('接入') || text.includes('access') || text.includes('leaf') || text.includes('tor')) {
-    return 3
-  }
-  if (degree >= 4) {
-    return 2
-  }
-  return 3
+  if (cat === 'router' || cat === 'firewall' || text.includes('出口') || text.includes('边界') || text.includes('fw') || text.includes('rt')) return 0
+  if (dev.form_factor === 'chassis' || text.includes('核心') || text.includes('core') || text.includes('spine')) return 1
+  if (text.includes('汇聚') || text.includes('agg') || text.includes('dist')) return 2
+  if (cat === 'server' || cat === 'storage' || text.includes('服务器') || text.includes('srv') || text.includes('存储')) return 4
+  if (text.includes('接入') || text.includes('access') || text.includes('leaf') || text.includes('tor')) return 3
+  return degree >= 4 ? 2 : 3
 }
+
+const TIER_GROUP_NAMES = ['出口 / 边界安全层', '核心交换层 (Core / Spine)', '汇聚分布层 (Aggregation)', '接入 / TOR 层 (Access / Leaf)', '服务器与存储计算层']
 
 function orderTierDevices(devs: ProjectDevice[], haMap: Map<string, Set<string>>): ProjectDevice[] {
   const sorted = [...devs].sort((a, b) => {
@@ -1494,12 +2696,7 @@ function buildOrderedRoomKeys(keys: Iterable<string>): string[] {
   return ordered
 }
 
-function buildTierSubRows(
-  devs: ProjectDevice[],
-  degreeMap: Map<string, number>,
-  haMap: Map<string, Set<string>>,
-  maxCols: number
-): ProjectDevice[][] {
+function buildTierSubRows(devs: ProjectDevice[], degreeMap: Map<string, number>, haMap: Map<string, Set<string>>, maxCols: number): ProjectDevice[][] {
   const tiers: ProjectDevice[][] = [[], [], [], [], []]
   for (const d of devs) {
     tiers[classifyDeviceTier(d, degreeMap.get(d.id) || 0)].push(d)
@@ -1516,65 +2713,52 @@ function buildTierSubRows(
 }
 
 function measureAndLayoutSubRows(subRows: ProjectDevice[][], colStep: number, rowGapY: number) {
+  const nodeW = currentNodeWidth()
   const blockMaxCols = Math.max(1, ...subRows.map((rw) => rw.length))
-  const width = (blockMaxCols - 1) * colStep + NODE_W
+  const width = (blockMaxCols - 1) * colStep + nodeW
   const items: { device: ProjectDevice; relX: number; relY: number }[] = []
   let localY = 0
   for (const rw of subRows) {
-    const rwW = (rw.length - 1) * colStep + NODE_W
+    const rwW = (rw.length - 1) * colStep + nodeW
     const offsetX = Math.round((width - rwW) / 2)
-    let maxRowH = NODE_H
+    let maxRowH = 54
     rw.forEach((d, cIdx) => {
-      const nodeH = getDeviceNodeLayout(d.hostname).nodeH
-      if (nodeH > maxRowH) maxRowH = nodeH
-      items.push({
-        device: d,
-        relX: offsetX + cIdx * colStep,
-        relY: localY
-      })
+      const cardH = getCardNodeLayout(d).nodeH
+      const b = computeNodeTotalBounds(d, prefs, cardH)
+      const totalH = b.topHeight + b.bottomExtra
+      if (totalH > maxRowH) maxRowH = totalH
+      items.push({ device: d, relX: offsetX + cIdx * colStep, relY: localY })
     })
     localY += maxRowH + rowGapY
   }
-  const height = Math.max(NODE_H, localY - rowGapY)
+  const height = Math.max(80, localY - rowGapY)
   return { width, height, items }
 }
 
-function renderRoomFramesOnly() {
+function renderFrameOverlays() {
   if (!graph) return
-  const existingFrames = graph.getNodes().filter((n) => n.id.startsWith('room_frame_'))
-  for (const f of existingFrames) {
-    graph.removeNode(f)
+  const existingFrames = graph.getNodes().filter((n) => n.id.startsWith('room_frame_') || n.id.startsWith('domain_frame_'))
+  for (const f of existingFrames) graph.removeNode(f)
+
+  const devNodes = graph.getNodes().filter((n) => Boolean(n.getData()?.deviceId))
+  const devById = new Map(store.devices.map((d) => [d.id, d]))
+  const boundsForNode = (n: any) => {
+    const pos = n.getPosition()
+    const size = n.getSize()
+    const dev = devById.get(n.getData()?.deviceId || '')
+    if (!dev) return { minX: pos.x, maxX: pos.x + size.width, minY: pos.y, maxY: pos.y + size.height }
+    const b = computeNodeTotalBounds(dev, prefs, size.height)
+    return {
+      minX: pos.x - b.sidePad,
+      maxX: pos.x + size.width + b.sidePad,
+      minY: pos.y,
+      maxY: pos.y + size.height + b.bottomExtra
+    }
   }
-  if (!showRoomFrames.value) return
 
-  const devNodes = graph.getNodes().filter((n) => !n.id.startsWith('room_frame_'))
-  const palette = [
-    { stroke: '#93c5fd', fill: 'rgba(219, 234, 254, 0.28)', outerFill: 'rgba(219, 234, 254, 0.18)', pill: '#1d4ed8' },
-    { stroke: '#6ee7b7', fill: 'rgba(209, 250, 229, 0.28)', outerFill: 'rgba(209, 250, 229, 0.18)', pill: '#047857' },
-    { stroke: '#fcd34d', fill: 'rgba(254, 243, 199, 0.28)', outerFill: 'rgba(254, 243, 199, 0.18)', pill: '#b45309' },
-    { stroke: '#c4b5fd', fill: 'rgba(237, 233, 254, 0.28)', outerFill: 'rgba(237, 233, 254, 0.18)', pill: '#6d28d9' }
-  ]
-
-  let idx = 0
-  const addFrameNode = (opts: {
-    x: number
-    y: number
-    width: number
-    height: number
-    zIndex: number
-    rx: number
-    fill: string
-    stroke: string
-    strokeWidth: number
-    dash: string
-    title: string
-    titleColor: string
-    fontSize: number
-    refX: number
-  }) => {
-    idx++
+  const addFrameNode = (idPrefix: string, idx: number, opts: { x: number; y: number; width: number; height: number; zIndex: number; rx: number; fill: string; stroke: string; strokeWidth: number; dash: string; title: string; titleColor: string; fontSize: number; refX: number }) => {
     graph!.addNode({
-      id: `room_frame_${idx}`,
+      id: `${idPrefix}_${idx}`,
       x: opts.x,
       y: opts.y,
       width: opts.width,
@@ -1583,10 +2767,7 @@ function renderRoomFramesOnly() {
       movable: false,
       selectable: false,
       data: { isRoomFrame: true },
-      markup: [
-        { tagName: 'rect', selector: 'box' },
-        { tagName: 'text', selector: 'title' }
-      ],
+      markup: [{ tagName: 'rect', selector: 'box' }, { tagName: 'text', selector: 'title' }],
       attrs: {
         box: {
           width: opts.width,
@@ -1615,7 +2796,103 @@ function renderRoomFramesOnly() {
     })
   }
 
-  if (frameGroupMode.value === 'region_room') {
+  // D4: M-LAG & Stack Domain Frames (peer-link / stack-link clusters)
+  if (prefs.showDomainFrames && devNodes.length > 0) {
+    const nodeById = new Map(devNodes.map((n) => [n.getData().deviceId as string, n]))
+    const buildComponents = (usageType: 'peer-link' | 'stack-link') => {
+      const adj = new Map<string, Set<string>>()
+      for (const l of store.links) {
+        if (l.link_usage !== usageType) continue
+        if (!nodeById.has(l.src_device_id) || !nodeById.has(l.dst_device_id)) continue
+        if (!adj.has(l.src_device_id)) adj.set(l.src_device_id, new Set())
+        if (!adj.has(l.dst_device_id)) adj.set(l.dst_device_id, new Set())
+        adj.get(l.src_device_id)!.add(l.dst_device_id)
+        adj.get(l.dst_device_id)!.add(l.src_device_id)
+      }
+      const seen = new Set<string>()
+      const comps: string[][] = []
+      for (const id of adj.keys()) {
+        if (seen.has(id)) continue
+        const q = [id]
+        const comp: string[] = []
+        seen.add(id)
+        while (q.length > 0) {
+          const cur = q.shift()!
+          comp.push(cur)
+          for (const nb of adj.get(cur) || []) {
+            if (!seen.has(nb)) {
+              seen.add(nb)
+              q.push(nb)
+            }
+          }
+        }
+        if (comp.length >= 2) comps.push(comp)
+      }
+      return comps
+    }
+
+    let domIdx = 0
+    for (const comp of buildComponents('peer-link')) {
+      domIdx++
+      const bs = comp.map((id) => boundsForNode(nodeById.get(id)!))
+      const minX = Math.min(...bs.map((b) => b.minX)) - 14
+      const maxX = Math.max(...bs.map((b) => b.maxX)) + 14
+      const minY = Math.min(...bs.map((b) => b.minY)) - 28
+      const maxY = Math.max(...bs.map((b) => b.maxY)) + 12
+      addFrameNode('domain_frame', domIdx, {
+        x: minX,
+        y: minY,
+        width: maxX - minX,
+        height: maxY - minY,
+        zIndex: 3,
+        rx: 9,
+        fill: 'rgba(147, 51, 234, 0.06)',
+        stroke: '#9333ea',
+        strokeWidth: 1.5,
+        dash: '5 4',
+        title: `M-LAG 域 (${comp.length}台)`,
+        titleColor: themeColors.value.isDark ? '#d8b4fe' : '#6b21a8',
+        fontSize: 11,
+        refX: 10
+      })
+    }
+    for (const comp of buildComponents('stack-link')) {
+      domIdx++
+      const bs = comp.map((id) => boundsForNode(nodeById.get(id)!))
+      const minX = Math.min(...bs.map((b) => b.minX)) - 14
+      const maxX = Math.max(...bs.map((b) => b.maxX)) + 14
+      const minY = Math.min(...bs.map((b) => b.minY)) - 28
+      const maxY = Math.max(...bs.map((b) => b.maxY)) + 12
+      addFrameNode('domain_frame', domIdx, {
+        x: minX,
+        y: minY,
+        width: maxX - minX,
+        height: maxY - minY,
+        zIndex: 3,
+        rx: 9,
+        fill: 'rgba(5, 150, 105, 0.06)',
+        stroke: '#059669',
+        strokeWidth: 1.5,
+        dash: '6 3',
+        title: `堆叠域 (${comp.length}台)`,
+        titleColor: themeColors.value.isDark ? '#6ee7b7' : '#047857',
+        fontSize: 11,
+        refX: 10
+      })
+    }
+  }
+
+  if (!prefs.showRoomFrames) return
+
+  const palette = [
+    { stroke: '#93c5fd', fill: 'rgba(219, 234, 254, 0.24)', outerFill: 'rgba(219, 234, 254, 0.16)', pill: themeColors.value.isDark ? '#93c5fd' : '#1d4ed8' },
+    { stroke: '#6ee7b7', fill: 'rgba(209, 250, 229, 0.24)', outerFill: 'rgba(209, 250, 229, 0.16)', pill: themeColors.value.isDark ? '#6ee7b7' : '#047857' },
+    { stroke: '#fcd34d', fill: 'rgba(254, 243, 199, 0.24)', outerFill: 'rgba(254, 243, 199, 0.16)', pill: themeColors.value.isDark ? '#fcd34d' : '#b45309' },
+    { stroke: '#c4b5fd', fill: 'rgba(237, 233, 254, 0.24)', outerFill: 'rgba(237, 233, 254, 0.16)', pill: themeColors.value.isDark ? '#c4b5fd' : '#6d28d9' }
+  ]
+  let idx = 0
+
+  if (prefs.frameGroupMode === 'region_room') {
     const regGroups = new Map<string, { title: string; xs: number[]; ys: number[]; hasInnerRoom: boolean }>()
     const roomGroups = new Map<string, { title: string; xs: number[]; ys: number[] }>()
 
@@ -1623,20 +2900,17 @@ function renderRoomFramesOnly() {
       const data = n.getData()
       const reg = resolveDeviceRegion(data || {})
       const room = (data?.room || '').trim()
-      const pos = n.getPosition()
-      const size = n.getSize()
-
+      const b = boundsForNode(n)
       if (reg) {
         let rg = regGroups.get(reg)
         if (!rg) {
           rg = { title: `[区域] ${reg}`, xs: [], ys: [], hasInnerRoom: false }
           regGroups.set(reg, rg)
         }
-        rg.xs.push(pos.x, pos.x + size.width)
-        rg.ys.push(pos.y, pos.y + size.height)
+        rg.xs.push(b.minX, b.maxX)
+        rg.ys.push(b.minY, b.maxY)
         if (room) rg.hasInnerRoom = true
       }
-
       if (room) {
         const rk = `${reg || '__noreg__'}::${room}`
         let rmg = roomGroups.get(rk)
@@ -1644,33 +2918,31 @@ function renderRoomFramesOnly() {
           rmg = { title: `[机房] ${room}`, xs: [], ys: [] }
           roomGroups.set(rk, rmg)
         }
-        rmg.xs.push(pos.x, pos.x + size.width)
-        rmg.ys.push(pos.y, pos.y + size.height)
+        rmg.xs.push(b.minX, b.maxX)
+        rmg.ys.push(b.minY, b.maxY)
       }
     }
 
     let colorIdx = 0
     for (const [, rg] of regGroups.entries()) {
-      const padX = rg.hasInnerRoom ? 46 : 28
-      const padTop = rg.hasInnerRoom ? 70 : 40
-      const padBot = rg.hasInnerRoom ? 38 : 24
+      const padX = rg.hasInnerRoom ? 44 : 26
+      const padTop = rg.hasInnerRoom ? 68 : 38
+      const padBot = rg.hasInnerRoom ? 36 : 22
+      const c = palette[colorIdx++ % palette.length]
       const minX = Math.min(...rg.xs) - padX
       const maxX = Math.max(...rg.xs) + padX
       const minY = Math.min(...rg.ys) - padTop
       const maxY = Math.max(...rg.ys) + padBot
-      const c = palette[colorIdx % palette.length]
-      colorIdx++
-
-      addFrameNode({
+      addFrameNode('room_frame', ++idx, {
         x: minX,
         y: minY,
-        width: Math.max(260, maxX - minX),
-        height: Math.max(150, maxY - minY),
+        width: Math.max(240, maxX - minX),
+        height: Math.max(130, maxY - minY),
         zIndex: 1,
         rx: 12,
         fill: c.outerFill,
         stroke: c.stroke,
-        strokeWidth: 2.2,
+        strokeWidth: 2,
         dash: '12 6',
         title: rg.title,
         titleColor: c.pill,
@@ -1678,29 +2950,24 @@ function renderRoomFramesOnly() {
         refX: 16
       })
     }
-
     for (const [, rmg] of roomGroups.entries()) {
-      const padX = 24
-      const padTop = 36
-      const padBot = 20
-      const minX = Math.min(...rmg.xs) - padX
-      const maxX = Math.max(...rmg.xs) + padX
-      const minY = Math.min(...rmg.ys) - padTop
-      const maxY = Math.max(...rmg.ys) + padBot
-
-      addFrameNode({
+      const minX = Math.min(...rmg.xs) - 22
+      const maxX = Math.max(...rmg.xs) + 22
+      const minY = Math.min(...rmg.ys) - 34
+      const maxY = Math.max(...rmg.ys) + 18
+      addFrameNode('room_frame', ++idx, {
         x: minX,
         y: minY,
-        width: Math.max(220, maxX - minX),
-        height: Math.max(120, maxY - minY),
+        width: Math.max(200, maxX - minX),
+        height: Math.max(110, maxY - minY),
         zIndex: 2,
         rx: 8,
-        fill: 'rgba(255, 255, 255, 0.58)',
+        fill: themeColors.value.isDark ? 'rgba(30, 41, 59, 0.5)' : 'rgba(255, 255, 255, 0.55)',
         stroke: '#64748b',
-        strokeWidth: 1.6,
+        strokeWidth: 1.5,
         dash: '6 4',
         title: rmg.title,
-        titleColor: '#334155',
+        titleColor: themeColors.value.isDark ? '#cbd5e1' : '#334155',
         fontSize: 12,
         refX: 12
       })
@@ -1711,16 +2978,21 @@ function renderRoomFramesOnly() {
   const groups = new Map<string, { title: string; xs: number[]; ys: number[] }>()
   for (const n of devNodes) {
     const data = n.getData()
+    const dev = devById.get(data?.deviceId || '')
     const reg = resolveDeviceRegion(data || {})
     const room = (data?.room || '').trim()
     let groupKey = ''
     let title = ''
 
-    if (frameGroupMode.value === 'region') {
+    if (prefs.frameGroupMode === 'tier' && dev) {
+      const tIdx = classifyDeviceTier(dev, 0)
+      groupKey = `tier::${tIdx}`
+      title = TIER_GROUP_NAMES[tIdx]
+    } else if (prefs.frameGroupMode === 'region') {
       if (!reg) continue
       groupKey = `region::${reg}`
       title = `[区域] ${reg}`
-    } else if (frameGroupMode.value === 'room_only') {
+    } else if (prefs.frameGroupMode === 'room_only') {
       if (!room) continue
       groupKey = `room_only::${room}`
       title = `[机房] ${room}`
@@ -1735,34 +3007,28 @@ function renderRoomFramesOnly() {
       continue
     }
 
-    const pos = n.getPosition()
-    const size = n.getSize()
+    const b = boundsForNode(n)
     let g = groups.get(groupKey)
     if (!g) {
       g = { title, xs: [], ys: [] }
       groups.set(groupKey, g)
     }
-    g.xs.push(pos.x, pos.x + size.width)
-    g.ys.push(pos.y, pos.y + size.height)
+    g.xs.push(b.minX, b.maxX)
+    g.ys.push(b.minY, b.maxY)
   }
 
   let colorIdx = 0
   for (const [, g] of groups.entries()) {
-    const padX = 28
-    const padTop = 40
-    const padBot = 24
-    const minX = Math.min(...g.xs) - padX
-    const maxX = Math.max(...g.xs) + padX
-    const minY = Math.min(...g.ys) - padTop
-    const maxY = Math.max(...g.ys) + padBot
-    const c = palette[colorIdx % palette.length]
-    colorIdx++
-
-    addFrameNode({
+    const c = palette[colorIdx++ % palette.length]
+    const minX = Math.min(...g.xs) - 24
+    const maxX = Math.max(...g.xs) + 24
+    const minY = Math.min(...g.ys) - 38
+    const maxY = Math.max(...g.ys) + 20
+    addFrameNode('room_frame', ++idx, {
       x: minX,
       y: minY,
-      width: Math.max(240, maxX - minX),
-      height: Math.max(130, maxY - minY),
+      width: Math.max(210, maxX - minX),
+      height: Math.max(115, maxY - minY),
       zIndex: 1,
       rx: 10,
       fill: c.fill,
@@ -1775,6 +3041,44 @@ function renderRoomFramesOnly() {
       refX: 14
     })
   }
+}
+
+async function autoLayoutByTier() {
+  if (!store.currentProject) return
+  const onCanvas = store.devices.filter((d) => d.on_canvas)
+  if (onCanvas.length === 0) return
+
+  const { degreeMap, haMap } = buildCanvasLinkMaps(onCanvas)
+  const tiers: ProjectDevice[][] = [[], [], [], [], []]
+  for (const d of onCanvas) {
+    tiers[classifyDeviceTier(d, degreeMap.get(d.id) || 0)].push(d)
+  }
+
+  const colStep = prefs.nodeStyle === 'compact' ? 195 : 245
+  const rowGapY = prefs.nodeStyle === 'compact' ? 95 : 85
+  const maxPerRow = 6
+  const rowsList: ProjectDevice[][] = []
+  for (const tl of tiers) {
+    if (tl.length === 0) continue
+    const ordered = orderTierDevices(tl, haMap)
+    for (let i = 0; i < ordered.length; i += maxPerRow) {
+      rowsList.push(ordered.slice(i, i + maxPerRow))
+    }
+  }
+
+  const block = measureAndLayoutSubRows(rowsList, colStep, rowGapY)
+  const patches = block.items.map((it) => ({
+    id: it.device.id,
+    on_canvas: true,
+    canvas_x: 90 + it.relX,
+    canvas_y: 90 + it.relY
+  }))
+
+  prefs.frameGroupMode = 'tier'
+  await api.patchPositions(store.currentProject.id, patches)
+  await store.reloadProjectAll()
+  setTimeout(() => fitView(), 60)
+  message.success('已按网络层级自动排版（逻辑组网视图）')
 }
 
 async function autoLayoutByRegion() {
@@ -1792,7 +3096,8 @@ async function autoLayoutByRegion() {
   }
 
   const orderedKeys = buildOrderedRegionKeys(byRegion.keys())
-  const colStep = 240
+  const colStep = prefs.nodeStyle === 'compact' ? 185 : 240
+  const nodeRowGap = prefs.nodeStyle === 'compact' ? 68 : 62
   const maxCols = 4
   const maxRegionCols = 3
   const gapX = 130
@@ -1807,7 +3112,7 @@ async function autoLayoutByRegion() {
   for (const key of orderedKeys) {
     const list = byRegion.get(key) || []
     const subRows = buildTierSubRows(list, degreeMap, haMap, maxCols)
-    const block = measureAndLayoutSubRows(subRows, colStep, 62)
+    const block = measureAndLayoutSubRows(subRows, colStep, nodeRowGap)
 
     if (gridCol >= maxRegionCols) {
       gridX = 80
@@ -1817,28 +3122,18 @@ async function autoLayoutByRegion() {
     }
 
     for (const item of block.items) {
-      patches.push({
-        id: item.device.id,
-        on_canvas: true,
-        canvas_x: gridX + item.relX,
-        canvas_y: gridY + item.relY
-      })
+      patches.push({ id: item.device.id, on_canvas: true, canvas_x: gridX + item.relX, canvas_y: gridY + item.relY })
     }
-
     if (block.height > rowMaxBlockH) rowMaxBlockH = block.height
     gridX += block.width + gapX
     gridCol++
   }
 
-  frameGroupMode.value = 'region'
-  try {
-    await api.patchPositions(store.currentProject.id, patches)
-    await store.reloadProjectAll()
-    setTimeout(() => fitView(), 60)
-    message.success('已按区域自动分组排版')
-  } catch (e: any) {
-    message.error(e.message)
-  }
+  prefs.frameGroupMode = 'region'
+  await api.patchPositions(store.currentProject.id, patches)
+  await store.reloadProjectAll()
+  setTimeout(() => fitView(), 60)
+  message.success('已按区域自动分组排版')
 }
 
 async function autoLayoutByRegionThenRoom() {
@@ -1856,9 +3151,9 @@ async function autoLayoutByRegionThenRoom() {
   }
 
   const orderedRegionKeys = buildOrderedRegionKeys(byRegion.keys())
-  const colStep = 240
+  const colStep = prefs.nodeStyle === 'compact' ? 185 : 240
+  const nodeRowGapY = prefs.nodeStyle === 'compact' ? 68 : 62
   const maxDevColsInRoom = 3
-  const nodeRowGapY = 62
   const maxRoomsPerRegionRow = 2
   const innerRoomGapX = 88
   const innerRoomGapY = 96
@@ -1883,17 +3178,13 @@ async function autoLayoutByRegionThenRoom() {
     }
     const orderedRooms = buildOrderedRoomKeys(byRoom.keys())
 
-    const roomPlacements: {
-      offsetX: number
-      offsetY: number
-      items: { device: ProjectDevice; relX: number; relY: number }[]
-    }[] = []
+    const roomPlacements: { offsetX: number; offsetY: number; items: { device: ProjectDevice; relX: number; relY: number }[] }[] = []
     let innerX = 0
     let innerY = 0
     let innerCol = 0
     let innerRowMaxH = 0
-    let regionW = NODE_W
-    let regionH = NODE_H
+    let regionW = currentNodeWidth()
+    let regionH = 74
 
     for (const rmKey of orderedRooms) {
       const roomDevs = byRoom.get(rmKey) || []
@@ -1907,12 +3198,7 @@ async function autoLayoutByRegionThenRoom() {
         innerRowMaxH = 0
       }
 
-      roomPlacements.push({
-        offsetX: innerX,
-        offsetY: innerY,
-        items: roomBlock.items
-      })
-
+      roomPlacements.push({ offsetX: innerX, offsetY: innerY, items: roomBlock.items })
       regionW = Math.max(regionW, innerX + roomBlock.width)
       regionH = Math.max(regionH, innerY + roomBlock.height)
       if (roomBlock.height > innerRowMaxH) innerRowMaxH = roomBlock.height
@@ -1937,21 +3223,16 @@ async function autoLayoutByRegionThenRoom() {
         })
       }
     }
-
     if (regionH > rowMaxRegionH) rowMaxRegionH = regionH
     gridX += regionW + outerRegionGapX
     gridCol++
   }
 
-  frameGroupMode.value = 'region_room'
-  try {
-    await api.patchPositions(store.currentProject.id, patches)
-    await store.reloadProjectAll()
-    setTimeout(() => fitView(), 60)
-    message.success('已在区域排版基础上按机房自动排版（双击可仅按机房排版）')
-  } catch (e: any) {
-    message.error(e.message)
-  }
+  prefs.frameGroupMode = 'region_room'
+  await api.patchPositions(store.currentProject.id, patches)
+  await store.reloadProjectAll()
+  setTimeout(() => fitView(), 60)
+  message.success('已在区域排版基础上按机房自动排版')
 }
 
 async function autoLayoutByRoomOnly() {
@@ -1969,7 +3250,8 @@ async function autoLayoutByRoomOnly() {
   }
 
   const orderedRooms = buildOrderedRoomKeys(byRoom.keys())
-  const colStep = 240
+  const colStep = prefs.nodeStyle === 'compact' ? 185 : 240
+  const nodeRowGap = prefs.nodeStyle === 'compact' ? 68 : 62
   const maxCols = 3
   const maxRoomCols = 3
   const roomGapX = 130
@@ -1984,7 +3266,7 @@ async function autoLayoutByRoomOnly() {
   for (const rmKey of orderedRooms) {
     const list = byRoom.get(rmKey) || []
     const subRows = buildTierSubRows(list, degreeMap, haMap, maxCols)
-    const block = measureAndLayoutSubRows(subRows, colStep, 62)
+    const block = measureAndLayoutSubRows(subRows, colStep, nodeRowGap)
 
     if (gridCol >= maxRoomCols) {
       gridX = 80
@@ -1994,28 +3276,113 @@ async function autoLayoutByRoomOnly() {
     }
 
     for (const item of block.items) {
-      patches.push({
-        id: item.device.id,
-        on_canvas: true,
-        canvas_x: gridX + item.relX,
-        canvas_y: gridY + item.relY
-      })
+      patches.push({ id: item.device.id, on_canvas: true, canvas_x: gridX + item.relX, canvas_y: gridY + item.relY })
     }
-
     if (block.height > rowMaxH) rowMaxH = block.height
     gridX += block.width + roomGapX
     gridCol++
   }
 
-  frameGroupMode.value = 'room_only'
-  try {
-    await api.patchPositions(store.currentProject.id, patches)
-    await store.reloadProjectAll()
-    setTimeout(() => fitView(), 60)
-    message.success('已仅按机房自动分组排版')
-  } catch (e: any) {
-    message.error(e.message)
+  prefs.frameGroupMode = 'room_only'
+  await api.patchPositions(store.currentProject.id, patches)
+  await store.reloadProjectAll()
+  setTimeout(() => fitView(), 60)
+  message.success('已仅按机房自动分组排版')
+}
+
+// D6 Interactive SVG MiniMap calculation & drag-to-pan
+const miniMapData = computed(() => {
+  void viewportTick.value
+  const devs = store.devices.filter((d) => d.on_canvas)
+  if (devs.length === 0) {
+    return { viewBox: '0 0 400 300', nodes: [], vpRect: null }
   }
+  const nw = currentNodeWidth()
+  const nh = prefs.nodeStyle === 'compact' ? COMPACT_ICON_H : 74
+  let minX = Infinity
+  let minY = Infinity
+  let maxX = -Infinity
+  let maxY = -Infinity
+  const selectedSet = new Set(store.selectedDeviceIds)
+  if (store.selectedDeviceId) selectedSet.add(store.selectedDeviceId)
+
+  const items = devs.map((d) => {
+    const x = d.canvas_x || 0
+    const y = d.canvas_y || 0
+    if (x < minX) minX = x
+    if (y < minY) minY = y
+    if (x + nw > maxX) maxX = x + nw
+    if (y + nh > maxY) maxY = y + nh
+    return {
+      id: d.id,
+      x,
+      y,
+      w: nw,
+      h: nh,
+      selected: selectedSet.has(d.id),
+      color: categoryTheme(d).header
+    }
+  })
+
+  let vpRect: { x: number; y: number; w: number; h: number } | null = null
+  if (graph && containerRef.value) {
+    const tl = graph.clientToLocal({
+      x: containerRef.value.getBoundingClientRect().left,
+      y: containerRef.value.getBoundingClientRect().top
+    })
+    const br = graph.clientToLocal({
+      x: containerRef.value.getBoundingClientRect().left + containerRef.value.clientWidth,
+      y: containerRef.value.getBoundingClientRect().top + containerRef.value.clientHeight
+    })
+    vpRect = {
+      x: tl.x,
+      y: tl.y,
+      w: Math.max(40, br.x - tl.x),
+      h: Math.max(40, br.y - tl.y)
+    }
+    minX = Math.min(minX, vpRect.x)
+    minY = Math.min(minY, vpRect.y)
+    maxX = Math.max(maxX, vpRect.x + vpRect.w)
+    maxY = Math.max(maxY, vpRect.y + vpRect.h)
+  }
+
+  const pad = 120
+  const vx = Math.round(minX - pad)
+  const vy = Math.round(minY - pad)
+  const vw = Math.max(400, Math.round(maxX - minX + pad * 2))
+  const vh = Math.max(260, Math.round(maxY - minY + pad * 2))
+
+  return {
+    viewBox: `${vx} ${vy} ${vw} ${vh}`,
+    nodes: items,
+    vpRect,
+    bounds: { vx, vy, vw, vh }
+  }
+})
+
+function onMiniMapMouseDown(ev: MouseEvent) {
+  if (!graph || !containerRef.value) return
+  const el = ev.currentTarget as HTMLElement
+  const rect = el.getBoundingClientRect()
+  const b = (miniMapData.value as any).bounds
+  if (!b) return
+
+  const panToClient = (cx: number, cy: number) => {
+    const rx = (cx - rect.left) / rect.width
+    const ry = (cy - rect.top) / rect.height
+    const targetLocalX = b.vx + rx * b.vw
+    const targetLocalY = b.vy + ry * b.vh
+    graph?.centerPoint(targetLocalX, targetLocalY)
+  }
+  panToClient(ev.clientX, ev.clientY)
+
+  const onMove = (me: MouseEvent) => panToClient(me.clientX, me.clientY)
+  const onUp = () => {
+    window.removeEventListener('mousemove', onMove)
+    window.removeEventListener('mouseup', onUp)
+  }
+  window.addEventListener('mousemove', onMove)
+  window.addEventListener('mouseup', onUp)
 }
 
 function onDropToCanvas(ev: DragEvent) {
@@ -2023,19 +3390,13 @@ function onDropToCanvas(ev: DragEvent) {
   const pt = graph.clientToLocal({ x: ev.clientX, y: ev.clientY })
   const tplId = ev.dataTransfer.getData('application/lingtopo-template')
   const existingDevId = ev.dataTransfer.getData('application/lingtopo-device')
+  const hw = currentNodeWidth() / 2
+  const hh = prefs.nodeStyle === 'compact' ? COMPACT_ICON_H / 2 : 37
 
   if (tplId) {
-    emit('request-drop-template', {
-      templateId: tplId,
-      x: Math.round(pt.x - NODE_W / 2),
-      y: Math.round(pt.y - NODE_H / 2)
-    })
+    emit('request-drop-template', { templateId: tplId, x: Math.round(pt.x - hw), y: Math.round(pt.y - hh) })
   } else if (existingDevId) {
-    emit('request-place-existing', {
-      deviceId: existingDevId,
-      x: Math.round(pt.x - NODE_W / 2),
-      y: Math.round(pt.y - NODE_H / 2)
-    })
+    emit('request-place-existing', { deviceId: existingDevId, x: Math.round(pt.x - hw), y: Math.round(pt.y - hh) })
   }
 }
 
@@ -2045,7 +3406,7 @@ function zoomBy(delta: number) {
 
 function fitView() {
   if (!graph || canvasDevicesCount.value === 0) return
-  graph.zoomToFit({ padding: 48, maxScale: 1.2 })
+  graph.zoomToFit({ padding: 56, maxScale: 1.2 })
 }
 
 function editSingleFromBundle(lnk: ProjectLink) {
@@ -2059,9 +3420,7 @@ async function deleteSingleFromBundle(lnk: ProjectLink) {
     await api.deleteLink(store.currentProject.id, lnk.id)
     await store.reloadProjectAll()
     activeBundleLinks.value = activeBundleLinks.value.filter((x) => x.id !== lnk.id)
-    if (activeBundleLinks.value.length === 0) {
-      bundleDialogVisible.value = false
-    }
+    if (activeBundleLinks.value.length === 0) bundleDialogVisible.value = false
     message.success('已删除该条物理连线')
   } catch (e: any) {
     message.error(e.message)
@@ -2076,7 +3435,6 @@ function addMoreLinksBetweenPair() {
   void openPortPickerForNode(pair.a, 'src')
 }
 
-// Export helpers exposed to WorkspaceView for PNG / SVG / LLD Sheet 1 embedding / PDF
 function exportSVGString(): Promise<string> {
   return new Promise((resolve) => {
     if (!graph || canvasDevicesCount.value === 0) {
@@ -2136,8 +3494,8 @@ function exportPNGDataURL(scale = 2): Promise<string> {
           }
         },
         {
-          padding: 36,
-          backgroundColor: '#ffffff',
+          padding: 64,
+          backgroundColor: themeColors.value.isDark ? themeColors.value.bg : '#ffffff',
           ratio: String(scale),
           quality: 1,
           copyStyles: false
@@ -2155,6 +3513,7 @@ function exportPNGDataURL(scale = 2): Promise<string> {
 
 defineExpose({
   fitView,
+  focusDevice,
   exportSVGString,
   exportPNGDataURL
 })
@@ -2165,9 +3524,30 @@ function truncateText(s: string, maxLen: number): string {
 }
 
 watch(
-  () => [store.devices, store.links, store.aggregateLinksMode, store.selectedDeviceId, showRoomFrames.value, frameGroupMode.value],
+  () => [
+    store.devices,
+    store.links,
+    store.annotations,
+    store.aggregateLinksMode,
+    prefs.nodeStyle,
+    prefs.labelFields,
+    prefs.canvasTheme,
+    prefs.customBgColor,
+    prefs.gridMode,
+    prefs.showRoomFrames,
+    prefs.showDomainFrames,
+    prefs.frameGroupMode
+  ],
   () => {
     syncGraphFromStore()
+  },
+  { deep: true }
+)
+
+watch(
+  () => [store.selectedDeviceId, store.selectedDeviceIds, prefs.neighborHighlight, usageFilter.value],
+  () => {
+    refreshNodeHighlights()
   },
   { deep: true }
 )
@@ -2175,13 +3555,12 @@ watch(
 onMounted(() => {
   initGraph()
   window.addEventListener('keydown', onGlobalKeyDown)
-  setTimeout(() => fitView(), 120)
 })
 
 onBeforeUnmount(() => {
   window.removeEventListener('keydown', onGlobalKeyDown)
   if (posDebounceTimer) clearTimeout(posDebounceTimer)
-  if (roomLayoutClickTimer) clearTimeout(roomLayoutClickTimer)
+  if (viewportDebounceTimer) clearTimeout(viewportDebounceTimer)
   resizeObserver?.disconnect()
   graph?.dispose()
   graph = null
@@ -2215,10 +3594,10 @@ onBeforeUnmount(() => {
   align-items: center;
   flex-wrap: wrap;
   pointer-events: none;
-  gap: 12px;
+  gap: 8px;
 }
 .hud-pill {
-  background: rgba(255, 255, 255, 0.9);
+  background: rgba(255, 255, 255, 0.92);
   backdrop-filter: blur(10px);
   border: 1px solid #e2e8f0;
   border-radius: 10px;
@@ -2226,21 +3605,198 @@ onBeforeUnmount(() => {
   display: flex;
   align-items: center;
   flex-wrap: wrap;
-  gap: 10px;
+  gap: 8px;
   pointer-events: auto;
   box-shadow: 0 4px 14px rgba(15, 23, 42, 0.08);
   font-size: 12px;
   color: #334155;
 }
-.hud-switch-item {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-}
 .hud-sep {
   width: 1px;
   height: 16px;
   background: #e2e8f0;
+}
+.hud-search-select {
+  width: 160px;
+}
+.pop-section {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.pop-title-row {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  font-size: 12px;
+  font-weight: 700;
+  color: #0f172a;
+}
+.pop-preset-btns {
+  display: flex;
+  gap: 4px;
+}
+.mini-chip {
+  border: 1px solid #cbd5e1;
+  background: #f8fafc;
+  color: #334155;
+  font-size: 11px;
+  padding: 1px 6px;
+  border-radius: 4px;
+  cursor: pointer;
+}
+.mini-chip:hover {
+  border-color: #3b82f6;
+  color: #1d4ed8;
+}
+.pop-check-grid {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 6px 8px;
+}
+.pop-divider {
+  height: 1px;
+  background: #e2e8f0;
+  margin: 2px 0;
+}
+.pop-toggle-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.pop-toggle-item {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  font-size: 12px;
+  color: #334155;
+}
+.theme-grid {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 6px;
+}
+.theme-card-btn {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  border: 1.5px solid #cbd5e1;
+  background: #ffffff;
+  border-radius: 6px;
+  padding: 5px 8px;
+  font-size: 11.5px;
+  cursor: pointer;
+}
+.theme-card-btn.active {
+  border-color: #2563eb;
+  background: #eff6ff;
+  font-weight: 600;
+}
+.theme-swatch {
+  width: 14px;
+  height: 14px;
+  border-radius: 4px;
+  border: 1px solid;
+}
+.custom-bg-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12px;
+  color: #475569;
+}
+.color-picker-native {
+  width: 28px;
+  height: 22px;
+  border: none;
+  padding: 0;
+  background: transparent;
+  cursor: pointer;
+}
+.hex-lbl {
+  font-family: Consolas, monospace;
+  font-size: 11px;
+}
+.usage-legend {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+.legend-btn {
+  border: 1px solid transparent;
+  background: transparent;
+  padding: 2px 5px;
+  border-radius: 5px;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 11.5px;
+  color: #334155;
+  cursor: pointer;
+}
+.legend-btn:hover {
+  background: #f1f5f9;
+}
+.legend-btn.active {
+  background: #eff6ff;
+  border-color: #93c5fd;
+  color: #1d4ed8;
+  font-weight: 600;
+}
+.legend-btn.dimmed {
+  opacity: 0.45;
+}
+.dot {
+  display: inline-block;
+  width: 9px;
+  height: 3px;
+  border-radius: 2px;
+}
+.dot.normal {
+  background: #1e293b;
+}
+.dot.peer {
+  background: #9333ea;
+}
+.dot.dad {
+  background: #d97706;
+}
+.dot.stack {
+  background: #059669;
+}
+.dot.cross {
+  background: #ef4444;
+}
+.multi-select-bar {
+  position: absolute;
+  top: 56px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 16;
+  background: rgba(255, 255, 255, 0.96);
+  border: 1px solid #93c5fd;
+  box-shadow: 0 6px 20px rgba(37, 99, 235, 0.14);
+  border-radius: 10px;
+  padding: 5px 10px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12px;
+}
+.ms-count {
+  color: #1e3a8a;
+}
+.batch-color-grid {
+  display: grid;
+  grid-template-columns: repeat(5, 1fr);
+  gap: 6px;
+}
+.batch-color-btn {
+  width: 22px;
+  height: 22px;
+  border-radius: 50%;
+  border: 1.5px solid #cbd5e1;
+  cursor: pointer;
 }
 .canvas-tool-strip {
   position: absolute;
@@ -2255,6 +3811,11 @@ onBeforeUnmount(() => {
   flex-direction: column;
   gap: 4px;
   box-shadow: 0 3px 10px rgba(15, 23, 42, 0.08);
+}
+.strip-sep {
+  height: 1px;
+  background: #e2e8f0;
+  margin: 2px 4px;
 }
 .tool-btn {
   width: 44px;
@@ -2282,9 +3843,37 @@ onBeforeUnmount(() => {
   color: #1d4ed8;
   font-weight: 700;
 }
+.canvas-minimap {
+  position: absolute;
+  right: 14px;
+  bottom: 14px;
+  width: 184px;
+  height: 116px;
+  background: rgba(255, 255, 255, 0.9);
+  backdrop-filter: blur(6px);
+  border: 1px solid #cbd5e1;
+  border-radius: 8px;
+  box-shadow: 0 4px 14px rgba(15, 23, 42, 0.12);
+  z-index: 9;
+  cursor: crosshair;
+  overflow: hidden;
+}
+.minimap-svg {
+  width: 100%;
+  height: 100%;
+  display: block;
+}
+.minimap-badge {
+  position: absolute;
+  top: 3px;
+  left: 6px;
+  font-size: 9.5px;
+  color: #64748b;
+  pointer-events: none;
+}
 .connect-mode-banner {
   position: absolute;
-  top: 54px;
+  top: 56px;
   left: 50%;
   transform: translateX(-50%);
   z-index: 15;
@@ -2378,13 +3967,6 @@ onBeforeUnmount(() => {
   overflow-y: auto;
   padding: 4px 0;
 }
-.pp-list::-webkit-scrollbar {
-  width: 6px;
-}
-.pp-list::-webkit-scrollbar-thumb {
-  background: #455a64;
-  border-radius: 3px;
-}
 .pp-item {
   display: flex;
   justify-content: space-between;
@@ -2392,94 +3974,117 @@ onBeforeUnmount(() => {
   padding: 5px 10px;
   font-size: 12px;
   cursor: pointer;
-  transition: background 0.1s;
 }
 .pp-item:hover:not(.disabled) {
   background: #37474f;
   color: #ffffff;
 }
 .pp-item.disabled {
-  opacity: 0.42;
+  color: #64748b;
   cursor: not-allowed;
 }
 .pp-port-left {
-  display: flex;
+  display: inline-flex;
   align-items: center;
-  gap: 7px;
-  min-width: 0;
-}
-.pp-jack-icon {
-  flex-shrink: 0;
-  color: #cbd5e1;
-}
-.pp-port-name {
-  font-family: Consolas, Arial, sans-serif;
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-.pp-rate {
-  font-size: 10.5px;
-  color: #94a3b8;
+  gap: 6px;
   font-family: Consolas, monospace;
 }
 .pp-occ {
   font-size: 10.5px;
-  color: #fca5a5;
+  color: #f87171;
 }
-.usage-legend {
+.pp-rate {
+  font-size: 10.5px;
+  color: #38bdf8;
+  font-family: Consolas, monospace;
+}
+.canvas-ctx-menu {
+  position: absolute;
+  z-index: 40;
+  min-width: 185px;
+  background: #ffffff;
+  border: 1px solid #cbd5e1;
+  border-radius: 8px;
+  box-shadow: 0 10px 28px rgba(15, 23, 42, 0.16);
+  padding: 5px;
   display: flex;
-  align-items: center;
-  gap: 6px;
-  font-size: 11.5px;
-  color: #475569;
+  flex-direction: column;
+  gap: 2px;
 }
-.dot {
-  display: inline-block;
-  width: 12px;
-  height: 3px;
-  margin-left: 4px;
-  border-radius: 2px;
+.ctx-header {
+  padding: 5px 8px;
+  font-size: 12px;
+  font-weight: 700;
+  color: #0f172a;
+  border-bottom: 1px solid #f1f5f9;
+  margin-bottom: 2px;
 }
-.dot.normal {
-  background: #1e293b;
+.ctx-item {
+  border: none;
+  background: transparent;
+  text-align: left;
+  padding: 6px 8px;
+  border-radius: 5px;
+  font-size: 12px;
+  color: #334155;
+  cursor: pointer;
 }
-.dot.peer {
-  background: #7e22ce;
-  height: 4px;
+.ctx-item:hover {
+  background: #eff6ff;
+  color: #1d4ed8;
 }
-.dot.dad {
-  background: #d97706;
+.ctx-item.danger {
+  color: #dc2626;
 }
-.dot.stack {
-  background: #059669;
+.ctx-item.danger:hover {
+  background: #fef2f2;
 }
-.dot.cross {
-  background: #dc2626;
+.ctx-sep {
+  height: 1px;
+  background: #e2e8f0;
+  margin: 3px 2px;
+}
+.ctx-sub-label {
+  padding: 3px 8px 0;
+  font-size: 11px;
+  color: #64748b;
+}
+.ctx-color-strip {
+  display: flex;
+  gap: 5px;
+  padding: 4px 8px;
+}
+.ctx-color-dot {
+  width: 16px;
+  height: 16px;
+  border-radius: 50%;
+  border: 1px solid #cbd5e1;
+  cursor: pointer;
 }
 .canvas-empty-hint {
   position: absolute;
-  top: 50%;
-  left: 50%;
-  transform: translate(-50%, -50%);
-  text-align: center;
+  inset: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
   pointer-events: none;
-  background: rgba(255, 255, 255, 0.88);
-  padding: 24px 36px;
-  border-radius: 10px;
-  border: 1px dashed #cbd5e1;
+  color: #64748b;
+  text-align: center;
+  padding: 24px;
 }
 .canvas-empty-hint h3 {
   margin: 0 0 8px;
-  color: #1e293b;
+  color: #334155;
+  font-size: 16px;
 }
 .canvas-empty-hint p {
-  margin: 4px 0;
+  margin: 3px 0;
   font-size: 13px;
-  color: #64748b;
 }
-.canvas-empty-hint .sub {
-  color: #2563eb;
+.canvas-empty-hint p.sub {
+  font-size: 12px;
+  color: #94a3b8;
 }
 .bundle-bar {
   display: flex;

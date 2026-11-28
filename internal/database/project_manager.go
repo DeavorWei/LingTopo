@@ -121,6 +121,27 @@ CREATE TABLE IF NOT EXISTS recycle_bin_items (
 CREATE INDEX IF NOT EXISTS idx_recycle_bin_deleted_at ON recycle_bin_items(deleted_at DESC);
 `
 
+const projectV3DDL = `
+CREATE TABLE IF NOT EXISTS canvas_annotations (
+    id               TEXT PRIMARY KEY,
+    kind             TEXT NOT NULL DEFAULT 'text',
+    title            TEXT NOT NULL DEFAULT '',
+    content          TEXT NOT NULL DEFAULT '',
+    x                REAL NOT NULL DEFAULT 100,
+    y                REAL NOT NULL DEFAULT 100,
+    width            REAL NOT NULL DEFAULT 160,
+    height           REAL NOT NULL DEFAULT 60,
+    bg_color         TEXT NOT NULL DEFAULT '',
+    border_color     TEXT NOT NULL DEFAULT '',
+    text_color       TEXT NOT NULL DEFAULT '',
+    linked_device_id TEXT NOT NULL DEFAULT '',
+    link_label       TEXT NOT NULL DEFAULT '',
+    z_index          INTEGER NOT NULL DEFAULT 12,
+    created_at       TEXT NOT NULL DEFAULT '',
+    updated_at       TEXT NOT NULL DEFAULT ''
+);
+`
+
 // ProjectDBManager manages isolated per-project SQLite connections in ./lingTopoData/projects/*.ltopo.
 type ProjectDBManager struct {
 	mu          sync.Mutex

@@ -72,18 +72,22 @@ func TestMigrateProjectDB_V1ToV2AndBackupAndIdempotent(t *testing.T) {
 		t.Fatalf("expected user_version=%d, got %d (err=%v)", config.ProjectSchemaVersion, ver, err)
 	}
 
-	var status, serialNo, tier string
-	if err := migrated.QueryRow(`SELECT status, serial_no, tier FROM project_devices WHERE id='d1'`).Scan(&status, &serialNo, &tier); err != nil {
+	var status, serialNo, tier, canvasColor string
+	if err := migrated.QueryRow(`SELECT status, serial_no, tier, canvas_color FROM project_devices WHERE id='d1'`).Scan(&status, &serialNo, &tier, &canvasColor); err != nil {
 		t.Fatalf("query migrated columns failed: %v", err)
 	}
 	if status != "new" {
 		t.Fatalf("expected legacy device status defaulted to 'new', got %q", status)
 	}
 
-	// Verify recycle_bin_items table exists
+	// Verify recycle_bin_items & canvas_annotations tables exist
 	hasRB, err := tableExists(migrated, "recycle_bin_items")
 	if err != nil || !hasRB {
 		t.Fatalf("expected recycle_bin_items table to exist after migration")
+	}
+	hasAnn, err := tableExists(migrated, "canvas_annotations")
+	if err != nil || !hasAnn {
+		t.Fatalf("expected canvas_annotations table to exist after migration")
 	}
 
 	// Verify pre-migration backup was created under backups/_migrations/

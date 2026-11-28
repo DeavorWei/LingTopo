@@ -67,6 +67,7 @@ func setupTestServer(t *testing.T, logMaxBytes int64) *testEnv {
 	topoPlanSvc := service.NewTopologyPlanService(projMgr, devCenter)
 	topoPlanSvc.SetBackupService(backupSvc)
 	healthSvc := service.NewHealthService(projMgr, devCenter, projSvc, devSvc, linkSvc, rackSvc)
+	canvasSvc := service.NewCanvasService(projMgr)
 	lldExpSvc := service.NewLLDExportService(projSvc, devSvc, linkSvc, rackSvc, devCenter)
 	pdfExpSvc := service.NewPDFExportService(projSvc, cfg.ExportsDir)
 	wsHub := api.NewWSHub()
@@ -83,6 +84,7 @@ func setupTestServer(t *testing.T, logMaxBytes int64) *testEnv {
 		TopoPlanSvc: topoPlanSvc,
 		HealthSvc:   healthSvc,
 		BackupSvc:   backupSvc,
+		CanvasSvc:   canvasSvc,
 		LLDExpSvc:   lldExpSvc,
 		PDFExpSvc:   pdfExpSvc,
 		WSHub:       wsHub,

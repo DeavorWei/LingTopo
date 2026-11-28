@@ -1,0 +1,330 @@
+import type { ProjectDevice } from '@/types/models'
+
+export type CanvasNodeStyle = 'compact' | 'card'
+export type CanvasThemePreset = 'light_grid' | 'pure_white' | 'eye_care' | 'dark_tech' | 'custom'
+export type CanvasGridMode = 'dot' | 'mesh' | 'none'
+export type CanvasGroupMode = 'room' | 'region' | 'region_room' | 'room_only' | 'tier'
+
+export interface CanvasLabelFields {
+  hostname: boolean
+  model: boolean
+  location: boolean
+  ports: boolean
+  mgmt_ip: boolean
+  role: boolean
+  tier: boolean
+  status: boolean
+}
+
+export interface CanvasPreferences {
+  nodeStyle: CanvasNodeStyle
+  labelFields: CanvasLabelFields
+  canvasTheme: CanvasThemePreset
+  customBgColor: string
+  gridMode: CanvasGridMode
+  showRoomFrames: boolean
+  showDomainFrames: boolean
+  showMiniMap: boolean
+  neighborHighlight: boolean
+  frameGroupMode: CanvasGroupMode
+}
+
+export const CANVAS_PREFS_STORAGE_KEY = 'lingtopo_canvas_prefs_v1'
+
+export const DEFAULT_CANVAS_PREFS: CanvasPreferences = {
+  nodeStyle: 'compact',
+  labelFields: {
+    hostname: true,
+    model: false,
+    location: true,
+    ports: true,
+    mgmt_ip: false,
+    role: false,
+    tier: false,
+    status: true
+  },
+  canvasTheme: 'light_grid',
+  customBgColor: '#f8fafc',
+  gridMode: 'dot',
+  showRoomFrames: true,
+  showDomainFrames: true,
+  showMiniMap: true,
+  neighborHighlight: false,
+  frameGroupMode: 'room'
+}
+
+export function loadCanvasPreferences(): CanvasPreferences {
+  if (typeof window === 'undefined') {
+    return structuredClone(DEFAULT_CANVAS_PREFS)
+  }
+  try {
+    const raw = window.localStorage.getItem(CANVAS_PREFS_STORAGE_KEY)
+    if (!raw) return structuredClone(DEFAULT_CANVAS_PREFS)
+    const parsed = JSON.parse(raw)
+    return {
+      ...DEFAULT_CANVAS_PREFS,
+      ...parsed,
+      labelFields: {
+        ...DEFAULT_CANVAS_PREFS.labelFields,
+        ...(parsed?.labelFields || {})
+      }
+    }
+  } catch {
+    return structuredClone(DEFAULT_CANVAS_PREFS)
+  }
+}
+
+export function saveCanvasPreferences(prefs: CanvasPreferences) {
+  if (typeof window === 'undefined') return
+  try {
+    window.localStorage.setItem(CANVAS_PREFS_STORAGE_KEY, JSON.stringify(prefs))
+  } catch {
+    // ignore storage quota errors
+  }
+}
+
+export interface NodeColorPreset {
+  label: string
+  value: string // '' = category default
+  preview: string
+}
+
+export const NODE_COLOR_PRESETS: NodeColorPreset[] = [
+  { label: '按分类默认', value: '', preview: 'linear-gradient(135deg,#2563eb,#0d9488)' },
+  { label: '晴空蓝', value: '#dbeafe', preview: '#dbeafe' },
+  { label: '深海蓝', value: '#1d4ed8', preview: '#1d4ed8' },
+  { label: '碧青绿', value: '#ccfbf1', preview: '#ccfbf1' },
+  { label: '森翠绿', value: '#15803d', preview: '#15803d' },
+  { label: '琥珀橙', value: '#ffedd5', preview: '#ffedd5' },
+  { label: '烈焰红', value: '#fee2e2', preview: '#fee2e2' },
+  { label: '紫罗兰', value: '#ede9fe', preview: '#ede9fe' },
+  { label: '石墨灰', value: '#334155', preview: '#334155' },
+  { label: '藏青蓝', value: '#1e3a8a', preview: '#1e3a8a' }
+]
+
+export interface CanvasThemeColors {
+  id: CanvasThemePreset
+  label: string
+  bg: string
+  gridColor: string
+  textPrimary: string
+  textSecondary: string
+  labelHalo: string
+  normalEdgeStroke: string
+  normalEdgeText: string
+  isDark: boolean
+}
+
+export const CANVAS_THEMES: Record<Exclude<CanvasThemePreset, 'custom'>, CanvasThemeColors> = {
+  light_grid: {
+    id: 'light_grid',
+    label: '浅灰点阵',
+    bg: '#f8fafc',
+    gridColor: '#cbd5e1',
+    textPrimary: '#0f172a',
+    textSecondary: '#475569',
+    labelHalo: '#f8fafc',
+    normalEdgeStroke: '#1e293b',
+    normalEdgeText: '#0f172a',
+    isDark: false
+  },
+  pure_white: {
+    id: 'pure_white',
+    label: '纯白图纸',
+    bg: '#ffffff',
+    gridColor: '#e2e8f0',
+    textPrimary: '#0f172a',
+    textSecondary: '#475569',
+    labelHalo: '#ffffff',
+    normalEdgeStroke: '#1e293b',
+    normalEdgeText: '#0f172a',
+    isDark: false
+  },
+  eye_care: {
+    id: 'eye_care',
+    label: '护眼浅绿',
+    bg: '#f0fdf4',
+    gridColor: '#bbf7d0',
+    textPrimary: '#064e3b',
+    textSecondary: '#374151',
+    labelHalo: '#f0fdf4',
+    normalEdgeStroke: '#065f46',
+    normalEdgeText: '#064e3b',
+    isDark: false
+  },
+  dark_tech: {
+    id: 'dark_tech',
+    label: '深蓝暗黑',
+    bg: '#0f172a',
+    gridColor: '#334155',
+    textPrimary: '#f1f5f9',
+    textSecondary: '#94a3b8',
+    labelHalo: '#0f172a',
+    normalEdgeStroke: '#94a3b8',
+    normalEdgeText: '#e2e8f0',
+    isDark: true
+  }
+}
+
+export function isLightHex(hex: string): boolean {
+  const clean = (hex || '').trim().replace('#', '')
+  if (clean.length !== 3 && clean.length !== 6) return true
+  const full =
+    clean.length === 3
+      ? clean
+          .split('')
+          .map((c) => c + c)
+          .join('')
+      : clean
+  const r = parseInt(full.slice(0, 2), 16)
+  const g = parseInt(full.slice(2, 4), 16)
+  const b = parseInt(full.slice(4, 6), 16)
+  const luminance = (0.299 * r + 0.587 * g + 0.114 * b) / 255
+  return luminance > 0.62
+}
+
+export function darkenHex(hex: string, factor = 0.22): string {
+  const clean = (hex || '').trim().replace('#', '')
+  if (clean.length !== 3 && clean.length !== 6) return '#334155'
+  const full =
+    clean.length === 3
+      ? clean
+          .split('')
+          .map((c) => c + c)
+          .join('')
+      : clean
+  const r = Math.max(0, Math.round(parseInt(full.slice(0, 2), 16) * (1 - factor)))
+  const g = Math.max(0, Math.round(parseInt(full.slice(2, 4), 16) * (1 - factor)))
+  const b = Math.max(0, Math.round(parseInt(full.slice(4, 6), 16) * (1 - factor)))
+  return `#${r.toString(16).padStart(2, '0')}${g.toString(16).padStart(2, '0')}${b.toString(16).padStart(2, '0')}`
+}
+
+export function resolveCanvasTheme(preset: CanvasThemePreset, customBgColor: string): CanvasThemeColors {
+  if (preset !== 'custom') {
+    return CANVAS_THEMES[preset] || CANVAS_THEMES.light_grid
+  }
+  const bg = /^#[0-9a-fA-F]{3,6}$/.test(customBgColor) ? customBgColor : '#f8fafc'
+  const light = isLightHex(bg)
+  return {
+    id: 'custom',
+    label: '自定义',
+    bg,
+    gridColor: light ? darkenHex(bg, 0.14) : '#475569',
+    textPrimary: light ? '#0f172a' : '#f8fafc',
+    textSecondary: light ? '#475569' : '#cbd5e1',
+    labelHalo: bg,
+    normalEdgeStroke: light ? '#1e293b' : '#94a3b8',
+    normalEdgeText: light ? '#0f172a' : '#e2e8f0',
+    isDark: !light
+  }
+}
+
+export function deviceShortCode(dev: Pick<ProjectDevice, 'category' | 'form_factor'>): string {
+  if (dev.category === 'Firewall') return 'FW'
+  if (dev.category === 'Router') return 'RT'
+  if (dev.category === 'Server') return 'SRV'
+  if (dev.category === 'Storage') return 'STO'
+  if (dev.category === 'Switch' && dev.form_factor === 'chassis') return 'CSW'
+  if (dev.category === 'Switch') return 'SW'
+  return 'DEV'
+}
+
+export function deviceStatusPrefix(status?: string): string {
+  switch (status) {
+    case 'reused':
+      return '[利旧]'
+    case 'relocated':
+      return '[搬迁]'
+    case 'retired':
+      return '[退网]'
+    default:
+      return ''
+  }
+}
+
+export function formatCanvasCabinetUText(dev: ProjectDevice): string {
+  if (dev.u_start !== null && dev.u_start !== undefined && dev.u_start > 0) {
+    const h = Math.max(1, dev.u_height || 1)
+    return h <= 1 ? `${dev.u_start}U` : `${dev.u_start}U-${dev.u_start + h - 1}U`
+  }
+  if (dev.u_range_text) {
+    return dev.u_range_text.replace(/\bU(\d+)\b/gi, '$1U')
+  }
+  return ''
+}
+
+export const COMPACT_ICON_W = 68
+export const COMPACT_ICON_H = 50
+export const CARD_NODE_W = 190
+export const CARD_NODE_BASE_H = 74
+
+export function buildCompactExternalLines(dev: ProjectDevice, fields: CanvasLabelFields): string[] {
+  const lines: string[] = []
+  const stPrefix = fields.status ? deviceStatusPrefix(dev.status) : ''
+
+  if (fields.hostname) {
+    lines.push(stPrefix ? `${stPrefix} ${dev.hostname}` : dev.hostname)
+  } else if (stPrefix) {
+    lines.push(stPrefix)
+  }
+
+  const metaParts: string[] = []
+  if (fields.model && dev.model) {
+    metaParts.push(dev.model.length > 20 ? dev.model.slice(0, 19) + '…' : dev.model)
+  }
+  if (fields.tier && dev.tier) {
+    metaParts.push(dev.tier)
+  }
+  if (fields.role && dev.role) {
+    metaParts.push(dev.role)
+  }
+  if (metaParts.length > 0) {
+    lines.push(metaParts.join(' · '))
+  }
+
+  const locParts: string[] = []
+  if (fields.location) {
+    const uStr = formatCanvasCabinetUText(dev)
+    const loc = [dev.cabinet, uStr].filter(Boolean).join('·') || dev.room || ''
+    if (loc) locParts.push(loc)
+  }
+  if (fields.mgmt_ip && dev.mgmt_ip) {
+    locParts.push(dev.mgmt_ip)
+  }
+  if (fields.ports && dev.total_ports > 0) {
+    locParts.push(`${dev.used_ports}/${dev.total_ports}口`)
+  }
+  if (locParts.length > 0) {
+    lines.push(locParts.join(' | '))
+  }
+
+  return lines
+}
+
+/**
+ * Estimates total vertical extent (icon + external labels below) so frames & exports never clip text.
+ */
+export function computeNodeTotalBounds(
+  dev: ProjectDevice,
+  prefs: CanvasPreferences,
+  cardTotalHeight: number
+): { width: number; topHeight: number; bottomExtra: number; sidePad: number } {
+  if (prefs.nodeStyle === 'card') {
+    return {
+      width: CARD_NODE_W,
+      topHeight: cardTotalHeight,
+      bottomExtra: 4,
+      sidePad: 4
+    }
+  }
+  const lines = buildCompactExternalLines(dev, prefs.labelFields)
+  const lineCount = lines.length
+  const maxChars = lines.reduce((m, s) => Math.max(m, s.length), 0)
+  const estTextHalfW = Math.max(COMPACT_ICON_W / 2, Math.min(115, maxChars * 4.2))
+  return {
+    width: COMPACT_ICON_W,
+    topHeight: COMPACT_ICON_H,
+    bottomExtra: lineCount > 0 ? 8 + lineCount * 15 : 4,
+    sidePad: Math.max(6, Math.round(estTextHalfW - COMPACT_ICON_W / 2))
+  }
+}

@@ -68,6 +68,7 @@ type ProjectDevice struct {
 	OnCanvas             bool                `json:"on_canvas"`
 	CanvasX              float64             `json:"canvas_x"`
 	CanvasY              float64             `json:"canvas_y"`
+	CanvasColor          string              `json:"canvas_color"`
 	Remark               string              `json:"remark"`
 	TotalPorts           int                 `json:"total_ports"`
 	UsedPorts            int                 `json:"used_ports"`
@@ -413,4 +414,49 @@ type HealthCheckSummary struct {
 	Passed        bool               `json:"passed"`
 	DisabledRules []string           `json:"disabled_rules"`
 	Issues        []HealthCheckIssue `json:"issues"`
+}
+
+// CanvasAnnotation represents a D5 canvas text annotation, zone box, or external schematic node.
+type CanvasAnnotation struct {
+	ID             string  `json:"id"`
+	Kind           string  `json:"kind"` // text | box | cloud | internet | isp | existing_net
+	Title          string  `json:"title"`
+	Content        string  `json:"content"`
+	X              float64 `json:"x"`
+	Y              float64 `json:"y"`
+	Width          float64 `json:"width"`
+	Height         float64 `json:"height"`
+	BgColor        string  `json:"bg_color"`
+	BorderColor    string  `json:"border_color"`
+	TextColor      string  `json:"text_color"`
+	LinkedDeviceID string  `json:"linked_device_id"`
+	LinkLabel      string  `json:"link_label"`
+	ZIndex         int     `json:"z_index"`
+	CreatedAt      string  `json:"created_at"`
+	UpdatedAt      string  `json:"updated_at"`
+}
+
+// CanvasViewport stores per-project pan/zoom state in project_meta (D6).
+type CanvasViewport struct {
+	TX   float64 `json:"tx"`
+	TY   float64 `json:"ty"`
+	Zoom float64 `json:"zoom"`
+}
+
+// CanvasState bundles saved viewport and canvas-only annotations/schematic nodes.
+type CanvasState struct {
+	Viewport    *CanvasViewport    `json:"viewport"`
+	Annotations []CanvasAnnotation `json:"annotations"`
+}
+
+// BatchDeviceColorRequest updates custom canvas node background color for multiple devices.
+type BatchDeviceColorRequest struct {
+	DeviceIDs   []string `json:"device_ids"`
+	CanvasColor string   `json:"canvas_color"`
+}
+
+// CloneDeviceRequest specifies canvas offset when duplicating a device on the canvas.
+type CloneDeviceRequest struct {
+	OffsetX float64 `json:"offset_x"`
+	OffsetY float64 `json:"offset_y"`
 }

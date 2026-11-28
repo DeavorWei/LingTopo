@@ -126,6 +126,7 @@ export interface ProjectDevice {
   on_canvas: boolean
   canvas_x: number
   canvas_y: number
+  canvas_color?: string
   remark: string
   total_ports: number
   used_ports: number
@@ -488,4 +489,36 @@ export interface LLDExportOptions {
   include_health_sheet?: boolean
   optic_spare_ratio?: number
   cable_spare_ratio?: number
+}
+
+export type CanvasAnnotationKind = 'text' | 'box' | 'cloud' | 'internet' | 'isp' | 'existing_net'
+
+export interface CanvasAnnotation {
+  id: string
+  kind: CanvasAnnotationKind
+  title: string
+  content: string
+  x: number
+  y: number
+  width: number
+  height: number
+  bg_color: string
+  border_color: string
+  text_color: string
+  linked_device_id: string
+  link_label: string
+  z_index: number
+  created_at: string
+  updated_at: string
+}
+
+export interface CanvasViewport {
+  tx: number
+  ty: number
+  zoom: number
+}
+
+export interface CanvasState {
+  viewport: CanvasViewport | null
+  annotations: CanvasAnnotation[]
 }

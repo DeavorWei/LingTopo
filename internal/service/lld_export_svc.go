@@ -275,9 +275,9 @@ func (s *LLDExportService) buildSheet1Overview(
 func (s *LLDExportService) buildSheet2Devices(f *excelize.File, sheet string, st lldStyleBundle, devices []model.ProjectDevice) {
 	headers := []string{
 		"序号", "区域", "机房", "机柜", "起始U位", "占用U高", "U位区间",
-		"设备名称", "设备角色", "厂商", "设备形态", "设备型号", "框式已配板卡摘要", "管理IP", "设备状态", "序列号", "备注",
+		"设备名称", "设备角色", "厂商", "设备形态", "设备型号", "框式已配板卡摘要", "管理IP", "设备状态", "序列号", "网络层级", "备注",
 	}
-	widths := []float64{7, 16, 18, 12, 10, 10, 13, 24, 16, 12, 12, 32, 34, 16, 12, 22, 26}
+	widths := []float64{7, 16, 18, 12, 10, 10, 13, 24, 16, 12, 12, 32, 34, 16, 12, 22, 12, 26}
 	_ = f.SetRowHeight(sheet, 1, 28)
 	for i, h := range headers {
 		col, _ := excelize.ColumnNumberToName(i + 1)
@@ -307,7 +307,7 @@ func (s *LLDExportService) buildSheet2Devices(f *excelize.File, sheet string, st
 
 		vals := []any{
 			idx + 1, d.Region, d.Room, d.Cabinet, uStartVal, d.UHeight, d.URangeText,
-			d.Hostname, d.Role, d.Vendor, ffLabel, d.Model, d.CardsSummary, d.MgmtIP, deviceStatusLabel(d.Status), d.SerialNo, remark,
+			d.Hostname, d.Role, d.Vendor, ffLabel, d.Model, d.CardsSummary, d.MgmtIP, deviceStatusLabel(d.Status), d.SerialNo, d.Tier, remark,
 		}
 		rowStyle := st.tdNormal
 		if d.UConflict {
@@ -317,7 +317,7 @@ func (s *LLDExportService) buildSheet2Devices(f *excelize.File, sheet string, st
 			col, _ := excelize.ColumnNumberToName(cIdx + 1)
 			cell := fmt.Sprintf("%s%d", col, r)
 			_ = f.SetCellValue(sheet, cell, v)
-			if !d.UConflict && (cIdx == 0 || cIdx == 4 || cIdx == 5 || cIdx == 6 || cIdx == 10 || cIdx == 14) {
+			if !d.UConflict && (cIdx == 0 || cIdx == 4 || cIdx == 5 || cIdx == 6 || cIdx == 10 || cIdx == 14 || cIdx == 16) {
 				_ = f.SetCellStyle(sheet, cell, cell, st.tdCenter)
 			} else {
 				_ = f.SetCellStyle(sheet, cell, cell, rowStyle)

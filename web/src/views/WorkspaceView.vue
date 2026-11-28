@@ -244,6 +244,9 @@
           @request-place-existing="({ deviceId, x, y }) => placeExistingDeviceToCanvas(deviceId, x, y)"
           @request-connect-devices="onCanvasRequestConnect"
           @edit-link="openEditLinkModal"
+          @edit-device="openEditDeviceDialog"
+          @open-port-panel="openPortPanelModal"
+          @config-chassis="openChassisCardConfig"
         />
 
         <BottomTablesDrawer
@@ -254,6 +257,7 @@
           @edit-link="openEditLinkModal"
           @batch-length-selected="openBatchLength"
           @restore-topology="topoRestoreVisible = true"
+          @focus-device="(did: string) => canvasRef?.focusDevice(did)"
         />
       </section>
 
@@ -302,16 +306,28 @@
             <n-form-item label="设备名称">
               <n-input v-model:value="inspForm.hostname" placeholder="唯一主机名" />
             </n-form-item>
-            <n-form-item label="设备角色">
-              <n-select
-                v-model:value="inspForm.role"
-                :options="roleOptions"
-                filterable
-                tag
-                clearable
-                placeholder="选择或输入角色"
-              />
-            </n-form-item>
+            <n-grid :cols="2" :x-gap="10">
+              <n-form-item-gi label="设备角色">
+                <n-select
+                  v-model:value="inspForm.role"
+                  :options="roleOptions"
+                  filterable
+                  tag
+                  clearable
+                  placeholder="角色"
+                />
+              </n-form-item-gi>
+              <n-form-item-gi label="网络层级 (C6)">
+                <n-select
+                  v-model:value="inspForm.tier"
+                  :options="tierOptions"
+                  filterable
+                  tag
+                  clearable
+                  placeholder="层级"
+                />
+              </n-form-item-gi>
+            </n-grid>
             <n-form-item label="管理 IP">
               <n-input v-model:value="inspForm.mgmt_ip" placeholder="选填，如 10.0.0.1" />
             </n-form-item>
@@ -323,6 +339,20 @@
                 <n-input v-model:value="inspForm.serial_no" placeholder="选填 SN" />
               </n-form-item-gi>
             </n-grid>
+            <n-form-item label="节点画布底色">
+              <div class="insp-color-row">
+                <button
+                  v-for="p in NODE_COLOR_PRESETS"
+                  :key="p.label"
+                  type="button"
+                  class="insp-color-dot"
+                  :class="{ active: (inspForm.canvas_color || '') === p.value }"
+                  :style="{ background: p.preview }"
+                  :title="p.label"
+                  @click="inspForm.canvas_color = p.value"
+                />
+              </div>
+            </n-form-item>
 
             <div class="insp-section-title">物理空间与 U 位</div>
             <n-form-item label="所属区域">
@@ -389,6 +419,9 @@
             保存设备属性
           </n-button>
           <div class="insp-secondary-actions">
+            <n-button size="tiny" secondary type="info" @click="openPortPanelModal(store.selectedDevice)">
+              端口面板
+            </n-button>
             <n-button
               v-if="store.selectedDevice.form_factor === 'chassis'"
               size="tiny"
@@ -493,13 +526,23 @@
           <n-form-item-gi label="设备状态">
             <n-select v-model:value="addDevForm.status" :options="statusOptions" />
           </n-form-item-gi>
+          <n-form-item-gi label="网络层级 (C6)">
+            <n-select
+              v-model:value="addDevForm.tier"
+              :options="tierOptions"
+              filterable
+              tag
+              clearable
+              placeholder="如 核心 / 汇聚 / 接入"
+            />
+          </n-form-item-gi>
           <n-form-item-gi label="序列号 (SN)">
             <n-input v-model:value="addDevForm.serial_no" placeholder="选填设备序列号" />
           </n-form-item-gi>
           <n-form-item-gi label="管理 IP">
             <n-input v-model:value="addDevForm.mgmt_ip" placeholder="选填，如 10.10.1.1" />
           </n-form-item-gi>
-          <n-form-item-gi label="备注">
+          <n-form-item-gi label="备注" :span="2">
             <n-input v-model:value="addDevForm.remark" placeholder="选填备注" />
           </n-form-item-gi>
         </n-grid>
@@ -545,6 +588,13 @@
       @open-rules-settings="openHealthRulesSettings"
     />
     <BackupRecycleModal v-model="backupModalVisible" />
+    <DevicePortPanelModal
+      v-model="portPanelVisible"
+      :device="portPanelDevice"
+      @connect-from-port="onConnectFromPortPanel"
+      @edit-link="openEditLinkModal"
+      @focus-device="(did: string) => canvasRef?.focusDevice(did)"
+    />
 
     <!-- LLD Export Options Modal (A1 + A2) -->
     <n-modal v-model:show="lldExportModalVisible" preset="card" title="导出 Excel LLD 交付台账" style="width: min(520px, 92vw)">
@@ -631,6 +681,8 @@ import RackViewDrawer from '@/components/RackViewDrawer.vue'
 import TopologyRestoreModal from '@/components/TopologyRestoreModal.vue'
 import HealthCheckDrawer from '@/components/HealthCheckDrawer.vue'
 import BackupRecycleModal from '@/components/BackupRecycleModal.vue'
+import DevicePortPanelModal from '@/components/DevicePortPanelModal.vue'
+import { NODE_COLOR_PRESETS } from '@/utils/canvas_theme'
 import type { DeviceStatus, DeviceTemplate, HealthCheckIssue, ProjectDevice, ProjectLink } from '@/types/models'
 
 defineEmits<{ (e: 'open-device-center'): void }>()
@@ -686,6 +738,18 @@ const roleOptions = [
   { label: '业务服务器', value: '业务服务器' }
 ]
 
+const tierOptions = [
+  { label: '出口 / 边界', value: '出口' },
+  { label: '防火墙', value: '防火墙' },
+  { label: '路由器', value: '路由器' },
+  { label: '核心', value: '核心' },
+  { label: '汇聚', value: '汇聚' },
+  { label: '接入', value: '接入' },
+  { label: 'TOR', value: 'TOR' },
+  { label: '服务器', value: '服务器' },
+  { label: '存储', value: '存储' }
+]
+
 const regionOptions = computed(() => store.uniqueRegions.map((r) => ({ label: r, value: r })))
 const roomOptions = computed(() => store.uniqueRooms.map((r) => ({ label: r, value: r })))
 const cabinetOptions = computed(() => store.uniqueCabinets.map((c) => ({ label: c, value: c })))
@@ -739,8 +803,10 @@ const portUsagePercent = computed(() => {
 const inspForm = reactive<{
   hostname: string
   role: string
+  tier: string | null
   status: DeviceStatus
   serial_no: string
+  canvas_color: string
   region: string | null
   room: string | null
   cabinet: string | null
@@ -751,8 +817,10 @@ const inspForm = reactive<{
 }>({
   hostname: '',
   role: '',
+  tier: null,
   status: 'new',
   serial_no: '',
+  canvas_color: '',
   region: null,
   room: null,
   cabinet: null,
@@ -768,8 +836,10 @@ watch(
     if (!dev) return
     inspForm.hostname = dev.hostname
     inspForm.role = dev.role || ''
+    inspForm.tier = dev.tier || null
     inspForm.status = dev.status || 'new'
     inspForm.serial_no = dev.serial_no || ''
+    inspForm.canvas_color = dev.canvas_color || ''
     inspForm.region = dev.region || null
     inspForm.room = dev.room || null
     inspForm.cabinet = dev.cabinet || null
@@ -788,8 +858,10 @@ async function saveInspectorDevice() {
     const res = await api.updateDevice(store.currentProject.id, store.selectedDevice.id, {
       hostname: inspForm.hostname,
       role: inspForm.role || '',
+      tier: inspForm.tier || '',
       status: inspForm.status,
       serial_no: inspForm.serial_no,
+      canvas_color: inspForm.canvas_color || '',
       region: inspForm.region || '',
       room: inspForm.room || '',
       cabinet: inspForm.cabinet || '',
@@ -902,6 +974,7 @@ const addDevForm = reactive<{
   template_id: string
   hostname: string
   role: string | null
+  tier: string | null
   status: DeviceStatus
   serial_no: string
   region: string | null
@@ -919,6 +992,7 @@ const addDevForm = reactive<{
   template_id: '',
   hostname: '',
   role: null,
+  tier: null,
   status: 'new',
   serial_no: '',
   region: null,
@@ -1000,6 +1074,16 @@ function openAddDeviceDialog(tpl: DeviceTemplate, x: number, y: number, onCanvas
   addDevForm.template_id = tpl.id
   addDevForm.hostname = suggestHostname(tpl.category, tpl.form_factor === 'chassis')
   addDevForm.role = tpl.category === 'Server' ? '业务服务器' : tpl.category === 'Firewall' ? '安全防火墙' : '交换机'
+  addDevForm.tier =
+    tpl.form_factor === 'chassis'
+      ? '核心'
+      : tpl.category === 'Firewall'
+        ? '防火墙'
+        : tpl.category === 'Router'
+          ? '路由器'
+          : tpl.category === 'Server'
+            ? '服务器'
+            : null
   const defRoom = store.projectSettings.default_room || store.uniqueRooms[0] || ''
   const defRegion =
     store.projectSettings.default_region ||
@@ -1043,6 +1127,7 @@ function openEditDeviceDialog(dev: ProjectDevice) {
   addDevForm.template_id = dev.template_id
   addDevForm.hostname = dev.hostname
   addDevForm.role = dev.role || null
+  addDevForm.tier = dev.tier || null
   addDevForm.region = dev.region || null
   addDevForm.room = dev.room || null
   addDevForm.cabinet = dev.cabinet || null
@@ -1069,6 +1154,7 @@ async function submitAddOrEditDevice() {
       const res = await api.updateDevice(store.currentProject.id, editingDevId.value, {
         hostname: addDevForm.hostname,
         role: addDevForm.role || '',
+        tier: addDevForm.tier || '',
         status: addDevForm.status,
         serial_no: addDevForm.serial_no,
         region: addDevForm.region || '',
@@ -1101,6 +1187,7 @@ async function submitAddOrEditDevice() {
         hostname: addDevForm.hostname,
         template_id: addDevForm.template_id,
         role: addDevForm.role || '',
+        tier: addDevForm.tier || '',
         status: addDevForm.status,
         serial_no: addDevForm.serial_no,
         region: addDevForm.region || '',
@@ -1173,6 +1260,18 @@ function onCanvasRequestConnect({
 function openEditLinkModal(lnk: ProjectLink) {
   editingLink.value = lnk
   linkModalVisible.value = true
+}
+
+const portPanelVisible = ref(false)
+const portPanelDevice = ref<ProjectDevice | null>(null)
+function openPortPanelModal(dev: ProjectDevice) {
+  portPanelDevice.value = dev
+  portPanelVisible.value = true
+}
+
+function onConnectFromPortPanel({ deviceId, interfaceId }: { deviceId: string; interfaceId: string }) {
+  portPanelVisible.value = false
+  openCreateLinkModal(deviceId, '', interfaceId, '')
 }
 
 // Batch Cable Length, Rack Drawer & Topology Restore
@@ -1259,6 +1358,7 @@ function onLocateHealthIssue(issue: HealthCheckIssue) {
     const dev = store.devices.find((d) => d.id === issue.object_id)
     if (dev) {
       store.selectedDeviceId = dev.id
+      if (dev.on_canvas) canvasRef.value?.focusDevice(dev.id)
       tablesDrawerRef.value?.focusDevice(dev.hostname)
     }
   } else if (issue.object_type === 'link') {
@@ -1855,5 +1955,27 @@ function handleShutdown() {
   justify-content: space-between;
   align-items: center;
   gap: 6px;
+}
+.insp-color-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  align-items: center;
+}
+.insp-color-dot {
+  width: 20px;
+  height: 20px;
+  border-radius: 50%;
+  border: 2px solid #cbd5e1;
+  cursor: pointer;
+  padding: 0;
+  transition: transform 0.12s, border-color 0.12s;
+}
+.insp-color-dot:hover {
+  transform: scale(1.12);
+}
+.insp-color-dot.active {
+  border-color: #f59e0b;
+  box-shadow: 0 0 0 2px rgba(245, 158, 11, 0.35);
 }
 </style>

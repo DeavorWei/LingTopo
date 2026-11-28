@@ -31,6 +31,7 @@ type ServerDeps struct {
 	TopoPlanSvc *service.TopologyPlanService
 	HealthSvc   *service.HealthService
 	BackupSvc   *service.BackupService
+	CanvasSvc   *service.CanvasService
 	LLDExpSvc   *service.LLDExportService
 	PDFExpSvc   *service.PDFExportService
 	WSHub       *WSHub
@@ -573,6 +574,34 @@ func NewRouter(deps *ServerDeps) *gin.Engine {
 				okResp(c, gin.H{"updated": len(req.Positions)})
 			})
 
+			proj.PATCH("/devices/colors", func(c *gin.Context) {
+				var req model.BatchDeviceColorRequest
+				if err := c.ShouldBindJSON(&req); err != nil {
+					errResp(c, http.StatusBadRequest, err)
+					return
+				}
+				pid := c.Param("pid")
+				if err := deps.DeviceSvc.BatchUpdateDeviceColors(pid, req.DeviceIDs, req.CanvasColor); err != nil {
+					errResp(c, http.StatusBadRequest, err)
+					return
+				}
+				deps.WSHub.BroadcastProjectUpdate(pid, c.GetHeader("X-Client-ID"), "device_colors_updated", "devices")
+				okResp(c, gin.H{"updated": len(req.DeviceIDs)})
+			})
+
+			proj.POST("/devices/:id/clone", func(c *gin.Context) {
+				var req model.CloneDeviceRequest
+				_ = c.ShouldBindJSON(&req)
+				pid := c.Param("pid")
+				dev, err := deps.DeviceSvc.CloneDevice(pid, c.Param("id"), req.OffsetX, req.OffsetY)
+				if err != nil {
+					errResp(c, http.StatusBadRequest, err)
+					return
+				}
+				deps.WSHub.BroadcastProjectUpdate(pid, c.GetHeader("X-Client-ID"), "device_cloned", "devices", "racks")
+				okResp(c, dev)
+			})
+
 			proj.GET("/devices/:id/interfaces", func(c *gin.Context) {
 				list, err := deps.DeviceSvc.ListDeviceInterfaces(c.Param("pid"), c.Param("id"))
 				if err != nil {
@@ -957,6 +986,71 @@ func NewRouter(deps *ServerDeps) *gin.Engine {
 					return
 				}
 				okResp(c, gin.H{"emptied": true})
+			})
+
+			// Canvas Viewport & D5 Annotations / External Schematic Nodes
+			proj.GET("/canvas/state", func(c *gin.Context) {
+				state, err := deps.CanvasSvc.GetCanvasState(c.Param("pid"))
+				if err != nil {
+					errResp(c, http.StatusBadRequest, err)
+					return
+				}
+				okResp(c, state)
+			})
+
+			proj.PUT("/canvas/viewport", func(c *gin.Context) {
+				var req model.CanvasViewport
+				if err := c.ShouldBindJSON(&req); err != nil {
+					errResp(c, http.StatusBadRequest, err)
+					return
+				}
+				if err := deps.CanvasSvc.SaveCanvasViewport(c.Param("pid"), req); err != nil {
+					errResp(c, http.StatusBadRequest, err)
+					return
+				}
+				okResp(c, gin.H{"saved": true})
+			})
+
+			proj.POST("/canvas/annotations", func(c *gin.Context) {
+				var req model.CanvasAnnotation
+				if err := c.ShouldBindJSON(&req); err != nil {
+					errResp(c, http.StatusBadRequest, err)
+					return
+				}
+				pid := c.Param("pid")
+				ann, err := deps.CanvasSvc.CreateAnnotation(pid, &req)
+				if err != nil {
+					errResp(c, http.StatusBadRequest, err)
+					return
+				}
+				deps.WSHub.BroadcastProjectUpdate(pid, c.GetHeader("X-Client-ID"), "canvas_annotation_created", "canvas")
+				okResp(c, ann)
+			})
+
+			proj.PUT("/canvas/annotations/:aid", func(c *gin.Context) {
+				var req model.CanvasAnnotation
+				if err := c.ShouldBindJSON(&req); err != nil {
+					errResp(c, http.StatusBadRequest, err)
+					return
+				}
+				pid := c.Param("pid")
+				ann, err := deps.CanvasSvc.UpdateAnnotation(pid, c.Param("aid"), &req)
+				if err != nil {
+					errResp(c, http.StatusBadRequest, err)
+					return
+				}
+				deps.WSHub.BroadcastProjectUpdate(pid, c.GetHeader("X-Client-ID"), "canvas_annotation_updated", "canvas")
+				okResp(c, ann)
+			})
+
+			proj.DELETE("/canvas/annotations/:aid", func(c *gin.Context) {
+				pid := c.Param("pid")
+				if err := deps.CanvasSvc.DeleteAnnotation(pid, c.Param("aid")); err != nil {
+					errResp(c, http.StatusBadRequest, err)
+					return
+				}
+				deps.WSHub.BroadcastProjectUpdate(pid, c.GetHeader("X-Client-ID"), "canvas_annotation_deleted", "canvas")
+				okResp(c, gin.H{"deleted": true})
 			})
 		}
 	}
