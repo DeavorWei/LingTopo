@@ -359,6 +359,12 @@ func (s *ExcelImportService) ImportDevicesExcel(projectID string, fileBytes []by
 					report.RowErrors = append(report.RowErrors, fmt.Sprintf("第 %d 行 [%s] 已拦截：%s", excelRowNo, hostname, conflictMsg))
 					continue
 				}
+			} else if uStart != nil {
+				// U slot set but room/cabinet missing: the device cannot be placed and the U
+				// conflict check would silently be bypassed -> block the row.
+				report.UConflictCount++
+				report.RowErrors = append(report.RowErrors, fmt.Sprintf("第 %d 行 [%s] 已拦截：填写了 U 位 [%s] 但机房/机柜为空，无法校验 U 位冲突，请补全机房与机柜后重试", excelRowNo, hostname, uRaw))
+				continue
 			} else if room != "" && cabinet != "" {
 				regNorm := emptyFallback(region, "默认区域")
 				cabID := "cab_" + strings.ReplaceAll(uuid.NewString()[:12], "-", "")
@@ -433,6 +439,11 @@ func (s *ExcelImportService) ImportDevicesExcel(projectID string, fileBytes []by
 				report.RowErrors = append(report.RowErrors, fmt.Sprintf("第 %d 行 [%s] 已拦截：%s", excelRowNo, hostname, conflictMsg))
 				continue
 			}
+		} else if uStart != nil {
+			// U slot set but room/cabinet missing: same bypass gap as the update branch.
+			report.UConflictCount++
+			report.RowErrors = append(report.RowErrors, fmt.Sprintf("第 %d 行 [%s] 已拦截：填写了 U 位 [%s] 但机房/机柜为空，无法校验 U 位冲突，请补全机房与机柜后重试", excelRowNo, hostname, uRaw))
+			continue
 		} else if room != "" && cabinet != "" {
 			regNorm := emptyFallback(region, "默认区域")
 			cabID := "cab_" + strings.ReplaceAll(uuid.NewString()[:12], "-", "")
@@ -491,8 +502,13 @@ func (s *ExcelImportService) ImportDevicesExcel(projectID string, fileBytes []by
 		return nil, err
 	}
 
+	// Add DB-wide residual conflicts on top of the rows already intercepted inside the
+	// transaction (intercepted rows are NOT committed, so they are not part of `conflicts`),
+	// instead of overwriting the intercepted count reported via RowErrors.
 	if conflicts, err := ComputeDeviceUConflicts(pdb); err == nil {
-		report.UConflictCount = len(conflicts)
+		report.UConflictCount += len(conflicts)
+	} else {
+		logger.Warn("excel_import", "ComputeDeviceUConflicts after import proj=%s failed: %v", projectID, err)
 	}
 	logger.Info("excel_import", "Imported Excel proj=%s created=%d updated=%d u_conflicts=%d errors=%d",
 		projectID, report.CreatedCount, report.UpdatedCount, report.UConflictCount, len(report.RowErrors))

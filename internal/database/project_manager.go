@@ -245,6 +245,22 @@ func (m *ProjectDBManager) CloseProject(projectID string) error {
 	return nil
 }
 
+// SwapProjectFile atomically closes the cached project handle and invokes swap() while holding
+// the manager lock, so no other goroutine can re-open the .ltopo file between the close and
+// the on-disk replacement (critical on Windows where an open handle makes os.Rename fail).
+// The project stays evicted afterwards; callers re-open it via GetProjectDB.
+// If swap() fails the project also remains evicted and the (old) file untouched.
+func (m *ProjectDBManager) SwapProjectFile(projectID string, swap func() error) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if db, ok := m.conns[projectID]; ok {
+		_, _ = db.Exec(`PRAGMA wal_checkpoint(TRUNCATE);`)
+		_ = db.Close()
+		delete(m.conns, projectID)
+	}
+	return swap()
+}
+
 // CheckpointProject flushes WAL changes into the main .ltopo file so single-file download/copy is 100% consistent.
 func (m *ProjectDBManager) CheckpointProject(projectID string) error {
 	m.mu.Lock()

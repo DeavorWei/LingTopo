@@ -339,13 +339,26 @@ func lookupOpticDict(m map[string]model.OpticModuleDict, raw string) (model.Opti
 			return v, true
 		}
 	}
-	// Match prefix before parenthetical notes, e.g. "100G-QSFP28-SR4" -> "100G-QSFP28-SR4 (MPO多模)"
+	// Match prefix before parenthetical notes, e.g. "100G-QSFP28-SR4" -> "100G-QSFP28-SR4 (MPO多模)".
+	// Several dict entries may share the same base (e.g. "10G-SFP+-LR (单模10km)" vs
+	// "10G-SFP+-LR (兼容10G单模)"): resolve deterministically (smallest full key) so the
+	// same input always maps to the same entry across calls - otherwise validation errors
+	// recorded in remarks can drift between creation and health-check time.
+	baseIn := strings.ToLower(strings.TrimSpace(strings.Split(clean, "(")[0]))
+	var bestKey string
+	var bestVal model.OpticModuleDict
+	found := false
 	for k, v := range m {
 		baseK := strings.ToLower(strings.TrimSpace(strings.Split(k, "(")[0]))
-		baseIn := strings.ToLower(strings.TrimSpace(strings.Split(clean, "(")[0]))
-		if baseK != "" && baseK == baseIn {
-			return v, true
+		if baseK == "" || baseK != baseIn {
+			continue
 		}
+		if !found || strings.ToLower(k) < bestKey {
+			bestKey, bestVal, found = strings.ToLower(k), v, true
+		}
+	}
+	if found {
+		return bestVal, true
 	}
 	return model.OpticModuleDict{}, false
 }

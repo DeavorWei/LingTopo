@@ -1080,9 +1080,8 @@ func computeOverviewPNGScale(imgBytes []byte) float64 {
 	if scaleH < scale {
 		scale = scaleH
 	}
-	if scale > 1.6 {
-		scale = 1.6
-	}
+	// No artificial up-scale cap: small captures (<600px wide) must still fill the 960px
+	// overview area (A9 acceptance); only a tiny floor protects against invisible dots.
 	if scale < 0.15 {
 		scale = 0.15
 	}

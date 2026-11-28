@@ -288,12 +288,13 @@ func TestPhase5_Exports_A5_A6_A9_A10_A11_A12(t *testing.T) {
 	}
 
 	// Verify A9 adaptive PNG scaling across small (20-node-like) and large (200-node-like) captures
+	// Small captures must up-scale enough to FILL the 960px overview area (no artificial 1.6 cap).
 	smallPNG := decodeDataURLPNG(makeSamplePNGDataURL(400, 200))
 	largePNG := decodeDataURLPNG(makeSamplePNGDataURL(3200, 1600))
 	smallScale := computeOverviewPNGScale(smallPNG)
 	largeScale := computeOverviewPNGScale(largePNG)
-	if smallScale <= 1.0 || smallScale > 1.6 {
-		t.Fatalf("expected small PNG scale in (1.0, 1.6], got %v", smallScale)
+	if smallScale < 960.0/400.0 {
+		t.Fatalf("expected 400px-wide small PNG to scale up to fill 960px (>=2.4), got %v", smallScale)
 	}
 	if largeScale >= 0.5 || largeScale < 0.15 {
 		t.Fatalf("expected large PNG scale in [0.15, 0.5), got %v", largeScale)

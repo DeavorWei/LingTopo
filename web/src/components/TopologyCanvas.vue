@@ -690,11 +690,21 @@ let restoredProjectId = ''
 let lastCleanedProjectId = ''
 const pendingPositions = new Map<string, { x: number; y: number }>()
 let isSyncingGraph = false
-let suppressNextDeviceSync = false
+// Counter instead of a single boolean: several async write-backs can be in flight
+// concurrently and each one must suppress exactly one store-driven resync tick.
+let suppressDeviceSyncCount = 0
+let lastCanvasSyncFingerprint = ''
 let cleanupMiniMapListeners: (() => void) | null = null
 
+function suppressNextDeviceSyncOnce() {
+  suppressDeviceSyncCount++
+  void nextTick().then(() => {
+    suppressDeviceSyncCount = Math.max(0, suppressDeviceSyncCount - 1)
+  })
+}
+
 function updateStorePositionsSilently(patches: { id: string; canvas_x: number; canvas_y: number }[]) {
-  suppressNextDeviceSync = true
+  suppressNextDeviceSyncOnce()
   for (const pt of patches) {
     const dev = store.devices.find((x) => x.id === pt.id)
     if (dev) {
@@ -702,9 +712,6 @@ function updateStorePositionsSilently(patches: { id: string; canvas_x: number; c
       dev.canvas_y = pt.canvas_y
     }
   }
-  void nextTick().then(() => {
-    suppressNextDeviceSync = false
-  })
 }
 
 const layoutMenuOptions = [
@@ -890,6 +897,8 @@ async function ctxAction(act: 'connect' | 'port_panel' | 'edit' | 'chassis' | 'c
     await cloneDeviceList([dev.id])
   } else if (act === 'remove_canvas') {
     await api.patchPositions(store.currentProject.id, [{ id: dev.id, on_canvas: false, canvas_x: dev.canvas_x, canvas_y: dev.canvas_y }])
+    store.selectedDeviceIds = store.selectedDeviceIds.filter((id) => id !== dev.id)
+    if (store.selectedDeviceId === dev.id) store.selectedDeviceId = null
     await store.reloadProjectAll()
     message.success(`已将 [${dev.hostname}] 移出画布`)
   } else if (act === 'delete_device') {
@@ -900,6 +909,7 @@ async function ctxAction(act: 'connect' | 'port_panel' | 'edit' | 'chassis' | 'c
       negativeText: '取消',
       onPositiveClick: async () => {
         await api.deleteDevice(store.currentProject!.id, dev.id)
+        store.selectedDeviceIds = store.selectedDeviceIds.filter((id) => id !== dev.id)
         if (store.selectedDeviceId === dev.id) store.selectedDeviceId = null
         await store.reloadProjectAll()
         message.success('设备已移入回收站')
@@ -1306,12 +1316,32 @@ function doRedo() {
 
 function syncMovedPositionsAfterHistory() {
   if (!graph) return
+  const pid = store.currentProject?.id
   for (const n of graph.getNodes()) {
     const data = n.getData()
-    if (!data?.deviceId) continue
+    if (!data) continue
     const pos = n.getPosition()
     const rx = Math.round(pos.x)
     const ry = Math.round(pos.y)
+    if (data.annotationId) {
+      // Undo/redo of annotation moves must write the restored position back to the
+      // backend as well, otherwise the next reload would bounce the annotation back.
+      const ann = store.annotations.find((a) => a.id === data.annotationId)
+      if (ann && pid && (Math.round(ann.x) !== rx || Math.round(ann.y) !== ry)) {
+        void api
+          .updateAnnotation(pid, ann.id, { x: rx, y: ry })
+          .then((updated) => {
+            suppressNextDeviceSyncOnce()
+            const idx = store.annotations.findIndex((x) => x.id === updated.id)
+            if (idx >= 0) store.annotations[idx] = updated
+          })
+          .catch((e: any) => {
+            message.error(`撤销/重做回写标注坐标失败: ${e?.message || '未知错误'}`)
+          })
+      }
+      continue
+    }
+    if (!data.deviceId) continue
     const dev = store.devices.find((d) => d.id === data.deviceId)
     if (dev && (Math.round(dev.canvas_x) !== rx || Math.round(dev.canvas_y) !== ry)) {
       pendingPositions.set(data.deviceId, { x: rx, y: ry })
@@ -1641,12 +1671,9 @@ function initGraph() {
             y: Math.round(pos.y)
           })
           .then((updated) => {
-            suppressNextDeviceSync = true
+            suppressNextDeviceSyncOnce()
             const idx = store.annotations.findIndex((x) => x.id === updated.id)
             if (idx >= 0) store.annotations[idx] = updated
-            void nextTick().then(() => {
-              suppressNextDeviceSync = false
-            })
           })
           .catch((e: any) => {
             isSyncingGraph = true
@@ -2624,11 +2651,16 @@ function syncGraphFromStore() {
     }
 
     refreshNodeHighlights()
+    lastCanvasSyncFingerprint = computeCanvasSyncFingerprint()
     const pid = store.currentProject?.id || ''
     if (pid && pid !== lastCleanedProjectId) {
       lastCleanedProjectId = pid
-      graph.cleanHistory?.()
     }
+    // A full rebuild destroys every cell: any surviving History command would reference
+    // dead cells and Ctrl+Z could silently no-op or corrupt the graph after a refresh or
+    // any structural store change. Reset the stack so undo state stays consistent; pure
+    // position changes never reach this path (see the diff-sync fingerprint watch above).
+    graph.cleanHistory?.()
     updateUndoRedoFlags()
 
     if (pid && pid !== restoredProjectId && onCanvasDevs.length > 0) {
@@ -3682,6 +3714,71 @@ function truncateText(s: string, maxLen: number): string {
   return s.length > maxLen ? s.slice(0, maxLen - 1) + '…' : s
 }
 
+// Fingerprint of everything a full syncGraphFromStore() rebuild depends on, EXCEPT device /
+// annotation canvas coordinates. If it is unchanged, a store mutation only moved existing
+// nodes and we can patch positions in place - no clearCells() rebuild that would destroy
+// every cell and invalidate the X6 History (undo/redo) stack.
+function computeCanvasSyncFingerprint(): string {
+  const devSig = store.devices
+    .map((d) => {
+      const { canvas_x: _cx, canvas_y: _cy, ...rest } = d
+      return `${d.id}@${d.on_canvas ? 1 : 0}:${JSON.stringify(rest)}`
+    })
+    .join('|')
+  const linkSig = store.links.map((l) => JSON.stringify(l)).join('|')
+  const annSig = store.annotations
+    .map((a) => {
+      const { x: _ax, y: _ay, ...rest } = a
+      return JSON.stringify(rest)
+    })
+    .join('|')
+  const prefsSig = JSON.stringify([
+    prefs.nodeStyle,
+    prefs.labelFields,
+    prefs.canvasTheme,
+    prefs.customBgColor,
+    prefs.gridMode,
+    prefs.showRoomFrames,
+    prefs.showDomainFrames,
+    prefs.frameGroupMode,
+    store.aggregateLinksMode
+  ])
+  return `${devSig}##${linkSig}##${annSig}##${prefsSig}`
+}
+
+// Position-only diff sync: re-position existing nodes from the store without destroying any
+// cell, so undo/redo history stays valid across external position updates.
+function syncGraphPositionsOnly() {
+  if (!graph) return
+  isSyncingGraph = true
+  try {
+    let dirty = false
+    for (const node of graph.getNodes()) {
+      const data = node.getData()
+      if (data?.deviceId) {
+        const dev = store.devices.find((d) => d.id === data.deviceId)
+        if (dev?.on_canvas) {
+          node.position(Math.round(dev.canvas_x), Math.round(dev.canvas_y))
+          dirty = true
+        }
+      } else if (data?.annotationId) {
+        const ann = store.annotations.find((a) => a.id === data.annotationId)
+        if (ann) {
+          node.position(Math.round(ann.x), Math.round(ann.y))
+          dirty = true
+        }
+      }
+    }
+    if (dirty) {
+      renderFrameOverlays()
+      refreshNodeHighlights()
+      viewportTick.value++
+    }
+  } finally {
+    isSyncingGraph = false
+  }
+}
+
 watch(
   () => [
     store.devices,
@@ -3698,8 +3795,9 @@ watch(
     prefs.frameGroupMode
   ],
   () => {
-    if (suppressNextDeviceSync) {
-      suppressNextDeviceSync = false
+    if (suppressDeviceSyncCount > 0) return
+    if (computeCanvasSyncFingerprint() === lastCanvasSyncFingerprint) {
+      syncGraphPositionsOnly()
       return
     }
     syncGraphFromStore()

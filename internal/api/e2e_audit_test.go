@@ -594,13 +594,36 @@ func TestEndToEndMultiProjectTopologyAndLLD(t *testing.T) {
 		"6.机柜立面排布图",
 		"7.设备与板卡采购汇总表",
 	}
-	if len(sheets) != len(expectedSheets) {
-		t.Fatalf("expected %d sheets in exported LLD, got %d: %v", len(expectedSheets), len(sheets), sheets)
+	// Content-based assertion: every expected sheet must exist by NAME (order-independent),
+	// and the workbook must not contain unexpected sheets either.
+	sheetSet := make(map[string]bool, len(sheets))
+	for _, s := range sheets {
+		sheetSet[s] = true
 	}
-	for i, wantName := range expectedSheets {
-		if sheets[i] != wantName {
-			t.Fatalf("expected sheet[%d] to be %q, got %q", i, wantName, sheets[i])
+	if len(sheets) != len(expectedSheets) {
+		t.Fatalf("expected exactly %d sheets in exported LLD, got %v", len(expectedSheets), sheets)
+	}
+	for _, wantName := range expectedSheets {
+		if !sheetSet[wantName] {
+			t.Fatalf("expected sheet %q missing from exported LLD, got %v", wantName, sheets)
 		}
+	}
+	// G5: Sheet 5 must actually contain the 5-1 cable purchase sub-table with its header row
+	s5Rows, _ := wb.GetRows("5.线缆与跨机房布线统计表")
+	s5Has51Header := false
+	s5HasLengthCol := false
+	for _, r := range s5Rows {
+		for _, cell := range r {
+			if strings.Contains(cell, "表 5-1：线缆采购汇总总表") {
+				s5Has51Header = true
+			}
+			if strings.Contains(cell, "线缆长度规格") {
+				s5HasLengthCol = true
+			}
+		}
+	}
+	if !s5Has51Header || !s5HasLengthCol {
+		t.Fatalf("expected Sheet 5 to contain sub-table 5-1 header and length column (found header=%v lengthCol=%v)", s5Has51Header, s5HasLengthCol)
 	}
 
 	// Test Excel Round-Trip Upsert: add a new row to Sheet 2 of the exported LLD and re-import into Project A!
@@ -655,6 +678,25 @@ func TestEndToEndMultiProjectTopologyAndLLD(t *testing.T) {
 	}
 	if hc.Passed != (hc.ErrorCount == 0) {
 		t.Fatalf("health-check Passed=%v inconsistent with ErrorCount=%d", hc.Passed, hc.ErrorCount)
+	}
+	// Concrete (non self-referential) assertions: the DAC link moved cross-room in step (d)
+	// must surface an R-07 short-reach media warning mentioning App-Server-01, and the
+	// mixed-rate M-LAG peer-link group (100G + 40G members) must surface R-14.
+	sawR07AppSrv := false
+	sawR14 := false
+	for _, iss := range hc.Issues {
+		if iss.RuleID == "R-07" && strings.Contains(iss.Message, "App-Server-01") {
+			sawR07AppSrv = true
+		}
+		if iss.RuleID == "R-14" && strings.Contains(iss.Message, "m-lag-peerlink") {
+			sawR14 = true
+		}
+	}
+	if !sawR07AppSrv {
+		t.Fatalf("expected R-07 cross-room DAC media warning for App-Server-01 link, got %+v", hc.Issues)
+	}
+	if !sawR14 {
+		t.Fatalf("expected R-14 mixed-rate aggregation warning for m-lag-peerlink group, got %+v", hc.Issues)
 	}
 	u30 := 30
 	var reusedDev model.ProjectDevice

@@ -19,6 +19,16 @@ import (
 	"lingtopo/internal/service"
 )
 
+// bindOptionalJSON decodes the request body into obj; an empty body is allowed (fields keep
+// zero values) but malformed JSON is rejected with 400 instead of being silently ignored.
+func bindOptionalJSON(c *gin.Context, obj any) bool {
+	if err := c.ShouldBindJSON(obj); err != nil && !errors.Is(err, io.EOF) {
+		errResp(c, http.StatusBadRequest, fmt.Errorf("请求体解析失败: %w", err))
+		return false
+	}
+	return true
+}
+
 // ServerDeps aggregates all initialized services for HTTP & WebSocket handlers.
 type ServerDeps struct {
 	Config      *config.AppConfig
@@ -337,7 +347,9 @@ func NewRouter(deps *ServerDeps) *gin.Engine {
 				var req struct {
 					NewModel string `json:"new_model"`
 				}
-				_ = c.ShouldBindJSON(&req)
+				if !bindOptionalJSON(c, &req) {
+					return
+				}
 				tpl, err := deps.DevCenter.CloneTemplate(c.Param("tid"), req.NewModel)
 				if err != nil {
 					errResp(c, http.StatusBadRequest, err)
@@ -702,7 +714,9 @@ func NewRouter(deps *ServerDeps) *gin.Engine {
 				var req struct {
 					NewName string `json:"new_name"`
 				}
-				_ = c.ShouldBindJSON(&req)
+				if !bindOptionalJSON(c, &req) {
+					return
+				}
 				p, err := deps.ProjectSvc.CloneProject(c.Param("pid"), req.NewName)
 				if err != nil {
 					errResp(c, http.StatusBadRequest, err)
@@ -881,7 +895,9 @@ func NewRouter(deps *ServerDeps) *gin.Engine {
 
 			proj.POST("/devices/:id/clone", func(c *gin.Context) {
 				var req model.CloneDeviceRequest
-				_ = c.ShouldBindJSON(&req)
+				if !bindOptionalJSON(c, &req) {
+					return
+				}
 				pid := c.Param("pid")
 				dev, err := deps.DeviceSvc.CloneDevice(pid, c.Param("id"), req.OffsetX, req.OffsetY)
 				if err != nil {
@@ -1303,7 +1319,9 @@ func NewRouter(deps *ServerDeps) *gin.Engine {
 
 			proj.POST("/export/lld", func(c *gin.Context) {
 				var opts service.LLDExportOptions
-				_ = c.ShouldBindJSON(&opts)
+				if !bindOptionalJSON(c, &opts) {
+					return
+				}
 				pid := c.Param("pid")
 				b, dlName, err := deps.LLDExpSvc.GenerateLLDWorkbook(pid, opts)
 				if err != nil {
@@ -1382,7 +1400,9 @@ func NewRouter(deps *ServerDeps) *gin.Engine {
 					RoomFilter string `json:"room_filter"`
 					PaperSize  string `json:"paper_size"`
 				}
-				_ = c.ShouldBindJSON(&req)
+				if !bindOptionalJSON(c, &req) {
+					return
+				}
 				pid := c.Param("pid")
 				b, dlName, err := deps.PDFExpSvc.RenderRackElevationPDF(pid, req.RoomFilter, req.PaperSize)
 				if err != nil {
@@ -1422,7 +1442,9 @@ func NewRouter(deps *ServerDeps) *gin.Engine {
 					return
 				}
 				var req model.DeliveryPackageOptions
-				_ = c.ShouldBindJSON(&req)
+				if !bindOptionalJSON(c, &req) {
+					return
+				}
 				b, dlName, err := deps.ExportCenterSvc.BuildDeliveryPackage(c.Param("pid"), req)
 				if err != nil {
 					errResp(c, http.StatusBadRequest, err)
@@ -1495,7 +1517,9 @@ func NewRouter(deps *ServerDeps) *gin.Engine {
 				var req struct {
 					Reason string `json:"reason"`
 				}
-				_ = c.ShouldBindJSON(&req)
+				if !bindOptionalJSON(c, &req) {
+					return
+				}
 				if strings.TrimSpace(req.Reason) == "" {
 					req.Reason = "manual"
 				}

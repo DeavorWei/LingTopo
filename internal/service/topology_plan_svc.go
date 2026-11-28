@@ -295,8 +295,14 @@ func (s *TopologyPlanService) PreviewTopologyFromExcel(
 	if err != nil {
 		return nil, err
 	}
-	opticMap, fiberMap, _ := s.devCenter.GetMediaDicts()
-	portAliases, _ := s.devCenter.ListPortAliases()
+	opticMap, fiberMap, dictErr := s.devCenter.GetMediaDicts()
+	if dictErr != nil {
+		return nil, fmt.Errorf("读取光模块/光纤字典失败，已中止拓扑预检: %w", dictErr)
+	}
+	portAliases, aliasErr := s.devCenter.ListPortAliases()
+	if aliasErr != nil {
+		return nil, fmt.Errorf("读取端口别名规则失败，已中止拓扑预检: %w", aliasErr)
+	}
 	return buildAndValidateTopologyPlan(pdb, fileBytes, opts, specMap, opticMap, fiberMap, portAliases)
 }
 
@@ -320,8 +326,14 @@ func (s *TopologyPlanService) RestoreTopologyFromExcel(
 	if err != nil {
 		return nil, err
 	}
-	opticMap, fiberMap, _ := s.devCenter.GetMediaDicts()
-	portAliases, _ := s.devCenter.ListPortAliases()
+	opticMap, fiberMap, dictErr := s.devCenter.GetMediaDicts()
+	if dictErr != nil {
+		return nil, fmt.Errorf("读取光模块/光纤字典失败，已中止拓扑还原: %w", dictErr)
+	}
+	portAliases, aliasErr := s.devCenter.ListPortAliases()
+	if aliasErr != nil {
+		return nil, fmt.Errorf("读取端口别名规则失败，已中止拓扑还原: %w", aliasErr)
+	}
 
 	if opts.ReplaceExistingLinks && s.backupSvc != nil {
 		if _, bErr := s.backupSvc.CreateBackup(projectID, "before_topology_replace"); bErr != nil {
@@ -1133,40 +1145,39 @@ func canonicalizePortAlias(lowerCompact string) string {
 
 func canonicalizePortAliasWithRules(lowerCompact string, aliases []model.PortAliasDict) string {
 	// Always ensure longer prefixes match before shorter prefixes.
-	rules := make([]model.PortAliasDict, 0, len(aliases)+20)
-	if len(aliases) > 0 {
-		rules = append(rules, aliases...)
-	} else {
-		fallback := []struct{ full, short string }{
-			{"eighthundredgigabitethernet", "800ge"},
-			{"eighthundredgige", "800ge"},
-			{"fourhundredgigabitethernet", "400ge"},
-			{"fourhundredgige", "400ge"},
-			{"twohundredgigabitethernet", "200ge"},
-			{"twohundredgige", "200ge"},
-			{"hundredgigabitethernet", "100ge"},
-			{"hundredgige", "100ge"},
-			{"fortygigabitethernet", "40ge"},
-			{"fortygige", "40ge"},
-			{"twenty-fivegigabitethernet", "25ge"},
-			{"twentyfivegigabitethernet", "25ge"},
-			{"twenty-fivegige", "25ge"},
-			{"twentyfivegige", "25ge"},
-			{"ten-gigabitethernet", "10ge"},
-			{"tengigabitethernet", "10ge"},
-			{"xgigabitethernet", "10ge"},
-			{"gigabitethernet", "ge"},
-			{"te", "10ge"},
-			{"gi", "ge"},
-			{"tw", "25ge"},
-			{"fo", "40ge"},
-			{"hu", "100ge"},
-			{"meth0/0/0", "eth"},
-			{"eth-mgmt", "eth"},
-		}
-		for _, fb := range fallback {
-			rules = append(rules, model.PortAliasDict{Alias: fb.full, Canonical: fb.short})
-		}
+	// Custom aliases take precedence, but the built-in multi-vendor fallback rules are ALWAYS
+	// appended afterwards so a partial custom alias config never disables them entirely.
+	rules := make([]model.PortAliasDict, 0, len(aliases)+32)
+	rules = append(rules, aliases...)
+	fallback := []struct{ full, short string }{
+		{"eighthundredgigabitethernet", "800ge"},
+		{"eighthundredgige", "800ge"},
+		{"fourhundredgigabitethernet", "400ge"},
+		{"fourhundredgige", "400ge"},
+		{"twohundredgigabitethernet", "200ge"},
+		{"twohundredgige", "200ge"},
+		{"hundredgigabitethernet", "100ge"},
+		{"hundredgige", "100ge"},
+		{"fortygigabitethernet", "40ge"},
+		{"fortygige", "40ge"},
+		{"twenty-fivegigabitethernet", "25ge"},
+		{"twentyfivegigabitethernet", "25ge"},
+		{"twenty-fivegige", "25ge"},
+		{"twentyfivegige", "25ge"},
+		{"ten-gigabitethernet", "10ge"},
+		{"tengigabitethernet", "10ge"},
+		{"xgigabitethernet", "10ge"},
+		{"gigabitethernet", "ge"},
+		{"te", "10ge"},
+		{"gi", "ge"},
+		{"tw", "25ge"},
+		{"fo", "40ge"},
+		{"hu", "100ge"},
+		{"meth0/0/0", "eth"},
+		{"eth-mgmt", "eth"},
+	}
+	for _, fb := range fallback {
+		rules = append(rules, model.PortAliasDict{Alias: fb.full, Canonical: fb.short})
 	}
 	sort.SliceStable(rules, func(i, j int) bool {
 		return len(rules[i].Alias) > len(rules[j].Alias)

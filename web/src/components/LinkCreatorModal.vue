@@ -927,6 +927,15 @@ async function submitLinks() {
     return
   }
 
+  if (!form.part_category) {
+    message.warning('请选择部件类别（根据端口封装自动推荐）')
+    return
+  }
+  if (!form.fiber_type) {
+    message.warning(`请选择当前部件类别对应的${form.part_category === 'rj45_cable' || form.part_category === 'console_cable' ? '线缆' : '光纤/线缆'}类型`)
+    return
+  }
+
   if (pairRateDiagnostic.value.errors.length > 0) {
     message.error(pairRateDiagnostic.value.errors[0])
     return

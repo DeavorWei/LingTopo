@@ -55,7 +55,9 @@ func (s *BackupService) createBackupLocked(projectID, reason string) (*model.Bac
 	if _, err := os.Stat(srcPath); err != nil {
 		return nil, fmt.Errorf("工程文件不存在: %w", err)
 	}
-	_ = s.projMgr.CheckpointProject(projectID)
+	if err := s.projMgr.CheckpointProject(projectID); err != nil {
+		return nil, fmt.Errorf("工程 WAL 落盘失败，已中止备份（原工程数据不受影响）: %w", err)
+	}
 
 	projDir := filepath.Join(s.backupsDir, filepath.Base(projectID))
 	if err := os.MkdirAll(projDir, 0755); err != nil {
@@ -197,16 +199,20 @@ func (s *BackupService) RestoreBackup(projectID, backupID string) error {
 		return fmt.Errorf("恢复前创建安全保护快照失败，已中止覆盖: %w", err)
 	}
 
-	if err := s.projMgr.CloseProject(projectID); err != nil {
+	// Close the live handle and replace the file while holding the project manager lock,
+	// so a concurrent GetProjectDB cannot re-open the .ltopo between close and rename
+	// (open handles make os.Rename fail on Windows and leave the project closed with the old DB).
+	if err := s.projMgr.SwapProjectFile(projectID, func() error {
+		for _, suffix := range []string{"-wal", "-shm"} {
+			_ = os.Remove(livePath + suffix)
+		}
+		if err := os.Rename(tmpPath, livePath); err != nil {
+			return fmt.Errorf("原子替换工程文件失败: %w", err)
+		}
+		return nil
+	}); err != nil {
 		_ = os.Remove(tmpPath)
-		return fmt.Errorf("关闭当前项目连接失败: %w", err)
-	}
-	for _, suffix := range []string{"-wal", "-shm"} {
-		_ = os.Remove(livePath + suffix)
-	}
-	if err := os.Rename(tmpPath, livePath); err != nil {
-		_ = os.Remove(tmpPath)
-		return fmt.Errorf("原子替换工程文件失败: %w", err)
+		return err
 	}
 
 	pdb, err := s.projMgr.GetProjectDB(projectID)
@@ -216,10 +222,13 @@ func (s *BackupService) RestoreBackup(projectID, backupID string) error {
 	meta := readProjectMeta(pdb)
 	if meta.Name != "" {
 		now := time.Now().Format("2006-01-02 15:04:05")
-		_, _ = s.globalDB.Exec(`
+		if _, regErr := s.globalDB.Exec(`
 			UPDATE projects_registry SET name=?, project_code=?, customer=?, author=?, version=?, description=?, updated_at=?
 			WHERE id=?
-		`, meta.Name, meta.ProjectCode, meta.Customer, meta.Author, emptyFallback(meta.Version, "v1.0"), meta.Description, now, projectID)
+		`, meta.Name, meta.ProjectCode, meta.Customer, meta.Author, emptyFallback(meta.Version, "v1.0"), meta.Description, now, projectID); regErr != nil {
+			logger.Warn("backup_svc", "Restore proj=%s succeeded but registry metadata sync failed: %v", projectID, regErr)
+			return fmt.Errorf("工程文件已恢复，但同步工程注册表元数据失败，项目列表显示的名称/编号可能滞后: %w", regErr)
+		}
 	}
 	logger.Info("backup_svc", "Restored backup proj=%s from=%s", projectID, safeID)
 	return nil

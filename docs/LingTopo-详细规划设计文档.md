@@ -1,10 +1,10 @@
 # LingTopo 网络拓扑与 LLD 自动化设计系统 —— 详细规划与架构设计文档
 
-> **文档版本**：v1.2.0（实现校订版，2026-11-27；基于全量源码遍历核对 v1.1.0 规划）  
+> **文档版本**：v1.3.0（实现校订版，2026-11-28；基于全量源码遍历核对 v1.1.0 规划）  
 > **系统名称**：LingTopo 网络拓扑与 LLD 自动化设计系统（简称 **LingTopo**）  
 > **程序产物**：`lingtopo.exe`（纯离线免安装单二进制，内嵌 Web 前端）  
 > **数据根目录**：`./lingTopoData/`（程序运行目录下统一收纳日志、全局设备中心库与各项目独立实例库）  
-> **核心定位**：面向 ICT 网络规划与工程交付场景的项目级离线物理拓扑设计、高自由度设备中心建模、机柜 U 位排布与 6-Sheet 台账型 LLD 一键生成工具。  
+> **核心定位**：面向 ICT 网络规划与工程交付场景的项目级离线物理拓扑设计、高自由度设备中心建模、机柜 U 位排布与多 Sheet 台账型 LLD（7 个基础 Sheet + 3 个可选 Sheet）一键生成工具。  
 > **校订说明**：第一至十章保留原始规划设计脉络；凡与当前代码不一致之处，均在正文就地标注“实现校订”，完整落地状态、验证方式与已知边界见第十一章。
 
 ---
@@ -18,7 +18,7 @@
 - [五、 设备中心接口模型设计（参考华为 S6730-H48X6C-TV2 硬件规范）](#五-设备中心接口模型设计参考华为-s6730-h48x6c-tv2-硬件规范)
 - [六、 核心业务规则与“改一处、全局联动”引擎设计](#六-核心业务规则与改一处全局联动引擎设计)
 - [七、 前端交互工作台、项目管理与拓扑画布设计](#七-前端交互工作台项目管理与拓扑画布设计)
-- [八、 一键导出引擎详细设计（6-Sheet Excel LLD 与高清拓扑图）](#八-一键导出引擎详细设计6-sheet-excel-lld-与高清拓扑图)
+- [八、 一键导出引擎详细设计（多 Sheet Excel LLD 与高清拓扑图）](#八-一键导出引擎详细设计多-sheet-excel-lld-与高清拓扑图)
 - [九、 RESTful API 与 WebSocket 接口规划](#九-restful-api-与-websocket-接口规划)
 - [十、 源码工程目录结构与三阶段迭代路线图](#十-源码工程目录结构与三阶段迭代路线图)
 - [十一、 实现校订、验证现状与已知边界](#十一-实现校订验证现状与已知边界)
@@ -45,7 +45,7 @@
 | **设备内置与自定义** | **【实现校订】内置约 329 款机型**：11 款通用样板（含 `S6730-H48X6C-TV2` 标杆款、`port1~9` 服务器）+ 275 款华为 S 系列（V600R025C00）+ 43 款华为 CE 系列（V300R026C00），另预置 21 种接口规格与 25 款线卡；提供 **【设备中心】** 由用户自主配置接口类型、封装、数量与可用部件；框式交换机先配板卡再入拓扑 | 不引入繁重的离线文档解析器；内置机型为按原厂硬件文档整理的静态种子数据，其余型号由灵活的【设备中心】接口构建器承接 |
 | **日志落盘机制** | **后端唯一写入者模式**：前端所有异常与操作日志统一通过 HTTP 调用后端日志接口（`POST /api/v1/logs`），由后端唯一日志器串行写入 `./lingTopoData/logs/log.log`，支持启动强归档与按大小自动轮转 | **严禁前后端或多进程同时直接写同一个日志文件**，彻底杜绝文件锁竞争与日志交错损坏 |
 | **连线、空间与长度** | 端口级直连；画布多线聚合折叠显示（标注 `×N / Eth-Trunk`）；预置 `peer-link`、`dad`、`stack-link` 模式；**互斥三级分类**（柜内 / 同机房跨柜 / 跨机房）；**线缆长度纯用户手填（零默认）+ 支持按区域对/机房对批量修改** | 程序绝不自作主张默认填入线缆米数；不引入复杂的 ODF 配线架中间跳接层 |
-| **机柜与交付导出** | 结构化存储起始 U 位与 U 高，实时检测同机柜 U 位重叠冲突；一键生成 **6-Sheet Excel 台账型 LLD（含 Sheet 6 机柜立面排布图）**、高清 PNG/SVG，并**已实现**自动探测本机 Edge/Chrome 无头打印 A3/A4 PDF；另支持 Excel 连线表预检与拓扑一键还原 | 不做机房供电/制冷仿真与设备 CLI 配置自动下发 |
+| **机柜与交付导出** | 结构化存储起始 U 位与 U 高，实时检测同机柜 U 位重叠冲突；一键生成 **多 Sheet Excel 台账型 LLD（7 个基础 Sheet 含 Sheet 6 机柜立面排布图、Sheet 7 设备与板卡采购汇总，另可选 Sheet 8 设计自检报告 / Sheet 9 全量端口分配表 / Sheet 10 跳线标签打印表）**、高清 PNG/SVG，并**已实现**自动探测本机 Edge/Chrome 无头打印 A3/A4 PDF；另支持 Excel 连线表预检与拓扑一键还原 | 不做机房供电/制冷仿真与设备 CLI 配置自动下发 |
 
 ---
 
@@ -72,7 +72,7 @@ flowchart TB
             CatalogSvc["全局设备中心服务 (内置样板 + 自定义设备/板卡 CRUD)"]
             TopoSvc["拓扑、框式配卡展开、端口兼容校验与 U 位冲突引擎"]
             LinkSvc["互斥三级空间推导 & 区域/机房对批量调长引擎"]
-            ExportSvc["交付导出引擎 (excelize 6-Sheet LLD + Rack图 / 本机 Edge-Chrome 无头 PDF 已实现)"]
+            ExportSvc["交付导出引擎 (excelize 多 Sheet LLD + Rack图 / 本机 Edge-Chrome 无头 PDF 已实现)"]
         end
 
         SingleLogger["单写者日志轮转器 (sync.Mutex 独占句柄: 启动归档 + 按大小切割)"]
@@ -126,7 +126,7 @@ flowchart TB
 | **前端 UI 与表格** | **【实现校订】Naive UI 2.45 + lucide-vue-next 图标** | 由 `NConfigProvider`/`NModal`/`NForm`/`NDataTable` 等构建一致界面；底部台账为 Naive UI 表格而非 Vxe-Table，项目未引入 Element Plus。 |
 | **后端框架** | **Go 1.24 + Gin 1.10 + Gorilla WebSocket 1.5** | RESTful API 承载全部状态变更与前端日志上报；WebSocket 以 `scope` 通知驱动多视图按需刷新，`source_client_id` 让发起端跳过自身广播。 |
 | **数据库引擎** | **SQLite (`github.com/glebarez/go-sqlite` 纯 Go 无 CGO)** | 采用 **`global.db`（1个全局库） + `projects/*.ltopo`（N个独立项目库）** 的双层架构，兼顾跨项目设备复用与单项目彻底隔离；单连接 + WAL。 |
-| **Excel/PDF 导出引擎** | **Go `github.com/xuri/excelize/v2` + 本机无头浏览器** | 生成带嵌入式拓扑 PNG、多维 BOM 汇总表及合并单元格机柜立面图的 6-Sheet `.xlsx`；PDF 由 Edge/Chrome 无头打印生成。 |
+| **Excel/PDF 导出引擎** | **Go `github.com/xuri/excelize/v2` + 本机无头浏览器** | 生成带嵌入式拓扑 PNG、多维 BOM 汇总表及合并单元格机柜立面图的多 Sheet `.xlsx`（7 基础 Sheet + 可选自检/端口分配/跳线标签表）；PDF 由 Edge/Chrome 无头打印生成。 |
 
 ---
 
@@ -480,19 +480,19 @@ CREATE TABLE project_links (
    - 分为 `[盒式/通用设备库]`、`[框式机框库]`、`[框式业务板卡库]` 三个页签，清晰区分 `系统预置样板` 标签与 `自定义` 标签。
    - 支持按接口类型字典可视化动态添加接口组、实时预览展开后的全部端口名列表，支持一键“复制已有模板改名微调”。
 3. **视图三：项目拓扑与台账主工作台**
-   - **顶部工具栏**：当前项目切换器、打开【设备中心】、导入设备 Excel、导出 6-Sheet LLD、导出高清 PNG/SVG、**【批量修改线缆长度】**、**【机柜立面图预览】**、聚合/展开连线切换、安全退出。
+   - **顶部工具栏**：当前项目切换器、打开【设备中心】、导入设备 Excel、导出多 Sheet LLD、导出高清 PNG/SVG、**【批量修改线缆长度】**、**【机柜立面图预览】**、聚合/展开连线切换、安全退出。
    - **左侧面板**：`[标准与自定义设备库]`（源自 `global.db`，盒式/服务器可直接拖入画布） + `[本项目框式设备池]`（新建框式设备 -> 配好槽位板卡解锁后拖入画布）。
-   - **中央 AntV X6 画布**：区域/机房双层容器框、彩色色条 + 文字徽章节点、多线聚合徽章与特殊用途高亮边（**【实现校订】当前版本未实现缩略小地图**）。
+   - **中央 AntV X6 画布**：区域/机房双层容器框、彩色色条 + 文字徽章节点、多线聚合徽章与特殊用途高亮边（**【实现校订】已实现可交互 SVG 缩略小地图（D6），支持拖拽平移与视口框联动**）。
    - **右侧属性面板**：当前选中设备的快捷属性编辑、端口占用进度条、U 位冲突告警、端口速率切换（如将 `S6730` 的 `QSFP28` 口在 `40G` 与 `100G` 间切换）、配板卡/放入画布/删除操作。
    - **底部 Naive UI DataTable 实时数据抽屉**：`[设备规划表]`、`[物理端口连线表]`、`[光模块统计 BOM]`、`[线缆与跨机房统计 BOM]` 四大实时联动表格。
 
-**【实现校订】前端实际架构**：无 `vue-router`，`AppShell.vue` 仅按 `store.currentProject` 在 `ProjectHubView` / `WorkspaceView` 间切换并常驻挂载 `DeviceCenterModal`；顶部栏、左设备面板、中央画布、右属性面板均内嵌在 `WorkspaceView.vue`。X6 Graph 仅启用 `Export` 与 `Snapline` 插件，**无撤销/重做（History）、无框选（Selection）、无右键菜单**；设备落位支持拖拽与双击，连线采用“画布点选端口 → 浮层端口选择器 → `LinkCreatorModal`”的流程，支持先选目标设备再补选源端口；`Esc` 用于取消连线，双击边进入编辑，机房排版按钮以 250ms 定时区分单击（区域+机房）与双击（仅机房）。画布节点拖动坐标 300ms 防抖 `PATCH /devices/positions`，自动排版则全量重载；导出通过 `graph.toPNG/toSVG` 实现。
+**【实现校订】前端实际架构**：无 `vue-router`，`AppShell.vue` 仅按 `store.currentProject` 在 `ProjectHubView` / `WorkspaceView` 间切换并常驻挂载 `DeviceCenterModal`；顶部栏、左设备面板、中央画布、右属性面板均内嵌在 `WorkspaceView.vue`。X6 Graph 已启用 `Export`、`Snapline`、**`History`（撤销/重做，Ctrl+Z/Ctrl+Y，仅追踪节点坐标变更）与 `Selection`（多选 + 交互式框选）** 插件，并实现完整**右键上下文菜单**（设备连线/编辑/换色/克隆/删除、标注编辑/删除）；设备落位支持拖拽与双击，连线采用“画布点选端口 → 浮层端口选择器 → `LinkCreatorModal`”的流程，支持先选目标设备再补选源端口；`Esc` 用于取消连线，双击边进入编辑，机房排版按钮以 250ms 定时区分单击（区域+机房）与双击（仅机房）。画布节点拖动坐标 300ms 防抖 `PATCH /devices/positions`，自动排版则全量重载；导出通过 `graph.toPNG/toSVG` 实现。
 
 ---
 
-## 八、 一键导出引擎详细设计（6-Sheet Excel LLD 与高清拓扑图）
+## 八、 一键导出引擎详细设计（多 Sheet Excel LLD 与高清拓扑图）
 
-点击 **【导出 6-Sheet LLD】** 时，后端读取当前项目的独立 `.ltopo` 数据库，使用 `excelize/v2` 生成标准工程交付 `.xlsx`：
+点击 **【导出 LLD】** 时，后端读取当前项目的独立 `.ltopo` 数据库，使用 `excelize/v2` 生成标准工程交付 `.xlsx`（**7 个基础 Sheet + 按需附加的 8/9/10 可选 Sheet**）：
 
 | Sheet 顺序与名称 | 包含的核心列与自动化内容 |
 | :--- | :--- |
@@ -572,7 +572,7 @@ CREATE TABLE project_links (
 | | `GET /api/v1/projects/:pid/topology-plan/template` | 下载连线表模板（2 个 Sheet） |
 | | `POST /api/v1/projects/:pid/topology-plan/preview` | 连线表预检校验（不落库，返回阻塞清单） |
 | | `POST /api/v1/projects/:pid/topology-plan/restore` | 连线表还原拓扑（失败时带脏数据报告） |
-| | `POST /api/v1/projects/:pid/export/lld` | 导出 6-Sheet Excel LLD（含拓扑 PNG） |
+| | `POST /api/v1/projects/:pid/export/lld` | 导出多 Sheet Excel LLD（含拓扑 PNG 与可选 8/9/10 Sheet） |
 | | `POST /api/v1/projects/:pid/export/pdf` | 本机无头浏览器渲染横版 PDF |
 
 ---
@@ -610,7 +610,7 @@ LingTopo/
 │   │   ├── project_svc.go              # 工程 CRUD/克隆/导入导出、设置级联重命名、自定义模板反向收藏
 │   │   ├── excel_import_svc.go         # 设备导入模板与 hostname Upsert（含 excel_import_svc_test.go）
 │   │   ├── topology_plan_svc.go        # 连线表模板/预检/还原、端口别名、速率协商、自动布局
-│   │   ├── lld_export_svc.go           # excelize 6-Sheet LLD（含机柜立面图）
+│   │   ├── lld_export_svc.go           # excelize 多 Sheet LLD（含机柜立面图）
 │   │   └── pdf_export_svc.go           # Edge/Chrome 无头 PDF 渲染
 │   └── api/
 │       ├── router.go                   # 50 条路由内联 handler + 统一响应 + panic 恢复 + embed SPA fallback
@@ -655,11 +655,11 @@ LingTopo/
 2. **智能端口连线与多线聚合**：实现基于接口封装类型的可用部件匹配（光模块/光电模块/DAC/AOC/专用堆叠线/网线）、同设备对多连线画布折叠/展开渲染，以及 `peer-link`、`dad`、`stack-link` 专属视觉标识。
 3. **空间自动推导、批量改长度与底部联动表**：落地互斥三级分类自动计算、设备搬迁跨机房介质提醒、**按区域对/机房对/机柜对批量修改线缆长度**，以及底部 Naive UI DataTable 四大实时联动抽屉。
 
-#### 阶段三：6-Sheet Excel LLD（含机柜立面图）、高清图导出与工程分享（Sprint 3）
-1. **6-Sheet Excel LLD 导出引擎**：完整落地 Sheet 1（总览+内嵌拓扑图）至 **Sheet 6（42U->1U 可视化机柜立面排布图）** 导出，并上线前端机柜立面预览抽屉。
+#### 阶段三：多 Sheet Excel LLD（含机柜立面图）、高清图导出与工程分享（Sprint 3）
+1. **多 Sheet Excel LLD 导出引擎**：完整落地 Sheet 1（总览+内嵌拓扑图）至 **Sheet 7（设备与板卡采购汇总表）** 导出，并支持可选的 **Sheet 8 设计自检报告 / Sheet 9 全量端口分配表 / Sheet 10 跳线标签打印表**，上线前端机柜立面预览抽屉。
 2. **图像导出与单文件工程包流转**：实现 2x/4x 高清 PNG 与矢量 SVG 导出，**无头浏览器 PDF 已实现并可用**，完善 `.ltopo` 独立项目包导入导出及未知自定义设备一键收藏至本机设备中心功能。
 
-> **【实现校订】落地状态汇总**：Sprint 1～3 的功能点均可在当前代码中找到对应实现；额外增补了 Excel 连线表预检/拓扑还原、工程设置向导、区域/机房重命名级联、WebSocket `scope` 增量通知与 5 个端到端审计测试。尚未实现或与原规划有偏差的细项（缩略小地图、撤销/重做、框选、右键菜单、`config.json`、Vxe-Table/Element Plus）统一列于第十一章。
+> **【实现校订】落地状态汇总**：Sprint 1～3 的功能点均可在当前代码中找到对应实现；额外增补了 Excel 连线表预检/拓扑还原、工程设置向导、区域/机房重命名级联、WebSocket `scope` 增量通知与 5 个端到端审计测试。尚未实现或与原规划有偏差的细项（`config.json`、Vxe-Table/Element Plus、缩略小地图与撤销/重做及框选、右键菜单已补齐实现）统一列于第十一章。
 
 ---
 
@@ -726,15 +726,15 @@ go vet ./...
 
 ### 11.4 规划与实现差异清单
 
-| 原规划（v1.1.0） | 当前实现（v1.2.0 校订） |
+| 原规划（v1.1.0） | 当前实现（v1.3.0 校订） |
 | :--- | :--- |
 | Element Plus + Vxe-Table 4.x | Naive UI 2.45 + lucide-vue-next；无 Vxe-Table / Element Plus 依赖 |
 | 内置“精简样板”若干款 | 约 329 款机型（11 通用 + 275 华为 S + 43 华为 CE）、21 接口规格、25 线卡 |
 | `config.json` 保存端口/日志阈值 | 不生成配置文件，全部通过命令行 flag |
 | 无头 PDF 为“预留接口” | 已实现自动探测 + `--print-to-pdf` 渲染 A3/A4 横版 |
 | 顶部/侧栏等布局由 `AppShell` 承担 | `AppShell` 仅做视图切换；布局在 `WorkspaceView.vue` |
-| 缩略小地图 | 未实现 |
-| 撤销/重做、框选、右键菜单 | 未实现（X6 只启用 `Export` + `Snapline`；仅有单击/双击/`Esc`） |
+| 缩略小地图 | 已实现可交互 SVG 小地图（D6，拖拽平移 + 视口框联动） |
+| 撤销/重做、框选、右键菜单 | 已实现：X6 `History`（Ctrl+Z/Ctrl+Y 坐标级撤销重做）+ `Selection`（多选 + 框选）+ 完整右键菜单 |
 | `handler_*.go`、`bom_svc.go` 等文件 | 未拆分；handler 内联于 `router.go`，BOM 汇总在 `link_svc.go` |
 | 项目级 API 仅列部分端点 | 实际 50 条，含拓扑还原 3 端点、PDF、工程设置/克隆、线卡 CRUD 等（见 9.1/9.2） |
 | Go 1.22+ / `glebarez/sqlite` | Go 1.24 / `glebarez/go-sqlite`（纯 Go modernc 栈） |
@@ -745,5 +745,5 @@ go vet ./...
 2. **前端状态**：Pinia 状态全部在内存，无 localStorage / 持久化插件；刷新页面后由 `initGlobalData()` + `openProject()` 从后端 SQLite 重建。
 3. **实时同步粒度**：WS 只推送 `EVENT_PROJECT_UPDATED` + `scope`，前端收到后执行 `reloadProjectAll()` 全量重拉；工程规模很大时可考虑按 scope 增量更新。
 4. **PDF 依赖本机浏览器**：未安装 Edge/Chrome 时 PDF 导出报错，需回退到 PNG/SVG；服务端部署在容器或无 GUI 环境时需自行安装浏览器。
-5. **数据库演进**：DDL 均为 `CREATE TABLE IF NOT EXISTS`，依靠幂等播种而非版本号迁移表；后续字段变更需补充显式迁移逻辑。
+5. **数据库演进**：工程库与全局库均已采用 `PRAGMA user_version` 版本化迁移表（`internal/database/migrations.go`），升级前自动在 `backups/_migrations/` 落盘预迁移快照；旧版无版本号工程文件首次打开时自动完成迁移。
 6. **测试建议**：为 `link_svc` 空间分类、`topology_plan_svc` 预检/还原、`lld_export_svc` Sheet 结构补充独立单测，降低对端到端测试的单一依赖。

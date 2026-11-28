@@ -839,28 +839,37 @@ func (s *DeviceService) SwitchInterfaceRateWithConfirm(projectID, interfaceID, n
 			l := links[0]
 			var opticMap map[string]model.OpticModuleDict
 			var fiberMap map[string]model.FiberTypeDict
+			dictOK := s.devCenter == nil // no devCenter means the whole path is already degraded; keep legacy behaviour
 			if s.devCenter != nil {
-				opticMap, fiberMap, _ = s.devCenter.GetMediaDicts()
+				var dictErr error
+				opticMap, fiberMap, dictErr = s.devCenter.GetMediaDicts()
+				dictOK = dictErr == nil
+				if dictErr != nil {
+					res.Warnings = append(res.Warnings, "光模块/光纤字典加载失败，已跳过速率切换后的介质复核，请稍后手动执行自检: "+dictErr.Error())
+					logger.Warn("device_svc", "SwitchInterfaceRate re-validate skipped, media dict load failed: %v", dictErr)
+				}
 			}
-			valRes := ValidateLinkMedia(LinkMediaContext{
-				SrcHostname:       l.SrcHostname,
-				SrcPortName:       l.SrcPortName,
-				SrcConnector:      l.SrcConnector,
-				SrcPortRate:       l.SrcPortRate,
-				SrcSupportedRates: l.SrcSupportedRates,
-				DstHostname:       l.DstHostname,
-				DstPortName:       l.DstPortName,
-				DstConnector:      l.DstConnector,
-				DstPortRate:       l.DstPortRate,
-				DstSupportedRates: l.DstSupportedRates,
-				PartCategory:      l.PartCategory,
-				SrcOpticType:      l.SrcOpticType,
-				DstOpticType:      l.DstOpticType,
-				FiberType:         l.FiberType,
-				SpaceType:         l.SpaceType,
-			}, opticMap, fiberMap)
-			res.Warnings = append(res.Warnings, valRes.Errors...)
-			res.Warnings = append(res.Warnings, valRes.Warnings...)
+			if dictOK {
+				valRes := ValidateLinkMedia(LinkMediaContext{
+					SrcHostname:       l.SrcHostname,
+					SrcPortName:       l.SrcPortName,
+					SrcConnector:      l.SrcConnector,
+					SrcPortRate:       l.SrcPortRate,
+					SrcSupportedRates: l.SrcSupportedRates,
+					DstHostname:       l.DstHostname,
+					DstPortName:       l.DstPortName,
+					DstConnector:      l.DstConnector,
+					DstPortRate:       l.DstPortRate,
+					DstSupportedRates: l.DstSupportedRates,
+					PartCategory:      l.PartCategory,
+					SrcOpticType:      l.SrcOpticType,
+					DstOpticType:      l.DstOpticType,
+					FiberType:         l.FiberType,
+					SpaceType:         l.SpaceType,
+				}, opticMap, fiberMap)
+				res.Warnings = append(res.Warnings, valRes.Errors...)
+				res.Warnings = append(res.Warnings, valRes.Warnings...)
+			}
 			if !strings.EqualFold(l.SrcPortRate, l.DstPortRate) && l.SrcPortRate != "" && l.DstPortRate != "" {
 				res.Warnings = append(res.Warnings, fmt.Sprintf("当前连线两端端口速率不一致 (%s ↔ %s)，请记得同步调整对端或模块型号", l.SrcPortRate, l.DstPortRate))
 			}
@@ -1826,34 +1835,43 @@ func (s *DeviceService) ChangeDeviceTemplate(projectID, deviceID string, req mod
 	if len(migratedLinkIDs) > 0 {
 		var opticMap map[string]model.OpticModuleDict
 		var fiberMap map[string]model.FiberTypeDict
+		dictOK := s.devCenter == nil
 		if s.devCenter != nil {
-			opticMap, fiberMap, _ = s.devCenter.GetMediaDicts()
-		}
-		for _, lid := range migratedLinkIDs {
-			ls, lErr := queryEnrichedLinks(pdb, "l.id = ?", []any{lid})
-			if lErr != nil || len(ls) == 0 {
-				continue
+			var dictErr error
+			opticMap, fiberMap, dictErr = s.devCenter.GetMediaDicts()
+			dictOK = dictErr == nil
+			if dictErr != nil {
+				warnings = append(warnings, "光模块/光纤字典加载失败，已跳过模板迁移后的介质复核，请稍后手动执行自检: "+dictErr.Error())
+				logger.Warn("device_svc", "ChangeDeviceTemplate re-validate skipped, media dict load failed: %v", dictErr)
 			}
-			l := ls[0]
-			vr := ValidateLinkMedia(LinkMediaContext{
-				SrcHostname:       l.SrcHostname,
-				SrcPortName:       l.SrcPortName,
-				SrcConnector:      l.SrcConnector,
-				SrcPortRate:       l.SrcPortRate,
-				SrcSupportedRates: l.SrcSupportedRates,
-				DstHostname:       l.DstHostname,
-				DstPortName:       l.DstPortName,
-				DstConnector:      l.DstConnector,
-				DstPortRate:       l.DstPortRate,
-				DstSupportedRates: l.DstSupportedRates,
-				PartCategory:      l.PartCategory,
-				SrcOpticType:      l.SrcOpticType,
-				DstOpticType:      l.DstOpticType,
-				FiberType:         l.FiberType,
-				SpaceType:         l.SpaceType,
-			}, opticMap, fiberMap)
-			for _, e := range vr.Errors {
-				warnings = append(warnings, fmt.Sprintf("[%s:%s ↔ %s:%s] %s", l.SrcHostname, l.SrcPortName, l.DstHostname, l.DstPortName, e))
+		}
+		if dictOK {
+			for _, lid := range migratedLinkIDs {
+				ls, lErr := queryEnrichedLinks(pdb, "l.id = ?", []any{lid})
+				if lErr != nil || len(ls) == 0 {
+					continue
+				}
+				l := ls[0]
+				vr := ValidateLinkMedia(LinkMediaContext{
+					SrcHostname:       l.SrcHostname,
+					SrcPortName:       l.SrcPortName,
+					SrcConnector:      l.SrcConnector,
+					SrcPortRate:       l.SrcPortRate,
+					SrcSupportedRates: l.SrcSupportedRates,
+					DstHostname:       l.DstHostname,
+					DstPortName:       l.DstPortName,
+					DstConnector:      l.DstConnector,
+					DstPortRate:       l.DstPortRate,
+					DstSupportedRates: l.DstSupportedRates,
+					PartCategory:      l.PartCategory,
+					SrcOpticType:      l.SrcOpticType,
+					DstOpticType:      l.DstOpticType,
+					FiberType:         l.FiberType,
+					SpaceType:         l.SpaceType,
+				}, opticMap, fiberMap)
+				for _, e := range vr.Errors {
+					warnings = append(warnings, fmt.Sprintf("[%s:%s ↔ %s:%s] %s", l.SrcHostname, l.SrcPortName, l.DstHostname, l.DstPortName, e))
+				}
 			}
 		}
 	}

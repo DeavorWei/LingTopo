@@ -191,6 +191,7 @@ export interface ProjectLink {
   src_port_name: string
   src_connector: string
   src_port_rate: string
+  src_supported_rates: string[]
 
   dst_hostname: string
   dst_model: string
@@ -201,6 +202,7 @@ export interface ProjectLink {
   dst_port_name: string
   dst_connector: string
   dst_port_rate: string
+  dst_supported_rates: string[]
 
   media_warning: string
 }

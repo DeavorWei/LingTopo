@@ -591,6 +591,14 @@ func (s *LinkService) UpdateLink(projectID, linkID string, in CreateLinkInput) (
 	if err != nil || len(res) == 0 {
 		return nil, fmt.Errorf("读取更新后的连线失败")
 	}
+	// Surface the rate negotiation notice to the caller exactly like CreateLinks does
+	// (media_warning is the UI's channel for non-blocking negotiation hints).
+	if rateWarn != "" {
+		if res[0].MediaWarning != "" {
+			res[0].MediaWarning += "；"
+		}
+		res[0].MediaWarning += rateWarn
+	}
 	return &res[0], nil
 }
 

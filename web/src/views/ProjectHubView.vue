@@ -377,6 +377,15 @@ const filteredProjects = computed(() => {
     : [...store.projects]
   if (sortBy.value === 'name') {
     list.sort((a, b) => a.name.localeCompare(b.name, 'zh-CN'))
+  } else {
+    // "按更新时间排序" must actually sort: newest updated_at first, falling back to
+    // last_opened_at, instead of keeping the backend's last_opened_at arrival order.
+    list.sort((a, b) => {
+      const ta = a.updated_at || a.last_opened_at || ''
+      const tb = b.updated_at || b.last_opened_at || ''
+      if (ta !== tb) return tb > ta ? 1 : -1
+      return a.name.localeCompare(b.name, 'zh-CN')
+    })
   }
   return list
 })

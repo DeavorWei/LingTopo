@@ -328,7 +328,7 @@ func EvaluateHealthCheck(
 			SpaceType:         l.SpaceType,
 		}, opticMap, fiberMap)
 
-		confirmed := strings.Contains(l.Remark, "[人工确认]")
+		confirmedNotes := parseManualConfirmedNotes(l.Remark)
 		for _, errMsg := range valRes.Errors {
 			ruleID := "R-08"
 			ruleName := "模块、光纤、连接器不一致"
@@ -338,6 +338,10 @@ func EvaluateHealthCheck(
 			}
 			sev := "error"
 			msg := fmt.Sprintf("连线 [%s]：%s", linkLabel, errMsg)
+			// [人工确认] only downgrades the SPECIFIC errors recorded when the link was
+			// force-saved (remark carries the exact error text after the marker), never
+			// unrelated or newly introduced mismatches.
+			confirmed := matchManualConfirm(confirmedNotes, errMsg)
 			if confirmed {
 				sev = "info"
 				msg = fmt.Sprintf("连线 [%s]：[已人工确认] %s", linkLabel, errMsg)
@@ -585,6 +589,49 @@ func evaluateHAClusterAndLAGHealth(
 			})
 		}
 	}
+}
+
+// parseManualConfirmedNotes extracts the error texts recorded after each "[人工确认]" marker in a
+// link remark. Force-saved links store the exact validation error(s) after the marker (see
+// CreateLinks/UpdateLink), so manual confirmation can be bound to those specific errors.
+func parseManualConfirmedNotes(remark string) []string {
+	const marker = "[人工确认]"
+	var notes []string
+	rest := remark
+	for {
+		idx := strings.Index(rest, marker)
+		if idx < 0 {
+			break
+		}
+		rest = rest[idx+len(marker):]
+		end := len(rest)
+		if p := strings.Index(rest, " | "); p >= 0 {
+			end = p
+		}
+		if q := strings.Index(rest, marker); q >= 0 && q < end {
+			end = q
+		}
+		seg := strings.TrimSpace(rest[:end])
+		if seg != "" {
+			notes = append(notes, seg)
+		}
+		if end >= len(rest) {
+			break
+		}
+		rest = rest[end:]
+	}
+	return notes
+}
+
+// matchManualConfirm reports whether errMsg was covered by one of the recorded manual-confirm
+// notes (substring match in both directions tolerates the "；"-joined multi-error format).
+func matchManualConfirm(notes []string, errMsg string) bool {
+	for _, n := range notes {
+		if strings.Contains(n, errMsg) || strings.Contains(errMsg, n) {
+			return true
+		}
+	}
+	return false
 }
 
 func evaluateMgmtIPHealth(

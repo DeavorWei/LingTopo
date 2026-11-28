@@ -280,7 +280,7 @@ func (s *ExportCenterService) BuildDeliveryPackage(projectID string, opts model.
 
 	if strings.Contains(opts.TopologySVGMarkup, "<svg") {
 		svgFile := fmt.Sprintf("04_%s_物理拓扑矢量图.svg", sanitizeFilename(proj.Name))
-		addEntry(svgFile, []byte(opts.TopologySVGMarkup))
+		addEntry(svgFile, []byte(sanitizeSVGMarkup(opts.TopologySVGMarkup)))
 		manifestLines = append(manifestLines, fmt.Sprintf("- %s (可缩放矢量拓扑图)", svgFile))
 	}
 

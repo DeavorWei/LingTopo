@@ -267,13 +267,55 @@ func TestAuditFixes_DeliverySheetToggles_BOMPlannedMeters_Aliases_ManualConfirm(
 		t.Fatalf("expected forced mismatched SM/MM link created with [人工确认], got %+v err=%v", created, err)
 	}
 
-	// Health check downgrades R-08/R-09 to info instead of error
+	// Health check downgrades the SPECIFIC confirmed errors to info instead of error
 	hc, err := healthSvc.RunHealthCheck(proj.ID)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if hc.ErrorCount != 0 {
 		t.Fatalf("expected [人工确认] cross-room multimode to downgrade R-08 to info (ErrorCount=0), got %+v", hc.Issues)
+	}
+	downgraded := false
+	for _, iss := range hc.Issues {
+		if iss.RuleID == "R-08" && iss.Severity == "info" && strings.Contains(iss.Message, "[已人工确认]") {
+			downgraded = true
+		}
+	}
+	if !downgraded {
+		t.Fatalf("expected an R-08 issue downgraded to info with [已人工确认] marker, got %+v", hc.Issues)
+	}
+
+	// Hand-written bare "[人工确认]" remark NOT bound to the concrete error must NOT downgrade it
+	if _, err := linkSvc.UpdateLink(proj.ID, created[0].ID, CreateLinkInput{
+		SrcDeviceID:    d1.ID,
+		SrcInterfaceID: p1.ID,
+		DstDeviceID:    d2.ID,
+		DstInterfaceID: p2.ID,
+		PartCategory:   "optic_fiber",
+		SrcOpticType:   "10G-SFP+-LR (单模)",
+		DstOpticType:   "10G-SFP+-SR (多模)",
+		FiberType:      "LC-LC OM3多模双芯光纤",
+		CableLength:    &lenPlanned,
+		Remark:         "备注里随手写了 [人工确认]",
+		ForceOverride:  true,
+	}); err != nil {
+		t.Fatalf("expected forced update with unrelated manual-confirm remark to succeed, got: %v", err)
+	}
+	hc2, err := healthSvc.RunHealthCheck(proj.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	foundUnconfirmedR08 := false
+	for _, iss := range hc2.Issues {
+		if iss.RuleID == "R-08" && iss.Severity == "info" {
+			t.Fatalf("unbound hand-written [人工确认] must not downgrade R-08 to info, got %+v", iss)
+		}
+		if iss.RuleID == "R-08" && iss.Severity == "error" {
+			foundUnconfirmedR08 = true
+		}
+	}
+	if !foundUnconfirmedR08 {
+		t.Fatalf("expected R-08 severity=error after replacing remark with unbound [人工确认], got %+v", hc2.Issues)
 	}
 
 	// Update non-media field (cable_length) without ForceOverride must succeed on [人工确认] link
@@ -380,13 +422,17 @@ func TestAuditFixes_StarterTrim_AnnotationPatch_SVGSanitize_DiffSerial_FilteredT
 		t.Fatalf("expected partial annotation patch to preserve X=250/Y=400, got %+v err=%v", updatedAnn, err)
 	}
 
-	// sanitizeSVGMarkup strips XSS payloads
-	dirtySVG := `<svg xmlns="http://www.w3.org/2000/svg" onload="alert(1)"><script>alert(2)</script><foreignObject><div>x</div></foreignObject><a xlink:href="javascript:alert(3)"><rect width="10" height="10"/></a></svg>`
+	// sanitizeSVGMarkup strips XSS payloads but PRESERVES foreignObject blocks
+	// (draw.io/Inkscape text labels live inside them) with their dangerous inner content removed.
+	dirtySVG := `<svg xmlns="http://www.w3.org/2000/svg" onload="alert(1)"><script>alert(2)</script><foreignObject><div>x</div></foreignObject><a xlink:href="javascript:alert(3)"><rect width="10" height="10"/></a><a xlink:href="&#106;avascript:alert(4)"><rect width="10" height="10"/></a><style>.e{fill:url("file:///etc/passwd")}</style><style>.f{fill:url(javascript:alert(5))}</style></svg>`
 	cleanSVG := sanitizeSVGMarkup(dirtySVG)
-	for _, bad := range []string{"<script", "<foreignObject", "onload=", "javascript:"} {
+	for _, bad := range []string{"<script", "onload=", "javascript:", "file:", "alert("} {
 		if strings.Contains(strings.ToLower(cleanSVG), strings.ToLower(bad)) {
 			t.Fatalf("expected sanitizeSVGMarkup to strip %q, got %s", bad, cleanSVG)
 		}
+	}
+	if !strings.Contains(cleanSVG, "<foreignObject") || !strings.Contains(cleanSVG, "<div>x</div>") {
+		t.Fatalf("expected foreignObject content to be preserved after sanitization, got %s", cleanSVG)
 	}
 
 	// DesignDiff tracks SerialNo changes
@@ -430,5 +476,100 @@ func TestAuditFixes_StarterTrim_AnnotationPatch_SVGSanitize_DiffSerial_FilteredT
 	rows, _ := fwWB.GetRows("设备位置台账")
 	if len(rows) != 2 {
 		t.Fatalf("expected 1 filtered device row + header = 2 rows, got %d (%v)", len(rows), rows)
+	}
+}
+
+// TestAuditFixes_HARulesR12R13_PositiveCases covers HA rule positive cases that previously had
+// no e2e assertions at all: R-12 (DAD without peer-link) and R-13 (single stack-link).
+func TestAuditFixes_HARulesR12R13_PositiveCases(t *testing.T) {
+	_, _, _, projSvc, devSvc, _, linkSvc, healthSvc, _, _, _, _ := setupPhase5Env(t)
+
+	proj, err := projSvc.CreateProject(&model.ProjectRegistry{Name: "HARulesAudit"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	u1, u2, u3, u4 := 1, 2, 3, 4
+	d1, err := devSvc.CreateDevice(proj.ID, CreateDeviceRequest{Hostname: "STK-01", TemplateID: "builtin_sw_24ge_4x", Region: "R1", Room: "RM1", Cabinet: "A01", UStart: &u1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	d2, err := devSvc.CreateDevice(proj.ID, CreateDeviceRequest{Hostname: "STK-02", TemplateID: "builtin_sw_24ge_4x", Region: "R1", Room: "RM1", Cabinet: "A01", UStart: &u2})
+	if err != nil {
+		t.Fatal(err)
+	}
+	d3, err := devSvc.CreateDevice(proj.ID, CreateDeviceRequest{Hostname: "DAD-01", TemplateID: "builtin_sw_24ge_4x", Region: "R1", Room: "RM1", Cabinet: "A02", UStart: &u3})
+	if err != nil {
+		t.Fatal(err)
+	}
+	d4, err := devSvc.CreateDevice(proj.ID, CreateDeviceRequest{Hostname: "DAD-02", TemplateID: "builtin_sw_24ge_4x", Region: "R1", Room: "RM1", Cabinet: "A02", UStart: &u4})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if1, _ := devSvc.ListDeviceInterfaces(proj.ID, d1.ID)
+	if2, _ := devSvc.ListDeviceInterfaces(proj.ID, d2.ID)
+	if3, _ := devSvc.ListDeviceInterfaces(proj.ID, d3.ID)
+	if4, _ := devSvc.ListDeviceInterfaces(proj.ID, d4.ID)
+	findPort := func(list []model.DeviceInterface, name string) string {
+		for _, p := range list {
+			if p.PortName == name {
+				return p.ID
+			}
+		}
+		t.Fatalf("port %s not found", name)
+		return ""
+	}
+
+	// Single stack-link between STK-01/STK-02 -> R-13 (no redundancy)
+	if _, err := linkSvc.CreateLinks(proj.ID, []CreateLinkInput{{
+		SrcDeviceID: d1.ID, SrcInterfaceID: findPort(if1, "10GE1/0/1"),
+		DstDeviceID: d2.ID, DstInterfaceID: findPort(if2, "10GE1/0/1"),
+		PartCategory: "stack_cable", LinkUsage: "stack-link", ForceOverride: true,
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	// Isolated DAD link without peer-link -> R-12
+	if _, err := linkSvc.CreateLinks(proj.ID, []CreateLinkInput{{
+		SrcDeviceID: d3.ID, SrcInterfaceID: findPort(if3, "ETH"),
+		DstDeviceID: d4.ID, DstInterfaceID: findPort(if4, "ETH"),
+		PartCategory: "rj45_cable", LinkUsage: "dad",
+	}}); err != nil {
+		t.Fatal(err)
+	}
+
+	hc, err := healthSvc.RunHealthCheck(proj.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var sawR12, sawR13 bool
+	for _, iss := range hc.Issues {
+		switch iss.RuleID {
+		case "R-12":
+			sawR12 = true
+			if iss.Severity != "warning" || !strings.Contains(iss.Message, "DAD-01") || !strings.Contains(iss.Message, "peer-link") {
+				t.Fatalf("unexpected R-12 issue content: %+v", iss)
+			}
+		case "R-13":
+			sawR13 = true
+			if iss.Severity != "warning" || !strings.Contains(iss.Message, "STK-01") || !strings.Contains(iss.Message, "stack-link") {
+				t.Fatalf("unexpected R-13 issue content: %+v", iss)
+			}
+		}
+	}
+	if !sawR12 || !sawR13 {
+		t.Fatalf("expected both R-12 and R-13 positive-case issues, got R12=%v R13=%v issues=%+v", sawR12, sawR13, hc.Issues)
+	}
+}
+
+// TestAuditFixes_A9OverviewPNGScaleFillsWidth pins A9 acceptance: small topology captures
+// (<600px wide) must be up-scaled enough to fill Sheet 1's 960px overview area.
+func TestAuditFixes_A9OverviewPNGScaleFillsWidth(t *testing.T) {
+	small := makeSamplePNGDataURL(400, 200)
+	scale := computeOverviewPNGScale(decodeDataURLPNG(small))
+	if scale < 960.0/400.0 {
+		t.Fatalf("expected 400px-wide capture to scale up to fill 960px (>=2.4), got %v", scale)
+	}
+	tiny := makeSamplePNGDataURL(1024, 4096)
+	if s := computeOverviewPNGScale(decodeDataURLPNG(tiny)); s > 620.0/1024.0+0.001 {
+		t.Fatalf("expected tall capture to stay height-bound, got %v", s)
 	}
 }

@@ -409,19 +409,78 @@ func BuildRackElevationSVG(proj *model.ProjectRegistry, tb *model.TitleBlockConf
 
 var (
 	reSVGScriptBlock        = regexp.MustCompile(`(?is)<\s*script\b[^>]*>.*?<\s*/\s*script\s*>|<\s*script\b[^>]*\/?>`)
-	reSVGForeignObjectBlock = regexp.MustCompile(`(?is)<\s*foreignObject\b[^>]*>.*?<\s*/\s*foreignObject\s*>|<\s*foreignObject\b[^>]*\/?>`)
 	reSVGIframeBlock        = regexp.MustCompile(`(?is)<\s*(?:iframe|object|embed|meta|link)\b[^>]*>.*?<\s*/\s*(?:iframe|object|embed|meta|link)\s*>|<\s*(?:iframe|object|embed|meta|link)\b[^>]*\/?>`)
 	reSVGEventAttr          = regexp.MustCompile(`(?is)\s+on[a-z0-9_-]+\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)`)
-	reSVGJavascriptHref     = regexp.MustCompile(`(?is)((?:xlink:)?href\s*=\s*["']\s*)javascript:[^"']*`)
+	// RE2 has no backreferences, so quoted/unquoted values are captured via separate branches.
+	reSVGAnyHref            = regexp.MustCompile(`(?is)((?:xlink:)?(?:href|src)\s*=\s*)(?:"([^"]*)"|'([^']*)'|([^\s>]+))`)
+	reSVGStyleURL           = regexp.MustCompile(`(?i)url\(\s*(?:"([^"]*)"|'([^']*)'|([^)'"]*))\s*\)`)
 )
 
-// sanitizeSVGMarkup removes active scripts, foreignObject HTML embeds, inline event handlers, and javascript: URIs from uploaded SVG before headless rendering.
-func sanitizeSVGMarkup(raw string) string {
+// unsafeSVGURI reports whether a URI value (href/src/url()) is dangerous after decoding HTML
+// entities, so `&#106;avascript:` and similar encodings cannot smuggle a scheme past the filter.
+func unsafeSVGURI(raw string) bool {
+	t := strings.TrimSpace(strings.ToLower(html.UnescapeString(raw)))
+	if strings.HasPrefix(t, "javascript:") || strings.HasPrefix(t, "vbscript:") || strings.HasPrefix(t, "file:") {
+		return true
+	}
+	if strings.HasPrefix(t, "data:") && !strings.HasPrefix(t, "data:image/") {
+		return true
+	}
+	return false
+}
+
+// firstNonEmptyGroup returns the first non-empty capture starting at idx.
+func firstNonEmptyGroup(sub []string, idx int) string {
+	for i := idx; i < len(sub); i++ {
+		if sub[i] != "" {
+			return sub[i]
+		}
+	}
+	return ""
+}
+
+// sanitizeSVGMarkupOnce performs a single sanitization pass over uploaded SVG before headless
+// rendering. foreignObject blocks are intentionally PRESERVED (draw.io/Inkscape text labels live
+// inside them): their inner scripts, event handlers, iframe/object/embed/meta/link tags and
+// dangerous URIs are stripped by the generic rules below just like any other SVG content.
+func sanitizeSVGMarkupOnce(raw string) string {
 	s := reSVGScriptBlock.ReplaceAllString(raw, "")
-	s = reSVGForeignObjectBlock.ReplaceAllString(s, "")
 	s = reSVGIframeBlock.ReplaceAllString(s, "")
 	s = reSVGEventAttr.ReplaceAllString(s, "")
-	s = reSVGJavascriptHref.ReplaceAllString(s, `${1}#`)
+	s = reSVGAnyHref.ReplaceAllStringFunc(s, func(m string) string {
+		sub := reSVGAnyHref.FindStringSubmatch(m)
+		if len(sub) == 5 {
+			val := firstNonEmptyGroup(sub, 2)
+			if unsafeSVGURI(val) {
+				return sub[1] + `"#"`
+			}
+		}
+		return m
+	})
+	s = reSVGStyleURL.ReplaceAllStringFunc(s, func(m string) string {
+		sub := reSVGStyleURL.FindStringSubmatch(m)
+		if len(sub) == 4 {
+			val := firstNonEmptyGroup(sub, 1)
+			if unsafeSVGURI(val) {
+				return "url(#)"
+			}
+		}
+		return m
+	})
+	return s
+}
+
+// sanitizeSVGMarkup sanitizes repeatedly until the output is stable (defence in depth against
+// decomposed / nested payloads that only surface after earlier strips).
+func sanitizeSVGMarkup(raw string) string {
+	s := raw
+	for i := 0; i < 5; i++ {
+		next := sanitizeSVGMarkupOnce(s)
+		if next == s {
+			return s
+		}
+		s = next
+	}
 	return s
 }
 

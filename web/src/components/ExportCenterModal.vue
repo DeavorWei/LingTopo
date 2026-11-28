@@ -79,20 +79,17 @@
             <div class="dc-title">物理拓扑架构图</div>
             <div class="dc-desc">自动套用 A6 工程图签与所选纸张幅面 ({{ paperSize }} 横版)，支持矢量 SVG 与多倍率白底 PNG。</div>
             <div class="dc-btns">
-              <n-tooltip :disabled="hasHeadlessPDF" trigger="hover">
-                <template #trigger>
-                  <n-button
-                    size="small"
-                    type="primary"
-                    :disabled="!hasHeadlessPDF"
-                    :loading="busy === 'topo_pdf'"
-                    @click="handleTopoPDF"
-                  >
-                    导出拓扑 PDF ({{ paperSize }})
-                  </n-button>
-                </template>
-                未检测到本机 Chrome/Edge，无法导出 PDF，请使用矢量 SVG 或 PNG
-              </n-tooltip>
+              <!-- Align with WorkspaceView: hide PDF actions entirely when no headless browser
+                   is available instead of showing a disabled button with a tooltip. -->
+              <n-button
+                v-if="hasHeadlessPDF"
+                size="small"
+                type="primary"
+                :loading="busy === 'topo_pdf'"
+                @click="handleTopoPDF"
+              >
+                导出拓扑 PDF ({{ paperSize }})
+              </n-button>
               <n-button size="small" secondary @click="handleTopoSVG">导出矢量 SVG</n-button>
               <n-button size="small" secondary @click="handleTopoPNG(2)">导出 2x PNG</n-button>
               <n-button size="small" secondary @click="handleTopoPNG(4)">导出 4x PNG</n-button>
@@ -103,20 +100,15 @@
             <div class="dc-title">机柜立面安装布置图 (A11)</div>
             <div class="dc-desc">独立生成 U 位标尺、色标设备块、功耗与承重汇总及工程图签的矢量安装立面图。</div>
             <div class="dc-btns">
-              <n-tooltip :disabled="hasHeadlessPDF" trigger="hover">
-                <template #trigger>
-                  <n-button
-                    size="small"
-                    type="primary"
-                    :disabled="!hasHeadlessPDF"
-                    :loading="busy === 'rack_pdf'"
-                    @click="handleRackPDF"
-                  >
-                    导出机柜立面 PDF ({{ paperSize }})
-                  </n-button>
-                </template>
-                未检测到本机 Chrome/Edge，无法导出 PDF，请使用矢量 SVG
-              </n-tooltip>
+              <n-button
+                v-if="hasHeadlessPDF"
+                size="small"
+                type="primary"
+                :loading="busy === 'rack_pdf'"
+                @click="handleRackPDF"
+              >
+                导出机柜立面 PDF ({{ paperSize }})
+              </n-button>
               <n-button size="small" secondary :loading="busy === 'rack_svg'" @click="handleRackSVG">
                 导出机柜立面 SVG
               </n-button>
@@ -208,7 +200,6 @@ import {
   NDivider,
   NDataTable,
   NTag,
-  NTooltip,
   useMessage,
   type DataTableColumns
 } from 'naive-ui'
@@ -398,25 +389,33 @@ async function handleTopoPDF() {
 
 async function handleTopoSVG() {
   if (!store.currentProject) return
-  const svg = await props.captureSVG()
-  if (!svg) {
-    message.warning('当前拓扑画布为空')
-    return
+  try {
+    const svg = await props.captureSVG()
+    if (!svg) {
+      message.warning('当前拓扑画布为空')
+      return
+    }
+    const blob = new Blob([svg], { type: 'image/svg+xml;charset=utf-8' })
+    const url = URL.createObjectURL(blob)
+    triggerUri(url, `${store.currentProject.name}_物理拓扑矢量图.svg`)
+    setTimeout(() => URL.revokeObjectURL(url), 2000)
+  } catch (e: any) {
+    message.error(e?.message || '导出矢量 SVG 失败')
   }
-  const blob = new Blob([svg], { type: 'image/svg+xml;charset=utf-8' })
-  const url = URL.createObjectURL(blob)
-  triggerUri(url, `${store.currentProject.name}_物理拓扑矢量图.svg`)
-  setTimeout(() => URL.revokeObjectURL(url), 2000)
 }
 
 async function handleTopoPNG(scale: number) {
   if (!store.currentProject) return
-  const uri = await props.capturePNG(scale)
-  if (!uri) {
-    message.warning('当前拓扑画布为空')
-    return
+  try {
+    const uri = await props.capturePNG(scale)
+    if (!uri) {
+      message.warning('当前拓扑画布为空')
+      return
+    }
+    triggerUri(uri, `${store.currentProject.name}_物理拓扑图_${scale}x.png`)
+  } catch (e: any) {
+    message.error(e?.message || `导出 ${scale}x PNG 失败`)
   }
-  triggerUri(uri, `${store.currentProject.name}_物理拓扑图_${scale}x.png`)
 }
 
 async function handleRackSVG() {
