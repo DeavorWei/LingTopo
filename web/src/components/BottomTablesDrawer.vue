@@ -45,16 +45,34 @@
           <span>线缆与跨机房统计</span>
           <span class="pill-count tabular-nums">{{ store.bom.cable_purchase.length }}</span>
         </button>
+
+        <button
+          class="pill-btn"
+          :class="{ active: activeTab === 'oob' }"
+          @click="switchTab('oob')"
+        >
+          <ShieldAlert :size="13" />
+          <span>带外管理覆盖</span>
+          <span class="pill-count tabular-nums">{{ oobCoveredCount }}/{{ store.devices.length }}</span>
+        </button>
       </div>
 
       <div class="drawer-right-tools">
         <template v-if="!collapsed && activeTab === 'links'">
+          <n-select
+            v-model:value="linkUsageFilter"
+            :options="linkUsageFilterOptions"
+            size="small"
+            clearable
+            placeholder="全部用途"
+            style="width: 120px"
+          />
           <n-input
             v-model:value="linkSearch"
             size="small"
             clearable
             placeholder="过滤设备/机房/端口..."
-            style="width: 155px"
+            style="width: 145px"
           >
             <template #prefix><Search :size="13" class="text-muted" /></template>
           </n-input>
@@ -65,7 +83,7 @@
             type="primary"
             @click="$emit('batch-length-selected', selectedLinkIds)"
           >
-            批量设长度 ({{ selectedLinkIds.length }})
+            批量改连线 ({{ selectedLinkIds.length }})
           </n-button>
           <n-button size="small" secondary type="primary" @click="$emit('restore-topology')">
             <template #icon><Network :size="14" /></template>
@@ -78,6 +96,15 @@
         </template>
 
         <template v-if="!collapsed && activeTab === 'devices'">
+          <n-button
+            v-if="selectedDeviceRowIds.length > 0"
+            size="small"
+            secondary
+            type="primary"
+            @click="openBatchDevUpdateModal"
+          >
+            批量修改设备 ({{ selectedDeviceRowIds.length }})
+          </n-button>
           <n-input
             v-model:value="deviceSearch"
             size="small"
@@ -88,6 +115,20 @@
             <template #prefix><Search :size="13" class="text-muted" /></template>
           </n-input>
         </template>
+
+        <template v-if="!collapsed && activeTab === 'oob'">
+          <n-checkbox v-model:checked="oobOnlyMissing" size="small">仅显示未接入带外</n-checkbox>
+        </template>
+
+        <n-tooltip v-if="!collapsed" trigger="hover">
+          <template #trigger>
+            <n-button size="small" secondary :loading="exportingTab" @click="exportCurrentTabXLSX">
+              <template #icon><Download :size="13" /></template>
+              导出 .xlsx
+            </n-button>
+          </template>
+          将当前页签数据导出为 .xlsx 表格
+        </n-tooltip>
 
         <n-tooltip trigger="hover">
           <template #trigger>
@@ -115,13 +156,14 @@
       <!-- Tab 1: Devices Table -->
       <n-data-table
         v-if="activeTab === 'devices'"
+        v-model:checked-row-keys="selectedDeviceRowIds"
         :columns="deviceColumns"
         :data="filteredDevices"
         :row-key="(r: ProjectDevice) => r.id"
         size="small"
         striped
         :bordered="true"
-        :scroll-x="1320"
+        :scroll-x="1440"
         :max-height="tableBodyMaxHeight"
         :row-props="deviceRowProps"
         flex-height
@@ -216,18 +258,88 @@
           />
         </div>
       </div>
+
+      <!-- Tab 5: C8 Out-of-Band Management Coverage -->
+      <n-data-table
+        v-if="activeTab === 'oob'"
+        :columns="oobColumns"
+        :data="filteredOOBRows"
+        :row-key="(r: OOBRow) => r.device.id"
+        size="small"
+        striped
+        :bordered="true"
+        :max-height="tableBodyMaxHeight"
+        flex-height
+        style="height: 100%"
+      />
     </div>
+
+    <!-- C5 Batch Edit Selected Devices Modal -->
+    <n-modal v-model:show="batchDevModalVisible" preset="card" :title="`批量修改选中的 ${selectedDeviceRowIds.length} 台设备 (C5)`" style="width: min(560px, 94vw)">
+      <n-form label-placement="top" size="small">
+        <n-grid :cols="2" :x-gap="12">
+          <n-form-item-gi>
+            <template #label><n-checkbox v-model:checked="batchDevForm.applyRegion">修改区域</n-checkbox></template>
+            <n-select v-model:value="batchDevForm.region" :disabled="!batchDevForm.applyRegion" :options="regionOptions" filterable tag clearable />
+          </n-form-item-gi>
+          <n-form-item-gi>
+            <template #label><n-checkbox v-model:checked="batchDevForm.applyRoom">修改机房</n-checkbox></template>
+            <n-select v-model:value="batchDevForm.room" :disabled="!batchDevForm.applyRoom" :options="roomOptions" filterable tag clearable />
+          </n-form-item-gi>
+          <n-form-item-gi>
+            <template #label><n-checkbox v-model:checked="batchDevForm.applyCabinet">修改机柜</n-checkbox></template>
+            <n-input v-model:value="batchDevForm.cabinet" :disabled="!batchDevForm.applyCabinet" placeholder="如 A02" clearable />
+          </n-form-item-gi>
+          <n-form-item-gi>
+            <template #label><n-checkbox v-model:checked="batchDevForm.applyRole">修改角色</n-checkbox></template>
+            <n-input v-model:value="batchDevForm.role" :disabled="!batchDevForm.applyRole" placeholder="如 接入交换机" clearable />
+          </n-form-item-gi>
+          <n-form-item-gi>
+            <template #label><n-checkbox v-model:checked="batchDevForm.applyTier">修改网络层级</n-checkbox></template>
+            <n-select v-model:value="batchDevForm.tier" :disabled="!batchDevForm.applyTier" :options="tierOptions" clearable />
+          </n-form-item-gi>
+          <n-form-item-gi>
+            <template #label><n-checkbox v-model:checked="batchDevForm.applyStatus">修改状态</n-checkbox></template>
+            <n-select v-model:value="batchDevForm.status" :disabled="!batchDevForm.applyStatus" :options="statusOptions" />
+          </n-form-item-gi>
+        </n-grid>
+      </n-form>
+      <template #footer>
+        <div class="modal-footer-end">
+          <n-button @click="batchDevModalVisible = false">取消</n-button>
+          <n-button type="primary" :loading="savingBatchDev" @click="submitBatchDevUpdate">确认批量修改</n-button>
+        </div>
+      </template>
+    </n-modal>
   </div>
 </template>
 
 <script setup lang="ts">
-import { ref, computed, h, watch } from 'vue'
-import { NInput, NButton, NDataTable, NTag, NTooltip, useMessage, useDialog, type DataTableColumns } from 'naive-ui'
+import { ref, reactive, computed, h, watch } from 'vue'
+import {
+  NInput,
+  NButton,
+  NDataTable,
+  NTag,
+  NTooltip,
+  NSelect,
+  NCheckbox,
+  NModal,
+  NForm,
+  NFormItemGi,
+  NGrid,
+  useMessage,
+  useDialog,
+  useNotification,
+  type DataTableColumns
+} from 'naive-ui'
 import {
   Server,
   Cable,
   Cpu,
   Route,
+  ShieldAlert,
+  Download,
   Search,
   Plus,
   ChevronUp,
@@ -242,6 +354,7 @@ import type {
   CablePurchaseBOMItem,
   CrossCabinetRouteItem,
   CrossRoomRouteItem,
+  DeviceStatus,
   OpticsBOMItem,
   OpticsDeviceDetailItem,
   ProjectDevice,
@@ -252,6 +365,7 @@ const emit = defineEmits<{
   (e: 'edit-device', dev: ProjectDevice): void
   (e: 'config-chassis', dev: ProjectDevice): void
   (e: 'create-link'): void
+  (e: 'create-mgmt-link', devId: string): void
   (e: 'edit-link', link: ProjectLink): void
   (e: 'batch-length-selected', ids: string[]): void
   (e: 'restore-topology'): void
@@ -261,6 +375,7 @@ const emit = defineEmits<{
 const store = useWorkspaceStore()
 const message = useMessage()
 const dialog = useDialog()
+const notification = useNotification()
 
 const DRAWER_PREFS_KEY = 'lingtopo_drawer_prefs_v1'
 function loadDrawerPrefs() {
@@ -270,7 +385,12 @@ function loadDrawerPrefs() {
     if (!raw) return { tab: 'links' as const, collapsed: false, height: 270 }
     const p = JSON.parse(raw)
     return {
-      tab: (['devices', 'links', 'optics', 'cables'].includes(p.tab) ? p.tab : 'links') as 'devices' | 'links' | 'optics' | 'cables',
+      tab: (['devices', 'links', 'optics', 'cables', 'oob'].includes(p.tab) ? p.tab : 'links') as
+        | 'devices'
+        | 'links'
+        | 'optics'
+        | 'cables'
+        | 'oob',
       collapsed: !!p.collapsed,
       height: typeof p.height === 'number' && p.height >= 200 ? p.height : 270
     }
@@ -280,12 +400,25 @@ function loadDrawerPrefs() {
 }
 const initDrawerPrefs = loadDrawerPrefs()
 
-const activeTab = ref<'devices' | 'links' | 'optics' | 'cables'>(initDrawerPrefs.tab)
+const activeTab = ref<'devices' | 'links' | 'optics' | 'cables' | 'oob'>(initDrawerPrefs.tab)
 const collapsed = ref(initDrawerPrefs.collapsed)
 const drawerHeight = ref(initDrawerPrefs.height)
 const deviceSearch = ref('')
 const linkSearch = ref('')
+const linkUsageFilter = ref<string | null>(null)
+const oobOnlyMissing = ref(false)
+const exportingTab = ref(false)
 const selectedLinkIds = ref<string[]>([])
+const selectedDeviceRowIds = ref<string[]>([])
+
+const linkUsageFilterOptions = [
+  { label: 'normal (业务)', value: 'normal' },
+  { label: 'mgmt (带外管理)', value: 'mgmt' },
+  { label: 'console (串口)', value: 'console' },
+  { label: 'peer-link', value: 'peer-link' },
+  { label: 'dad', value: 'dad' },
+  { label: 'stack-link', value: 'stack-link' }
+]
 
 watch([activeTab, collapsed, drawerHeight], ([t, c, hVal]) => {
   if (typeof window !== 'undefined') {
@@ -337,17 +470,167 @@ const filteredDevices = computed(() => {
 
 const filteredLinks = computed(() => {
   const kw = linkSearch.value.trim().toLowerCase()
-  if (!kw) return store.links
-  return store.links.filter(
-    (l) =>
+  return store.links.filter((l) => {
+    if (linkUsageFilter.value && l.link_usage !== linkUsageFilter.value) return false
+    if (!kw) return true
+    return (
       l.src_hostname.toLowerCase().includes(kw) ||
       l.dst_hostname.toLowerCase().includes(kw) ||
       l.src_room.toLowerCase().includes(kw) ||
       l.dst_room.toLowerCase().includes(kw) ||
       l.link_usage.toLowerCase().includes(kw) ||
       l.link_group.toLowerCase().includes(kw)
-  )
+    )
+  })
 })
+
+interface OOBRow {
+  device: ProjectDevice
+  mgmtCount: number
+  peersSummary: string
+}
+
+const oobRows = computed<OOBRow[]>(() => {
+  const peerMap = new Map<string, string[]>()
+  for (const l of store.links) {
+    if (l.link_usage !== 'mgmt' && l.link_usage !== 'console') continue
+    const sList = peerMap.get(l.src_device_id) || []
+    sList.push(`[${l.link_usage}] ${l.src_port_name}→${l.dst_hostname}:${l.dst_port_name}`)
+    peerMap.set(l.src_device_id, sList)
+
+    const dList = peerMap.get(l.dst_device_id) || []
+    dList.push(`[${l.link_usage}] ${l.dst_port_name}→${l.src_hostname}:${l.src_port_name}`)
+    peerMap.set(l.dst_device_id, dList)
+  }
+  return store.devices.map((d) => {
+    const peers = peerMap.get(d.id) || []
+    return {
+      device: d,
+      mgmtCount: peers.length,
+      peersSummary: peers.join('；')
+    }
+  })
+})
+
+const oobCoveredCount = computed(() => oobRows.value.filter((r) => r.mgmtCount > 0).length)
+const filteredOOBRows = computed(() =>
+  oobOnlyMissing.value ? oobRows.value.filter((r) => r.mgmtCount === 0) : oobRows.value
+)
+
+async function exportCurrentTabXLSX() {
+  if (!store.currentProject) return
+  exportingTab.value = true
+  try {
+    await api.exportTableXLSX(store.currentProject.id, activeTab.value)
+    message.success('当前台账页签已导出为 .xlsx 文件')
+  } catch (e: any) {
+    message.error(e.message)
+  } finally {
+    exportingTab.value = false
+  }
+}
+
+const batchDevModalVisible = ref(false)
+const savingBatchDev = ref(false)
+const batchDevForm = reactive<{
+  applyRegion: boolean
+  region: string | null
+  applyRoom: boolean
+  room: string | null
+  applyCabinet: boolean
+  cabinet: string
+  applyRole: boolean
+  role: string
+  applyTier: boolean
+  tier: string | null
+  applyStatus: boolean
+  status: DeviceStatus
+}>({
+  applyRegion: false,
+  region: null,
+  applyRoom: false,
+  room: null,
+  applyCabinet: false,
+  cabinet: '',
+  applyRole: false,
+  role: '',
+  applyTier: false,
+  tier: null,
+  applyStatus: false,
+  status: 'new'
+})
+
+const regionOptions = computed(() => store.uniqueRegions.map((r) => ({ label: r, value: r })))
+const roomOptions = computed(() => store.uniqueRooms.map((r) => ({ label: r, value: r })))
+const tierOptions = [
+  { label: '出口', value: '出口' },
+  { label: '防火墙', value: '防火墙' },
+  { label: '路由器', value: '路由器' },
+  { label: '核心', value: '核心' },
+  { label: '汇聚', value: '汇聚' },
+  { label: '接入', value: '接入' },
+  { label: 'TOR', value: 'TOR' },
+  { label: '服务器', value: '服务器' },
+  { label: '存储', value: '存储' }
+]
+const statusOptions: { label: string; value: DeviceStatus }[] = [
+  { label: '新增 (新购)', value: 'new' },
+  { label: '利旧 (现有)', value: 'reused' },
+  { label: '搬迁', value: 'relocated' },
+  { label: '替换退网', value: 'retired' }
+]
+
+function openBatchDevUpdateModal() {
+  batchDevForm.applyRegion = false
+  batchDevForm.applyRoom = false
+  batchDevForm.applyCabinet = false
+  batchDevForm.applyRole = false
+  batchDevForm.applyTier = false
+  batchDevForm.applyStatus = false
+  batchDevModalVisible.value = true
+}
+
+async function submitBatchDevUpdate() {
+  if (!store.currentProject || selectedDeviceRowIds.value.length === 0) return
+  if (
+    !batchDevForm.applyRegion &&
+    !batchDevForm.applyRoom &&
+    !batchDevForm.applyCabinet &&
+    !batchDevForm.applyRole &&
+    !batchDevForm.applyTier &&
+    !batchDevForm.applyStatus
+  ) {
+    message.warning('请至少勾选一项要批量修改的字段')
+    return
+  }
+  savingBatchDev.value = true
+  try {
+    const res = await api.batchUpdateDevices(store.currentProject.id, {
+      device_ids: selectedDeviceRowIds.value,
+      region: batchDevForm.applyRegion ? batchDevForm.region || '' : undefined,
+      room: batchDevForm.applyRoom ? batchDevForm.room || '' : undefined,
+      cabinet: batchDevForm.applyCabinet ? batchDevForm.cabinet : undefined,
+      role: batchDevForm.applyRole ? batchDevForm.role : undefined,
+      tier: batchDevForm.applyTier ? batchDevForm.tier || '' : undefined,
+      status: batchDevForm.applyStatus ? batchDevForm.status : undefined
+    })
+    await store.reloadProjectAll()
+    batchDevModalVisible.value = false
+    selectedDeviceRowIds.value = []
+    message.success(`已批量更新 ${res.updated_count} 台设备`)
+    if (res.media_warnings?.length) {
+      notification.warning({
+        title: '跨机房介质核查提醒',
+        content: res.media_warnings.join('；'),
+        duration: 8000
+      })
+    }
+  } catch (e: any) {
+    message.error(e.message)
+  } finally {
+    savingBatchDev.value = false
+  }
+}
 
 function deviceRowProps(row: ProjectDevice) {
   return {
@@ -369,6 +652,7 @@ function usageTagType(u: string): 'error' | 'warning' | 'success' | 'default' {
 }
 
 const deviceColumns = computed<DataTableColumns<ProjectDevice>>(() => [
+  { type: 'selection', width: 42 },
   {
     title: '#',
     key: 'seq',
@@ -376,9 +660,9 @@ const deviceColumns = computed<DataTableColumns<ProjectDevice>>(() => [
     align: 'center',
     render: (_row, index) => index + 1
   },
-  { title: '区域', key: 'region', width: 110, ellipsis: { tooltip: true } },
-  { title: '机房', key: 'room', width: 120, ellipsis: { tooltip: true } },
-  { title: '机柜', key: 'cabinet', width: 85, align: 'center' },
+  { title: '区域', key: 'region', width: 110, sorter: 'default', ellipsis: { tooltip: true } },
+  { title: '机房', key: 'room', width: 120, sorter: 'default', ellipsis: { tooltip: true } },
+  { title: '机柜', key: 'cabinet', width: 85, sorter: 'default', align: 'center' },
   {
     title: 'U位区间',
     key: 'u_range_text',
@@ -399,13 +683,15 @@ const deviceColumns = computed<DataTableColumns<ProjectDevice>>(() => [
     title: '设备名称',
     key: 'hostname',
     minWidth: 150,
+    sorter: 'default',
     render: (row) => h('strong', { class: 'mono' }, row.hostname)
   },
-  { title: '角色', key: 'role', width: 105, ellipsis: { tooltip: true } },
+  { title: '角色', key: 'role', width: 105, sorter: 'default', ellipsis: { tooltip: true } },
   {
     title: '层级',
     key: 'tier',
     width: 82,
+    sorter: 'default',
     align: 'center',
     render: (row) => (row.tier ? h(NTag, { size: 'small', bordered: false }, { default: () => row.tier }) : '-')
   },
@@ -429,9 +715,10 @@ const deviceColumns = computed<DataTableColumns<ProjectDevice>>(() => [
   { title: '设备型号', key: 'model', minWidth: 180, ellipsis: { tooltip: true } },
   {
     title: '端口占用',
-    key: 'ports',
-    width: 90,
+    key: 'used_ports',
+    width: 96,
     align: 'center',
+    sorter: (a, b) => a.used_ports - b.used_ports,
     render: (row) => h('span', { class: 'tabular-nums' }, `${row.used_ports} / ${row.total_ports}`)
   },
   { title: '管理IP', key: 'mgmt_ip', width: 125, className: 'mono' },
@@ -541,7 +828,7 @@ const linkColumns = computed<DataTableColumns<ProjectLink>>(() => [
     ellipsis: { tooltip: true },
     render: (row) => `${row.src_room || '-'} / ${row.src_cabinet || '-'} ${row.src_u_text || ''}`
   },
-  { title: '源设备', key: 'src_hostname', width: 135, ellipsis: { tooltip: true } },
+  { title: '源设备', key: 'src_hostname', width: 135, sorter: 'default', ellipsis: { tooltip: true } },
   { title: '源接口', key: 'src_port_name', width: 115, className: 'mono' },
   {
     title: '源模块',
@@ -557,7 +844,7 @@ const linkColumns = computed<DataTableColumns<ProjectLink>>(() => [
     ellipsis: { tooltip: true },
     render: (row) => `${row.dst_room || '-'} / ${row.dst_cabinet || '-'} ${row.dst_u_text || ''}`
   },
-  { title: '目的设备', key: 'dst_hostname', width: 135, ellipsis: { tooltip: true } },
+  { title: '目的设备', key: 'dst_hostname', width: 135, sorter: 'default', ellipsis: { tooltip: true } },
   { title: '目的接口', key: 'dst_port_name', width: 115, className: 'mono' },
   {
     title: '目模块',
@@ -566,21 +853,23 @@ const linkColumns = computed<DataTableColumns<ProjectLink>>(() => [
     ellipsis: { tooltip: true },
     render: (row) => row.dst_optic_type || '-'
   },
-  { title: '逻辑组', key: 'link_group', width: 110, ellipsis: { tooltip: true } },
+  { title: '逻辑组', key: 'link_group', width: 110, sorter: 'default', ellipsis: { tooltip: true } },
   {
     title: '链路用途',
     key: 'link_usage',
     width: 105,
     align: 'center',
+    sorter: 'default',
     render: (row) =>
       h(NTag, { type: usageTagType(row.link_usage), size: 'small', bordered: false }, { default: () => row.link_usage })
   },
-  { title: '光纤/线缆类型', key: 'fiber_type', minWidth: 155, ellipsis: { tooltip: true } },
+  { title: '光纤/线缆类型', key: 'fiber_type', minWidth: 155, sorter: 'default', ellipsis: { tooltip: true } },
   {
     title: '长度(m)',
     key: 'cable_length',
     width: 102,
     align: 'center',
+    sorter: (a, b) => (a.cable_length ?? -1) - (b.cable_length ?? -1),
     render: (row) =>
       h('input', {
         class: ['inline-len-input', { empty: row.cable_length === null }],
@@ -627,42 +916,71 @@ const linkColumns = computed<DataTableColumns<ProjectLink>>(() => [
 
 const opticsTotalColumns: DataTableColumns<OpticsBOMItem> = [
   { title: '#', key: 'seq', width: 48, align: 'center', render: (_r, i) => i + 1 },
-  { title: '模块型号/规格', key: 'optic_type', minWidth: 180 },
-  { title: '类别', key: 'module_class', width: 85, align: 'center' },
-  { title: '速率', key: 'rate', width: 75, align: 'center' },
-  { title: '数量(个)', key: 'total_count', width: 85, align: 'center', className: 'tabular-nums' },
+  { title: '模块型号/规格', key: 'optic_type', minWidth: 180, sorter: 'default' },
+  { title: '类别', key: 'module_class', width: 85, align: 'center', sorter: 'default' },
+  { title: '速率', key: 'rate', width: 75, align: 'center', sorter: 'default' },
+  { title: '数量(个)', key: 'total_count', width: 85, align: 'center', sorter: (a, b) => a.total_count - b.total_count, className: 'tabular-nums' },
   { title: '涉及机房', key: 'rooms_summary', minWidth: 120, ellipsis: { tooltip: true } }
 ]
 
 const opticsDeviceColumns: DataTableColumns<OpticsDeviceDetailItem> = [
-  { title: '机房', key: 'room', width: 120 },
-  { title: '设备名称', key: 'hostname', width: 145 },
-  { title: '模块型号', key: 'optic_type', minWidth: 170 },
-  { title: '数量(个)', key: 'count', width: 80, align: 'center', className: 'tabular-nums' }
+  { title: '机房', key: 'room', width: 120, sorter: 'default' },
+  { title: '设备名称', key: 'hostname', width: 145, sorter: 'default' },
+  { title: '模块型号', key: 'optic_type', minWidth: 170, sorter: 'default' },
+  { title: '数量(个)', key: 'count', width: 80, align: 'center', sorter: (a, b) => a.count - b.count, className: 'tabular-nums' }
 ]
 
 const cablePurchaseColumns: DataTableColumns<CablePurchaseBOMItem> = [
-  { title: '光纤/网线/成品缆类型', key: 'fiber_type', minWidth: 180 },
-  { title: '长度规格', key: 'length_label', width: 105, align: 'center' },
-  { title: '空间场景', key: 'space_label', width: 105, align: 'center' },
-  { title: '根数', key: 'count', width: 70, align: 'center', className: 'tabular-nums' },
-  { title: '总米数', key: 'total_meters', width: 85, align: 'center', className: 'tabular-nums' }
+  { title: '光纤/网线/成品缆类型', key: 'fiber_type', minWidth: 180, sorter: 'default' },
+  { title: '长度规格', key: 'length_label', width: 105, align: 'center', sorter: 'default' },
+  { title: '空间场景', key: 'space_label', width: 105, align: 'center', sorter: 'default' },
+  { title: '根数', key: 'count', width: 70, align: 'center', sorter: (a, b) => a.count - b.count, className: 'tabular-nums' },
+  { title: '总米数', key: 'total_meters', width: 85, align: 'center', sorter: (a, b) => a.total_meters - b.total_meters, className: 'tabular-nums' }
 ]
 
 const crossRouteColumns: DataTableColumns<CrossRoomRouteItem> = [
-  { title: '本端机房', key: 'endpoint_a', minWidth: 110 },
-  { title: '对端机房', key: 'endpoint_b', minWidth: 110 },
+  { title: '本端机房', key: 'endpoint_a', minWidth: 110, sorter: 'default' },
+  { title: '对端机房', key: 'endpoint_b', minWidth: 110, sorter: 'default' },
   { title: '线缆类型', key: 'fiber_type', minWidth: 130, ellipsis: { tooltip: true } },
   { title: '长度', key: 'length_label', width: 82, align: 'center' },
-  { title: '主干根数', key: 'count', width: 78, align: 'center', className: 'tabular-nums' }
+  { title: '主干根数', key: 'count', width: 78, align: 'center', sorter: (a, b) => a.count - b.count, className: 'tabular-nums' }
 ]
 
 const crossCabinetColumns: DataTableColumns<CrossCabinetRouteItem> = [
-  { title: '所属机房', key: 'room', width: 105, ellipsis: { tooltip: true } },
-  { title: '机柜间路径', key: 'cabinet_pair', minWidth: 115 },
+  { title: '所属机房', key: 'room', width: 105, sorter: 'default', ellipsis: { tooltip: true } },
+  { title: '机柜间路径', key: 'cabinet_pair', minWidth: 115, sorter: 'default' },
   { title: '线缆类型', key: 'fiber_type', minWidth: 130, ellipsis: { tooltip: true } },
   { title: '长度', key: 'length_label', width: 82, align: 'center' },
-  { title: '根数', key: 'count', width: 65, align: 'center', className: 'tabular-nums' }
+  { title: '根数', key: 'count', width: 65, align: 'center', sorter: (a, b) => a.count - b.count, className: 'tabular-nums' }
+]
+
+const oobColumns: DataTableColumns<OOBRow> = [
+  { title: '设备名称', key: 'hostname', minWidth: 150, render: (r) => h('strong', { class: 'mono' }, r.device.hostname) },
+  { title: '网络层级', key: 'tier', width: 95, align: 'center', render: (r) => r.device.tier || '-' },
+  { title: '管理 IP', key: 'mgmt_ip', width: 135, className: 'mono', render: (r) => r.device.mgmt_ip || '-' },
+  {
+    title: '带外覆盖状态',
+    key: 'covered',
+    width: 115,
+    align: 'center',
+    render: (r) =>
+      r.mgmtCount > 0
+        ? h(NTag, { type: 'success', size: 'small', bordered: false }, { default: () => `已覆盖 (${r.mgmtCount})` })
+        : h(NTag, { type: 'warning', size: 'small', bordered: false }, { default: () => '未接入带外' })
+  },
+  { title: '带外接入对端详情', key: 'peersSummary', minWidth: 240, ellipsis: { tooltip: true }, render: (r) => r.peersSummary || '-' },
+  {
+    title: '快捷操作',
+    key: 'action',
+    width: 115,
+    align: 'center',
+    render: (r) =>
+      h(
+        NButton,
+        { text: true, type: 'primary', size: 'small', onClick: () => emit('create-mgmt-link', r.device.id) },
+        { default: () => '建管理连线' }
+      )
+  }
 ]
 
 async function quickSaveLength(row: ProjectLink, rawVal: string) {

@@ -198,6 +198,10 @@ export const api = {
     http.put<any, { device: ProjectDevice; media_warnings: string[] }>(`/projects/${pid}/devices/${deviceId}`, payload),
   deleteDevice: (pid: string, deviceId: string) =>
     http.delete<any, { deleted: boolean }>(`/projects/${pid}/devices/${deviceId}`),
+  batchCreateDevices: (pid: string, payload: import('@/types/models').BatchCreateDevicesRequest) =>
+    http.post<any, import('@/types/models').BatchCreateDevicesResult>(`/projects/${pid}/devices/batch`, payload),
+  batchUpdateDevices: (pid: string, payload: import('@/types/models').BatchUpdateDevicesRequest) =>
+    http.patch<any, { updated_count: number; media_warnings: string[] }>(`/projects/${pid}/devices/batch-update`, payload),
   configureChassisCards: (pid: string, deviceId: string, slots: { slot_no: string; card_template_id: string }[]) =>
     http.put<any, ProjectDevice>(`/projects/${pid}/devices/${deviceId}/chassis-cards`, { slots }),
   patchPositions: (
@@ -247,6 +251,10 @@ export const api = {
     http.post<any, { count: number; links: ProjectLink[] }>(`/projects/${pid}/links/batch-length/preview`, filter),
   applyBatchLength: (pid: string, filter: BatchLengthFilter) =>
     http.patch<any, { affected_count: number }>(`/projects/${pid}/links/batch-length`, filter),
+  previewBatchLinkUpdate: (pid: string, filter: BatchLengthFilter) =>
+    http.post<any, { count: number; links: ProjectLink[] }>(`/projects/${pid}/links/batch-update/preview`, filter),
+  applyBatchLinkUpdate: (pid: string, payload: import('@/types/models').BatchLinkUpdateRequest) =>
+    http.patch<any, { affected_count: number; media_warnings: string[] }>(`/projects/${pid}/links/batch-update`, payload),
 
   // Racks & BOM
   listRacks: (pid: string) => http.get<any, ProjectCabinet[]>(`/projects/${pid}/racks`),
@@ -266,6 +274,19 @@ export const api = {
     const fd = new FormData()
     fd.append('file', file)
     return http.post<any, ExcelImportReport>(`/projects/${pid}/excel/import`, fd)
+  },
+  previewDevicesExcel: (pid: string, file: File) => {
+    const fd = new FormData()
+    fd.append('file', file)
+    return http.post<any, import('@/types/models').ExcelImportPreviewResponse>(`/projects/${pid}/excel/preview`, fd)
+  },
+  exportTableXLSX: async (pid: string, tab: string) => {
+    const resp = await axios.get(`/api/v1/projects/${pid}/export/table`, {
+      params: { tab },
+      responseType: 'blob'
+    })
+    const name = parseContentDispositionFilename(resp.headers['content-disposition'], `LingTopo_${tab}.xlsx`)
+    triggerBlobDownload(resp.data, name)
   },
   downloadTopologyPlanTemplate: async (pid: string) => {
     const resp = await axios.get(`/api/v1/projects/${pid}/topology-plan/template`, { responseType: 'blob' })

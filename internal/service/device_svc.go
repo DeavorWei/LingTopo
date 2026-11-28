@@ -939,3 +939,230 @@ func generateNextCloneHostname(base string, existingLower map[string]bool) strin
 	}
 	return trimmed + "-" + uuid.NewString()[:4]
 }
+
+// BatchCreateDevices creates multiple devices from one template atomically with U-slot validation and canvas auto-placement (C1).
+func (s *DeviceService) BatchCreateDevices(projectID string, req model.BatchCreateDevicesRequest) (*model.BatchCreateDevicesResult, error) {
+	if len(req.Items) == 0 {
+		return nil, fmt.Errorf("请至少提供 1 条待创建设备记录")
+	}
+	if len(req.Items) > 200 {
+		return nil, fmt.Errorf("单次批量创建上限为 200 台设备（当前 %d 台）", len(req.Items))
+	}
+
+	tpl, err := s.devCenter.GetTemplate(req.TemplateID)
+	if err != nil {
+		return nil, err
+	}
+	devStatus, statusErr := NormalizeDeviceStatus(req.Status)
+	if statusErr != nil {
+		return nil, statusErr
+	}
+	expandedPorts, err := ExpandPortGroups(tpl.PortGroups, "")
+	if err != nil {
+		return nil, err
+	}
+
+	pdb, err := s.projMgr.GetProjectDB(projectID)
+	if err != nil {
+		return nil, err
+	}
+	tx, err := pdb.Begin()
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	// Preload existing hostnames case-insensitively + current canvas count
+	existingHosts := make(map[string]bool)
+	hRows, err := tx.Query(`SELECT hostname FROM project_devices`)
+	if err != nil {
+		return nil, err
+	}
+	for hRows.Next() {
+		var h string
+		if hRows.Scan(&h) == nil {
+			existingHosts[strings.ToLower(strings.TrimSpace(h))] = true
+		}
+	}
+	hRows.Close()
+
+	var baseCanvasIdx int
+	_ = tx.QueryRow(`SELECT COUNT(*) FROM project_devices WHERE on_canvas = 1`).Scan(&baseCanvasIdx)
+
+	chassisReady := tpl.FormFactor != "chassis"
+	placeOnCanvas := req.OnCanvas && chassisReady
+	snapBytes, _ := json.Marshal(tpl)
+	now := time.Now().Format("2006-01-02 15:04:05")
+
+	res := &model.BatchCreateDevicesResult{
+		Devices: make([]model.ProjectDevice, 0, len(req.Items)),
+	}
+	createdIDs := make([]string, 0, len(req.Items))
+
+	for idx, it := range req.Items {
+		host := strings.TrimSpace(it.Hostname)
+		if host == "" {
+			return nil, fmt.Errorf("第 %d 条设备名称不能为空", idx+1)
+		}
+		lowerHost := strings.ToLower(host)
+		if existingHosts[lowerHost] {
+			return nil, fmt.Errorf("第 %d 条设备名称 [%s] 重复或已在项目中存在", idx+1, host)
+		}
+		existingHosts[lowerHost] = true
+
+		uHeight := it.UHeight
+		if uHeight <= 0 {
+			uHeight = tpl.UHeight
+		}
+		if uHeight <= 0 {
+			uHeight = 1
+		}
+
+		reg := strings.TrimSpace(it.Region)
+		rm := strings.TrimSpace(it.Room)
+		cab := strings.TrimSpace(it.Cabinet)
+		hasConflict, conflictMsg, cErr := EnsureCabinetAndValidateUTx(tx, "", reg, rm, cab, it.UStart, uHeight)
+		if cErr != nil {
+			return nil, cErr
+		}
+		if hasConflict {
+			return nil, fmt.Errorf("第 %d 条 [%s] %s", idx+1, host, conflictMsg)
+		}
+
+		var cx, cy float64
+		if placeOnCanvas {
+			cx = float64(120 + (baseCanvasIdx%6)*185)
+			cy = float64(120 + (baseCanvasIdx/6)*145)
+			baseCanvasIdx++
+			res.AutoPlacedCount++
+		}
+
+		devID := "dev_" + strings.ReplaceAll(uuid.NewString()[:12], "-", "")
+		if _, err := tx.Exec(`
+			INSERT INTO project_devices (
+				id, hostname, template_id, template_snapshot_json, vendor, category, form_factor, model,
+				role, tier, status, serial_no, region, room, cabinet, u_start, u_height, mgmt_ip,
+				chassis_ready, on_canvas, canvas_x, canvas_y, canvas_color, remark, created_at, updated_at
+			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', ?, ?, ?)
+		`, devID, host, tpl.ID, string(snapBytes), tpl.Vendor, tpl.Category, tpl.FormFactor, tpl.Model,
+			strings.TrimSpace(req.Role), strings.TrimSpace(req.Tier), devStatus, strings.TrimSpace(it.SerialNo),
+			reg, rm, cab, it.UStart, uHeight, strings.TrimSpace(it.MgmtIP),
+			boolToInt(chassisReady), boolToInt(placeOnCanvas), cx, cy, strings.TrimSpace(it.Remark), now, now); err != nil {
+			return nil, fmt.Errorf("批量创建第 %d 条 [%s] 失败: %w", idx+1, host, err)
+		}
+		if err := insertExpandedInterfacesTx(tx, devID, expandedPorts); err != nil {
+			return nil, err
+		}
+		createdIDs = append(createdIDs, devID)
+	}
+
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+	res.CreatedCount = len(createdIDs)
+	allDevs, err := s.ListDevices(projectID)
+	if err == nil {
+		idSet := make(map[string]bool, len(createdIDs))
+		for _, id := range createdIDs {
+			idSet[id] = true
+		}
+		for _, d := range allDevs {
+			if idSet[d.ID] {
+				res.Devices = append(res.Devices, d)
+			}
+		}
+	}
+	logger.Info("device_svc", "Batch created devices proj=%s count=%d model=%s", projectID, res.CreatedCount, tpl.Model)
+	return res, nil
+}
+
+// BatchUpdateDevices updates location/role/tier/status for selected devices and recalculates link spaces (C5).
+func (s *DeviceService) BatchUpdateDevices(projectID string, req model.BatchUpdateDevicesRequest) (*model.BatchUpdateDevicesResult, error) {
+	if len(req.DeviceIDs) == 0 {
+		return &model.BatchUpdateDevicesResult{MediaWarnings: []string{}}, nil
+	}
+	var normStatus string
+	if req.Status != nil {
+		st, stErr := NormalizeDeviceStatus(*req.Status)
+		if stErr != nil {
+			return nil, stErr
+		}
+		normStatus = st
+	}
+
+	pdb, err := s.projMgr.GetProjectDB(projectID)
+	if err != nil {
+		return nil, err
+	}
+	tx, err := pdb.Begin()
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	now := time.Now().Format("2006-01-02 15:04:05")
+	defaultRackU := GetProjectDefaultRackU(tx)
+	updated := 0
+
+	for _, id := range req.DeviceIDs {
+		var curReg, curRm, curCab, curRole, curTier, curStatus string
+		err := tx.QueryRow(`SELECT region, room, cabinet, role, tier, status FROM project_devices WHERE id = ?`, id).
+			Scan(&curReg, &curRm, &curCab, &curRole, &curTier, &curStatus)
+		if err != nil {
+			continue
+		}
+		if req.Region != nil {
+			curReg = strings.TrimSpace(*req.Region)
+		}
+		if req.Room != nil {
+			curRm = strings.TrimSpace(*req.Room)
+		}
+		if req.Cabinet != nil {
+			curCab = strings.TrimSpace(*req.Cabinet)
+		}
+		if req.Role != nil {
+			curRole = strings.TrimSpace(*req.Role)
+		}
+		if req.Tier != nil {
+			curTier = strings.TrimSpace(*req.Tier)
+		}
+		if req.Status != nil {
+			curStatus = normStatus
+		}
+
+		if curRm != "" && curCab != "" {
+			regNorm := curReg
+			if regNorm == "" {
+				regNorm = "默认区域"
+			}
+			cabID := "cab_" + strings.ReplaceAll(uuid.NewString()[:12], "-", "")
+			_, _ = tx.Exec(`
+				INSERT OR IGNORE INTO project_cabinets (id, region, room, cabinet, total_u, sort_order, remark)
+				VALUES (?, ?, ?, ?, ?, 0, '')
+			`, cabID, regNorm, curRm, curCab, defaultRackU)
+		}
+
+		if _, err := tx.Exec(`
+			UPDATE project_devices SET region=?, room=?, cabinet=?, role=?, tier=?, status=?, updated_at=? WHERE id=?
+		`, curReg, curRm, curCab, curRole, curTier, curStatus, now, id); err != nil {
+			return nil, err
+		}
+		updated++
+	}
+
+	warnings, err := RecalculateAllLinksSpaceTx(tx, now)
+	if err != nil {
+		return nil, err
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+	if warnings == nil {
+		warnings = []string{}
+	}
+	logger.Info("device_svc", "Batch updated devices proj=%s count=%d", projectID, updated)
+	return &model.BatchUpdateDevicesResult{
+		UpdatedCount:  updated,
+		MediaWarnings: warnings,
+	}, nil
+}

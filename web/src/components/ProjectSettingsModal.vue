@@ -316,7 +316,8 @@ const healthRuleCatalog = [
   { id: 'R-15', label: '孤立设备或单上联', severity: 'info', sevLabel: '提示' },
   { id: 'R-17', label: '设备未入画布', severity: 'info', sevLabel: '提示' },
   { id: 'R-18', label: '命名不符合规范', severity: 'info', sevLabel: '提示' },
-  { id: 'R-19', label: '端口耗尽', severity: 'info', sevLabel: '提示' }
+  { id: 'R-19', label: '端口耗尽', severity: 'info', sevLabel: '提示' },
+  { id: 'R-20', label: '未接入带外管理', severity: 'info', sevLabel: '提示' }
 ]
 const disabledHealthRules = ref<string[]>([])
 const hostnameRegex = ref('')

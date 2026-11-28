@@ -13,6 +13,7 @@ import (
 	"github.com/xuri/excelize/v2"
 	"lingtopo/internal/database"
 	"lingtopo/internal/logger"
+	"lingtopo/internal/model"
 )
 
 // ExcelImportService generates dynamic Excel import templates and performs incremental Upsert of project devices.
@@ -465,4 +466,284 @@ func (s *ExcelImportService) ImportDevicesExcel(projectID string, fileBytes []by
 	logger.Info("excel_import", "Imported Excel proj=%s created=%d updated=%d u_conflicts=%d errors=%d",
 		projectID, report.CreatedCount, report.UpdatedCount, report.UConflictCount, len(report.RowErrors))
 	return report, nil
+}
+
+// PreviewDevicesExcel inspects an uploaded device Excel file without mutating DB and detects creates/updates/missing models/U-conflicts (C10).
+func (s *ExcelImportService) PreviewDevicesExcel(projectID string, fileBytes []byte) (*model.ExcelImportPreviewResponse, error) {
+	f, err := excelize.OpenReader(bytes.NewReader(fileBytes))
+	if err != nil {
+		return nil, fmt.Errorf("解析 Excel 文件失败: %w", err)
+	}
+	defer func() { _ = f.Close() }()
+
+	sheetName := ""
+	for _, name := range f.GetSheetList() {
+		if strings.Contains(name, "设备清单") {
+			sheetName = name
+			break
+		}
+	}
+	if sheetName == "" {
+		sheets := f.GetSheetList()
+		if len(sheets) == 0 {
+			return nil, fmt.Errorf("Excel 文件不包含任何工作表")
+		}
+		sheetName = sheets[0]
+	}
+
+	rows, err := f.GetRows(sheetName)
+	if err != nil {
+		return nil, err
+	}
+	if len(rows) < 2 {
+		return nil, fmt.Errorf("工作表 [%s] 无有效设备数据行", sheetName)
+	}
+
+	headerRowIdx := -1
+	colMap := make(map[string]int)
+	for rIdx := 0; rIdx < len(rows) && rIdx < 5; rIdx++ {
+		for cIdx, cell := range rows[rIdx] {
+			clean := strings.TrimSpace(cell)
+			if clean == "设备名称" {
+				headerRowIdx = rIdx
+			}
+			colMap[clean] = cIdx
+		}
+		if headerRowIdx >= 0 {
+			break
+		}
+	}
+	if headerRowIdx < 0 {
+		return nil, fmt.Errorf("未找到包含 [设备名称] 列的表头行")
+	}
+
+	pdb, err := s.projMgr.GetProjectDB(projectID)
+	if err != nil {
+		return nil, err
+	}
+
+	type occSlot struct {
+		id, hostname, region, room, cabinet string
+		uStart, uHeight                     int
+	}
+	existingHosts := make(map[string]struct {
+		id, model, formFactor string
+		uHeight               int
+	})
+	var occSlots []occSlot
+	dRows, err := pdb.Query(`SELECT id, hostname, model, form_factor, region, room, cabinet, u_start, u_height FROM project_devices`)
+	if err != nil {
+		return nil, err
+	}
+	for dRows.Next() {
+		var id, host, mod, ff, reg, rm, cab string
+		var uStart *int
+		var uH int
+		if dRows.Scan(&id, &host, &mod, &ff, &reg, &rm, &cab, &uStart, &uH) == nil {
+			existingHosts[strings.ToLower(strings.TrimSpace(host))] = struct {
+				id, model, formFactor string
+				uHeight               int
+			}{id: id, model: mod, formFactor: ff, uHeight: uH}
+			if uStart != nil && strings.TrimSpace(rm) != "" && strings.TrimSpace(cab) != "" {
+				occSlots = append(occSlots, occSlot{
+					id: id, hostname: host, region: strings.TrimSpace(reg), room: strings.TrimSpace(rm), cabinet: strings.TrimSpace(cab),
+					uStart: *uStart, uHeight: maxInt(1, uH),
+				})
+			}
+		}
+	}
+	dRows.Close()
+
+	rackCaps := make(map[string]int)
+	cRows, _ := pdb.Query(`SELECT region, room, cabinet, total_u FROM project_cabinets`)
+	if cRows != nil {
+		for cRows.Next() {
+			var reg, rm, cab string
+			var tu int
+			if cRows.Scan(&reg, &rm, &cab, &tu) == nil {
+				rackCaps[rackKey(reg, rm, cab)] = tu
+			}
+		}
+		cRows.Close()
+	}
+	defaultRackU := GetProjectDefaultRackU(pdb)
+
+	resp := &model.ExcelImportPreviewResponse{
+		SheetName: sheetName,
+		Rows:      []model.ExcelImportPreviewRow{},
+		RowErrors: []string{},
+	}
+
+	getCell := func(row []string, names ...string) string {
+		for _, n := range names {
+			if idx, ok := colMap[n]; ok && idx < len(row) {
+				if val := strings.TrimSpace(row[idx]); val != "" {
+					return val
+				}
+			}
+		}
+		return ""
+	}
+
+	for rIdx := headerRowIdx + 1; rIdx < len(rows); rIdx++ {
+		excelRowNo := rIdx + 1
+		row := rows[rIdx]
+		hostname := getCell(row, "设备名称")
+		modelName := getCell(row, "设备型号")
+		if hostname == "" && modelName == "" {
+			continue
+		}
+
+		region := getCell(row, "区域")
+		room := getCell(row, "机房")
+		cabinet := getCell(row, "机柜")
+		uRaw := getCell(row, "起始U位", "U位", "U位区间", "U位区间(如U40-U41)")
+		uHeightRaw := getCell(row, "占用U高")
+		statusRaw := getCell(row, "设备状态", "状态")
+		locDesc := strings.TrimSpace(fmt.Sprintf("%s %s %s", room, cabinet, uRaw))
+
+		if hostname == "" {
+			msg := fmt.Sprintf("第 %d 行：设备名称为空，将跳过", excelRowNo)
+			resp.ErrorCount++
+			resp.RowErrors = append(resp.RowErrors, msg)
+			resp.Rows = append(resp.Rows, model.ExcelImportPreviewRow{
+				RowNo: excelRowNo, Action: "error", Model: modelName, Location: locDesc, Message: msg,
+			})
+			continue
+		}
+
+		if statusRaw != "" {
+			if _, stErr := NormalizeDeviceStatus(statusRaw); stErr != nil {
+				msg := fmt.Sprintf("第 %d 行 [%s]：%v", excelRowNo, hostname, stErr)
+				resp.ErrorCount++
+				resp.RowErrors = append(resp.RowErrors, msg)
+				resp.Rows = append(resp.Rows, model.ExcelImportPreviewRow{
+					RowNo: excelRowNo, Action: "error", Hostname: hostname, Model: modelName, Location: locDesc, Status: statusRaw, Message: msg,
+				})
+				continue
+			}
+		}
+
+		uStart, inferredH, uErr := ParseUText(uRaw)
+		if uErr != nil {
+			msg := fmt.Sprintf("第 %d 行 [%s]：%v", excelRowNo, hostname, uErr)
+			resp.ErrorCount++
+			resp.RowErrors = append(resp.RowErrors, msg)
+			resp.Rows = append(resp.Rows, model.ExcelImportPreviewRow{
+				RowNo: excelRowNo, Action: "error", Hostname: hostname, Model: modelName, Location: locDesc, Message: msg,
+			})
+			continue
+		}
+		explicitH, hErr := ParseUHeightText(uHeightRaw)
+		if hErr != nil {
+			msg := fmt.Sprintf("第 %d 行 [%s]：%v", excelRowNo, hostname, hErr)
+			resp.ErrorCount++
+			resp.RowErrors = append(resp.RowErrors, msg)
+			resp.Rows = append(resp.Rows, model.ExcelImportPreviewRow{
+				RowNo: excelRowNo, Action: "error", Hostname: hostname, Model: modelName, Location: locDesc, Message: msg,
+			})
+			continue
+		}
+
+		ex, isExisting := existingHosts[strings.ToLower(hostname)]
+		finalH := 1
+		finalModel := modelName
+		action := "create"
+		note := "将新建设备并自动入画布"
+
+		if isExisting {
+			action = "update"
+			note = "将增量更新位置与属性"
+			if finalModel == "" {
+				finalModel = ex.model
+			}
+			finalH = maxInt(1, ex.uHeight)
+			if explicitH > 0 {
+				finalH = explicitH
+			} else if inferredH > 0 {
+				finalH = inferredH
+			}
+			resp.UpdateCount++
+		} else {
+			if modelName == "" {
+				msg := fmt.Sprintf("第 %d 行 [%s]：新增设备未填写 [设备型号]", excelRowNo, hostname)
+				resp.ErrorCount++
+				resp.RowErrors = append(resp.RowErrors, msg)
+				resp.Rows = append(resp.Rows, model.ExcelImportPreviewRow{
+					RowNo: excelRowNo, Action: "error", Hostname: hostname, Location: locDesc, Message: msg,
+				})
+				continue
+			}
+			tpl, err := s.devCenter.FindTemplateByModel(modelName)
+			if err != nil || tpl == nil {
+				msg := fmt.Sprintf("第 %d 行 [%s]：设备型号 [%s] 未在全局设备中心找到", excelRowNo, hostname, modelName)
+				resp.ErrorCount++
+				resp.RowErrors = append(resp.RowErrors, msg)
+				resp.Rows = append(resp.Rows, model.ExcelImportPreviewRow{
+					RowNo: excelRowNo, Action: "error", Hostname: hostname, Model: modelName, Location: locDesc, Message: msg,
+				})
+				continue
+			}
+			finalH = maxInt(1, tpl.UHeight)
+			if explicitH > 0 {
+				finalH = explicitH
+			} else if inferredH > 0 {
+				finalH = inferredH
+			}
+			if tpl.FormFactor == "chassis" {
+				resp.ChassisPending++
+				note = "框式设备：导入后需配置板卡"
+			}
+			resp.CreateCount++
+		}
+
+		hasUConflict := false
+		if uStart != nil && strings.TrimSpace(room) != "" && strings.TrimSpace(cabinet) != "" {
+			rk := rackKey(region, room, cabinet)
+			maxU := rackCaps[rk]
+			if maxU <= 0 {
+				maxU = defaultRackU
+			}
+			uEnd := *uStart + finalH - 1
+			if uEnd > maxU {
+				hasUConflict = true
+				note = fmt.Sprintf("U位越界 (%s > %dU)", model.FormatURange(uStart, finalH), maxU)
+			} else {
+				for _, sSlot := range occSlots {
+					if isExisting && sSlot.id == ex.id {
+						continue
+					}
+					if rackKey(sSlot.region, sSlot.room, sSlot.cabinet) == rk {
+						sEnd := sSlot.uStart + sSlot.uHeight - 1
+						if *uStart <= sEnd && uEnd >= sSlot.uStart {
+							hasUConflict = true
+							note = fmt.Sprintf("与 %s(%s) U位重叠", sSlot.hostname, model.FormatURange(&sSlot.uStart, sSlot.uHeight))
+							break
+						}
+					}
+				}
+			}
+			if hasUConflict {
+				resp.UConflictCount++
+			}
+			occSlots = append(occSlots, occSlot{
+				id: ex.id, hostname: hostname, region: region, room: room, cabinet: cabinet,
+				uStart: *uStart, uHeight: finalH,
+			})
+		}
+
+		resp.Rows = append(resp.Rows, model.ExcelImportPreviewRow{
+			RowNo:     excelRowNo,
+			Action:    action,
+			Hostname:  hostname,
+			Model:     finalModel,
+			Location:  locDesc,
+			Status:    emptyFallback(statusRaw, "新增"),
+			UConflict: hasUConflict,
+			Message:   note,
+		})
+	}
+
+	resp.CanImport = resp.CreateCount > 0 || resp.UpdateCount > 0
+	return resp, nil
 }

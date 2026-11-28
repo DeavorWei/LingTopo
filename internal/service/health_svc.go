@@ -131,12 +131,17 @@ func EvaluateHealthCheck(
 		}
 	}
 
-	// Count non-mgmt/console links per device for R-15 (isolated or single-uplink)
+	// Count non-mgmt/console links per device for R-15 & track OOB mgmt links for R-20 (C8)
 	serviceLinkCount := make(map[string]int, len(devices))
 	totalLinkCount := make(map[string]int, len(devices))
+	mgmtLinkCount := make(map[string]int, len(devices))
 	for _, l := range links {
 		totalLinkCount[l.SrcDeviceID]++
 		totalLinkCount[l.DstDeviceID]++
+		if l.LinkUsage == "mgmt" {
+			mgmtLinkCount[l.SrcDeviceID]++
+			mgmtLinkCount[l.DstDeviceID]++
+		}
 		if l.LinkUsage != "mgmt" && l.LinkUsage != "console" {
 			serviceLinkCount[l.SrcDeviceID]++
 			serviceLinkCount[l.DstDeviceID]++
@@ -235,6 +240,16 @@ func EvaluateHealthCheck(
 				RuleID: "R-19", RuleName: "端口耗尽", Severity: "info",
 				ObjectType: "device", ObjectID: d.ID, ObjectName: d.Hostname,
 				Message:   fmt.Sprintf("设备 [%s] 全部 %d 个端口已占满", d.Hostname, d.TotalPorts),
+				FixAction: "manual", FixLabel: "人工确认",
+			})
+		}
+
+		// R-20 (C8): Missing out-of-band management link
+		if d.Status != "retired" && mgmtLinkCount[d.ID] == 0 {
+			addIssue(model.HealthCheckIssue{
+				RuleID: "R-20", RuleName: "未接入带外管理", Severity: "info",
+				ObjectType: "device", ObjectID: d.ID, ObjectName: d.Hostname,
+				Message:   fmt.Sprintf("设备 [%s] 尚未规划带外管理 (mgmt) 物理连线", d.Hostname),
 				FixAction: "manual", FixLabel: "人工确认",
 			})
 		}

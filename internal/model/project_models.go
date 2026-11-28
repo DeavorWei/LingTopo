@@ -172,6 +172,7 @@ type BatchLengthFilter struct {
 	RoomScope      string   `json:"room_scope"`      // Optional room filter for cabinet_pair or space_type
 	SpaceType      string   `json:"space_type"`      // Optional: intra_cabinet | cross_cabinet | cross_room
 	FiberType      string   `json:"fiber_type"`      // Optional cable type filter
+	UsageFilter    string   `json:"usage_filter"`    // Optional link_usage filter
 	OnlyEmpty      bool     `json:"only_empty"`      // Only update links whose cable_length is currently NULL
 	LinkIDs        []string `json:"link_ids"`        // Direct table selection IDs
 	TargetLength   *float64 `json:"target_length"`   // Target cable length in meters (nil to clear length)
@@ -459,4 +460,92 @@ type BatchDeviceColorRequest struct {
 type CloneDeviceRequest struct {
 	OffsetX float64 `json:"offset_x"`
 	OffsetY float64 `json:"offset_y"`
+}
+
+// BatchCreateDeviceItem defines a single device entry inside C1 batch creation.
+type BatchCreateDeviceItem struct {
+	Hostname string `json:"hostname"`
+	Region   string `json:"region"`
+	Room     string `json:"room"`
+	Cabinet  string `json:"cabinet"`
+	UStart   *int   `json:"u_start"`
+	UHeight  int    `json:"u_height"`
+	MgmtIP   string `json:"mgmt_ip"`
+	SerialNo string `json:"serial_no"`
+	Remark   string `json:"remark"`
+}
+
+// BatchCreateDevicesRequest creates up to 200 devices from a Device Center template atomically (C1).
+type BatchCreateDevicesRequest struct {
+	TemplateID string                  `json:"template_id"`
+	Role       string                  `json:"role"`
+	Tier       string                  `json:"tier"`
+	Status     string                  `json:"status"`
+	OnCanvas   bool                    `json:"on_canvas"`
+	Items      []BatchCreateDeviceItem `json:"items"`
+}
+
+// BatchCreateDevicesResult summarizes C1 batch device creation.
+type BatchCreateDevicesResult struct {
+	CreatedCount    int             `json:"created_count"`
+	AutoPlacedCount int             `json:"auto_placed_count"`
+	Devices         []ProjectDevice `json:"devices"`
+}
+
+// BatchUpdateDevicesRequest updates shared spatial/role/tier/status attributes across selected devices (C5).
+type BatchUpdateDevicesRequest struct {
+	DeviceIDs []string `json:"device_ids"`
+	Region    *string  `json:"region"`
+	Room      *string  `json:"room"`
+	Cabinet   *string  `json:"cabinet"`
+	Role      *string  `json:"role"`
+	Tier      *string  `json:"tier"`
+	Status    *string  `json:"status"`
+}
+
+// BatchUpdateDevicesResult returns C5 batch update count and cross-room media warnings.
+type BatchUpdateDevicesResult struct {
+	UpdatedCount  int      `json:"updated_count"`
+	MediaWarnings []string `json:"media_warnings"`
+}
+
+// BatchLinkUpdateRequest filters links via BatchLengthFilter and applies multi-attribute updates (C3).
+type BatchLinkUpdateRequest struct {
+	BatchLengthFilter
+	UpdateLength       bool   `json:"update_length"`
+	UpdateUsage        bool   `json:"update_usage"`
+	TargetUsage        string `json:"target_usage"`
+	UpdateGroup        bool   `json:"update_group"`
+	TargetGroup        string `json:"target_group"`
+	UpdateMedia        bool   `json:"update_media"`
+	TargetPartCategory string `json:"target_part_category"`
+	TargetSrcOptic     string `json:"target_src_optic"`
+	TargetDstOptic     string `json:"target_dst_optic"`
+	TargetFiberType    string `json:"target_fiber_type"`
+	ForceOverride      bool   `json:"force_override"`
+}
+
+// ExcelImportPreviewRow describes preflight analysis of one row in device Excel import (C10).
+type ExcelImportPreviewRow struct {
+	RowNo     int    `json:"row_no"`
+	Action    string `json:"action"` // create | update | error
+	Hostname  string `json:"hostname"`
+	Model     string `json:"model"`
+	Location  string `json:"location"`
+	Status    string `json:"status"`
+	UConflict bool   `json:"u_conflict"`
+	Message   string `json:"message"`
+}
+
+// ExcelImportPreviewResponse summarizes C10 Excel device import preflight without modifying DB.
+type ExcelImportPreviewResponse struct {
+	CanImport      bool                    `json:"can_import"`
+	SheetName      string                  `json:"sheet_name"`
+	CreateCount    int                     `json:"create_count"`
+	UpdateCount    int                     `json:"update_count"`
+	ErrorCount     int                     `json:"error_count"`
+	UConflictCount int                     `json:"u_conflict_count"`
+	ChassisPending int                     `json:"chassis_pending"`
+	Rows           []ExcelImportPreviewRow `json:"rows"`
+	RowErrors      []string                `json:"row_errors"`
 }

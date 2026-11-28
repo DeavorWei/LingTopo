@@ -1,0 +1,335 @@
+<template>
+  <n-modal
+    :show="modelValue"
+    preset="card"
+    title="批量创建设备 (C1)"
+    style="width: min(1020px, 95vw)"
+    :mask-closable="false"
+    @update:show="(v: boolean) => $emit('update:modelValue', v)"
+  >
+    <n-form :model="cfg" label-placement="top" size="small">
+      <n-grid :cols="4" :x-gap="12">
+        <n-form-item-gi label="设备型号模板" required :span="2">
+          <n-select v-model:value="cfg.template_id" :options="templateOptions" filterable />
+        </n-form-item-gi>
+        <n-form-item-gi label="命名前缀" required>
+          <n-input v-model:value="cfg.prefix" placeholder="如 ACC-SW-" />
+        </n-form-item-gi>
+        <n-form-item-gi label="序号规则 (起 / 数量 / 补零)">
+          <div class="seq-row">
+            <n-input-number v-model:value="cfg.startNum" :min="0" :max="9999" style="width: 72px" />
+            <n-input-number v-model:value="cfg.count" :min="1" :max="100" style="width: 72px" />
+            <n-input-number v-model:value="cfg.padWidth" :min="1" :max="5" style="width: 60px" />
+          </div>
+        </n-form-item-gi>
+      </n-grid>
+
+      <n-grid :cols="4" :x-gap="12">
+        <n-form-item-gi label="设备角色">
+          <n-select v-model:value="cfg.role" :options="roleOptions" filterable tag clearable />
+        </n-form-item-gi>
+        <n-form-item-gi label="网络层级 (C6)">
+          <n-select v-model:value="cfg.tier" :options="tierOptions" filterable tag clearable />
+        </n-form-item-gi>
+        <n-form-item-gi label="设备状态">
+          <n-select v-model:value="cfg.status" :options="statusOptions" />
+        </n-form-item-gi>
+        <n-form-item-gi label="批量起始管理 IP (选填递增)">
+          <n-input v-model:value="cfg.startIP" placeholder="如 10.10.1.11" clearable />
+        </n-form-item-gi>
+      </n-grid>
+
+      <n-grid :cols="5" :x-gap="12">
+        <n-form-item-gi label="所属区域">
+          <n-select v-model:value="cfg.region" :options="regionOptions" filterable tag clearable />
+        </n-form-item-gi>
+        <n-form-item-gi label="所属机房">
+          <n-select v-model:value="cfg.room" :options="roomOptions" filterable tag clearable />
+        </n-form-item-gi>
+        <n-form-item-gi label="起始机柜 (自动跨柜)">
+          <n-input v-model:value="cfg.startCabinet" placeholder="如 A01（留空不分配）" clearable />
+        </n-form-item-gi>
+        <n-form-item-gi label="起始 U 位 (递增)">
+          <n-input-number v-model:value="cfg.startU" :min="1" :max="60" clearable placeholder="留空不填U位" style="width: 100%" />
+        </n-form-item-gi>
+        <n-form-item-gi label="每柜台数 / 跨U步进">
+          <div class="seq-row">
+            <n-input-number v-model:value="cfg.perCabinet" :min="1" :max="42" title="每柜放置台数" style="width: 78px" />
+            <n-input-number v-model:value="cfg.uStep" :min="1" :max="20" title="台间 U 位步进" style="width: 78px" />
+          </div>
+        </n-form-item-gi>
+      </n-grid>
+
+      <div class="opt-bar">
+        <n-checkbox v-model:checked="cfg.on_canvas">创建后自动排布并放入拓扑画布</n-checkbox>
+        <span class="preview-summary">
+          共生成 <strong>{{ previewRows.length }}</strong> 台预览，
+          <span v-if="conflictCount > 0" class="warn-txt">存在 {{ conflictCount }} 项名称冲突或 U 越界提示</span>
+          <span v-else class="ok-txt">未检测到重名或越界</span>
+        </span>
+      </div>
+    </n-form>
+
+    <n-data-table
+      :columns="previewColumns"
+      :data="previewRows"
+      :row-key="(r: PreviewRow) => r.idx"
+      size="small"
+      striped
+      :bordered="true"
+      :max-height="290"
+      style="margin-top: 8px"
+    />
+
+    <template #footer>
+      <div class="modal-footer-end">
+        <n-button @click="$emit('update:modelValue', false)">取消</n-button>
+        <n-button type="primary" :loading="saving" :disabled="previewRows.length === 0 || conflictCount > 0" @click="submitBatch">
+          确认批量创建 {{ previewRows.length }} 台设备
+        </n-button>
+      </div>
+    </template>
+  </n-modal>
+</template>
+
+<script setup lang="ts">
+import { reactive, ref, computed, watch, h } from 'vue'
+import {
+  NModal,
+  NForm,
+  NFormItemGi,
+  NGrid,
+  NSelect,
+  NInput,
+  NInputNumber,
+  NCheckbox,
+  NButton,
+  NDataTable,
+  NTag,
+  useMessage,
+  type DataTableColumns
+} from 'naive-ui'
+import { api } from '@/api/client'
+import { useWorkspaceStore } from '@/stores/workspace'
+import type { BatchCreateDeviceItem, DeviceStatus } from '@/types/models'
+
+const props = defineProps<{ modelValue: boolean }>()
+const emit = defineEmits<{ (e: 'update:modelValue', v: boolean): void }>()
+
+const store = useWorkspaceStore()
+const message = useMessage()
+const saving = ref(false)
+
+interface PreviewRow extends BatchCreateDeviceItem {
+  idx: number
+  issue: string
+}
+
+const cfg = reactive<{
+  template_id: string
+  prefix: string
+  startNum: number
+  count: number
+  padWidth: number
+  role: string | null
+  tier: string | null
+  status: DeviceStatus
+  region: string | null
+  room: string | null
+  startCabinet: string
+  startU: number | null
+  perCabinet: number
+  uStep: number
+  startIP: string
+  on_canvas: boolean
+}>({
+  template_id: '',
+  prefix: 'ACC-SW-',
+  startNum: 1,
+  count: 8,
+  padWidth: 2,
+  role: '接入交换机',
+  tier: '接入',
+  status: 'new',
+  region: null,
+  room: null,
+  startCabinet: 'A01',
+  startU: 1,
+  perCabinet: 12,
+  uStep: 2,
+  startIP: '',
+  on_canvas: true
+})
+
+const templateOptions = computed(() =>
+  store.templates.map((t) => ({ label: `${t.model} (${t.u_height}U · ${t.total_ports}口)`, value: t.id }))
+)
+const regionOptions = computed(() => store.uniqueRegions.map((r) => ({ label: r, value: r })))
+const roomOptions = computed(() => store.uniqueRooms.map((r) => ({ label: r, value: r })))
+
+const roleOptions = [
+  { label: '核心交换机', value: '核心交换机' },
+  { label: '汇聚交换机', value: '汇聚交换机' },
+  { label: '接入交换机', value: '接入交换机' },
+  { label: '业务服务器', value: '业务服务器' }
+]
+const tierOptions = [
+  { label: '核心', value: '核心' },
+  { label: '汇聚', value: '汇聚' },
+  { label: '接入', value: '接入' },
+  { label: 'TOR', value: 'TOR' },
+  { label: '服务器', value: '服务器' }
+]
+const statusOptions: { label: string; value: DeviceStatus }[] = [
+  { label: '新增 (新购)', value: 'new' },
+  { label: '利旧 (现有)', value: 'reused' },
+  { label: '搬迁', value: 'relocated' },
+  { label: '替换退网', value: 'retired' }
+]
+
+watch(
+  () => props.modelValue,
+  (open) => {
+    if (!open) return
+    if (!cfg.template_id && store.fixedTemplates.length > 0) {
+      cfg.template_id = store.fixedTemplates[0].id
+    }
+    cfg.region = store.projectSettings.default_region || store.uniqueRegions[0] || null
+    cfg.room = store.projectSettings.default_room || store.uniqueRooms[0] || null
+  }
+)
+
+function incrementCabinet(baseCab: string, cabOffset: number): string {
+  const clean = baseCab.trim()
+  if (!clean || cabOffset === 0) return clean
+  const m = clean.match(/^(.*?)(\d+)$/)
+  if (m) {
+    const next = Number(m[2]) + cabOffset
+    return `${m[1]}${String(next).padStart(m[2].length, '0')}`
+  }
+  return `${clean}-${cabOffset + 1}`
+}
+
+function incrementIPv4(baseIP: string, offset: number): string {
+  const clean = baseIP.trim()
+  if (!clean) return ''
+  const parts = clean.split('.').map(Number)
+  if (parts.length !== 4 || parts.some((p) => Number.isNaN(p) || p < 0 || p > 255)) return ''
+  const total = ((parts[0] << 24) >>> 0) + (parts[1] << 16) + (parts[2] << 8) + parts[3] + offset
+  return `${(total >>> 24) & 255}.${(total >>> 16) & 255}.${(total >>> 8) & 255}.${total & 255}`
+}
+
+const previewRows = computed<PreviewRow[]>(() => {
+  const tpl = store.templates.find((t) => t.id === cfg.template_id)
+  const uH = tpl?.u_height || 1
+  const existingHosts = new Set(store.devices.map((d) => d.hostname.toLowerCase()))
+  const defaultMaxU = store.projectSettings.default_rack_u || 42
+  const rows: PreviewRow[] = []
+
+  for (let i = 0; i < cfg.count; i++) {
+    const seq = cfg.startNum + i
+    const hostname = `${cfg.prefix.trim()}${String(seq).padStart(cfg.padWidth, '0')}`
+    const cabIdx = Math.floor(i / Math.max(1, cfg.perCabinet))
+    const posInCab = i % Math.max(1, cfg.perCabinet)
+    const cab = incrementCabinet(cfg.startCabinet, cabIdx)
+    const uStart = cfg.startU !== null && cfg.startU > 0 ? cfg.startU + posInCab * Math.max(1, cfg.uStep) : null
+    const mgmtIP = incrementIPv4(cfg.startIP, i)
+
+    let issue = ''
+    if (!hostname) issue = '名称空'
+    else if (existingHosts.has(hostname.toLowerCase())) issue = '项目内重名'
+    else if (uStart !== null && uStart + uH - 1 > defaultMaxU) issue = `超出${defaultMaxU}U`
+
+    rows.push({
+      idx: i + 1,
+      hostname,
+      region: cfg.region || '',
+      room: cfg.room || '',
+      cabinet: cab,
+      u_start: uStart,
+      u_height: uH,
+      mgmt_ip: mgmtIP,
+      serial_no: '',
+      remark: '',
+      issue
+    })
+  }
+  return rows
+})
+
+const conflictCount = computed(() => previewRows.value.filter((r) => Boolean(r.issue)).length)
+
+const previewColumns: DataTableColumns<PreviewRow> = [
+  { title: '#', key: 'idx', width: 46, align: 'center' },
+  { title: '设备名称', key: 'hostname', minWidth: 150, className: 'mono' },
+  { title: '机房', key: 'room', width: 120 },
+  { title: '机柜', key: 'cabinet', width: 85, align: 'center' },
+  {
+    title: 'U位区间',
+    key: 'u_start',
+    width: 95,
+    align: 'center',
+    render: (r) => (r.u_start ? `U${r.u_start}${r.u_height > 1 ? `-U${r.u_start + r.u_height - 1}` : ''}` : '-')
+  },
+  { title: '管理 IP', key: 'mgmt_ip', width: 130, className: 'mono' },
+  {
+    title: '校验',
+    key: 'issue',
+    width: 110,
+    align: 'center',
+    render: (r) =>
+      r.issue
+        ? h(NTag, { type: 'error', size: 'small', bordered: false }, { default: () => r.issue })
+        : h(NTag, { type: 'success', size: 'small', bordered: false }, { default: () => '就绪' })
+  }
+]
+
+async function submitBatch() {
+  if (!store.currentProject || !cfg.template_id) {
+    message.warning('请选择设备型号模板')
+    return
+  }
+  saving.value = true
+  try {
+    const res = await api.batchCreateDevices(store.currentProject.id, {
+      template_id: cfg.template_id,
+      role: cfg.role || '',
+      tier: cfg.tier || '',
+      status: cfg.status,
+      on_canvas: cfg.on_canvas,
+      items: previewRows.value.map(({ idx: _idx, issue: _issue, ...rest }) => rest)
+    })
+    await store.reloadProjectAll()
+    message.success(`成功批量创建 ${res.created_count} 台设备（已入画布 ${res.auto_placed_count} 台）`)
+    emit('update:modelValue', false)
+  } catch (e: any) {
+    message.error(e.message)
+  } finally {
+    saving.value = false
+  }
+}
+</script>
+
+<style scoped>
+.seq-row {
+  display: flex;
+  gap: 6px;
+}
+.opt-bar {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  padding: 4px 2px;
+}
+.preview-summary {
+  font-size: 12.5px;
+  color: #334155;
+}
+.warn-txt {
+  color: #dc2626;
+  font-weight: 600;
+}
+.ok-txt {
+  color: #16a34a;
+}
+</style>

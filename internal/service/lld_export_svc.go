@@ -1363,3 +1363,128 @@ func (s *LLDExportService) buildSheet8HealthReport(f *excelize.File, sheet strin
 	}
 	freezeTopRow(f, sheet)
 }
+
+// ExportTableXLSX exports a single BottomTablesDrawer tab ("devices" | "links" | "optics" | "cables" | "oob") as a formatted .xlsx file (C5).
+func (s *LLDExportService) ExportTableXLSX(projectID, tab string) ([]byte, string, error) {
+	proj, err := s.projSvc.GetProject(projectID, false)
+	if err != nil {
+		return nil, "", err
+	}
+	f := excelize.NewFile()
+	defer func() { _ = f.Close() }()
+	st := buildLLDStyles(f)
+
+	var sheetName, tabLabel string
+	switch strings.ToLower(strings.TrimSpace(tab)) {
+	case "links":
+		sheetName = "物理端口连线表"
+		tabLabel = "物理端口连线表"
+		f.SetSheetName("Sheet1", sheetName)
+		links, lErr := s.linkSvc.ListLinks(projectID)
+		if lErr != nil {
+			return nil, "", lErr
+		}
+		s.buildSheet3CableMatrix(f, sheetName, st, links)
+	case "optics":
+		sheetName = "光模块BOM"
+		tabLabel = "光模块BOM汇总"
+		f.SetSheetName("Sheet1", sheetName)
+		bom, bErr := s.linkSvc.GetBOMSummary(projectID)
+		if bErr != nil {
+			return nil, "", bErr
+		}
+		s.buildSheet4OpticsBOM(f, sheetName, st, bom, 0)
+	case "cables":
+		sheetName = "线缆与跨机房统计"
+		tabLabel = "线缆与跨机房统计"
+		f.SetSheetName("Sheet1", sheetName)
+		bom, bErr := s.linkSvc.GetBOMSummary(projectID)
+		if bErr != nil {
+			return nil, "", bErr
+		}
+		s.buildSheet5CablesBOM(f, sheetName, st, bom, 0)
+	case "oob":
+		sheetName = "带外管理覆盖明细"
+		tabLabel = "带外管理覆盖明细"
+		f.SetSheetName("Sheet1", sheetName)
+		devices, dErr := s.devSvc.ListDevices(projectID)
+		if dErr != nil {
+			return nil, "", dErr
+		}
+		links, lErr := s.linkSvc.ListLinks(projectID)
+		if lErr != nil {
+			return nil, "", lErr
+		}
+		buildOOBCoverageSheet(f, sheetName, st, devices, links)
+	default:
+		sheetName = "设备位置台账"
+		tabLabel = "设备位置台账"
+		f.SetSheetName("Sheet1", sheetName)
+		devices, dErr := s.devSvc.ListDevices(projectID)
+		if dErr != nil {
+			return nil, "", dErr
+		}
+		s.buildSheet2Devices(f, sheetName, st, devices)
+	}
+
+	var buf bytes.Buffer
+	if err := f.Write(&buf); err != nil {
+		return nil, "", err
+	}
+	dlName := fmt.Sprintf("%s_%s_%s.xlsx", sanitizeFilename(proj.Name), tabLabel, time.Now().Format("20060102"))
+	return buf.Bytes(), dlName, nil
+}
+
+func buildOOBCoverageSheet(f *excelize.File, sheet string, st lldStyleBundle, devices []model.ProjectDevice, links []model.ProjectLink) {
+	widths := []float64{8, 22, 14, 18, 16, 14, 38}
+	for i, w := range widths {
+		col, _ := excelize.ColumnNumberToName(i + 1)
+		_ = f.SetColWidth(sheet, col, col, w)
+	}
+	headers := []string{"序号", "设备名称", "网络层级", "管理 IP", "带外覆盖状态", "管理连线数", "带外接入对端详情"}
+	_ = f.SetRowHeight(sheet, 1, 28)
+	for i, h := range headers {
+		col, _ := excelize.ColumnNumberToName(i + 1)
+		_ = f.SetCellValue(sheet, col+"1", h)
+		_ = f.SetCellStyle(sheet, col+"1", col+"1", st.thNavy)
+	}
+
+	oobPeers := make(map[string][]string)
+	for _, l := range links {
+		if l.LinkUsage != "mgmt" && l.LinkUsage != "console" {
+			continue
+		}
+		tag := "mgmt"
+		if l.LinkUsage == "console" {
+			tag = "console"
+		}
+		oobPeers[l.SrcDeviceID] = append(oobPeers[l.SrcDeviceID], fmt.Sprintf("[%s] %s → %s(%s)", tag, l.SrcPortName, l.DstHostname, l.DstPortName))
+		oobPeers[l.DstDeviceID] = append(oobPeers[l.DstDeviceID], fmt.Sprintf("[%s] %s → %s(%s)", tag, l.DstPortName, l.SrcHostname, l.SrcPortName))
+	}
+
+	for idx, d := range devices {
+		r := idx + 2
+		_ = f.SetRowHeight(sheet, r, 22)
+		peers := oobPeers[d.ID]
+		covered := "已覆盖"
+		stStyle := st.tdPassGreen
+		if len(peers) == 0 {
+			covered = "未接入带外"
+			stStyle = st.tdWarnAmber
+		}
+		vals := []any{idx + 1, d.Hostname, d.Tier, d.MgmtIP, covered, len(peers), strings.Join(peers, "; ")}
+		for cIdx, v := range vals {
+			col, _ := excelize.ColumnNumberToName(cIdx + 1)
+			cell := fmt.Sprintf("%s%d", col, r)
+			_ = f.SetCellValue(sheet, cell, v)
+			if cIdx == 4 {
+				_ = f.SetCellStyle(sheet, cell, cell, stStyle)
+			} else if cIdx == 0 || cIdx == 2 || cIdx == 5 {
+				_ = f.SetCellStyle(sheet, cell, cell, st.tdCenter)
+			} else {
+				_ = f.SetCellStyle(sheet, cell, cell, st.tdNormal)
+			}
+		}
+	}
+	freezeTopRow(f, sheet)
+}

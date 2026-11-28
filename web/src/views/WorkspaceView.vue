@@ -55,7 +55,7 @@
 
         <n-button size="small" quaternary class="top-ghost-btn" @click="openBatchLength([])">
           <template #icon><Ruler :size="14" /></template>
-          批量改线长
+          批量改连线
         </n-button>
 
         <n-badge :value="store.uConflictCount" :show="store.uConflictCount > 0" type="error" :offset="[-4, 2]">
@@ -183,7 +183,11 @@
             </div>
           </div>
 
-          <div class="palette-footer">
+          <div class="palette-footer" style="display: flex; flex-direction: column; gap: 6px">
+            <n-button size="small" type="primary" secondary block @click="batchCreateVisible = true">
+              <template #icon><Plus :size="14" /></template>
+              批量按规则创建设备 (C1)
+            </n-button>
             <n-button size="small" dashed block @click="$emit('open-device-center')">
               <template #icon><Plus :size="14" /></template>
               去设备中心新增自定义机型
@@ -254,6 +258,7 @@
           @edit-device="openEditDeviceDialog"
           @config-chassis="openChassisCardConfig"
           @create-link="openCreateLinkModal('', '')"
+          @create-mgmt-link="(did: string) => openCreateLinkModal(did, '')"
           @edit-link="openEditLinkModal"
           @batch-length-selected="openBatchLength"
           @restore-topology="topoRestoreVisible = true"
@@ -588,6 +593,13 @@
       @open-rules-settings="openHealthRulesSettings"
     />
     <BackupRecycleModal v-model="backupModalVisible" />
+    <BatchCreateDevicesModal v-model="batchCreateVisible" />
+    <ExcelImportPreviewModal
+      v-model="excelPreviewVisible"
+      :preview="excelPreviewData"
+      :committing="committingExcelImport"
+      @confirm-import="confirmCommitExcelImport"
+    />
     <DevicePortPanelModal
       v-model="portPanelVisible"
       :device="portPanelDevice"
@@ -682,8 +694,17 @@ import TopologyRestoreModal from '@/components/TopologyRestoreModal.vue'
 import HealthCheckDrawer from '@/components/HealthCheckDrawer.vue'
 import BackupRecycleModal from '@/components/BackupRecycleModal.vue'
 import DevicePortPanelModal from '@/components/DevicePortPanelModal.vue'
+import BatchCreateDevicesModal from '@/components/BatchCreateDevicesModal.vue'
+import ExcelImportPreviewModal from '@/components/ExcelImportPreviewModal.vue'
 import { NODE_COLOR_PRESETS } from '@/utils/canvas_theme'
-import type { DeviceStatus, DeviceTemplate, HealthCheckIssue, ProjectDevice, ProjectLink } from '@/types/models'
+import type {
+  DeviceStatus,
+  DeviceTemplate,
+  ExcelImportPreviewResponse,
+  HealthCheckIssue,
+  ProjectDevice,
+  ProjectLink
+} from '@/types/models'
 
 defineEmits<{ (e: 'open-device-center'): void }>()
 
@@ -703,6 +724,11 @@ const exportingLLD = ref(false)
 const savingInsp = ref(false)
 const healthDrawerVisible = ref(false)
 const backupModalVisible = ref(false)
+const batchCreateVisible = ref(false)
+const excelPreviewVisible = ref(false)
+const excelPreviewData = ref<ExcelImportPreviewResponse | null>(null)
+const pendingExcelFile = ref<File | null>(null)
+const committingExcelImport = ref(false)
 const lldExportModalVisible = ref(false)
 const lldOptsForm = reactive({
   includeHealthSheet: true,
@@ -1305,7 +1331,22 @@ async function onExcelFileChosen(ev: Event) {
   input.value = ''
   if (!file || !store.currentProject) return
   try {
-    const rep = await api.importDevicesExcel(store.currentProject.id, file)
+    const prev = await api.previewDevicesExcel(store.currentProject.id, file)
+    excelPreviewData.value = prev
+    pendingExcelFile.value = file
+    excelPreviewVisible.value = true
+  } catch (e: any) {
+    message.error(e.message)
+  }
+}
+
+async function confirmCommitExcelImport() {
+  if (!pendingExcelFile.value || !store.currentProject) return
+  committingExcelImport.value = true
+  try {
+    const rep = await api.importDevicesExcel(store.currentProject.id, pendingExcelFile.value)
+    excelPreviewVisible.value = false
+    pendingExcelFile.value = null
     await store.reloadProjectAll()
     setTimeout(() => canvasRef.value?.fitView(), 120)
     const msgLines = [
@@ -1330,6 +1371,8 @@ async function onExcelFileChosen(ev: Event) {
     }
   } catch (e: any) {
     message.error(e.message)
+  } finally {
+    committingExcelImport.value = false
   }
 }
 

@@ -236,6 +236,7 @@ export interface BatchLengthFilter {
   room_scope: string
   space_type: string
   fiber_type: string
+  usage_filter?: string
   only_empty: boolean
   link_ids: string[]
   target_length: number | null
@@ -521,4 +522,78 @@ export interface CanvasViewport {
 export interface CanvasState {
   viewport: CanvasViewport | null
   annotations: CanvasAnnotation[]
+}
+
+export interface BatchCreateDeviceItem {
+  hostname: string
+  region: string
+  room: string
+  cabinet: string
+  u_start: number | null
+  u_height: number
+  mgmt_ip: string
+  serial_no: string
+  remark: string
+}
+
+export interface BatchCreateDevicesRequest {
+  template_id: string
+  role: string
+  tier: string
+  status: DeviceStatus
+  on_canvas: boolean
+  items: BatchCreateDeviceItem[]
+}
+
+export interface BatchCreateDevicesResult {
+  created_count: number
+  auto_placed_count: number
+  devices: ProjectDevice[]
+}
+
+export interface BatchUpdateDevicesRequest {
+  device_ids: string[]
+  region?: string
+  room?: string
+  cabinet?: string
+  role?: string
+  tier?: string
+  status?: DeviceStatus
+}
+
+export interface BatchLinkUpdateRequest extends BatchLengthFilter {
+  update_length: boolean
+  update_usage: boolean
+  target_usage: string
+  update_group: boolean
+  target_group: string
+  update_media: boolean
+  target_part_category: string
+  target_src_optic: string
+  target_dst_optic: string
+  target_fiber_type: string
+  force_override: boolean
+}
+
+export interface ExcelImportPreviewRow {
+  row_no: number
+  action: 'create' | 'update' | 'error'
+  hostname: string
+  model: string
+  location: string
+  status: string
+  u_conflict: boolean
+  message: string
+}
+
+export interface ExcelImportPreviewResponse {
+  can_import: boolean
+  sheet_name: string
+  create_count: number
+  update_count: number
+  error_count: number
+  u_conflict_count: number
+  chassis_pending: number
+  rows: ExcelImportPreviewRow[]
+  row_errors: string[]
 }

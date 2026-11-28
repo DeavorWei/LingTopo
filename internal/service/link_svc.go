@@ -641,6 +641,123 @@ func (s *LinkService) ApplyBatchLength(projectID string, filter model.BatchLengt
 	return len(matched), nil
 }
 
+// ApplyBatchLinkUpdate updates length, usage, link_group, and/or media parts across filtered links with B1 validation (C3).
+func (s *LinkService) ApplyBatchLinkUpdate(projectID string, req model.BatchLinkUpdateRequest) (int, []string, error) {
+	if req.UpdateLength && req.TargetLength != nil && *req.TargetLength <= 0 {
+		return 0, nil, fmt.Errorf("目标线缆长度必须大于 0 米（若需清空长度请传空值）")
+	}
+	if !req.UpdateLength && !req.UpdateUsage && !req.UpdateGroup && !req.UpdateMedia {
+		return 0, nil, fmt.Errorf("请至少勾选一项要批量修改的属性")
+	}
+
+	matched, err := s.PreviewBatchLength(projectID, req.BatchLengthFilter)
+	if err != nil {
+		return 0, nil, err
+	}
+	if len(matched) == 0 {
+		return 0, []string{}, nil
+	}
+
+	var opticMap map[string]model.OpticModuleDict
+	var fiberMap map[string]model.FiberTypeDict
+	if req.UpdateMedia && s.devCenter != nil {
+		opticMap, fiberMap, _ = s.devCenter.GetMediaDicts()
+	}
+
+	pdb, err := s.projMgr.GetProjectDB(projectID)
+	if err != nil {
+		return 0, nil, err
+	}
+	tx, err := pdb.Begin()
+	if err != nil {
+		return 0, nil, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	now := time.Now().Format("2006-01-02 15:04:05")
+	var warnings []string
+	warnSet := make(map[string]bool)
+
+	for _, l := range matched {
+		cableLen := l.CableLength
+		if req.UpdateLength {
+			cableLen = req.TargetLength
+		}
+		usage := l.LinkUsage
+		if req.UpdateUsage {
+			usage = normalizeLinkUsage(req.TargetUsage)
+		}
+		group := l.LinkGroup
+		if req.UpdateGroup {
+			group = strings.TrimSpace(req.TargetGroup)
+		}
+		partCat, srcOpt, dstOpt, fiber := l.PartCategory, l.SrcOpticType, l.DstOpticType, l.FiberType
+		remark := l.Remark
+		if req.UpdateMedia {
+			catIn := strings.TrimSpace(req.TargetPartCategory)
+			if catIn == "" {
+				catIn = l.PartCategory
+			}
+			partCat, srcOpt, dstOpt, fiber = normalizeLinkParts(catIn, req.TargetSrcOptic, req.TargetDstOptic, req.TargetFiberType)
+
+			valRes := ValidateLinkMedia(LinkMediaContext{
+				SrcHostname:       l.SrcHostname,
+				SrcPortName:       l.SrcPortName,
+				SrcConnector:      l.SrcConnector,
+				SrcPortRate:       l.SrcPortRate,
+				SrcSupportedRates: l.SrcSupportedRates,
+				DstHostname:       l.DstHostname,
+				DstPortName:       l.DstPortName,
+				DstConnector:      l.DstConnector,
+				DstPortRate:       l.DstPortRate,
+				DstSupportedRates: l.DstSupportedRates,
+				PartCategory:      partCat,
+				SrcOpticType:      srcOpt,
+				DstOpticType:      dstOpt,
+				FiberType:         fiber,
+				SpaceType:         l.SpaceType,
+			}, opticMap, fiberMap)
+			if len(valRes.Errors) > 0 {
+				if !req.ForceOverride {
+					return 0, nil, fmt.Errorf("连线 [%s:%s ↔ %s:%s] 介质校验不通过：%s",
+						l.SrcHostname, l.SrcPortName, l.DstHostname, l.DstPortName, strings.Join(valRes.Errors, "；"))
+				}
+				if !strings.Contains(remark, "[人工确认]") {
+					if remark != "" {
+						remark += " | "
+					}
+					remark += "[人工确认] " + strings.Join(valRes.Errors, "；")
+				}
+			}
+			for _, w := range valRes.Warnings {
+				if !warnSet[w] {
+					warnSet[w] = true
+					warnings = append(warnings, w)
+				}
+			}
+		}
+
+		if _, err := tx.Exec(`
+			UPDATE project_links SET
+				cable_length=?, link_usage=?, link_group=?, part_category=?,
+				src_optic_type=?, dst_optic_type=?, fiber_type=?, remark=?, updated_at=?
+			WHERE id=?
+		`, cableLen, usage, group, partCat, srcOpt, dstOpt, fiber, remark, now, l.ID); err != nil {
+			return 0, nil, err
+		}
+	}
+
+	if err := tx.Commit(); err != nil {
+		return 0, nil, err
+	}
+	if warnings == nil {
+		warnings = []string{}
+	}
+	logger.Info("link_svc", "Batch updated links proj=%s count=%d media=%v usage=%v group=%v",
+		projectID, len(matched), req.UpdateMedia, req.UpdateUsage, req.UpdateGroup)
+	return len(matched), warnings, nil
+}
+
 func filterLinksForBatchLength(links []model.ProjectLink, f model.BatchLengthFilter) []model.ProjectLink {
 	idSet := make(map[string]bool, len(f.LinkIDs))
 	for _, id := range f.LinkIDs {
@@ -651,6 +768,7 @@ func filterLinksForBatchLength(links []model.ProjectLink, f model.BatchLengthFil
 	roomScope := strings.TrimSpace(f.RoomScope)
 	fiberFilter := strings.TrimSpace(f.FiberType)
 	spaceFilter := strings.TrimSpace(f.SpaceType)
+	usageFilter := strings.TrimSpace(f.UsageFilter)
 
 	var out []model.ProjectLink
 	for _, l := range links {
@@ -661,6 +779,9 @@ func filterLinksForBatchLength(links []model.ProjectLink, f model.BatchLengthFil
 			continue
 		}
 		if spaceFilter != "" && l.SpaceType != spaceFilter {
+			continue
+		}
+		if usageFilter != "" && l.LinkUsage != usageFilter {
 			continue
 		}
 

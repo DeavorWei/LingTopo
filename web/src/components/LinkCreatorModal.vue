@@ -80,16 +80,27 @@
               clearable
               style="margin: 8px 0"
             />
+            <div class="port-range-bar">
+              <n-input
+                v-model:value="srcRangeExpr"
+                size="tiny"
+                placeholder="区间勾选 如 1-4 或 10GE1/0/1-4"
+                style="flex: 1"
+                @keyup.enter="applyRangeSelect('src')"
+              />
+              <n-button size="tiny" secondary @click="applyRangeSelect('src')">区间选中</n-button>
+              <n-button size="tiny" quaternary @click="selectedSrcPortIds = []">清空</n-button>
+            </div>
             <div class="port-list">
               <div
-                v-for="p in filteredSrcPorts"
+                v-for="(p, pIdx) in filteredSrcPorts"
                 :key="p.id"
                 class="port-item"
                 :class="{
                   selected: selectedSrcPortIds.includes(p.id),
                   disabled: isPortDisabled(p, editLink?.id)
                 }"
-                @click="toggleSrcPort(p)"
+                @click="(ev: MouseEvent) => toggleSrcPort(p, pIdx, ev)"
               >
                 <div class="port-main">
                   <n-checkbox
@@ -140,16 +151,27 @@
               clearable
               style="margin: 8px 0"
             />
+            <div class="port-range-bar">
+              <n-input
+                v-model:value="dstRangeExpr"
+                size="tiny"
+                placeholder="区间勾选 如 1-4 或 10GE1/0/1-4"
+                style="flex: 1"
+                @keyup.enter="applyRangeSelect('dst')"
+              />
+              <n-button size="tiny" secondary @click="applyRangeSelect('dst')">区间选中</n-button>
+              <n-button size="tiny" quaternary @click="selectedDstPortIds = []">清空</n-button>
+            </div>
             <div class="port-list">
               <div
-                v-for="p in filteredDstPorts"
+                v-for="(p, pIdx) in filteredDstPorts"
                 :key="p.id"
                 class="port-item"
                 :class="{
                   selected: selectedDstPortIds.includes(p.id),
                   disabled: isPortDisabled(p, editLink?.id)
                 }"
-                @click="toggleDstPort(p)"
+                @click="(ev: MouseEvent) => toggleDstPort(p, pIdx, ev)"
               >
                 <div class="port-main">
                   <n-checkbox
@@ -177,6 +199,25 @@
           </div>
         </n-gi>
       </n-grid>
+
+      <!-- C2 Eth-Trunk / Quick Batch Assistant & Last-Used Recall -->
+      <div v-if="!editLink" class="trunk-assistant-strip">
+        <div class="ta-left">
+          <span class="ta-title">快捷连线助手 (C2)：</span>
+          <n-button-group size="tiny">
+            <n-button @click="quickPickFreePairs(2)">选2对空闲口</n-button>
+            <n-button @click="quickPickFreePairs(4)">选4对空闲口</n-button>
+            <n-button @click="quickPickFreePairs(8)">选8对空闲口</n-button>
+          </n-button-group>
+          <n-checkbox v-model:checked="crossOrderPair" size="small">交叉配对 (逆序)</n-checkbox>
+          <n-button size="tiny" secondary type="primary" @click="applySuggestedTrunk">
+            填入建议聚合号 ({{ suggestedEthTrunk }})
+          </n-button>
+        </div>
+        <n-button v-if="hasLastSavedParts" size="tiny" secondary type="info" @click="recallLastLinkParts">
+          沿用上次部件与线长
+        </n-button>
+      </div>
 
       <!-- Real-time Space Derivation, Multi-Pair Rate Check & Media Consistency Strip -->
       <div class="space-preview-strip">
@@ -282,6 +323,7 @@ import { ref, reactive, computed, watch } from 'vue'
 import {
   NModal,
   NButton,
+  NButtonGroup,
   NTag,
   NSelect,
   NInput,
@@ -327,6 +369,17 @@ const srcPortKeyword = ref('')
 const dstPortKeyword = ref('')
 const selectedSrcPortIds = ref<string[]>([])
 const selectedDstPortIds = ref<string[]>([])
+const srcRangeExpr = ref('')
+const dstRangeExpr = ref('')
+const crossOrderPair = ref(false)
+const lastSrcIdx = ref<number | null>(null)
+const lastDstIdx = ref<number | null>(null)
+
+const LAST_PARTS_KEY = 'lingtopo_last_link_parts_v1'
+const hasLastSavedParts = computed(() => {
+  if (typeof window === 'undefined') return false
+  return Boolean(window.localStorage.getItem(LAST_PARTS_KEY))
+})
 
 const selectedPartIdx = ref(0)
 const cableLengthInput = ref('')
@@ -365,14 +418,27 @@ const usageOptions = [
   { label: 'Console 串口线 (console)', value: 'console' }
 ]
 
-const linkGroupOptions = [
+const suggestedEthTrunk = computed(() => {
+  const usedNums = new Set<number>()
+  for (const l of store.links) {
+    const m = (l.link_group || '').match(/Eth-Trunk(\d+)/i)
+    if (m) usedNums.add(Number(m[1]))
+  }
+  for (let i = 1; i <= 128; i++) {
+    if (!usedNums.has(i)) return `Eth-Trunk${i}`
+  }
+  return 'Eth-Trunk1'
+})
+
+const linkGroupOptions = computed(() => [
+  { label: `${suggestedEthTrunk.value} (推荐空闲聚合号)`, value: suggestedEthTrunk.value },
   { label: 'Eth-Trunk1', value: 'Eth-Trunk1' },
   { label: 'Eth-Trunk2', value: 'Eth-Trunk2' },
   { label: 'Eth-Trunk10', value: 'Eth-Trunk10' },
   { label: 'M-LAG-PeerLink', value: 'M-LAG-PeerLink' },
   { label: 'Bond0', value: 'Bond0' },
   { label: 'Stack-1', value: 'Stack-1' }
-]
+])
 
 function rateDropdownOptions(p: DeviceInterface) {
   return (p.supported_rates || []).map((r) => ({ label: `切换为 ${r}`, key: r }))
@@ -569,12 +635,135 @@ function isPortDisabled(p: DeviceInterface, allowLinkId?: string): boolean {
   return !!p.occupied_link_id && p.occupied_link_id !== allowLinkId
 }
 
-function toggleSrcPort(p: DeviceInterface) {
+function parseRangeExpression(expr: string, portList: DeviceInterface[]): string[] {
+  const clean = expr.trim()
+  if (!clean) return []
+  // Match optional prefix + start-end, e.g. "1-4" or "10GE1/0/1-4"
+  const m = clean.match(/^(.*?)(\d+)\s*[-~至]\s*(?:.*?(\d+))$/)
+  if (!m) return []
+  const prefix = m[1].toLowerCase()
+  const a = Number(m[2])
+  const b = Number(m[3])
+  const lo = Math.min(a, b)
+  const hi = Math.max(a, b)
+  const out: string[] = []
+  for (const p of portList) {
+    if (isPortDisabled(p, props.editLink?.id)) continue
+    const lowerName = p.port_name.toLowerCase()
+    if (prefix && !lowerName.includes(prefix)) continue
+    const tailMatch = p.port_name.match(/(\d+)$/)
+    if (!tailMatch) continue
+    const num = Number(tailMatch[1])
+    if (num >= lo && num <= hi) out.push(p.id)
+  }
+  return out
+}
+
+function applyRangeSelect(side: 'src' | 'dst') {
+  const expr = side === 'src' ? srcRangeExpr.value : dstRangeExpr.value
+  const list = side === 'src' ? filteredSrcPorts.value : filteredDstPorts.value
+  const picked = parseRangeExpression(expr, list)
+  if (picked.length === 0) {
+    message.warning(`未匹配到区间 [${expr}] 内的空闲端口`)
+    return
+  }
+  if (side === 'src') {
+    const first = selectedSrcPortIds.value.length === 0
+    selectedSrcPortIds.value = picked
+    if (first) {
+      selectedPartIdx.value = 0
+      applyPartOption()
+    }
+  } else {
+    selectedDstPortIds.value = picked
+  }
+  message.success(`已区间选中 ${picked.length} 个空闲端口`)
+}
+
+function quickPickFreePairs(count: number) {
+  const freeSrc = filteredSrcPorts.value.filter((p) => !isPortDisabled(p, props.editLink?.id))
+  const freeDst = filteredDstPorts.value.filter((p) => !isPortDisabled(p, props.editLink?.id))
+  const n = Math.min(count, freeSrc.length, freeDst.length)
+  if (n === 0) {
+    message.warning('当前筛选下无可用空闲端口配对')
+    return
+  }
+  selectedSrcPortIds.value = freeSrc.slice(0, n).map((p) => p.id)
+  selectedDstPortIds.value = freeDst.slice(0, n).map((p) => p.id)
+  selectedPartIdx.value = 0
+  applyPartOption()
+  message.success(`已自动选中 ${n} 对空闲端口`)
+}
+
+function applySuggestedTrunk() {
+  form.link_group = suggestedEthTrunk.value
+}
+
+function saveLastLinkParts(parsedLength: number | null) {
+  if (typeof window === 'undefined') return
+  try {
+    window.localStorage.setItem(
+      LAST_PARTS_KEY,
+      JSON.stringify({
+        part_category: form.part_category,
+        src_optic_type: form.src_optic_type,
+        dst_optic_type: form.dst_optic_type,
+        fiber_type: form.fiber_type,
+        cable_length: parsedLength,
+        link_usage: form.link_usage
+      })
+    )
+  } catch {
+    // ignore storage errors
+  }
+}
+
+function recallLastLinkParts() {
+  if (typeof window === 'undefined') return
+  try {
+    const raw = window.localStorage.getItem(LAST_PARTS_KEY)
+    if (!raw) return
+    const last = JSON.parse(raw)
+    if (last.link_usage) form.link_usage = last.link_usage
+    const idx = availablePartOptions.value.findIndex((o) => o.part_category === last.part_category)
+    if (idx >= 0) selectedPartIdx.value = idx
+    if (last.part_category) form.part_category = last.part_category
+    form.src_optic_type = last.src_optic_type || ''
+    form.dst_optic_type = last.dst_optic_type || ''
+    if (last.fiber_type) form.fiber_type = last.fiber_type
+    if (last.cable_length !== null && last.cable_length !== undefined) {
+      cableLengthInput.value = String(last.cable_length)
+    }
+    message.success('已套用上次连线的部件、线缆与长度配置')
+  } catch {
+    // ignore malformed json
+  }
+}
+
+function toggleSrcPort(p: DeviceInterface, rowIdx?: number, ev?: MouseEvent) {
   if (isPortDisabled(p, props.editLink?.id)) return
   if (props.editLink) {
     selectedSrcPortIds.value = [p.id]
     return
   }
+  if (ev?.shiftKey && lastSrcIdx.value !== null && rowIdx !== undefined) {
+    const lo = Math.min(lastSrcIdx.value, rowIdx)
+    const hi = Math.max(lastSrcIdx.value, rowIdx)
+    const slice = filteredSrcPorts.value
+      .slice(lo, hi + 1)
+      .filter((x) => !isPortDisabled(x, props.editLink?.id))
+      .map((x) => x.id)
+    const cur = new Set(selectedSrcPortIds.value)
+    slice.forEach((id) => cur.add(id))
+    const first = selectedSrcPortIds.value.length === 0
+    selectedSrcPortIds.value = Array.from(cur)
+    if (first && selectedSrcPortIds.value.length > 0) {
+      selectedPartIdx.value = 0
+      applyPartOption()
+    }
+    return
+  }
+  if (rowIdx !== undefined) lastSrcIdx.value = rowIdx
   const idx = selectedSrcPortIds.value.indexOf(p.id)
   if (idx >= 0) {
     selectedSrcPortIds.value.splice(idx, 1)
@@ -588,12 +777,25 @@ function toggleSrcPort(p: DeviceInterface) {
   }
 }
 
-function toggleDstPort(p: DeviceInterface) {
+function toggleDstPort(p: DeviceInterface, rowIdx?: number, ev?: MouseEvent) {
   if (isPortDisabled(p, props.editLink?.id)) return
   if (props.editLink) {
     selectedDstPortIds.value = [p.id]
     return
   }
+  if (ev?.shiftKey && lastDstIdx.value !== null && rowIdx !== undefined) {
+    const lo = Math.min(lastDstIdx.value, rowIdx)
+    const hi = Math.max(lastDstIdx.value, rowIdx)
+    const slice = filteredDstPorts.value
+      .slice(lo, hi + 1)
+      .filter((x) => !isPortDisabled(x, props.editLink?.id))
+      .map((x) => x.id)
+    const cur = new Set(selectedDstPortIds.value)
+    slice.forEach((id) => cur.add(id))
+    selectedDstPortIds.value = Array.from(cur)
+    return
+  }
+  if (rowIdx !== undefined) lastDstIdx.value = rowIdx
   const idx = selectedDstPortIds.value.indexOf(p.id)
   if (idx >= 0) {
     selectedDstPortIds.value.splice(idx, 1)
@@ -741,11 +943,12 @@ async function executeSubmitLinks(parsedLength: number | null, forceOverride: bo
       })
       message.success('物理连线已更新')
     } else {
+      const dstOrdered = crossOrderPair.value ? [...selectedDstPortIds.value].reverse() : selectedDstPortIds.value
       const batch = selectedSrcPortIds.value.map((sIf, idx) => ({
         src_device_id: srcDeviceId.value,
         src_interface_id: sIf,
         dst_device_id: dstDeviceId.value,
-        dst_interface_id: selectedDstPortIds.value[idx],
+        dst_interface_id: dstOrdered[idx],
         part_category: form.part_category,
         src_optic_type: needsStandaloneOptic.value ? form.src_optic_type : '',
         dst_optic_type: needsStandaloneOptic.value ? form.dst_optic_type : '',
@@ -757,6 +960,7 @@ async function executeSubmitLinks(parsedLength: number | null, forceOverride: bo
         force_override: forceOverride
       }))
       await api.createLinks(store.currentProject.id, batch)
+      saveLastLinkParts(parsedLength)
       message.success(`成功创建 ${batch.length} 条物理连线`)
     }
     await store.reloadProjectAll()
@@ -784,6 +988,39 @@ async function executeSubmitLinks(parsedLength: number | null, forceOverride: bo
 </script>
 
 <style scoped>
+.port-range-bar {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-bottom: 6px;
+}
+
+.trunk-assistant-strip {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 10px;
+  padding: 8px 12px;
+  background: #f8fafc;
+  border: 1px dashed #cbd5e1;
+  border-radius: 8px;
+  font-size: 12px;
+}
+
+.ta-left {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.ta-title {
+  font-weight: 700;
+  color: #1e3a8a;
+}
+
 .preselected-endpoints {
   display: flex;
   align-items: center;

@@ -497,6 +497,38 @@ func NewRouter(deps *ServerDeps) *gin.Engine {
 				okResp(c, list)
 			})
 
+			proj.POST("/devices/batch", func(c *gin.Context) {
+				var req model.BatchCreateDevicesRequest
+				if err := c.ShouldBindJSON(&req); err != nil {
+					errResp(c, http.StatusBadRequest, err)
+					return
+				}
+				pid := c.Param("pid")
+				res, err := deps.DeviceSvc.BatchCreateDevices(pid, req)
+				if err != nil {
+					errResp(c, http.StatusBadRequest, err)
+					return
+				}
+				deps.WSHub.BroadcastProjectUpdate(pid, c.GetHeader("X-Client-ID"), "devices_batch_created", "devices", "racks")
+				okResp(c, res)
+			})
+
+			proj.PATCH("/devices/batch-update", func(c *gin.Context) {
+				var req model.BatchUpdateDevicesRequest
+				if err := c.ShouldBindJSON(&req); err != nil {
+					errResp(c, http.StatusBadRequest, err)
+					return
+				}
+				pid := c.Param("pid")
+				res, err := deps.DeviceSvc.BatchUpdateDevices(pid, req)
+				if err != nil {
+					errResp(c, http.StatusBadRequest, err)
+					return
+				}
+				deps.WSHub.BroadcastProjectUpdate(pid, c.GetHeader("X-Client-ID"), "devices_batch_updated", "devices", "links", "bom", "racks")
+				okResp(c, res)
+			})
+
 			proj.POST("/devices", func(c *gin.Context) {
 				var req service.CreateDeviceRequest
 				if err := c.ShouldBindJSON(&req); err != nil {
@@ -732,6 +764,36 @@ func NewRouter(deps *ServerDeps) *gin.Engine {
 				okResp(c, gin.H{"affected_count": count})
 			})
 
+			proj.POST("/links/batch-update/preview", func(c *gin.Context) {
+				var filter model.BatchLengthFilter
+				if err := c.ShouldBindJSON(&filter); err != nil {
+					errResp(c, http.StatusBadRequest, err)
+					return
+				}
+				matched, err := deps.LinkSvc.PreviewBatchLength(c.Param("pid"), filter)
+				if err != nil {
+					errResp(c, http.StatusBadRequest, err)
+					return
+				}
+				okResp(c, gin.H{"count": len(matched), "links": matched})
+			})
+
+			proj.PATCH("/links/batch-update", func(c *gin.Context) {
+				var req model.BatchLinkUpdateRequest
+				if err := c.ShouldBindJSON(&req); err != nil {
+					errResp(c, http.StatusBadRequest, err)
+					return
+				}
+				pid := c.Param("pid")
+				count, warnings, err := deps.LinkSvc.ApplyBatchLinkUpdate(pid, req)
+				if err != nil {
+					errResp(c, http.StatusBadRequest, err)
+					return
+				}
+				deps.WSHub.BroadcastProjectUpdate(pid, c.GetHeader("X-Client-ID"), "batch_links_updated", "links", "bom")
+				okResp(c, gin.H{"affected_count": count, "media_warnings": warnings})
+			})
+
 			// Racks & BOM
 			proj.GET("/racks", func(c *gin.Context) {
 				racks, err := deps.RackSvc.ListRacks(c.Param("pid"))
@@ -797,6 +859,31 @@ func NewRouter(deps *ServerDeps) *gin.Engine {
 				}
 				c.Header("Content-Disposition", `attachment; filename="LingTopo_Device_Import_Template.xlsx"`)
 				c.Data(http.StatusOK, "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", b)
+			})
+
+			proj.POST("/excel/preview", func(c *gin.Context) {
+				fh, err := c.FormFile("file")
+				if err != nil {
+					errResp(c, http.StatusBadRequest, fmt.Errorf("请选择要预检的 .xlsx 文件"))
+					return
+				}
+				f, err := fh.Open()
+				if err != nil {
+					errResp(c, http.StatusBadRequest, err)
+					return
+				}
+				defer f.Close()
+				fileBytes, err := io.ReadAll(io.LimitReader(f, 32*1024*1024))
+				if err != nil {
+					errResp(c, http.StatusBadRequest, err)
+					return
+				}
+				rep, err := deps.ExcelImpSvc.PreviewDevicesExcel(c.Param("pid"), fileBytes)
+				if err != nil {
+					errResp(c, http.StatusBadRequest, err)
+					return
+				}
+				okResp(c, rep)
 			})
 
 			proj.POST("/excel/import", func(c *gin.Context) {
@@ -875,6 +962,16 @@ func NewRouter(deps *ServerDeps) *gin.Engine {
 				var opts service.LLDExportOptions
 				_ = c.ShouldBindJSON(&opts)
 				b, dlName, err := deps.LLDExpSvc.GenerateLLDWorkbook(c.Param("pid"), opts)
+				if err != nil {
+					errResp(c, http.StatusBadRequest, err)
+					return
+				}
+				c.Header("Content-Disposition", fmt.Sprintf(`attachment; filename*=UTF-8''%s`, urlEncodeFilename(dlName)))
+				c.Data(http.StatusOK, "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", b)
+			})
+
+			proj.GET("/export/table", func(c *gin.Context) {
+				b, dlName, err := deps.LLDExpSvc.ExportTableXLSX(c.Param("pid"), c.Query("tab"))
 				if err != nil {
 					errResp(c, http.StatusBadRequest, err)
 					return
