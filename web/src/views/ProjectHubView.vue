@@ -220,6 +220,30 @@
       :mask-closable="false"
     >
       <n-form :model="projForm" label-placement="top" @submit.prevent="submitProject">
+        <n-form-item v-if="!editingId && starterTemplates.length > 0" label="工程起点模板 (C7)">
+          <div class="starter-grid">
+            <div
+              class="starter-card"
+              :class="{ active: !selectedStarterId }"
+              @click="selectStarter('')"
+            >
+              <div class="sc-title">空白工程</div>
+              <div class="sc-desc">从零开始规划区域、机房与设备连线</div>
+            </div>
+            <div
+              v-for="st in starterTemplates"
+              :key="st.id"
+              class="starter-card"
+              :class="{ active: selectedStarterId === st.id }"
+              @click="selectStarter(st.id)"
+            >
+              <div class="sc-title">{{ st.name }}</div>
+              <div class="sc-meta">{{ st.device_count }} 台设备 · {{ st.link_count }} 条连线</div>
+              <div class="sc-desc">{{ st.description }}</div>
+            </div>
+          </div>
+        </n-form-item>
+
         <n-form-item label="项目名称" required>
           <n-input
             v-model:value="projForm.name"
@@ -309,7 +333,7 @@ import { useWorkspaceStore } from '@/stores/workspace'
 import { api } from '@/api/client'
 import { usePromptDialog } from '@/composables/usePromptDialog'
 import ProjectSettingsModal from '@/components/ProjectSettingsModal.vue'
-import type { ProjectRegistry } from '@/types/models'
+import type { ProjectRegistry, StarterTemplateInfo } from '@/types/models'
 
 defineEmits<{ (e: 'open-device-center'): void }>()
 
@@ -322,6 +346,8 @@ const importInputRef = ref<HTMLInputElement | null>(null)
 const projDialogVisible = ref(false)
 const submitting = ref(false)
 const editingId = ref<string | null>(null)
+const starterTemplates = ref<StarterTemplateInfo[]>([])
+const selectedStarterId = ref('')
 const settingsModalVisible = ref(false)
 const settingsTargetId = ref('')
 const searchKw = ref('')
@@ -374,8 +400,17 @@ const projForm = reactive({
   description: ''
 })
 
-function openCreateDialog() {
+function selectStarter(id: string) {
+  selectedStarterId.value = id
+  if (id && !projForm.name.trim()) {
+    const found = starterTemplates.value.find((s) => s.id === id)
+    if (found) projForm.name = found.name
+  }
+}
+
+async function openCreateDialog() {
   editingId.value = null
+  selectedStarterId.value = ''
   projForm.name = ''
   projForm.project_code = ''
   projForm.customer = ''
@@ -383,10 +418,18 @@ function openCreateDialog() {
   projForm.version = 'v1.0'
   projForm.description = ''
   projDialogVisible.value = true
+  if (starterTemplates.value.length === 0) {
+    try {
+      starterTemplates.value = await api.listStarterTemplates()
+    } catch {
+      starterTemplates.value = []
+    }
+  }
 }
 
 function openEditDialog(p: ProjectRegistry) {
   editingId.value = p.id
+  selectedStarterId.value = ''
   projForm.name = p.name
   projForm.project_code = p.project_code
   projForm.customer = p.customer
@@ -409,7 +452,9 @@ async function submitProject() {
       projDialogVisible.value = false
       message.success('项目信息已更新')
     } else {
-      const created = await api.createProject(projForm)
+      const created = selectedStarterId.value
+        ? await api.createProjectFromStarter({ starter_id: selectedStarterId.value, ...projForm })
+        : await api.createProject(projForm)
       await store.refreshProjects()
       projDialogVisible.value = false
       await store.openProject(created.id)
@@ -828,5 +873,52 @@ function handleShutdown() {
   display: flex;
   align-items: center;
   gap: 2px;
+}
+
+.starter-grid {
+  display: grid;
+  grid-template-columns: repeat(2, 1fr);
+  gap: 10px;
+  width: 100%;
+}
+
+.starter-card {
+  border: 1.5px solid #e2e8f0;
+  border-radius: 8px;
+  padding: 10px 12px;
+  cursor: pointer;
+  background: #f8fafc;
+  transition: all 0.14s ease;
+}
+
+.starter-card:hover {
+  border-color: #93c5fd;
+  background: #eff6ff;
+}
+
+.starter-card.active {
+  border-color: #2563eb;
+  background: #eff6ff;
+  box-shadow: 0 0 0 2px rgba(37, 99, 235, 0.12);
+}
+
+.sc-title {
+  font-size: 12.5px;
+  font-weight: 700;
+  color: #0f172a;
+}
+
+.sc-meta {
+  font-size: 11px;
+  color: #2563eb;
+  font-weight: 600;
+  margin-top: 2px;
+}
+
+.sc-desc {
+  font-size: 11px;
+  color: #64748b;
+  margin-top: 4px;
+  line-height: 1.4;
 }
 </style>

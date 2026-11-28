@@ -445,11 +445,11 @@ func (s *ExcelImportService) ImportDevicesExcel(projectID string, fileBytes []by
 		_, err = tx.Exec(`
 			INSERT INTO project_devices (
 				id, hostname, template_id, template_snapshot_json, vendor, category, form_factor, model,
-				role, tier, status, serial_no, region, room, cabinet, u_start, u_height, mgmt_ip, chassis_ready, on_canvas,
+				role, tier, status, serial_no, region, room, cabinet, u_start, u_height, power_w, weight_kg, mgmt_ip, chassis_ready, on_canvas,
 				canvas_x, canvas_y, remark, created_at, updated_at
-			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		`, devID, hostname, tpl.ID, string(snapBytes), tpl.Vendor, tpl.Category, tpl.FormFactor, tpl.Model,
-			role, tier, finalNewStatus, serialNo, region, room, cabinet, uStart, finalH, mgmtIP, boolToInt(chassisReady), boolToInt(onCanvas),
+			role, tier, finalNewStatus, serialNo, region, room, cabinet, uStart, finalH, tpl.PowerW, tpl.WeightKg, mgmtIP, boolToInt(chassisReady), boolToInt(onCanvas),
 			cx, cy, remark, now, now)
 		if err != nil {
 			report.RowErrors = append(report.RowErrors, fmt.Sprintf("第 %d 行 [%s] 入库失败: %v", excelRowNo, hostname, err))

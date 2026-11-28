@@ -52,9 +52,9 @@ func SeedBuiltinData(db *sql.DB) error {
 	templates := builtinDeviceTemplates(now)
 	stmtTpl, err := tx.Prepare(`
 		INSERT INTO device_templates (
-			id, vendor, category, form_factor, model, display_name, u_height, icon_type,
+			id, vendor, category, form_factor, model, display_name, u_height, power_w, weight_kg, icon_type,
 			port_groups_json, chassis_slots_json, remark, is_builtin, created_at, updated_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)
 		ON CONFLICT(id) DO UPDATE SET
 			vendor=excluded.vendor,
 			category=excluded.category,
@@ -62,6 +62,8 @@ func SeedBuiltinData(db *sql.DB) error {
 			model=excluded.model,
 			display_name=excluded.display_name,
 			u_height=excluded.u_height,
+			power_w=excluded.power_w,
+			weight_kg=excluded.weight_kg,
 			icon_type=excluded.icon_type,
 			port_groups_json=excluded.port_groups_json,
 			chassis_slots_json=excluded.chassis_slots_json,
@@ -75,11 +77,12 @@ func SeedBuiltinData(db *sql.DB) error {
 	defer stmtTpl.Close()
 
 	for _, t := range templates {
+		pw, wk := resolveTemplatePowerWeight(t)
 		pgJSON, _ := json.Marshal(t.PortGroups)
 		csJSON, _ := json.Marshal(t.ChassisSlots)
 		if _, err := stmtTpl.Exec(
 			t.ID, t.Vendor, t.Category, t.FormFactor, t.Model, t.DisplayName,
-			t.UHeight, t.IconType, string(pgJSON), string(csJSON), t.Remark, now, now,
+			t.UHeight, pw, wk, t.IconType, string(pgJSON), string(csJSON), t.Remark, now, now,
 		); err != nil {
 			return err
 		}
@@ -945,15 +948,118 @@ func builtinDeviceTemplates(now string) []model.DeviceTemplate {
 			Model:       "1U通用机架服务器 (port1-9)",
 			DisplayName: "1U通用服务器 (默认 port1~port9)",
 			UHeight:     1,
+			PowerW:      380,
+			WeightKg:    14.5,
 			IconType:    "server",
 			Remark:      "1U通用机架服务器，默认按 port1~port9 编排端口",
 			PortGroups: []model.PortGroupDef{
 				{GroupName: "服务器默认端口组(port1-9)", InterfaceSpecCode: "OPTIC_SFP_PLUS_10G", Connector: "SFP+", DefaultRate: "10G", SupportedRates: []string{"1G", "2.5G", "10G"}, Prefix: "port", StartIndex: 1, Count: 9, PortRole: "service"},
 			},
 		},
+		// E2: Builtin zero-port rack accessory placeholders
+		{
+			ID:          "builtin_acc_cable_mgr_1u",
+			Vendor:      "Generic",
+			Category:    "Accessory",
+			FormFactor:  "fixed",
+			Model:       "1U水平理线器",
+			DisplayName: "1U 机柜标准金属水平理线架",
+			UHeight:     1,
+			PowerW:      0,
+			WeightKg:    1.2,
+			IconType:    "accessory",
+			Remark:      "E2 机柜占位附件：不占物理连线端口，计入机柜 U 位与附件采购清单",
+			PortGroups:  []model.PortGroupDef{},
+		},
+		{
+			ID:          "builtin_acc_odf_24",
+			Vendor:      "Generic",
+			Category:    "Accessory",
+			FormFactor:  "fixed",
+			Model:       "1U 24口ODF光纤配线架",
+			DisplayName: "1U 机架式 24芯 LC 双工 ODF 配线单元",
+			UHeight:     1,
+			PowerW:      0,
+			WeightKg:    2.5,
+			IconType:    "accessory",
+			Remark:      "E2 机柜占位附件：光纤配线架占位",
+			PortGroups:  []model.PortGroupDef{},
+		},
+		{
+			ID:          "builtin_acc_patch_24",
+			Vendor:      "Generic",
+			Category:    "Accessory",
+			FormFactor:  "fixed",
+			Model:       "1U 24口铜缆配线架",
+			DisplayName: "1U 24口 Cat6A 屏蔽网络配线架",
+			UHeight:     1,
+			PowerW:      0,
+			WeightKg:    2.0,
+			IconType:    "accessory",
+			Remark:      "E2 机柜占位附件：网线配线架占位",
+			PortGroups:  []model.PortGroupDef{},
+		},
+		{
+			ID:          "builtin_acc_pdu_1u",
+			Vendor:      "Generic",
+			Category:    "Accessory",
+			FormFactor:  "fixed",
+			Model:       "1U机柜PDU电源分配单元",
+			DisplayName: "1U 8位国标防雷机架式 PDU",
+			UHeight:     1,
+			PowerW:      0,
+			WeightKg:    3.0,
+			IconType:    "accessory",
+			Remark:      "E2 机柜占位附件：机柜横向安装 PDU",
+			PortGroups:  []model.PortGroupDef{},
+		},
+		{
+			ID:          "builtin_acc_blank_1u",
+			Vendor:      "Generic",
+			Category:    "Accessory",
+			FormFactor:  "fixed",
+			Model:       "1U机柜盲板/预留位",
+			DisplayName: "1U 挡风盲板 / 扩容预留 U 位",
+			UHeight:     1,
+			PowerW:      0,
+			WeightKg:    0.8,
+			IconType:    "accessory",
+			Remark:      "E2 机柜占位附件：冷热通道封堵或预留空位",
+			PortGroups:  []model.PortGroupDef{},
+		},
 	}
 	all := append(base, builtinHuaweiSwitches()...)
 	return append(all, builtinHuaweiCESwitches()...)
+}
+
+func resolveTemplatePowerWeight(t model.DeviceTemplate) (float64, float64) {
+	if t.PowerW > 0 || t.WeightKg > 0 {
+		return t.PowerW, t.WeightKg
+	}
+	switch {
+	case t.Category == "Accessory":
+		return 0, 1.5
+	case t.FormFactor == "chassis":
+		return 1800, 65.0
+	case t.Category == "Firewall":
+		return 180, 7.5
+	case t.Category == "Router":
+		return 220, 8.5
+	case t.Category == "Server":
+		return 550, 22.0
+	case t.Category == "Storage":
+		return 650, 28.0
+	case len(t.PortGroups) > 0 && t.UHeight >= 2:
+		return 320, 11.0
+	default:
+		// Typical 1U fixed switch: distinguish high-speed data center models by port group rates
+		for _, pg := range t.PortGroups {
+			if pg.DefaultRate == "100G" || pg.DefaultRate == "400G" || pg.DefaultRate == "25G" {
+				return 240, 8.5
+			}
+		}
+		return 65, 4.5
+	}
 }
 
 func builtinLinecardTemplates(now string) []model.LinecardTemplate {

@@ -4,15 +4,18 @@ import type {
   BackupItem,
   BatchLengthFilter,
   BOMSummaryResponse,
+  DeliveryPackageOptions,
   DeviceInterface,
   DeviceStatus,
   DeviceTemplate,
   ExcelImportReport,
+  ExportHistoryItem,
   FiberTypeDict,
   HealthCheckSummary,
   InterfaceTypeDict,
   LinecardTemplate,
   LLDExportOptions,
+  MoveDeviceRackSlotRequest,
   OpticModuleDict,
   PortGroupDef,
   ProjectCabinet,
@@ -22,7 +25,9 @@ import type {
   ProjectSettings,
   RecycleBinItem,
   RestoreRecycleResult,
+  StarterTemplateInfo,
   SystemInfo,
+  TitleBlockConfig,
   TopologyPlanPreviewResponse,
   TopologyRestoreOptions,
   TopologyRestoreResult,
@@ -191,6 +196,8 @@ export const api = {
       cabinet?: string
       u_start?: number | null
       u_height?: number
+      power_w?: number
+      weight_kg?: number
       mgmt_ip?: string
       on_canvas?: boolean
       canvas_x?: number
@@ -213,6 +220,8 @@ export const api = {
       cabinet?: string
       u_start?: number | null
       u_height?: number
+      power_w?: number
+      weight_kg?: number
       mgmt_ip?: string
       on_canvas?: boolean
       canvas_x?: number
@@ -396,5 +405,62 @@ export const api = {
   updateAnnotation: (pid: string, aid: string, payload: Partial<import('@/types/models').CanvasAnnotation>) =>
     http.put<any, import('@/types/models').CanvasAnnotation>(`/projects/${pid}/canvas/annotations/${aid}`, payload),
   deleteAnnotation: (pid: string, aid: string) =>
-    http.delete<any, { deleted: boolean }>(`/projects/${pid}/canvas/annotations/${aid}`)
+    http.delete<any, { deleted: boolean }>(`/projects/${pid}/canvas/annotations/${aid}`),
+
+  // Phase 5: A5, A6, A10, A11, A12, C7, E1, E3
+  getGlobalTitleBlock: () => http.get<any, TitleBlockConfig>('/system/title-block'),
+  saveGlobalTitleBlock: (payload: TitleBlockConfig) =>
+    http.put<any, TitleBlockConfig>('/system/title-block', payload),
+  listStarterTemplates: () => http.get<any, StarterTemplateInfo[]>('/starter-templates'),
+  createProjectFromStarter: (payload: {
+    starter_id: string
+    name: string
+    project_code?: string
+    customer?: string
+    author?: string
+    version?: string
+    description?: string
+  }) => http.post<any, ProjectRegistry>('/projects/from-starter', payload),
+  moveDeviceRackSlot: (pid: string, deviceId: string, payload: MoveDeviceRackSlotRequest) =>
+    http.patch<any, ProjectDevice>(`/projects/${pid}/devices/${deviceId}/rack-slot`, payload),
+  updateRackCapacities: (pid: string, rackId: string, payload: { max_power_w: number; max_weight_kg: number }) =>
+    http.patch<any, { updated: boolean }>(`/projects/${pid}/racks/${rackId}/capacities`, payload),
+  exportPortAllocationXLSX: async (pid: string) => {
+    const resp = await axios.get(`/api/v1/projects/${pid}/export/port-allocation`, { responseType: 'blob' })
+    const name = parseContentDispositionFilename(resp.headers['content-disposition'], 'LingTopo_全量端口分配表.xlsx')
+    triggerBlobDownload(resp.data, name)
+  },
+  exportCableLabelsXLSX: async (pid: string) => {
+    const resp = await axios.get(`/api/v1/projects/${pid}/export/cable-labels`, { responseType: 'blob' })
+    const name = parseContentDispositionFilename(resp.headers['content-disposition'], 'LingTopo_跳线标签打印表.xlsx')
+    triggerBlobDownload(resp.data, name)
+  },
+  exportRackElevationSVG: async (pid: string, room = '') => {
+    const resp = await axios.get(`/api/v1/projects/${pid}/export/racks/svg`, {
+      params: room ? { room } : undefined,
+      responseType: 'blob'
+    })
+    const name = parseContentDispositionFilename(resp.headers['content-disposition'], 'LingTopo_机柜立面布置图.svg')
+    triggerBlobDownload(resp.data, name)
+  },
+  exportRackElevationPDF: async (pid: string, payload: { room_filter?: string; paper_size?: string }) => {
+    const resp = await axios.post(`/api/v1/projects/${pid}/export/racks/pdf`, payload, { responseType: 'blob' })
+    const name = parseContentDispositionFilename(resp.headers['content-disposition'], 'LingTopo_机柜立面布置图.pdf')
+    triggerBlobDownload(resp.data, name)
+  },
+  exportDeliveryPackage: async (pid: string, payload: DeliveryPackageOptions) => {
+    const resp = await axios.post(`/api/v1/projects/${pid}/export/delivery-package`, payload, { responseType: 'blob' })
+    const name = parseContentDispositionFilename(resp.headers['content-disposition'], 'LingTopo_完整交付包.zip')
+    triggerBlobDownload(resp.data, name)
+  },
+  listExportHistory: (pid: string) => http.get<any, ExportHistoryItem[]>(`/projects/${pid}/exports/history`),
+  downloadExportHistory: async (pid: string, hid: string, fallbackName = 'export.bin') => {
+    const resp = await axios.get(`/api/v1/projects/${pid}/exports/history/${encodeURIComponent(hid)}/download`, {
+      responseType: 'blob'
+    })
+    const name = parseContentDispositionFilename(resp.headers['content-disposition'], fallbackName)
+    triggerBlobDownload(resp.data, name)
+  },
+  deleteExportHistory: (pid: string, hid: string) =>
+    http.delete<any, { deleted: boolean }>(`/projects/${pid}/exports/history/${encodeURIComponent(hid)}`)
 }

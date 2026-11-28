@@ -49,6 +49,28 @@ func MigrateGlobalDB(db *sql.DB, dbPath string) error {
 		}
 	}
 
+	if curVer < 4 {
+		tx, err := db.Begin()
+		if err != nil {
+			return err
+		}
+		if _, err := tx.Exec(globalV4DDL); err != nil {
+			_ = tx.Rollback()
+			return fmt.Errorf("迁移 global.db 至 v4 失败: %w", err)
+		}
+		if err := addColumnIfMissing(tx, "device_templates", "power_w", "REAL NOT NULL DEFAULT 0"); err != nil {
+			_ = tx.Rollback()
+			return err
+		}
+		if err := addColumnIfMissing(tx, "device_templates", "weight_kg", "REAL NOT NULL DEFAULT 0"); err != nil {
+			_ = tx.Rollback()
+			return err
+		}
+		if err := tx.Commit(); err != nil {
+			return err
+		}
+	}
+
 	if _, err := db.Exec(fmt.Sprintf(`PRAGMA user_version = %d;`, config.GlobalSchemaVersion)); err != nil {
 		return fmt.Errorf("更新 global.db user_version 失败: %w", err)
 	}
@@ -107,6 +129,21 @@ func MigrateProjectDB(db *sql.DB, dbPath string) error {
 		}
 		if _, err := tx.Exec(projectV3DDL); err != nil {
 			return fmt.Errorf("迁移工程表结构至 v3 失败: %w", err)
+		}
+	}
+
+	if curVer < 4 {
+		if err := addColumnIfMissing(tx, "project_devices", "power_w", "REAL NOT NULL DEFAULT 0"); err != nil {
+			return err
+		}
+		if err := addColumnIfMissing(tx, "project_devices", "weight_kg", "REAL NOT NULL DEFAULT 0"); err != nil {
+			return err
+		}
+		if err := addColumnIfMissing(tx, "project_cabinets", "max_power_w", "REAL NOT NULL DEFAULT 5000"); err != nil {
+			return err
+		}
+		if err := addColumnIfMissing(tx, "project_cabinets", "max_weight_kg", "REAL NOT NULL DEFAULT 800"); err != nil {
+			return err
 		}
 	}
 

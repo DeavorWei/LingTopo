@@ -74,9 +74,11 @@ type CreateDeviceRequest struct {
 	Region     string  `json:"region"`
 	Room       string  `json:"room"`
 	Cabinet    string  `json:"cabinet"`
-	UStart     *int    `json:"u_start"`
-	UHeight    int     `json:"u_height"`
-	MgmtIP     string  `json:"mgmt_ip"`
+	UStart     *int     `json:"u_start"`
+	UHeight    int      `json:"u_height"`
+	PowerW     *float64 `json:"power_w,omitempty"`
+	WeightKg   *float64 `json:"weight_kg,omitempty"`
+	MgmtIP     string   `json:"mgmt_ip"`
 	OnCanvas    bool    `json:"on_canvas"`
 	CanvasX     float64 `json:"canvas_x"`
 	CanvasY     float64 `json:"canvas_y"`
@@ -96,6 +98,8 @@ type UpdateDeviceRequest struct {
 	Cabinet     string   `json:"cabinet"`
 	UStart      *int     `json:"u_start"`
 	UHeight     int      `json:"u_height"`
+	PowerW      *float64 `json:"power_w,omitempty"`
+	WeightKg    *float64 `json:"weight_kg,omitempty"`
 	MgmtIP      string   `json:"mgmt_ip"`
 	OnCanvas    *bool    `json:"on_canvas"`
 	CanvasX     *float64 `json:"canvas_x"`
@@ -148,7 +152,7 @@ func (s *DeviceService) ListDevices(projectID string) ([]model.ProjectDevice, er
 	rows, err := pdb.Query(`
 		SELECT d.id, d.hostname, d.template_id, d.template_snapshot_json, d.vendor, d.category,
 		       d.form_factor, d.model, d.role, d.tier, d.status, d.serial_no, d.region, d.room, d.cabinet, d.u_start, d.u_height,
-		       d.mgmt_ip, d.chassis_ready, d.on_canvas, d.canvas_x, d.canvas_y, d.canvas_color, d.remark,
+		       d.power_w, d.weight_kg, d.mgmt_ip, d.chassis_ready, d.on_canvas, d.canvas_x, d.canvas_y, d.canvas_color, d.remark,
 		       d.created_at, d.updated_at,
 		       (SELECT COUNT(*) FROM device_interfaces i WHERE i.device_id = d.id) AS total_ports,
 		       (SELECT COUNT(*) FROM device_interfaces i WHERE i.device_id = d.id AND i.occupied_link_id IS NOT NULL) AS used_ports
@@ -169,7 +173,7 @@ func (s *DeviceService) ListDevices(projectID string) ([]model.ProjectDevice, er
 		if err := rows.Scan(
 			&d.ID, &d.Hostname, &d.TemplateID, &d.TemplateSnapshotJSON, &d.Vendor, &d.Category,
 			&d.FormFactor, &d.Model, &d.Role, &d.Tier, &d.Status, &d.SerialNo, &d.Region, &d.Room, &d.Cabinet, &uStart, &d.UHeight,
-			&d.MgmtIP, &chassisReady, &onCanvas, &d.CanvasX, &d.CanvasY, &d.CanvasColor, &d.Remark,
+			&d.PowerW, &d.WeightKg, &d.MgmtIP, &chassisReady, &onCanvas, &d.CanvasX, &d.CanvasY, &d.CanvasColor, &d.Remark,
 			&d.CreatedAt, &d.UpdatedAt, &d.TotalPorts, &d.UsedPorts,
 		); err != nil {
 			return nil, err
@@ -323,16 +327,25 @@ func (s *DeviceService) CreateDevice(projectID string, req CreateDeviceRequest) 
 		return nil, colorErr
 	}
 
+	powerW := tpl.PowerW
+	if req.PowerW != nil && *req.PowerW >= 0 {
+		powerW = *req.PowerW
+	}
+	weightKg := tpl.WeightKg
+	if req.WeightKg != nil && *req.WeightKg >= 0 {
+		weightKg = *req.WeightKg
+	}
+
 	_, err = tx.Exec(`
 		INSERT INTO project_devices (
 			id, hostname, template_id, template_snapshot_json, vendor, category, form_factor, model,
-			role, tier, status, serial_no, region, room, cabinet, u_start, u_height, mgmt_ip, chassis_ready, on_canvas,
+			role, tier, status, serial_no, region, room, cabinet, u_start, u_height, power_w, weight_kg, mgmt_ip, chassis_ready, on_canvas,
 			canvas_x, canvas_y, canvas_color, remark, created_at, updated_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 	`, devID, req.Hostname, tpl.ID, string(snapBytes), tpl.Vendor, tpl.Category, tpl.FormFactor, tpl.Model,
 		strings.TrimSpace(req.Role), strings.TrimSpace(req.Tier), devStatus, strings.TrimSpace(req.SerialNo),
 		strings.TrimSpace(req.Region), strings.TrimSpace(req.Room), strings.TrimSpace(req.Cabinet),
-		req.UStart, uHeight, mgmtIP, boolToInt(chassisReady), boolToInt(onCanvas),
+		req.UStart, uHeight, powerW, weightKg, mgmtIP, boolToInt(chassisReady), boolToInt(onCanvas),
 		req.CanvasX, req.CanvasY, canvasColor, strings.TrimSpace(req.Remark), now, now)
 	if err != nil {
 		return nil, fmt.Errorf("写入设备实例失败: %w", err)
@@ -508,11 +521,11 @@ func (s *DeviceService) UpdateDevice(projectID, deviceID string, req UpdateDevic
 
 	var formFactor, curStatus, curColor string
 	var chassisReady, curOnCanvas, curUHeight int
-	var curX, curY float64
+	var curX, curY, curPowerW, curWeightKg float64
 	err = tx.QueryRow(`
-		SELECT form_factor, chassis_ready, on_canvas, canvas_x, canvas_y, canvas_color, u_height, status
+		SELECT form_factor, chassis_ready, on_canvas, canvas_x, canvas_y, canvas_color, u_height, status, power_w, weight_kg
 		FROM project_devices WHERE id = ?
-	`, deviceID).Scan(&formFactor, &chassisReady, &curOnCanvas, &curX, &curY, &curColor, &curUHeight, &curStatus)
+	`, deviceID).Scan(&formFactor, &chassisReady, &curOnCanvas, &curX, &curY, &curColor, &curUHeight, &curStatus, &curPowerW, &curWeightKg)
 	if err == sql.ErrNoRows {
 		return nil, fmt.Errorf("设备不存在")
 	}
@@ -586,15 +599,24 @@ func (s *DeviceService) UpdateDevice(projectID, deviceID string, req UpdateDevic
 		}
 	}
 
+	powerW := curPowerW
+	if req.PowerW != nil && *req.PowerW >= 0 {
+		powerW = *req.PowerW
+	}
+	weightKg := curWeightKg
+	if req.WeightKg != nil && *req.WeightKg >= 0 {
+		weightKg = *req.WeightKg
+	}
+
 	now := time.Now().Format("2006-01-02 15:04:05")
 	_, err = tx.Exec(`
 		UPDATE project_devices SET
 			hostname=?, role=?, tier=?, status=?, serial_no=?, region=?, room=?, cabinet=?, u_start=?, u_height=?,
-			mgmt_ip=?, on_canvas=?, canvas_x=?, canvas_y=?, canvas_color=?, remark=?, updated_at=?
+			power_w=?, weight_kg=?, mgmt_ip=?, on_canvas=?, canvas_x=?, canvas_y=?, canvas_color=?, remark=?, updated_at=?
 		WHERE id=?
 	`, req.Hostname, strings.TrimSpace(req.Role), strings.TrimSpace(req.Tier), devStatus, strings.TrimSpace(req.SerialNo),
 		strings.TrimSpace(req.Region), strings.TrimSpace(req.Room), strings.TrimSpace(req.Cabinet), req.UStart, uHeight,
-		mgmtIP, boolToInt(onCanvas), canvasX, canvasY, canvasColor,
+		powerW, weightKg, mgmtIP, boolToInt(onCanvas), canvasX, canvasY, canvasColor,
 		strings.TrimSpace(req.Remark), now, deviceID)
 	if err != nil {
 		return nil, err
@@ -984,12 +1006,12 @@ func (s *DeviceService) CloneDevice(projectID, sourceDeviceID string, offsetX, o
 	_, err = tx.Exec(`
 		INSERT INTO project_devices (
 			id, hostname, template_id, template_snapshot_json, vendor, category, form_factor, model,
-			role, tier, status, serial_no, region, room, cabinet, u_start, u_height, mgmt_ip,
+			role, tier, status, serial_no, region, room, cabinet, u_start, u_height, power_w, weight_kg, mgmt_ip,
 			chassis_ready, on_canvas, canvas_x, canvas_y, canvas_color, remark, created_at, updated_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', ?, ?, ?, NULL, ?, '', ?, ?, ?, ?, ?, ?, ?, ?)
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', ?, ?, ?, NULL, ?, ?, ?, '', ?, ?, ?, ?, ?, ?, ?, ?)
 	`, devID, newHost, src.TemplateID, snapJSON, src.Vendor, src.Category, src.FormFactor, src.Model,
 		src.Role, src.Tier, emptyFallback(src.Status, "new"), src.Region, src.Room, src.Cabinet, maxInt(1, src.UHeight),
-		boolToInt(src.ChassisReady), boolToInt(src.ChassisReady), src.CanvasX+offsetX, src.CanvasY+offsetY,
+		src.PowerW, src.WeightKg, boolToInt(src.ChassisReady), boolToInt(src.ChassisReady), src.CanvasX+offsetX, src.CanvasY+offsetY,
 		src.CanvasColor, src.Remark, now, now)
 	if err != nil {
 		return nil, fmt.Errorf("复制设备失败: %w", err)
@@ -1165,12 +1187,12 @@ func (s *DeviceService) BatchCreateDevices(projectID string, req model.BatchCrea
 		if _, err := tx.Exec(`
 			INSERT INTO project_devices (
 				id, hostname, template_id, template_snapshot_json, vendor, category, form_factor, model,
-				role, tier, status, serial_no, region, room, cabinet, u_start, u_height, mgmt_ip,
+				role, tier, status, serial_no, region, room, cabinet, u_start, u_height, power_w, weight_kg, mgmt_ip,
 				chassis_ready, on_canvas, canvas_x, canvas_y, canvas_color, remark, created_at, updated_at
-			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', ?, ?, ?)
+			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', ?, ?, ?)
 		`, devID, host, tpl.ID, string(snapBytes), tpl.Vendor, tpl.Category, tpl.FormFactor, tpl.Model,
 			strings.TrimSpace(req.Role), strings.TrimSpace(req.Tier), devStatus, strings.TrimSpace(it.SerialNo),
-			reg, rm, cab, it.UStart, uHeight, mgmtIP,
+			reg, rm, cab, it.UStart, uHeight, tpl.PowerW, tpl.WeightKg, mgmtIP,
 			boolToInt(chassisReady), boolToInt(placeOnCanvas), cx, cy, strings.TrimSpace(it.Remark), now, now); err != nil {
 			return nil, fmt.Errorf("批量创建第 %d 条 [%s] 失败: %w", idx+1, host, err)
 		}
@@ -1774,10 +1796,10 @@ func (s *DeviceService) ChangeDeviceTemplate(projectID, deviceID string, req mod
 	if _, err := tx.Exec(`
 		UPDATE project_devices SET
 			template_id=?, template_snapshot_json=?, vendor=?, category=?, form_factor=?, model=?,
-			u_height=?, chassis_ready=?, on_canvas=?, updated_at=?
+			u_height=?, power_w=?, weight_kg=?, chassis_ready=?, on_canvas=?, updated_at=?
 		WHERE id=?
 	`, tpl.ID, string(snapBytes), tpl.Vendor, tpl.Category, tpl.FormFactor, tpl.Model,
-		finalUHeight, boolToInt(chassisReady), boolToInt(onCanvas), now, deviceID); err != nil {
+		finalUHeight, tpl.PowerW, tpl.WeightKg, boolToInt(chassisReady), boolToInt(onCanvas), now, deviceID); err != nil {
 		return nil, err
 	}
 
@@ -1963,4 +1985,83 @@ func matchOldPortsToNewTemplate(
 	}
 
 	return matched, unmatched
+}
+
+// MoveDeviceRackSlot updates only the rack placement (region, room, cabinet, u_start) for E1 rack elevation drag-and-drop,
+// enforcing cabinet U-boundary/overlap validation and recalculating attached link space classification.
+func (s *DeviceService) MoveDeviceRackSlot(projectID, deviceID string, req model.MoveDeviceRackSlotRequest) (*UpdateDeviceResult, error) {
+	if req.UStart <= 0 {
+		return nil, fmt.Errorf("目标起始 U 位必须大于 0")
+	}
+	pdb, err := s.projMgr.GetProjectDB(projectID)
+	if err != nil {
+		return nil, err
+	}
+
+	tx, err := pdb.Begin()
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	var curRegion, curRoom, curCabinet string
+	var uHeight int
+	err = tx.QueryRow(`SELECT region, room, cabinet, u_height FROM project_devices WHERE id = ?`, deviceID).
+		Scan(&curRegion, &curRoom, &curCabinet, &uHeight)
+	if err == sql.ErrNoRows {
+		return nil, fmt.Errorf("设备不存在")
+	}
+	if err != nil {
+		return nil, err
+	}
+	if uHeight < 1 {
+		uHeight = 1
+	}
+
+	targetRegion := strings.TrimSpace(req.Region)
+	if targetRegion == "" {
+		targetRegion = curRegion
+	}
+	targetRoom := strings.TrimSpace(req.Room)
+	if targetRoom == "" {
+		targetRoom = curRoom
+	}
+	targetCab := strings.TrimSpace(req.Cabinet)
+	if targetCab == "" {
+		targetCab = curCabinet
+	}
+
+	uStart := req.UStart
+	hasConflict, conflictMsg, err := EnsureCabinetAndValidateUTx(tx, deviceID, targetRegion, targetRoom, targetCab, &uStart, uHeight)
+	if err != nil {
+		return nil, err
+	}
+	if hasConflict {
+		return nil, fmt.Errorf("%s", conflictMsg)
+	}
+
+	now := time.Now().Format("2006-01-02 15:04:05")
+	if _, err := tx.Exec(`
+		UPDATE project_devices SET region = ?, room = ?, cabinet = ?, u_start = ?, updated_at = ? WHERE id = ?
+	`, targetRegion, targetRoom, targetCab, uStart, now, deviceID); err != nil {
+		return nil, err
+	}
+
+	warnings, err := RecalculateDeviceLinksSpaceTx(tx, deviceID)
+	if err != nil {
+		return nil, err
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+
+	dev, err := s.GetDevice(projectID, deviceID)
+	if err != nil {
+		return nil, err
+	}
+	logger.Info("device_svc", "Moved rack slot proj=%s dev=%s -> %s-%s U%d", projectID, dev.Hostname, targetRoom, targetCab, uStart)
+	return &UpdateDeviceResult{
+		Device:        dev,
+		MediaWarnings: warnings,
+	}, nil
 }

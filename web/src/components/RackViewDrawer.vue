@@ -8,10 +8,18 @@
     <n-drawer-content closable>
       <template #header>
         <div class="rack-drawer-header">
-          <span>机柜立面排布图 (Rack Elevation)</span>
-          <n-button size="small" secondary type="primary" @click="openBatchUModal">
-            批量调整U高
-          </n-button>
+          <span>机柜立面排布图 (Rack Elevation · 支持直接拖拽设备调整U位或跨机柜)</span>
+          <div style="display: flex; gap: 8px">
+            <n-button size="small" secondary @click="exportRackSVG">
+              导出立面 SVG
+            </n-button>
+            <n-button size="small" secondary @click="exportRackPDF">
+              导出立面 PDF
+            </n-button>
+            <n-button size="small" secondary type="primary" @click="openBatchUModal">
+              批量调整U高
+            </n-button>
+          </div>
         </div>
       </template>
 
@@ -32,6 +40,7 @@
             <span class="lg-item lg-fw">防火墙</span>
             <span class="lg-item lg-router">路由器</span>
             <span class="lg-item lg-srv">服务器</span>
+            <span class="lg-item lg-accessory">机柜附件</span>
             <span class="lg-item lg-conflict">U位冲突</span>
           </div>
         </div>
@@ -43,17 +52,42 @@
                 <strong>{{ cab.room }} · {{ cab.cabinet }}</strong>
                 <span class="u-cap">({{ cab.total_u }}U)</span>
               </div>
-              <n-popover placement="bottom" trigger="click" :width="280">
+              <n-popover placement="bottom" trigger="click" :width="290">
                 <template #trigger>
-                  <n-button text size="tiny" style="color: #93c5fd">设U高</n-button>
+                  <n-button text size="tiny" style="color: #93c5fd">机柜参数</n-button>
                 </template>
-                <div style="display: flex; flex-direction: column; gap: 8px">
+                <div style="display: flex; flex-direction: column; gap: 10px">
                   <div style="font-size: 12px; color: #334155">调整机柜总高度 (U)：</div>
                   <RackUHeightPicker
                     :model-value="cab.total_u"
                     compact
                     @update:model-value="(val: number) => changeCabinetTotalU(cab, val)"
                   />
+                  <div style="font-size: 12px; color: #334155; border-top: 1px solid #e2e8f0; padding-top: 8px">
+                    功耗与承重上限告警阈值 (E3，0 表示不限制)：
+                  </div>
+                  <div style="display: flex; gap: 6px; align-items: center">
+                    <span style="font-size: 11px; width: 66px">功耗上限(W)</span>
+                    <n-input-number
+                      :value="cab.max_power_w || 0"
+                      :min="0"
+                      :max="100000"
+                      size="tiny"
+                      style="flex: 1"
+                      @update:value="(v: number | null) => saveCabinetCaps(cab, v ?? 0, cab.max_weight_kg || 0)"
+                    />
+                  </div>
+                  <div style="display: flex; gap: 6px; align-items: center">
+                    <span style="font-size: 11px; width: 66px">承重上限(kg)</span>
+                    <n-input-number
+                      :value="cab.max_weight_kg || 0"
+                      :min="0"
+                      :max="5000"
+                      size="tiny"
+                      style="flex: 1"
+                      @update:value="(v: number | null) => saveCabinetCaps(cab, cab.max_power_w || 0, v ?? 0)"
+                    />
+                  </div>
                 </div>
               </n-popover>
             </div>
@@ -78,17 +112,34 @@
                   v-if="row.device"
                   class="u-device"
                   :class="[deviceColorClass(row.device), { 'single-u': row.span === 1 }]"
-                  :title="`${row.device.hostname} (${row.device.model}${row.device.role ? ' · ' + row.device.role : ''})`"
+                  draggable="true"
+                  :title="`${row.device.hostname} (${row.device.model}${row.device.role ? ' · ' + row.device.role : ''}) · 拖拽可调整U位`"
+                  @dragstart="onDeviceDragStart(row.device, $event)"
+                  @dragend="onDeviceDragEnd"
                   @click="selectDeviceFromRack(row.device.device_id)"
                 >
                   <div class="dv-host mono">{{ row.device.hostname }}</div>
                 </div>
-                <div v-else class="u-free"></div>
+                <div
+                  v-else
+                  class="u-free"
+                  :class="{ 'drop-hover': dropHoverKey === `${cab.id}:${row.u}` }"
+                  @dragover.prevent="onFreeDragOver(cab.id, row.u)"
+                  @dragleave="dropHoverKey = ''"
+                  @drop.prevent="onFreeDrop(cab, row.u)"
+                ></div>
               </div>
             </div>
 
-            <div class="rack-bottom-bar tabular-nums">
-              已用 {{ cab.used_u }}U / 空闲 {{ Math.max(0, cab.total_u - cab.used_u) }}U · {{ cab.device_count }} 台设备
+            <div
+              class="rack-bottom-bar tabular-nums"
+              :class="{ 'cap-over': isPowerOver(cab) || isWeightOver(cab) }"
+            >
+              <div>已用 {{ cab.used_u }}U / 空闲 {{ Math.max(0, cab.total_u - cab.used_u) }}U · {{ cab.device_count }} 台</div>
+              <div class="cap-line">
+                功耗 {{ Math.round(cab.total_power_w || 0) }}W{{ cab.max_power_w ? ` / ${Math.round(cab.max_power_w)}W` : '' }}
+                · 承重 {{ (cab.total_weight_kg || 0).toFixed(1) }}kg{{ cab.max_weight_kg ? ` / ${cab.max_weight_kg.toFixed(0)}kg` : '' }}
+              </div>
             </div>
           </div>
         </div>
@@ -122,7 +173,7 @@
 
 <script setup lang="ts">
 import { ref, computed } from 'vue'
-import { NDrawer, NDrawerContent, NRadioGroup, NRadioButton, NPopover, NButton, NModal, useMessage, useDialog } from 'naive-ui'
+import { NDrawer, NDrawerContent, NRadioGroup, NRadioButton, NPopover, NButton, NModal, NInputNumber, useMessage, useDialog } from 'naive-ui'
 import { AlertTriangle } from 'lucide-vue-next'
 import RackUHeightPicker from '@/components/RackUHeightPicker.vue'
 import { useWorkspaceStore } from '@/stores/workspace'
@@ -198,11 +249,92 @@ function buildRackRows(cab: ProjectCabinet): RenderedRow[] {
 
 function deviceColorClass(dv: RackDeviceSlot): string {
   if (dv.has_conflict) return 'lg-conflict'
+  if (dv.category === 'Accessory') return 'lg-accessory'
   if (dv.form_factor === 'chassis' || dv.role?.includes('核心')) return 'lg-chassis'
   if (dv.category === 'Firewall') return 'lg-fw'
   if (dv.category === 'Router') return 'lg-router'
   if (dv.category === 'Server') return 'lg-srv'
   return 'lg-switch'
+}
+
+const draggingDeviceId = ref<string | null>(null)
+const dropHoverKey = ref('')
+
+function isPowerOver(cab: ProjectCabinet) {
+  return Boolean(cab.max_power_w && cab.max_power_w > 0 && (cab.total_power_w || 0) > cab.max_power_w)
+}
+
+function isWeightOver(cab: ProjectCabinet) {
+  return Boolean(cab.max_weight_kg && cab.max_weight_kg > 0 && (cab.total_weight_kg || 0) > cab.max_weight_kg)
+}
+
+function onDeviceDragStart(dv: RackDeviceSlot, ev: DragEvent) {
+  draggingDeviceId.value = dv.device_id
+  if (ev.dataTransfer) {
+    ev.dataTransfer.effectAllowed = 'move'
+    ev.dataTransfer.setData('text/plain', dv.device_id)
+  }
+}
+
+function onDeviceDragEnd() {
+  draggingDeviceId.value = null
+  dropHoverKey.value = ''
+}
+
+function onFreeDragOver(cabId: string, u: number) {
+  if (!draggingDeviceId.value) return
+  dropHoverKey.value = `${cabId}:${u}`
+}
+
+async function onFreeDrop(cab: ProjectCabinet, uStart: number) {
+  const devId = draggingDeviceId.value
+  onDeviceDragEnd()
+  if (!devId || !store.currentProject) return
+  try {
+    await api.moveDeviceRackSlot(store.currentProject.id, devId, {
+      region: cab.region || '',
+      room: cab.room,
+      cabinet: cab.cabinet,
+      u_start: uStart
+    })
+    await store.reloadProjectAll()
+    message.success(`已将设备调整至 ${cab.room} · ${cab.cabinet} 机柜 U${uStart}`)
+  } catch (e: any) {
+    message.error(e.message)
+  }
+}
+
+async function saveCabinetCaps(cab: ProjectCabinet, maxPowerW: number, maxWeightKg: number) {
+  if (!store.currentProject) return
+  try {
+    await api.updateRackCapacities(store.currentProject.id, cab.id, {
+      max_power_w: maxPowerW,
+      max_weight_kg: maxWeightKg
+    })
+    await store.reloadProjectAll()
+  } catch (e: any) {
+    message.error(e.message)
+  }
+}
+
+async function exportRackSVG() {
+  if (!store.currentProject) return
+  try {
+    await api.exportRackElevationSVG(store.currentProject.id, selectedRoom.value)
+    message.success('机柜立面安装图 (.svg) 已导出')
+  } catch (e: any) {
+    message.error(e.message)
+  }
+}
+
+async function exportRackPDF() {
+  if (!store.currentProject) return
+  try {
+    await api.exportRackElevationPDF(store.currentProject.id, { room_filter: selectedRoom.value, paper_size: 'A3' })
+    message.success('机柜立面安装图 PDF 已导出')
+  } catch (e: any) {
+    message.error(e.message)
+  }
 }
 
 async function changeCabinetTotalU(cab: ProjectCabinet, newTotalU: number) {
@@ -274,6 +406,8 @@ function selectDeviceFromRack(deviceId: string) {
 .rack-drawer-header {
   display: flex;
   align-items: center;
+  justify-content: space-between;
+  width: 100%;
   gap: 12px;
 }
 
@@ -346,6 +480,11 @@ function selectDeviceFromRack(deviceId: string) {
 .lg-srv {
   background: #e2e8f0;
   color: #334155;
+}
+
+.lg-accessory {
+  background: #f3e8ff;
+  color: #6b21a8;
 }
 
 .lg-conflict {
@@ -458,14 +597,33 @@ function selectDeviceFromRack(deviceId: string) {
 .u-free {
   flex: 1;
   background: #fafafa;
+  transition: background 0.12s;
+}
+
+.u-free.drop-hover {
+  background: #dbeafe;
+  outline: 1.5px dashed #2563eb;
 }
 
 .rack-bottom-bar {
   background: #f8fafc;
   border-top: 1px solid #e2e8f0;
   padding: 7px 10px;
-  font-size: 11.5px;
+  font-size: 11px;
   color: #475569;
   text-align: center;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.rack-bottom-bar.cap-over {
+  background: #fef2f2;
+  color: #b91c1c;
+}
+
+.cap-line {
+  font-size: 10.5px;
+  opacity: 0.9;
 }
 </style>

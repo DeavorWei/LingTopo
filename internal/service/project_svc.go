@@ -133,6 +133,14 @@ func (s *ProjectService) CreateProject(req *model.ProjectRegistry) (*model.Proje
 		Version:     req.Version,
 		Description: req.Description,
 	})
+	if tbCfg, tbErr := s.GetGlobalTitleBlock(); tbErr == nil && tbCfg != nil {
+		if strings.TrimSpace(tbCfg.Designer) == "" {
+			tbCfg.Designer = strings.TrimSpace(req.Author)
+		}
+		if tbBytes, mErr := json.Marshal(tbCfg); mErr == nil {
+			_, _ = pdb.Exec(`INSERT INTO project_meta(key, value) VALUES('settings_title_block_json', ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value`, string(tbBytes))
+		}
+	}
 	_, _ = pdb.Exec(`INSERT INTO project_meta(key, value) VALUES('settings_setup_completed', '0') ON CONFLICT(key) DO UPDATE SET value=excluded.value`)
 	_ = pdb.Close()
 
@@ -501,6 +509,16 @@ func (s *ProjectService) GetProjectSettings(projectID string) (*model.ProjectSet
 	if raw := strings.TrimSpace(meta["settings_rooms_json"]); raw != "" {
 		_ = json.Unmarshal([]byte(raw), &settings.Rooms)
 	}
+	if rawTB := strings.TrimSpace(meta["settings_title_block_json"]); rawTB != "" {
+		var tb model.TitleBlockConfig
+		if json.Unmarshal([]byte(rawTB), &tb) == nil {
+			settings.TitleBlock = tb
+		}
+	} else {
+		if globalTB, tbErr := s.GetGlobalTitleBlock(); tbErr == nil && globalTB != nil {
+			settings.TitleBlock = *globalTB
+		}
+	}
 
 	regionSet := make(map[string]bool)
 	var cleanRegions []string
@@ -738,6 +756,12 @@ func (s *ProjectService) UpdateProjectSettings(projectID string, req model.Updat
 		"settings_auto_round_cable_length":     autoRoundStr,
 		"settings_standard_cable_lengths_json": string(stdLengthsJSON),
 	}
+	if req.TitleBlock != nil {
+		cleanTB := sanitizeTitleBlockConfig(*req.TitleBlock)
+		if tbBytes, mErr := json.Marshal(cleanTB); mErr == nil {
+			pairs["settings_title_block_json"] = string(tbBytes)
+		}
+	}
 	for k, v := range pairs {
 		if _, err := tx.Exec(`INSERT INTO project_meta(key, value) VALUES(?, ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value`, k, v); err != nil {
 			return nil, err
@@ -756,4 +780,63 @@ func (s *ProjectService) UpdateProjectSettings(projectID string, req model.Updat
 	}
 	res.MediaWarnings = mediaWarnings
 	return res, nil
+}
+
+func isSafeRasterLogoDataURL(s string) bool {
+	low := strings.ToLower(strings.TrimSpace(s))
+	if low == "" {
+		return false
+	}
+	return strings.HasPrefix(low, "data:image/png;base64,") ||
+		strings.HasPrefix(low, "data:image/jpeg;base64,") ||
+		strings.HasPrefix(low, "data:image/jpg;base64,") ||
+		strings.HasPrefix(low, "data:image/webp;base64,")
+}
+
+func sanitizeTitleBlockConfig(cfg model.TitleBlockConfig) model.TitleBlockConfig {
+	logo := strings.TrimSpace(cfg.LogoDataURL)
+	if !isSafeRasterLogoDataURL(logo) {
+		logo = ""
+	}
+	return model.TitleBlockConfig{
+		Company:      strings.TrimSpace(cfg.Company),
+		LogoDataURL:  logo,
+		DrawingTitle: strings.TrimSpace(cfg.DrawingTitle),
+		DrawingNo:    strings.TrimSpace(cfg.DrawingNo),
+		Designer:     strings.TrimSpace(cfg.Designer),
+		Reviewer:     strings.TrimSpace(cfg.Reviewer),
+		Approver:     strings.TrimSpace(cfg.Approver),
+		Date:         strings.TrimSpace(cfg.Date),
+	}
+}
+
+// GetGlobalTitleBlock reads the global default title block configuration (A6) from global_meta.
+func (s *ProjectService) GetGlobalTitleBlock() (*model.TitleBlockConfig, error) {
+	var raw string
+	err := s.globalDB.QueryRow(`SELECT value FROM global_meta WHERE key='default_title_block_json'`).Scan(&raw)
+	if err != nil {
+		return &model.TitleBlockConfig{}, nil
+	}
+	var cfg model.TitleBlockConfig
+	if strings.TrimSpace(raw) != "" {
+		_ = json.Unmarshal([]byte(raw), &cfg)
+	}
+	cleaned := sanitizeTitleBlockConfig(cfg)
+	return &cleaned, nil
+}
+
+// SaveGlobalTitleBlock persists the global default title block configuration (A6) in global_meta.
+func (s *ProjectService) SaveGlobalTitleBlock(cfg model.TitleBlockConfig) (*model.TitleBlockConfig, error) {
+	cleaned := sanitizeTitleBlockConfig(cfg)
+	b, err := json.Marshal(cleaned)
+	if err != nil {
+		return nil, err
+	}
+	if _, err := s.globalDB.Exec(`
+		INSERT INTO global_meta(key, value) VALUES('default_title_block_json', ?)
+		ON CONFLICT(key) DO UPDATE SET value=excluded.value
+	`, string(b)); err != nil {
+		return nil, fmt.Errorf("保存全局默认图签失败: %w", err)
+	}
+	return &cleaned, nil
 }

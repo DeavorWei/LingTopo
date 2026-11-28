@@ -4,33 +4,39 @@ import "fmt"
 
 // ProjectCabinet represents a physical rack definition inside a project's .ltopo DB.
 type ProjectCabinet struct {
-	ID          string           `json:"id"`
-	Region      string           `json:"region"`
-	Room        string           `json:"room"`
-	Cabinet     string           `json:"cabinet"`
-	TotalU      int              `json:"total_u"`
-	SortOrder   int              `json:"sort_order"`
-	Remark      string           `json:"remark"`
-	UsedU       int              `json:"used_u"`
-	DeviceCount int              `json:"device_count"`
-	HasConflict bool             `json:"has_conflict"`
-	Conflicts   []string         `json:"conflicts"`
-	Devices     []RackDeviceSlot `json:"devices"`
+	ID            string           `json:"id"`
+	Region        string           `json:"region"`
+	Room          string           `json:"room"`
+	Cabinet       string           `json:"cabinet"`
+	TotalU        int              `json:"total_u"`
+	SortOrder     int              `json:"sort_order"`
+	Remark        string           `json:"remark"`
+	MaxPowerW     float64          `json:"max_power_w"`
+	MaxWeightKg   float64          `json:"max_weight_kg"`
+	TotalPowerW   float64          `json:"total_power_w"`
+	TotalWeightKg float64          `json:"total_weight_kg"`
+	UsedU         int              `json:"used_u"`
+	DeviceCount   int              `json:"device_count"`
+	HasConflict   bool             `json:"has_conflict"`
+	Conflicts     []string         `json:"conflicts"`
+	Devices       []RackDeviceSlot `json:"devices"`
 }
 
 // RackDeviceSlot represents a placed device in a rack elevation diagram.
 type RackDeviceSlot struct {
-	DeviceID    string `json:"device_id"`
-	Hostname    string `json:"hostname"`
-	Model       string `json:"model"`
-	Category    string `json:"category"`
-	FormFactor  string `json:"form_factor"`
-	Role        string `json:"role"`
-	UStart      int    `json:"u_start"`
-	UEnd        int    `json:"u_end"`
-	UHeight     int    `json:"u_height"`
-	MgmtIP      string `json:"mgmt_ip"`
-	HasConflict bool   `json:"has_conflict"`
+	DeviceID    string  `json:"device_id"`
+	Hostname    string  `json:"hostname"`
+	Model       string  `json:"model"`
+	Category    string  `json:"category"`
+	FormFactor  string  `json:"form_factor"`
+	Role        string  `json:"role"`
+	UStart      int     `json:"u_start"`
+	UEnd        int     `json:"u_end"`
+	UHeight     int     `json:"u_height"`
+	PowerW      float64 `json:"power_w"`
+	WeightKg    float64 `json:"weight_kg"`
+	MgmtIP      string  `json:"mgmt_ip"`
+	HasConflict bool    `json:"has_conflict"`
 }
 
 // DeviceChassisCard represents an installed linecard in a chassis switch slot.
@@ -63,6 +69,8 @@ type ProjectDevice struct {
 	UStart               *int                `json:"u_start"`
 	UHeight              int                 `json:"u_height"`
 	URangeText           string              `json:"u_range_text"`
+	PowerW               float64             `json:"power_w"`
+	WeightKg             float64             `json:"weight_kg"`
 	MgmtIP               string              `json:"mgmt_ip"`
 	ChassisReady         bool                `json:"chassis_ready"`
 	OnCanvas             bool                `json:"on_canvas"`
@@ -263,6 +271,7 @@ type ProjectSettings struct {
 	MgmtSubnetCIDR       string               `json:"mgmt_subnet_cidr"`
 	AutoRoundCableLength bool                 `json:"auto_round_cable_length"`
 	StandardCableLengths map[string][]float64 `json:"standard_cable_lengths,omitempty"`
+	TitleBlock           TitleBlockConfig     `json:"title_block"`
 	MediaWarnings        []string             `json:"media_warnings,omitempty"`
 }
 
@@ -282,6 +291,7 @@ type UpdateProjectSettingsRequest struct {
 	MgmtSubnetCIDR       string               `json:"mgmt_subnet_cidr,omitempty"`
 	AutoRoundCableLength bool                 `json:"auto_round_cable_length"`
 	StandardCableLengths map[string][]float64 `json:"standard_cable_lengths,omitempty"`
+	TitleBlock           *TitleBlockConfig    `json:"title_block,omitempty"`
 }
 
 // TopologyRestoreOptions configures how a link-matrix Excel restores links and canvas layout.
@@ -655,4 +665,34 @@ type ChangeTemplateResult struct {
 	MigratedLinks int            `json:"migrated_links"`
 	DeletedLinks  int            `json:"deleted_links"`
 	Warnings      []string       `json:"warnings"`
+}
+
+// MoveDeviceRackSlotRequest moves a placed device's physical U-slot and/or rack during E1 drag-and-drop.
+type MoveDeviceRackSlotRequest struct {
+	Region  string `json:"region"`
+	Room    string `json:"room"`
+	Cabinet string `json:"cabinet"`
+	UStart  int    `json:"u_start"`
+}
+
+// ExportHistoryItem records a generated deliverable archive in exports/history/ (A10).
+type ExportHistoryItem struct {
+	ID        string `json:"id"`
+	ProjectID string `json:"project_id,omitempty"`
+	Filename  string `json:"filename"`
+	DiskName  string `json:"disk_name,omitempty"`
+	Kind      string `json:"kind"` // delivery_zip | lld_xlsx | rack_pdf | rack_svg | topo_pdf | cable_labels | port_alloc
+	SizeBytes int64  `json:"size_bytes"`
+	CreatedAt string `json:"created_at"`
+	Summary   string `json:"summary"`
+}
+
+// DeliveryPackageOptions configures one-click ZIP deliverable packaging (A10).
+type DeliveryPackageOptions struct {
+	TopologyPNGDataURL string  `json:"topology_png_data_url"`
+	TopologySVGMarkup  string  `json:"topology_svg_markup"`
+	PaperSize          string  `json:"paper_size"`
+	IncludePDF         bool    `json:"include_pdf"`
+	OpticSpareRatio    float64 `json:"optic_spare_ratio"`
+	CableSpareRatio    float64 `json:"cable_spare_ratio"`
 }

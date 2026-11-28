@@ -39,7 +39,7 @@ func TestSeedBuiltinHuaweiSwitchesAndCards(t *testing.T) {
 	foundCE9875 := false
 
 	for _, tpl := range tpls {
-		if tpl.FormFactor == "fixed" && len(tpl.PortGroups) == 0 {
+		if tpl.FormFactor == "fixed" && tpl.Category != "Accessory" && len(tpl.PortGroups) == 0 {
 			t.Errorf("fixed template %s (%s) has no port groups", tpl.ID, tpl.Model)
 		}
 		if tpl.FormFactor == "chassis" && len(tpl.ChassisSlots.LPUSlots) == 0 {

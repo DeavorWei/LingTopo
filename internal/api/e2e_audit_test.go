@@ -70,24 +70,29 @@ func setupTestServer(t *testing.T, logMaxBytes int64) *testEnv {
 	canvasSvc := service.NewCanvasService(projMgr)
 	lldExpSvc := service.NewLLDExportService(projSvc, devSvc, linkSvc, rackSvc, devCenter)
 	pdfExpSvc := service.NewPDFExportService(projSvc, cfg.ExportsDir)
+	pdfExpSvc.SetRackService(rackSvc)
+	exportCenterSvc := service.NewExportCenterService(cfg.ExportsDir, projSvc, lldExpSvc, pdfExpSvc, devSvc, linkSvc, rackSvc)
+	starterSvc := service.NewStarterTemplateService(projSvc, devSvc, linkSvc, devCenter)
 	wsHub := api.NewWSHub()
 
 	router := api.NewRouter(&api.ServerDeps{
-		Config:      cfg,
-		RotateLog:   rotLog,
-		DevCenter:   devCenter,
-		ProjectSvc:  projSvc,
-		DeviceSvc:   devSvc,
-		RackSvc:     rackSvc,
-		LinkSvc:     linkSvc,
-		ExcelImpSvc: excelImpSvc,
-		TopoPlanSvc: topoPlanSvc,
-		HealthSvc:   healthSvc,
-		BackupSvc:   backupSvc,
-		CanvasSvc:   canvasSvc,
-		LLDExpSvc:   lldExpSvc,
-		PDFExpSvc:   pdfExpSvc,
-		WSHub:       wsHub,
+		Config:          cfg,
+		RotateLog:       rotLog,
+		DevCenter:       devCenter,
+		ProjectSvc:      projSvc,
+		DeviceSvc:       devSvc,
+		RackSvc:         rackSvc,
+		LinkSvc:         linkSvc,
+		ExcelImpSvc:     excelImpSvc,
+		TopoPlanSvc:     topoPlanSvc,
+		HealthSvc:       healthSvc,
+		BackupSvc:       backupSvc,
+		CanvasSvc:       canvasSvc,
+		LLDExpSvc:       lldExpSvc,
+		PDFExpSvc:       pdfExpSvc,
+		ExportCenterSvc: exportCenterSvc,
+		StarterSvc:      starterSvc,
+		WSHub:           wsHub,
 	})
 
 	srv := httptest.NewServer(router)

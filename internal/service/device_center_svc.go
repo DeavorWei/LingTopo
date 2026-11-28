@@ -124,7 +124,7 @@ func (s *DeviceCenterService) ReorderInterfaceTypes(codes []string) ([]model.Int
 // ListTemplates queries all device templates (builtin + custom) in global.db.
 func (s *DeviceCenterService) ListTemplates(category, formFactor, keyword string) ([]model.DeviceTemplate, error) {
 	query := `
-		SELECT id, vendor, category, form_factor, model, display_name, u_height, icon_type,
+		SELECT id, vendor, category, form_factor, model, display_name, u_height, power_w, weight_kg, icon_type,
 		       port_groups_json, chassis_slots_json, remark, is_builtin, created_at, updated_at
 		FROM device_templates
 		WHERE 1=1
@@ -165,7 +165,7 @@ func (s *DeviceCenterService) ListTemplates(category, formFactor, keyword string
 // GetTemplate retrieves a single device template by ID.
 func (s *DeviceCenterService) GetTemplate(id string) (*model.DeviceTemplate, error) {
 	row := s.globalDB.QueryRow(`
-		SELECT id, vendor, category, form_factor, model, display_name, u_height, icon_type,
+		SELECT id, vendor, category, form_factor, model, display_name, u_height, power_w, weight_kg, icon_type,
 		       port_groups_json, chassis_slots_json, remark, is_builtin, created_at, updated_at
 		FROM device_templates WHERE id = ?
 	`, id)
@@ -182,7 +182,7 @@ func (s *DeviceCenterService) GetTemplate(id string) (*model.DeviceTemplate, err
 // FindTemplateByModel finds a device template by exact model name (case-insensitive).
 func (s *DeviceCenterService) FindTemplateByModel(modelName string) (*model.DeviceTemplate, error) {
 	row := s.globalDB.QueryRow(`
-		SELECT id, vendor, category, form_factor, model, display_name, u_height, icon_type,
+		SELECT id, vendor, category, form_factor, model, display_name, u_height, power_w, weight_kg, icon_type,
 		       port_groups_json, chassis_slots_json, remark, is_builtin, created_at, updated_at
 		FROM device_templates WHERE LOWER(TRIM(model)) = LOWER(TRIM(?))
 		ORDER BY is_builtin ASC LIMIT 1
@@ -214,11 +214,11 @@ func (s *DeviceCenterService) CreateTemplate(req *model.DeviceTemplate) (*model.
 
 	_, err := s.globalDB.Exec(`
 		INSERT INTO device_templates (
-			id, vendor, category, form_factor, model, display_name, u_height, icon_type,
+			id, vendor, category, form_factor, model, display_name, u_height, power_w, weight_kg, icon_type,
 			port_groups_json, chassis_slots_json, remark, is_builtin, created_at, updated_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)
 	`, req.ID, req.Vendor, req.Category, req.FormFactor, req.Model, req.DisplayName,
-		req.UHeight, req.IconType, string(pgJSON), string(csJSON), req.Remark, now, now)
+		req.UHeight, req.PowerW, req.WeightKg, req.IconType, string(pgJSON), string(csJSON), req.Remark, now, now)
 	if err != nil {
 		return nil, fmt.Errorf("创建设备模板失败: %w", err)
 	}
@@ -248,11 +248,11 @@ func (s *DeviceCenterService) UpdateTemplate(id string, req *model.DeviceTemplat
 
 	_, err = s.globalDB.Exec(`
 		UPDATE device_templates SET
-			vendor=?, category=?, form_factor=?, model=?, display_name=?, u_height=?,
+			vendor=?, category=?, form_factor=?, model=?, display_name=?, u_height=?, power_w=?, weight_kg=?,
 			icon_type=?, port_groups_json=?, chassis_slots_json=?, remark=?, updated_at=?
 		WHERE id=? AND is_builtin=0
 	`, req.Vendor, req.Category, req.FormFactor, req.Model, req.DisplayName,
-		req.UHeight, req.IconType, string(pgJSON), string(csJSON), req.Remark, now, id)
+		req.UHeight, req.PowerW, req.WeightKg, req.IconType, string(pgJSON), string(csJSON), req.Remark, now, id)
 	if err != nil {
 		return nil, fmt.Errorf("更新设备模板失败: %w", err)
 	}
@@ -628,6 +628,8 @@ func (s *DeviceCenterService) normalizeAndValidateTemplate(req *model.DeviceTemp
 			req.IconType = "router"
 		case req.Category == "Server":
 			req.IconType = "server"
+		case req.Category == "Accessory":
+			req.IconType = "accessory"
 		default:
 			req.IconType = "switch_fixed"
 		}
@@ -638,7 +640,7 @@ func (s *DeviceCenterService) normalizeAndValidateTemplate(req *model.DeviceTemp
 		return err
 	}
 
-	if req.FormFactor == "fixed" && len(req.PortGroups) == 0 && !isLinecard {
+	if req.FormFactor == "fixed" && len(req.PortGroups) == 0 && !isLinecard && req.Category != "Accessory" {
 		return fmt.Errorf("固定接口设备至少需要配置 1 个接口组")
 	}
 	if req.FormFactor == "chassis" {
@@ -795,7 +797,7 @@ func scanDeviceTemplate(rows *sql.Rows) (model.DeviceTemplate, error) {
 	var isBuiltin int
 	err := rows.Scan(
 		&t.ID, &t.Vendor, &t.Category, &t.FormFactor, &t.Model, &t.DisplayName,
-		&t.UHeight, &t.IconType, &pgJSON, &csJSON, &t.Remark, &isBuiltin,
+		&t.UHeight, &t.PowerW, &t.WeightKg, &t.IconType, &pgJSON, &csJSON, &t.Remark, &isBuiltin,
 		&t.CreatedAt, &t.UpdatedAt,
 	)
 	if err != nil {
@@ -814,7 +816,7 @@ func scanDeviceTemplateRow(row *sql.Row) (model.DeviceTemplate, error) {
 	var isBuiltin int
 	err := row.Scan(
 		&t.ID, &t.Vendor, &t.Category, &t.FormFactor, &t.Model, &t.DisplayName,
-		&t.UHeight, &t.IconType, &pgJSON, &csJSON, &t.Remark, &isBuiltin,
+		&t.UHeight, &t.PowerW, &t.WeightKg, &t.IconType, &pgJSON, &csJSON, &t.Remark, &isBuiltin,
 		&t.CreatedAt, &t.UpdatedAt,
 	)
 	if err != nil {
@@ -1018,21 +1020,21 @@ func (s *DeviceCenterService) ImportDeviceCenterPack(pack *model.DeviceCenterPac
 			newID := "custom_dev_" + strings.ReplaceAll(uuid.NewString()[:12], "-", "")
 			if _, err := tx.Exec(`
 				INSERT INTO device_templates (
-					id, vendor, category, form_factor, model, display_name, u_height, icon_type,
+					id, vendor, category, form_factor, model, display_name, u_height, power_w, weight_kg, icon_type,
 					port_groups_json, chassis_slots_json, remark, is_builtin, created_at, updated_at
-				) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)
+				) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)
 			`, newID, tpl.Vendor, tpl.Category, tpl.FormFactor, tpl.Model, tpl.DisplayName,
-				tpl.UHeight, tpl.IconType, string(pgJSON), string(csJSON), tpl.Remark, now, now); err != nil {
+				tpl.UHeight, tpl.PowerW, tpl.WeightKg, tpl.IconType, string(pgJSON), string(csJSON), tpl.Remark, now, now); err != nil {
 				return nil, err
 			}
 			res.ImportedTemplates++
 		case qErr == nil && isBuiltin == 0 && overwrite:
 			if _, err := tx.Exec(`
 				UPDATE device_templates SET
-					vendor=?, category=?, form_factor=?, display_name=?, u_height=?,
+					vendor=?, category=?, form_factor=?, display_name=?, u_height=?, power_w=?, weight_kg=?,
 					icon_type=?, port_groups_json=?, chassis_slots_json=?, remark=?, updated_at=?
 				WHERE id=? AND is_builtin=0
-			`, tpl.Vendor, tpl.Category, tpl.FormFactor, tpl.DisplayName, tpl.UHeight,
+			`, tpl.Vendor, tpl.Category, tpl.FormFactor, tpl.DisplayName, tpl.UHeight, tpl.PowerW, tpl.WeightKg,
 				tpl.IconType, string(pgJSON), string(csJSON), tpl.Remark, now, existID); err != nil {
 				return nil, err
 			}
@@ -1216,11 +1218,13 @@ func normalizeAndValidateTemplateWithSpecs(req *model.DeviceTemplate, isLinecard
 			req.IconType = "router"
 		case req.Category == "Server":
 			req.IconType = "server"
+		case req.Category == "Accessory":
+			req.IconType = "accessory"
 		default:
 			req.IconType = "switch_fixed"
 		}
 	}
-	if req.FormFactor == "fixed" && len(req.PortGroups) == 0 && !isLinecard {
+	if req.FormFactor == "fixed" && len(req.PortGroups) == 0 && !isLinecard && req.Category != "Accessory" {
 		return fmt.Errorf("固定接口设备至少需要配置 1 个接口组")
 	}
 	if req.FormFactor == "chassis" && len(req.ChassisSlots.LPUSlots) == 0 {

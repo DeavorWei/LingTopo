@@ -55,6 +55,7 @@
           <n-radio-button value="Firewall">防火墙</n-radio-button>
           <n-radio-button value="Router">路由器</n-radio-button>
           <n-radio-button value="Server">服务器</n-radio-button>
+          <n-radio-button value="Accessory">机柜附件</n-radio-button>
           <n-radio-button value="Other">其他</n-radio-button>
         </n-radio-group>
         <n-input
@@ -353,12 +354,13 @@
       :mask-closable="false"
     >
       <n-form :model="devForm" label-placement="top" @submit.prevent>
-        <n-grid :cols="3" :x-gap="16">
-          <n-form-item-gi label="设备分类" required>
+        <n-grid :cols="4" :x-gap="16">
+          <n-form-item-gi label="设备/部件分类" required>
             <n-select
               v-model:value="devForm.category"
               :options="categoryOptions"
               :disabled="devForm.form_factor === 'chassis'"
+              @update:value="(v: string) => { if (v === 'Accessory') devForm.port_groups = [] }"
             />
           </n-form-item-gi>
           <n-form-item-gi label="厂商名称">
@@ -366,6 +368,12 @@
           </n-form-item-gi>
           <n-form-item-gi label="机柜占用 U 高" required>
             <n-input-number v-model:value="devForm.u_height" :min="1" :max="48" style="width: 100%" />
+          </n-form-item-gi>
+          <n-form-item-gi label="额定功耗 (W) / 重量 (kg)">
+            <div style="display: flex; gap: 6px; width: 100%">
+              <n-input-number v-model:value="devForm.power_w" :min="0" :max="50000" placeholder="W" style="flex: 1" />
+              <n-input-number v-model:value="devForm.weight_kg" :min="0" :max="2000" :step="0.5" placeholder="kg" style="flex: 1" />
+            </div>
           </n-form-item-gi>
         </n-grid>
 
@@ -725,6 +733,7 @@ const categoryOptions = [
   { label: '路由器 (Router)', value: 'Router' },
   { label: '服务器 (Server)', value: 'Server' },
   { label: '存储设备 (Storage)', value: 'Storage' },
+  { label: '机柜附件 (Accessory · 0端口无源)', value: 'Accessory' },
   { label: '其他设备 (Other)', value: 'Other' }
 ]
 
@@ -762,11 +771,19 @@ const fixedColumns: DataTableColumns<DeviceTemplate> = [
   {
     title: '占用U高',
     key: 'u_height',
-    width: 85,
+    width: 80,
     align: 'center',
     render: (row) => `${row.u_height}U`
   },
-  { title: '总端口数', key: 'total_ports', width: 90, align: 'center', className: 'tabular-nums' },
+  {
+    title: '功耗/重量',
+    key: 'power_weight',
+    width: 115,
+    align: 'center',
+    className: 'tabular-nums',
+    render: (row) => `${Math.round(row.power_w || 0)}W / ${(row.weight_kg || 0).toFixed(1)}kg`
+  },
+  { title: '总端口数', key: 'total_ports', width: 85, align: 'center', className: 'tabular-nums' },
   { title: '规格简述', key: 'display_name', minWidth: 220, ellipsis: { tooltip: true } },
   {
     title: '操作',
@@ -1003,6 +1020,8 @@ const devForm = reactive<{
   model: string
   display_name: string
   u_height: number
+  power_w: number
+  weight_kg: number
   remark: string
   port_groups: PortGroupDef[]
 }>({
@@ -1012,6 +1031,8 @@ const devForm = reactive<{
   model: '',
   display_name: '',
   u_height: 1,
+  power_w: 150,
+  weight_kg: 5.5,
   remark: '',
   port_groups: []
 })
@@ -1111,6 +1132,8 @@ function openCreateDevice(formFactor: 'fixed' | 'chassis') {
   devForm.model = ''
   devForm.display_name = ''
   devForm.u_height = formFactor === 'chassis' ? 10 : 1
+  devForm.power_w = formFactor === 'chassis' ? 1200 : 150
+  devForm.weight_kg = formFactor === 'chassis' ? 45 : 5.5
   devForm.remark = ''
   lpuSlotsInput.value = '1,2,3,4'
   if (formFactor === 'fixed') {
@@ -1136,6 +1159,8 @@ function openEditDevice(row: DeviceTemplate) {
   devForm.model = row.model
   devForm.display_name = row.display_name
   devForm.u_height = row.u_height
+  devForm.power_w = row.power_w ?? 0
+  devForm.weight_kg = row.weight_kg ?? 0
   devForm.remark = row.remark
   devForm.port_groups = JSON.parse(JSON.stringify(row.port_groups || []))
   lpuSlotsInput.value = (row.chassis_slots?.lpu_slots || ['1', '2', '3', '4']).join(',')
@@ -1160,6 +1185,8 @@ async function submitDeviceTemplate() {
       model: devForm.model.trim(),
       display_name: devForm.display_name.trim(),
       u_height: devForm.u_height,
+      power_w: devForm.power_w ?? 0,
+      weight_kg: devForm.weight_kg ?? 0,
       remark: devForm.remark,
       port_groups: devForm.port_groups,
       chassis_slots:

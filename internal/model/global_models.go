@@ -64,11 +64,13 @@ type ChassisSlotsSpec struct {
 type DeviceTemplate struct {
 	ID           string           `json:"id"`
 	Vendor       string           `json:"vendor"`
-	Category     string           `json:"category"`    // Switch | Firewall | Router | Server | Storage | Other
+	Category     string           `json:"category"`    // Switch | Firewall | Router | Server | Storage | Accessory | Other
 	FormFactor   string           `json:"form_factor"` // fixed | chassis
 	Model        string           `json:"model"`
 	DisplayName  string           `json:"display_name"`
 	UHeight      int              `json:"u_height"`
+	PowerW       float64          `json:"power_w"`
+	WeightKg     float64          `json:"weight_kg"`
 	IconType     string           `json:"icon_type"`
 	PortGroups   []PortGroupDef   `json:"port_groups"`
 	ChassisSlots ChassisSlotsSpec `json:"chassis_slots"`
@@ -154,4 +156,26 @@ type ImportDevicePackResult struct {
 	ImportedAliases   int      `json:"imported_aliases"`
 	SkippedCount      int      `json:"skipped_count"`
 	Warnings          []string `json:"warnings"`
+}
+
+// TitleBlockConfig defines A6 configurable engineering drawing title block metadata.
+type TitleBlockConfig struct {
+	Company      string `json:"company"`
+	Designer     string `json:"designer"`
+	Reviewer     string `json:"reviewer"`
+	Approver     string `json:"approver"`
+	DrawingTitle string `json:"drawing_title"`
+	DrawingNo    string `json:"drawing_no"`
+	Date         string `json:"date,omitempty"`
+	LogoDataURL  string `json:"logo_data_url"`
+}
+
+// StarterTemplateInfo describes a C7 built-in starter topology template for new projects.
+type StarterTemplateInfo struct {
+	ID          string   `json:"id"`
+	Name        string   `json:"name"`
+	Description string   `json:"description"`
+	DeviceCount int      `json:"device_count"`
+	LinkCount   int      `json:"link_count"`
+	Tags        []string `json:"tags"`
 }

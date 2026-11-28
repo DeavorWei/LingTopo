@@ -3,6 +3,7 @@ package service
 import (
 	"database/sql"
 	"fmt"
+	"math"
 	"sort"
 	"strconv"
 	"strings"
@@ -289,7 +290,7 @@ func (s *RackService) ListRacks(projectID string) ([]model.ProjectCabinet, error
 	}
 
 	cRows, err := pdb.Query(`
-		SELECT id, region, room, cabinet, total_u, sort_order, remark
+		SELECT id, region, room, cabinet, total_u, sort_order, remark, max_power_w, max_weight_kg
 		FROM project_cabinets
 		ORDER BY region ASC, room ASC, sort_order ASC, cabinet ASC
 	`)
@@ -302,11 +303,17 @@ func (s *RackService) ListRacks(projectID string) ([]model.ProjectCabinet, error
 	cabIdx := make(map[string]int)
 	for cRows.Next() {
 		var c model.ProjectCabinet
-		if err := cRows.Scan(&c.ID, &c.Region, &c.Room, &c.Cabinet, &c.TotalU, &c.SortOrder, &c.Remark); err != nil {
+		if err := cRows.Scan(&c.ID, &c.Region, &c.Room, &c.Cabinet, &c.TotalU, &c.SortOrder, &c.Remark, &c.MaxPowerW, &c.MaxWeightKg); err != nil {
 			return nil, err
 		}
 		if c.TotalU <= 0 {
 			c.TotalU = defaultU
+		}
+		if c.MaxPowerW <= 0 {
+			c.MaxPowerW = 5000
+		}
+		if c.MaxWeightKg <= 0 {
+			c.MaxWeightKg = 800
 		}
 		c.Devices = []model.RackDeviceSlot{}
 		c.Conflicts = []string{}
@@ -315,7 +322,7 @@ func (s *RackService) ListRacks(projectID string) ([]model.ProjectCabinet, error
 	}
 
 	dRows, err := pdb.Query(`
-		SELECT id, hostname, model, category, form_factor, role, region, room, cabinet, u_start, u_height, mgmt_ip
+		SELECT id, hostname, model, category, form_factor, role, region, room, cabinet, u_start, u_height, power_w, weight_kg, mgmt_ip
 		FROM project_devices
 		WHERE TRIM(room) != '' AND TRIM(cabinet) != '' AND u_start IS NOT NULL
 		ORDER BY u_start DESC, hostname ASC
@@ -330,7 +337,7 @@ func (s *RackService) ListRacks(projectID string) ([]model.ProjectCabinet, error
 		var reg, rm, cab string
 		if err := dRows.Scan(
 			&slot.DeviceID, &slot.Hostname, &slot.Model, &slot.Category, &slot.FormFactor,
-			&slot.Role, &reg, &rm, &cab, &slot.UStart, &slot.UHeight, &slot.MgmtIP,
+			&slot.Role, &reg, &rm, &cab, &slot.UStart, &slot.UHeight, &slot.PowerW, &slot.WeightKg, &slot.MgmtIP,
 		); err != nil {
 			return nil, err
 		}
@@ -349,6 +356,8 @@ func (s *RackService) ListRacks(projectID string) ([]model.ProjectCabinet, error
 		if idx, exists := cabIdx[rackKey(reg, rm, cab)]; exists {
 			cabinets[idx].Devices = append(cabinets[idx].Devices, slot)
 			cabinets[idx].DeviceCount++
+			cabinets[idx].TotalPowerW = math.Round((cabinets[idx].TotalPowerW+slot.PowerW)*10) / 10
+			cabinets[idx].TotalWeightKg = math.Round((cabinets[idx].TotalWeightKg+slot.WeightKg)*10) / 10
 		}
 	}
 
@@ -431,6 +440,26 @@ func (s *RackService) UpdateCabinet(projectID, cabinetID string, totalU, sortOrd
 
 	res, err := pdb.Exec(`UPDATE project_cabinets SET total_u=?, sort_order=?, remark=? WHERE id=?`,
 		totalU, sortOrder, remark, cabinetID)
+	if err != nil {
+		return err
+	}
+	aff, _ := res.RowsAffected()
+	if aff == 0 {
+		return fmt.Errorf("未找到指定机柜记录")
+	}
+	return nil
+}
+
+// UpdateCabinetCapacities updates E3 max_power_w and max_weight_kg thresholds on a cabinet.
+func (s *RackService) UpdateCabinetCapacities(projectID, cabinetID string, maxPowerW, maxWeightKg float64) error {
+	if maxPowerW <= 0 || maxWeightKg <= 0 {
+		return fmt.Errorf("机柜最大功耗与最大承重额定值必须大于 0")
+	}
+	pdb, err := s.projMgr.GetProjectDB(projectID)
+	if err != nil {
+		return err
+	}
+	res, err := pdb.Exec(`UPDATE project_cabinets SET max_power_w=?, max_weight_kg=? WHERE id=?`, maxPowerW, maxWeightKg, cabinetID)
 	if err != nil {
 		return err
 	}

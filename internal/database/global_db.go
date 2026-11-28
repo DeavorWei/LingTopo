@@ -103,6 +103,13 @@ CREATE TABLE IF NOT EXISTS port_alias_dict (
 );
 `
 
+const globalV4DDL = `
+CREATE TABLE IF NOT EXISTS global_meta (
+    key   TEXT PRIMARY KEY,
+    value TEXT NOT NULL DEFAULT ''
+);
+`
+
 // OpenGlobalDB opens and migrates ./lingTopoData/db/global.db, seeding standard builtin data.
 func OpenGlobalDB(dbPath string) (*sql.DB, error) {
 	db, err := sql.Open("sqlite", dbPath)

@@ -32,12 +32,14 @@ type ServerDeps struct {
 	TopoPlanSvc *service.TopologyPlanService
 	HealthSvc   *service.HealthService
 	BackupSvc   *service.BackupService
-	CanvasSvc   *service.CanvasService
-	LLDExpSvc   *service.LLDExportService
-	PDFExpSvc   *service.PDFExportService
-	WSHub       *WSHub
-	WebDistFS   fs.FS
-	ShutdownFn  func()
+	CanvasSvc       *service.CanvasService
+	LLDExpSvc       *service.LLDExportService
+	PDFExpSvc       *service.PDFExportService
+	ExportCenterSvc *service.ExportCenterService
+	StarterSvc      *service.StarterTemplateService
+	WSHub           *WSHub
+	WebDistFS       fs.FS
+	ShutdownFn      func()
 }
 
 func okResp(c *gin.Context, data any) {
@@ -130,6 +132,72 @@ func NewRouter(deps *ServerDeps) *gin.Engine {
 			if deps.ShutdownFn != nil {
 				go deps.ShutdownFn()
 			}
+		})
+
+		// A6: Global Default Title Block Settings
+		v1.GET("/system/title-block", func(c *gin.Context) {
+			cfg, err := deps.ProjectSvc.GetGlobalTitleBlock()
+			if err != nil {
+				errResp(c, http.StatusInternalServerError, err)
+				return
+			}
+			okResp(c, cfg)
+		})
+
+		v1.PUT("/system/title-block", func(c *gin.Context) {
+			var req model.TitleBlockConfig
+			if err := c.ShouldBindJSON(&req); err != nil {
+				errResp(c, http.StatusBadRequest, err)
+				return
+			}
+			saved, err := deps.ProjectSvc.SaveGlobalTitleBlock(req)
+			if err != nil {
+				errResp(c, http.StatusBadRequest, err)
+				return
+			}
+			okResp(c, saved)
+		})
+
+		// C7: Starter Topology Templates
+		v1.GET("/starter-templates", func(c *gin.Context) {
+			if deps.StarterSvc == nil {
+				okResp(c, []model.StarterTemplateInfo{})
+				return
+			}
+			okResp(c, deps.StarterSvc.ListStarterTemplates())
+		})
+
+		v1.POST("/projects/from-starter", func(c *gin.Context) {
+			if deps.StarterSvc == nil {
+				errResp(c, http.StatusInternalServerError, fmt.Errorf("示例工程服务未初始化"))
+				return
+			}
+			var req struct {
+				StarterID   string `json:"starter_id"`
+				Name        string `json:"name"`
+				ProjectCode string `json:"project_code"`
+				Customer    string `json:"customer"`
+				Author      string `json:"author"`
+				Version     string `json:"version"`
+				Description string `json:"description"`
+			}
+			if err := c.ShouldBindJSON(&req); err != nil {
+				errResp(c, http.StatusBadRequest, err)
+				return
+			}
+			proj, err := deps.StarterSvc.CreateProjectFromStarter(req.StarterID, &model.ProjectRegistry{
+				Name:        req.Name,
+				ProjectCode: req.ProjectCode,
+				Customer:    req.Customer,
+				Author:      req.Author,
+				Version:     req.Version,
+				Description: req.Description,
+			})
+			if err != nil {
+				errResp(c, http.StatusBadRequest, err)
+				return
+			}
+			okResp(c, proj)
 		})
 
 		// 3. WebSocket Real-time State Sync Endpoint
@@ -767,6 +835,23 @@ func NewRouter(deps *ServerDeps) *gin.Engine {
 				okResp(c, dev)
 			})
 
+			// E1: Move device U slot / cabinet via drag-and-drop in rack view
+			proj.PATCH("/devices/:id/rack-slot", func(c *gin.Context) {
+				var req model.MoveDeviceRackSlotRequest
+				if err := c.ShouldBindJSON(&req); err != nil {
+					errResp(c, http.StatusBadRequest, err)
+					return
+				}
+				pid := c.Param("pid")
+				dev, err := deps.DeviceSvc.MoveDeviceRackSlot(pid, c.Param("id"), req)
+				if err != nil {
+					errResp(c, http.StatusBadRequest, err)
+					return
+				}
+				deps.WSHub.BroadcastProjectUpdate(pid, c.GetHeader("X-Client-ID"), "device_rack_moved", "devices", "racks")
+				okResp(c, dev)
+			})
+
 			// B9: Change device template / model migration
 			proj.POST("/devices/:id/change-template/preview", func(c *gin.Context) {
 				var req struct {
@@ -1005,6 +1090,24 @@ func NewRouter(deps *ServerDeps) *gin.Engine {
 				okResp(c, gin.H{"updated": true})
 			})
 
+			proj.PATCH("/racks/:id/capacities", func(c *gin.Context) {
+				var req struct {
+					MaxPowerW   float64 `json:"max_power_w"`
+					MaxWeightKg float64 `json:"max_weight_kg"`
+				}
+				if err := c.ShouldBindJSON(&req); err != nil {
+					errResp(c, http.StatusBadRequest, err)
+					return
+				}
+				pid := c.Param("pid")
+				if err := deps.RackSvc.UpdateCabinetCapacities(pid, c.Param("id"), req.MaxPowerW, req.MaxWeightKg); err != nil {
+					errResp(c, http.StatusBadRequest, err)
+					return
+				}
+				deps.WSHub.BroadcastProjectUpdate(pid, c.GetHeader("X-Client-ID"), "rack_updated", "racks")
+				okResp(c, gin.H{"updated": true})
+			})
+
 			proj.PATCH("/racks/batch-u", func(c *gin.Context) {
 				var req struct {
 					TotalU      int  `json:"total_u"`
@@ -1144,10 +1247,14 @@ func NewRouter(deps *ServerDeps) *gin.Engine {
 			proj.POST("/export/lld", func(c *gin.Context) {
 				var opts service.LLDExportOptions
 				_ = c.ShouldBindJSON(&opts)
-				b, dlName, err := deps.LLDExpSvc.GenerateLLDWorkbook(c.Param("pid"), opts)
+				pid := c.Param("pid")
+				b, dlName, err := deps.LLDExpSvc.GenerateLLDWorkbook(pid, opts)
 				if err != nil {
 					errResp(c, http.StatusBadRequest, err)
 					return
+				}
+				if deps.ExportCenterSvc != nil {
+					_, _ = deps.ExportCenterSvc.RecordFileExport(pid, "lld_xlsx", dlName, b)
 				}
 				c.Header("Content-Disposition", fmt.Sprintf(`attachment; filename*=UTF-8''%s`, urlEncodeFilename(dlName)))
 				c.Data(http.StatusOK, "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", b)
@@ -1163,19 +1270,143 @@ func NewRouter(deps *ServerDeps) *gin.Engine {
 				c.Data(http.StatusOK, "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", b)
 			})
 
+			// A5: Full Port Allocation XLSX
+			proj.GET("/export/port-allocation", func(c *gin.Context) {
+				pid := c.Param("pid")
+				b, dlName, err := deps.LLDExpSvc.ExportPortAllocationXLSX(pid)
+				if err != nil {
+					errResp(c, http.StatusBadRequest, err)
+					return
+				}
+				if deps.ExportCenterSvc != nil {
+					_, _ = deps.ExportCenterSvc.RecordFileExport(pid, "port_alloc_xlsx", dlName, b)
+				}
+				c.Header("Content-Disposition", fmt.Sprintf(`attachment; filename*=UTF-8''%s`, urlEncodeFilename(dlName)))
+				c.Data(http.StatusOK, "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", b)
+			})
+
+			// A12: Printable Cable Labels XLSX
+			proj.GET("/export/cable-labels", func(c *gin.Context) {
+				pid := c.Param("pid")
+				b, dlName, err := deps.LLDExpSvc.ExportCableLabelsXLSX(pid)
+				if err != nil {
+					errResp(c, http.StatusBadRequest, err)
+					return
+				}
+				if deps.ExportCenterSvc != nil {
+					_, _ = deps.ExportCenterSvc.RecordFileExport(pid, "cable_labels_xlsx", dlName, b)
+				}
+				c.Header("Content-Disposition", fmt.Sprintf(`attachment; filename*=UTF-8''%s`, urlEncodeFilename(dlName)))
+				c.Data(http.StatusOK, "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", b)
+			})
+
+			// A11: Rack Elevation Independent Vector SVG & PDF
+			proj.GET("/export/racks/svg", func(c *gin.Context) {
+				pid := c.Param("pid")
+				b, dlName, err := deps.PDFExpSvc.ExportRackElevationSVG(pid, c.Query("room"))
+				if err != nil {
+					errResp(c, http.StatusBadRequest, err)
+					return
+				}
+				if deps.ExportCenterSvc != nil {
+					_, _ = deps.ExportCenterSvc.RecordFileExport(pid, "rack_svg", dlName, b)
+				}
+				c.Header("Content-Disposition", fmt.Sprintf(`attachment; filename*=UTF-8''%s`, urlEncodeFilename(dlName)))
+				c.Data(http.StatusOK, "image/svg+xml; charset=utf-8", b)
+			})
+
+			proj.POST("/export/racks/pdf", func(c *gin.Context) {
+				var req struct {
+					RoomFilter string `json:"room_filter"`
+					PaperSize  string `json:"paper_size"`
+				}
+				_ = c.ShouldBindJSON(&req)
+				pid := c.Param("pid")
+				b, dlName, err := deps.PDFExpSvc.RenderRackElevationPDF(pid, req.RoomFilter, req.PaperSize)
+				if err != nil {
+					errResp(c, http.StatusBadRequest, err)
+					return
+				}
+				if deps.ExportCenterSvc != nil {
+					_, _ = deps.ExportCenterSvc.RecordFileExport(pid, "rack_pdf", dlName, b)
+				}
+				c.Header("Content-Disposition", fmt.Sprintf(`attachment; filename*=UTF-8''%s`, urlEncodeFilename(dlName)))
+				c.Data(http.StatusOK, "application/pdf", b)
+			})
+
 			proj.POST("/export/pdf", func(c *gin.Context) {
 				var req service.PDFExportRequest
 				if err := c.ShouldBindJSON(&req); err != nil {
 					errResp(c, http.StatusBadRequest, err)
 					return
 				}
-				b, dlName, err := deps.PDFExpSvc.RenderTopologyPDF(c.Param("pid"), req)
+				pid := c.Param("pid")
+				b, dlName, err := deps.PDFExpSvc.RenderTopologyPDF(pid, req)
+				if err != nil {
+					errResp(c, http.StatusBadRequest, err)
+					return
+				}
+				if deps.ExportCenterSvc != nil {
+					_, _ = deps.ExportCenterSvc.RecordFileExport(pid, "topology_pdf", dlName, b)
+				}
+				c.Header("Content-Disposition", fmt.Sprintf(`attachment; filename*=UTF-8''%s`, urlEncodeFilename(dlName)))
+				c.Data(http.StatusOK, "application/pdf", b)
+			})
+
+			// A10: One-click Delivery Package ZIP & Export History
+			proj.POST("/export/delivery-package", func(c *gin.Context) {
+				if deps.ExportCenterSvc == nil {
+					errResp(c, http.StatusInternalServerError, fmt.Errorf("导出中心服务未初始化"))
+					return
+				}
+				var req model.DeliveryPackageOptions
+				_ = c.ShouldBindJSON(&req)
+				b, dlName, err := deps.ExportCenterSvc.BuildDeliveryPackage(c.Param("pid"), req)
 				if err != nil {
 					errResp(c, http.StatusBadRequest, err)
 					return
 				}
 				c.Header("Content-Disposition", fmt.Sprintf(`attachment; filename*=UTF-8''%s`, urlEncodeFilename(dlName)))
-				c.Data(http.StatusOK, "application/pdf", b)
+				c.Data(http.StatusOK, "application/zip", b)
+			})
+
+			proj.GET("/exports/history", func(c *gin.Context) {
+				if deps.ExportCenterSvc == nil {
+					okResp(c, []model.ExportHistoryItem{})
+					return
+				}
+				items, err := deps.ExportCenterSvc.ListExportHistory(c.Param("pid"))
+				if err != nil {
+					errResp(c, http.StatusBadRequest, err)
+					return
+				}
+				okResp(c, items)
+			})
+
+			proj.GET("/exports/history/:hid/download", func(c *gin.Context) {
+				if deps.ExportCenterSvc == nil {
+					errResp(c, http.StatusNotFound, fmt.Errorf("导出中心服务未初始化"))
+					return
+				}
+				b, dlName, err := deps.ExportCenterSvc.ReadExportHistoryFile(c.Param("pid"), c.Param("hid"))
+				if err != nil {
+					errResp(c, http.StatusNotFound, err)
+					return
+				}
+				c.Header("Content-Disposition", fmt.Sprintf(`attachment; filename*=UTF-8''%s`, urlEncodeFilename(dlName)))
+				c.Data(http.StatusOK, "application/octet-stream", b)
+			})
+
+			proj.DELETE("/exports/history/:hid", func(c *gin.Context) {
+				if deps.ExportCenterSvc == nil {
+					errResp(c, http.StatusNotFound, fmt.Errorf("导出中心服务未初始化"))
+					return
+				}
+				if err := deps.ExportCenterSvc.DeleteExportHistoryItem(c.Param("pid"), c.Param("hid")); err != nil {
+					errResp(c, http.StatusBadRequest, err)
+					return
+				}
+				okResp(c, gin.H{"deleted": true})
 			})
 
 			// Pre-delivery Design Health Check (A1)

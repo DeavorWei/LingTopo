@@ -71,6 +71,8 @@ export interface DeviceTemplate {
   model: string
   display_name: string
   u_height: number
+  power_w?: number
+  weight_kg?: number
   icon_type: string
   port_groups: PortGroupDef[]
   chassis_slots: ChassisSlotsSpec
@@ -121,6 +123,8 @@ export interface ProjectDevice {
   u_start: number | null
   u_height: number
   u_range_text: string
+  power_w?: number
+  weight_kg?: number
   mgmt_ip: string
   chassis_ready: boolean
   on_canvas: boolean
@@ -209,6 +213,8 @@ export interface RackDeviceSlot {
   u_start: number
   u_end: number
   u_height: number
+  power_w?: number
+  weight_kg?: number
   mgmt_ip: string
   has_conflict: boolean
 }
@@ -221,6 +227,10 @@ export interface ProjectCabinet {
   total_u: number
   sort_order: number
   remark: string
+  max_power_w?: number
+  max_weight_kg?: number
+  total_power_w?: number
+  total_weight_kg?: number
   used_u: number
   device_count: number
   has_conflict: boolean
@@ -317,6 +327,17 @@ export interface ProjectRoomItem {
   remark: string
 }
 
+export interface TitleBlockConfig {
+  company: string
+  designer: string
+  reviewer: string
+  approver: string
+  drawing_title: string
+  drawing_no: string
+  date?: string
+  logo_data_url: string
+}
+
 export interface ProjectSettings {
   regions: string[]
   rooms: ProjectRoomItem[]
@@ -329,6 +350,7 @@ export interface ProjectSettings {
   mgmt_subnet_cidr?: string
   auto_round_cable_length?: boolean
   standard_cable_lengths?: Record<string, number[]>
+  title_block?: TitleBlockConfig
   media_warnings?: string[]
 }
 
@@ -493,8 +515,41 @@ export interface HealthCheckSummary {
 export interface LLDExportOptions {
   topology_png_data_url?: string
   include_health_sheet?: boolean
+  include_port_alloc_sheet?: boolean
+  include_cable_labels_sheet?: boolean
   optic_spare_ratio?: number
   cable_spare_ratio?: number
+}
+
+export interface DeliveryPackageOptions extends LLDExportOptions {
+  topology_svg_markup?: string
+  paper_size?: string
+  include_pdf?: boolean
+}
+
+export interface MoveDeviceRackSlotRequest {
+  region: string
+  room: string
+  cabinet: string
+  u_start: number
+}
+
+export interface ExportHistoryItem {
+  id: string
+  filename: string
+  kind: string
+  size_bytes: number
+  created_at: string
+  summary: string
+}
+
+export interface StarterTemplateInfo {
+  id: string
+  name: string
+  description: string
+  device_count: number
+  link_count: number
+  tags: string[]
 }
 
 export type CanvasAnnotationKind = 'text' | 'box' | 'cloud' | 'internet' | 'isp' | 'existing_net'

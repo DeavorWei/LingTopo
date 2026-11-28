@@ -199,25 +199,27 @@ func EvaluateHealthCheck(
 			})
 		}
 
-		// R-15: Isolated device or single service uplink
-		if totalLinkCount[d.ID] == 0 {
-			addIssue(model.HealthCheckIssue{
-				RuleID: "R-15", RuleName: "孤立设备或单上联", Severity: "info",
-				ObjectType: "device", ObjectID: d.ID, ObjectName: d.Hostname,
-				Message:   fmt.Sprintf("设备 [%s] 当前没有任何物理连线", d.Hostname),
-				FixAction: "manual", FixLabel: "人工确认",
-			})
-		} else if serviceLinkCount[d.ID] == 1 && d.Category != "Server" && d.Category != "Storage" {
-			addIssue(model.HealthCheckIssue{
-				RuleID: "R-15", RuleName: "孤立设备或单上联", Severity: "info",
-				ObjectType: "device", ObjectID: d.ID, ObjectName: d.Hostname,
-				Message:   fmt.Sprintf("网络设备 [%s] 仅存在 1 条非管理连线，缺少链路冗余", d.Hostname),
-				FixAction: "manual", FixLabel: "人工确认",
-			})
+		// R-15: Isolated device or single service uplink (skip passive rack accessories)
+		if d.Category != "Accessory" {
+			if totalLinkCount[d.ID] == 0 {
+				addIssue(model.HealthCheckIssue{
+					RuleID: "R-15", RuleName: "孤立设备或单上联", Severity: "info",
+					ObjectType: "device", ObjectID: d.ID, ObjectName: d.Hostname,
+					Message:   fmt.Sprintf("设备 [%s] 当前没有任何物理连线", d.Hostname),
+					FixAction: "manual", FixLabel: "人工确认",
+				})
+			} else if serviceLinkCount[d.ID] == 1 && d.Category != "Server" && d.Category != "Storage" {
+				addIssue(model.HealthCheckIssue{
+					RuleID: "R-15", RuleName: "孤立设备或单上联", Severity: "info",
+					ObjectType: "device", ObjectID: d.ID, ObjectName: d.Hostname,
+					Message:   fmt.Sprintf("网络设备 [%s] 仅存在 1 条非管理连线，缺少链路冗余", d.Hostname),
+					FixAction: "manual", FixLabel: "人工确认",
+				})
+			}
 		}
 
-		// R-17: Device ready but not placed on topology canvas
-		if !d.OnCanvas && d.ChassisReady {
+		// R-17: Device ready but not placed on topology canvas (skip passive rack accessories)
+		if d.Category != "Accessory" && !d.OnCanvas && d.ChassisReady {
 			addIssue(model.HealthCheckIssue{
 				RuleID: "R-17", RuleName: "设备未入画布", Severity: "info",
 				ObjectType: "device", ObjectID: d.ID, ObjectName: d.Hostname,
@@ -237,7 +239,7 @@ func EvaluateHealthCheck(
 		}
 
 		// R-19: Port exhaustion
-		if d.TotalPorts > 0 && d.UsedPorts >= d.TotalPorts {
+		if d.Category != "Accessory" && d.TotalPorts > 0 && d.UsedPorts >= d.TotalPorts {
 			addIssue(model.HealthCheckIssue{
 				RuleID: "R-19", RuleName: "端口耗尽", Severity: "info",
 				ObjectType: "device", ObjectID: d.ID, ObjectName: d.Hostname,
@@ -247,7 +249,7 @@ func EvaluateHealthCheck(
 		}
 
 		// R-20 (C8): Missing out-of-band management link
-		if d.Status != "retired" && mgmtLinkCount[d.ID] == 0 {
+		if d.Category != "Accessory" && d.Status != "retired" && mgmtLinkCount[d.ID] == 0 {
 			addIssue(model.HealthCheckIssue{
 				RuleID: "R-20", RuleName: "未接入带外管理", Severity: "info",
 				ObjectType: "device", ObjectID: d.ID, ObjectName: d.Hostname,

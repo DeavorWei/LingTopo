@@ -84,9 +84,9 @@
 
         <div class="top-divider"></div>
 
-        <n-button size="small" type="success" :loading="exportingLLD" @click="lldExportModalVisible = true">
+        <n-button size="small" type="success" @click="exportCenterVisible = true">
           <template #icon><FileSpreadsheet :size="14" /></template>
-          导出 LLD 台账
+          交付与导出中心
         </n-button>
 
         <n-dropdown trigger="click" :options="exportGraphicOptions" @select="handleExportGraphic">
@@ -413,6 +413,26 @@
               </n-form-item-gi>
             </n-grid>
 
+            <n-grid :cols="2" :x-gap="10">
+              <n-form-item-gi label="功耗 (W)">
+                <n-input-number
+                  v-model:value="inspForm.power_w"
+                  :min="0"
+                  :max="50000"
+                  style="width: 100%"
+                />
+              </n-form-item-gi>
+              <n-form-item-gi label="重量 (kg)">
+                <n-input-number
+                  v-model:value="inspForm.weight_kg"
+                  :min="0"
+                  :max="2000"
+                  :step="0.5"
+                  style="width: 100%"
+                />
+              </n-form-item-gi>
+            </n-grid>
+
             <n-form-item label="备注" :show-feedback="false">
               <n-input v-model:value="inspForm.remark" placeholder="选填设备说明" />
             </n-form-item>
@@ -612,34 +632,11 @@
       @focus-device="(did: string) => canvasRef?.focusDevice(did)"
     />
     <ChangeDeviceTemplateModal v-model="changeTemplateVisible" :device="changeTemplateDevice" />
-
-    <!-- LLD Export Options Modal (A1 + A2) -->
-    <n-modal v-model:show="lldExportModalVisible" preset="card" title="导出 Excel LLD 交付台账" style="width: min(520px, 92vw)">
-      <n-form label-placement="top" @submit.prevent>
-        <n-form-item label="交付附加内容">
-          <n-checkbox v-model:checked="lldOptsForm.includeHealthSheet">
-            附加「8.设计自检报告」Sheet（推荐评审与交付前勾选）
-          </n-checkbox>
-        </n-form-item>
-        <n-grid :cols="2" :x-gap="14">
-          <n-form-item-gi label="光模块备品比例 (%)">
-            <n-input-number v-model:value="lldOptsForm.opticSparePct" :min="0" :max="100" :precision="0" style="width: 100%" />
-          </n-form-item-gi>
-          <n-form-item-gi label="线缆备品比例 (%)">
-            <n-input-number v-model:value="lldOptsForm.cableSparePct" :min="0" :max="100" :precision="0" style="width: 100%" />
-          </n-form-item-gi>
-        </n-grid>
-        <div style="font-size: 12px; color: #64748b">
-          注：备品比例默认 0%（不追加备品列，保持原表结构）；大于 0% 时在表 4-1、表 5-1 自动计算「备品数量」与「采购总数」。表 7 自动输出设备与板卡采购汇总（利旧不计入新购）。
-        </div>
-      </n-form>
-      <template #footer>
-        <div class="modal-footer-end">
-          <n-button @click="lldExportModalVisible = false">取消</n-button>
-          <n-button type="primary" :loading="exportingLLD" @click="confirmExportLLD">确认导出 .xlsx</n-button>
-        </div>
-      </template>
-    </n-modal>
+    <ExportCenterModal
+      v-model="exportCenterVisible"
+      :capture-p-n-g="captureCanvasPNG"
+      :capture-s-v-g="captureCanvasSVG"
+    />
   </div>
 </template>
 
@@ -660,7 +657,6 @@ import {
   NFormItemGi,
   NGrid,
   NProgress,
-  NCheckbox,
   useMessage,
   useDialog,
   useNotification
@@ -702,6 +698,7 @@ import DevicePortPanelModal from '@/components/DevicePortPanelModal.vue'
 import BatchCreateDevicesModal from '@/components/BatchCreateDevicesModal.vue'
 import ExcelImportPreviewModal from '@/components/ExcelImportPreviewModal.vue'
 import ChangeDeviceTemplateModal from '@/components/ChangeDeviceTemplateModal.vue'
+import ExportCenterModal from '@/components/ExportCenterModal.vue'
 import { NODE_COLOR_PRESETS } from '@/utils/canvas_theme'
 import type {
   DeviceStatus,
@@ -726,7 +723,6 @@ const excelInputRef = ref<HTMLInputElement | null>(null)
 const leftTab = ref<'fixed' | 'chassis'>('fixed')
 const paletteSearch = ref('')
 const paletteCategory = ref('')
-const exportingLLD = ref(false)
 const savingInsp = ref(false)
 const healthDrawerVisible = ref(false)
 const backupModalVisible = ref(false)
@@ -742,12 +738,15 @@ const excelPreviewVisible = ref(false)
 const excelPreviewData = ref<ExcelImportPreviewResponse | null>(null)
 const pendingExcelFile = ref<File | null>(null)
 const committingExcelImport = ref(false)
-const lldExportModalVisible = ref(false)
-const lldOptsForm = reactive({
-  includeHealthSheet: true,
-  opticSparePct: 0,
-  cableSparePct: 0
-})
+const exportCenterVisible = ref(false)
+
+function captureCanvasPNG(scale = 2): Promise<string> {
+  return canvasRef.value ? canvasRef.value.exportPNGDataURL(scale) : Promise.resolve('')
+}
+
+function captureCanvasSVG(): Promise<string> {
+  return canvasRef.value ? canvasRef.value.exportSVGString() : Promise.resolve('')
+}
 
 const statusOptions: { label: string; value: DeviceStatus }[] = [
   { label: '新增 (新购)', value: 'new' },
@@ -761,7 +760,8 @@ const paletteCategories = [
   { label: '交换', value: 'Switch' },
   { label: '防火', value: 'Firewall' },
   { label: '路由', value: 'Router' },
-  { label: '服务', value: 'Server' }
+  { label: '服务', value: 'Server' },
+  { label: '附件', value: 'Accessory' }
 ]
 
 const projectOptions = computed(() =>
@@ -851,6 +851,8 @@ const inspForm = reactive<{
   cabinet: string | null
   u_start: number | null
   u_height: number
+  power_w: number
+  weight_kg: number
   mgmt_ip: string
   remark: string
 }>({
@@ -865,6 +867,8 @@ const inspForm = reactive<{
   cabinet: null,
   u_start: null,
   u_height: 1,
+  power_w: 0,
+  weight_kg: 0,
   mgmt_ip: '',
   remark: ''
 })
@@ -884,6 +888,8 @@ watch(
     inspForm.cabinet = dev.cabinet || null
     inspForm.u_start = dev.u_start ?? null
     inspForm.u_height = dev.u_height
+    inspForm.power_w = dev.power_w ?? 0
+    inspForm.weight_kg = dev.weight_kg ?? 0
     inspForm.mgmt_ip = dev.mgmt_ip || ''
     inspForm.remark = dev.remark || ''
   },
@@ -906,6 +912,8 @@ async function saveInspectorDevice() {
       cabinet: inspForm.cabinet || '',
       u_start: inspForm.u_start ?? null,
       u_height: inspForm.u_height,
+      power_w: inspForm.power_w ?? 0,
+      weight_kg: inspForm.weight_kg ?? 0,
       mgmt_ip: inspForm.mgmt_ip,
       remark: inspForm.remark
     })
@@ -1386,26 +1394,6 @@ async function confirmCommitExcelImport() {
     message.error(e.message)
   } finally {
     committingExcelImport.value = false
-  }
-}
-
-async function confirmExportLLD() {
-  if (!store.currentProject) return
-  exportingLLD.value = true
-  try {
-    const pngDataUrl = (await canvasRef.value?.exportPNGDataURL(2)) || ''
-    await api.exportLLDWorkbook(store.currentProject.id, {
-      topology_png_data_url: pngDataUrl,
-      include_health_sheet: lldOptsForm.includeHealthSheet,
-      optic_spare_ratio: (lldOptsForm.opticSparePct || 0) / 100,
-      cable_spare_ratio: (lldOptsForm.cableSparePct || 0) / 100
-    })
-    lldExportModalVisible.value = false
-    message.success('Excel LLD 台账（含采购汇总与拓扑/机柜图）导出成功')
-  } catch (e: any) {
-    message.error(e.message)
-  } finally {
-    exportingLLD.value = false
   }
 }
 
