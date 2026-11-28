@@ -339,9 +339,17 @@ export const api = {
     fd.append('file', file)
     return http.post<any, import('@/types/models').ExcelImportPreviewResponse>(`/projects/${pid}/excel/preview`, fd)
   },
-  exportTableXLSX: async (pid: string, tab: string) => {
+  exportTableXLSX: async (
+    pid: string,
+    tab: string,
+    filters?: { keyword?: string; usage?: string; oob_only_missing?: boolean }
+  ) => {
+    const params: Record<string, string | boolean> = { tab }
+    if (filters?.keyword) params.keyword = filters.keyword
+    if (filters?.usage) params.usage = filters.usage
+    if (filters?.oob_only_missing) params.oob_only_missing = true
     const resp = await axios.get(`/api/v1/projects/${pid}/export/table`, {
-      params: { tab },
+      params,
       responseType: 'blob'
     })
     const name = parseContentDispositionFilename(resp.headers['content-disposition'], `LingTopo_${tab}.xlsx`)

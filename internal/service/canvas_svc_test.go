@@ -97,9 +97,11 @@ func TestCanvasServiceAndDeviceCloneAndBatchColor(t *testing.T) {
 	if err != nil {
 		t.Fatalf("CreateAnnotation failed: %v", err)
 	}
-	if _, err := canvasSvc.UpdateAnnotation(proj.ID, ann.ID, &model.CanvasAnnotation{
-		X: 360,
-		Y: 75,
+	x360 := 360.0
+	y75 := 75.0
+	if _, err := canvasSvc.UpdateAnnotation(proj.ID, ann.ID, &model.CanvasAnnotationPatch{
+		X: &x360,
+		Y: &y75,
 	}); err != nil {
 		t.Fatalf("UpdateAnnotation partial coordinate failed: %v", err)
 	}

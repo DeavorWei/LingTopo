@@ -361,7 +361,7 @@
           :height="miniMapData.vpRect.h"
           fill="rgba(37, 99, 235, 0.14)"
           stroke="#2563eb"
-          stroke-width="18"
+          stroke-width="1.25"
           vector-effect="non-scaling-stroke"
         />
       </svg>
@@ -526,7 +526,7 @@
 </template>
 
 <script setup lang="ts">
-import { ref, reactive, onMounted, onBeforeUnmount, watch, computed, h } from 'vue'
+import { ref, reactive, onMounted, onBeforeUnmount, watch, computed, h, nextTick } from 'vue'
 import { Graph, Edge } from '@antv/x6'
 import { Export } from '@antv/x6-plugin-export'
 import { Snapline } from '@antv/x6-plugin-snapline'
@@ -687,8 +687,25 @@ let resizeObserver: ResizeObserver | null = null
 let posDebounceTimer: ReturnType<typeof setTimeout> | null = null
 let viewportDebounceTimer: ReturnType<typeof setTimeout> | null = null
 let restoredProjectId = ''
+let lastCleanedProjectId = ''
 const pendingPositions = new Map<string, { x: number; y: number }>()
 let isSyncingGraph = false
+let suppressNextDeviceSync = false
+let cleanupMiniMapListeners: (() => void) | null = null
+
+function updateStorePositionsSilently(patches: { id: string; canvas_x: number; canvas_y: number }[]) {
+  suppressNextDeviceSync = true
+  for (const pt of patches) {
+    const dev = store.devices.find((x) => x.id === pt.id)
+    if (dev) {
+      dev.canvas_x = pt.canvas_x
+      dev.canvas_y = pt.canvas_y
+    }
+  }
+  void nextTick().then(() => {
+    suppressNextDeviceSync = false
+  })
+}
 
 const layoutMenuOptions = [
   { label: '按网络层级自动排版 (逻辑组网图)', key: 'tier' },
@@ -1151,7 +1168,18 @@ function refreshNodeHighlights() {
 
   for (const edge of graph.getEdges()) {
     const edata = edge.getData()
-    if (edata?.isSchematic) continue
+    if (edata?.isSchematic) {
+      const linkedId = edata?.linkedDeviceId || ''
+      let schDimmed = false
+      if (neighborSet !== null && primaryId && linkedId) {
+        schDimmed = !neighborSet.has(linkedId)
+      }
+      if (usageFilter.value) {
+        schDimmed = true
+      }
+      edge.attr('line/opacity', schDimmed ? 0.16 : 1)
+      continue
+    }
     const srcId = edata?.nodeA
     const dstId = edata?.nodeB
     let edgeDimmed = false
@@ -1604,6 +1632,8 @@ function initGraph() {
     if (data?.annotationId && store.currentProject) {
       const ann = store.annotations.find((a) => a.id === data.annotationId)
       if (ann) {
+        const prevX = ann.x
+        const prevY = ann.y
         const pos = node.getPosition()
         void api
           .updateAnnotation(store.currentProject.id, ann.id, {
@@ -1611,8 +1641,21 @@ function initGraph() {
             y: Math.round(pos.y)
           })
           .then((updated) => {
+            suppressNextDeviceSync = true
             const idx = store.annotations.findIndex((x) => x.id === updated.id)
             if (idx >= 0) store.annotations[idx] = updated
+            void nextTick().then(() => {
+              suppressNextDeviceSync = false
+            })
+          })
+          .catch((e: any) => {
+            isSyncingGraph = true
+            try {
+              node.position(prevX, prevY)
+            } finally {
+              isSyncingGraph = false
+            }
+            message.error(`保存标注坐标失败: ${e?.message || '未知错误'}`)
           })
       }
       return
@@ -1685,24 +1728,44 @@ function scheduleFlushPositions() {
   if (posDebounceTimer) clearTimeout(posDebounceTimer)
   posDebounceTimer = setTimeout(async () => {
     if (!store.currentProject || pendingPositions.size === 0) return
-    const patches = Array.from(pendingPositions.entries()).map(([id, p]) => ({
-      id,
-      on_canvas: true,
-      canvas_x: p.x,
-      canvas_y: p.y
-    }))
+    const prevPositions = new Map<string, { x: number; y: number }>()
+    const patches = Array.from(pendingPositions.entries()).map(([id, p]) => {
+      const dev = store.devices.find((x) => x.id === id)
+      if (dev) {
+        prevPositions.set(id, { x: dev.canvas_x, y: dev.canvas_y })
+      }
+      return {
+        id,
+        on_canvas: true,
+        canvas_x: p.x,
+        canvas_y: p.y
+      }
+    })
     pendingPositions.clear()
     try {
       await api.patchPositions(store.currentProject.id, patches)
-      for (const pt of patches) {
-        const d = store.devices.find((x) => x.id === pt.id)
-        if (d) {
-          d.canvas_x = pt.canvas_x
-          d.canvas_y = pt.canvas_y
+      updateStorePositionsSilently(patches)
+    } catch (e: any) {
+      if (graph) {
+        isSyncingGraph = true
+        try {
+          graph.batchUpdate('rollback-positions', () => {
+            for (const pt of patches) {
+              const prev = prevPositions.get(pt.id)
+              const cell = graph?.getCellById(pt.id)
+              if (prev && cell && cell.isNode()) {
+                cell.position(prev.x, prev.y)
+                updateParallelEdgesForNode(cell)
+              }
+            }
+          })
+          renderFrameOverlays()
+          viewportTick.value++
+        } finally {
+          isSyncingGraph = false
         }
       }
-    } catch (e: any) {
-      message.error(e.message)
+      message.error(`保存节点坐标失败，已回滚: ${e.message}`)
     }
   }, 300)
 }
@@ -1740,6 +1803,7 @@ async function alignSelectedNodes(mode: 'left' | 'centerH' | 'right' | 'top' | '
   const midY = (minY + maxBottom) / 2
 
   const patches: { id: string; on_canvas: boolean; canvas_x: number; canvas_y: number }[] = []
+  const prevBoxes = boxes.map((b) => ({ node: b.node, x: b.x, y: b.y }))
   graph.batchUpdate('align-nodes', () => {
     for (const b of boxes) {
       let nx = b.x
@@ -1756,13 +1820,23 @@ async function alignSelectedNodes(mode: 'left' | 'centerH' | 'right' | 'top' | '
     }
   })
   renderFrameOverlays()
-  await api.patchPositions(store.currentProject.id, patches)
-  for (const pt of patches) {
-    const dev = store.devices.find((x) => x.id === pt.id)
-    if (dev) {
-      dev.canvas_x = pt.canvas_x
-      dev.canvas_y = pt.canvas_y
+  try {
+    await api.patchPositions(store.currentProject.id, patches)
+    updateStorePositionsSilently(patches)
+  } catch (e: any) {
+    isSyncingGraph = true
+    try {
+      graph.batchUpdate('rollback-align', () => {
+        for (const p of prevBoxes) {
+          p.node.position(p.x, p.y)
+          updateParallelEdgesForNode(p.node)
+        }
+      })
+      renderFrameOverlays()
+    } finally {
+      isSyncingGraph = false
     }
+    message.error(`对齐坐标保存失败: ${e.message}`)
   }
 }
 
@@ -1801,7 +1875,24 @@ async function distributeSelectedNodes(axis: 'h' | 'v') {
     }
   })
   renderFrameOverlays()
-  await api.patchPositions(store.currentProject.id, patches)
+  try {
+    await api.patchPositions(store.currentProject.id, patches)
+    updateStorePositionsSilently(patches)
+  } catch (e: any) {
+    isSyncingGraph = true
+    try {
+      graph.batchUpdate('rollback-distribute', () => {
+        for (const it of items) {
+          it.node.position(it.box.x, it.box.y)
+          updateParallelEdgesForNode(it.node)
+        }
+      })
+      renderFrameOverlays()
+    } finally {
+      isSyncingGraph = false
+    }
+    message.error(`等距分布保存失败: ${e.message}`)
+  }
 }
 
 async function applyBatchDeviceColor(color: string) {
@@ -2350,7 +2441,7 @@ function addAnnotationNodeAndEdge(ann: CanvasAnnotation, onCanvasSet: Set<string
       source: { cell: `ann_node_${ann.id}`, connectionPoint: { name: 'boundary', args: { selector: 'box' } } },
       target: { cell: ann.linked_device_id, connectionPoint: CARD_CONN_POINT },
       zIndex: 5,
-      data: { isSchematic: true, annotationId: ann.id },
+      data: { isSchematic: true, annotationId: ann.id, linkedDeviceId: ann.linked_device_id },
       attrs: {
         line: {
           stroke: '#64748b',
@@ -2533,10 +2624,13 @@ function syncGraphFromStore() {
     }
 
     refreshNodeHighlights()
-    graph.cleanHistory?.()
+    const pid = store.currentProject?.id || ''
+    if (pid && pid !== lastCleanedProjectId) {
+      lastCleanedProjectId = pid
+      graph.cleanHistory?.()
+    }
     updateUndoRedoFlags()
 
-    const pid = store.currentProject?.id || ''
     if (pid && pid !== restoredProjectId && onCanvasDevs.length > 0) {
       restoredProjectId = pid
       const vp = store.savedViewport
@@ -2715,23 +2809,39 @@ function buildTierSubRows(devs: ProjectDevice[], degreeMap: Map<string, number>,
 function measureAndLayoutSubRows(subRows: ProjectDevice[][], colStep: number, rowGapY: number) {
   const nodeW = currentNodeWidth()
   const blockMaxCols = Math.max(1, ...subRows.map((rw) => rw.length))
-  const width = (blockMaxCols - 1) * colStep + nodeW
+  const rowCanvasW = (blockMaxCols - 1) * colStep + nodeW
   const items: { device: ProjectDevice; relX: number; relY: number }[] = []
   let localY = 0
+  let visMinX = Infinity
+  let visMaxX = -Infinity
+  let visMaxY = 0
   for (const rw of subRows) {
     const rwW = (rw.length - 1) * colStep + nodeW
-    const offsetX = Math.round((width - rwW) / 2)
+    const offsetX = Math.round((rowCanvasW - rwW) / 2)
     let maxRowH = 54
     rw.forEach((d, cIdx) => {
       const cardH = getCardNodeLayout(d).nodeH
       const b = computeNodeTotalBounds(d, prefs, cardH)
       const totalH = b.topHeight + b.bottomExtra
       if (totalH > maxRowH) maxRowH = totalH
-      items.push({ device: d, relX: offsetX + cIdx * colStep, relY: localY })
+      const rx = offsetX + cIdx * colStep
+      const ry = localY
+      visMinX = Math.min(visMinX, rx - b.sidePad)
+      visMaxX = Math.max(visMaxX, rx + nodeW + b.sidePad)
+      visMaxY = Math.max(visMaxY, ry + totalH)
+      items.push({ device: d, relX: rx, relY: ry })
     })
     localY += maxRowH + rowGapY
   }
-  const height = Math.max(80, localY - rowGapY)
+  if (!Number.isFinite(visMinX)) {
+    return { width: nodeW, height: 80, items }
+  }
+  const shiftX = Math.round(-visMinX)
+  for (const it of items) {
+    it.relX += shiftX
+  }
+  const width = Math.max(nodeW, Math.ceil(visMaxX - visMinX))
+  const height = Math.max(80, Math.ceil(visMaxY))
   return { width, height, items }
 }
 
@@ -2894,14 +3004,23 @@ function renderFrameOverlays() {
 
   if (prefs.frameGroupMode === 'region_room') {
     const regGroups = new Map<string, { title: string; xs: number[]; ys: number[]; hasInnerRoom: boolean }>()
-    const roomGroups = new Map<string, { title: string; xs: number[]; ys: number[] }>()
+    const roomGroups = new Map<string, { reg: string; title: string; xs: number[]; ys: number[] }>()
 
     for (const n of devNodes) {
       const data = n.getData()
       const reg = resolveDeviceRegion(data || {})
       const room = (data?.room || '').trim()
       const b = boundsForNode(n)
-      if (reg) {
+      if (room) {
+        const rk = `${reg || '__noreg__'}::${room}`
+        let rmg = roomGroups.get(rk)
+        if (!rmg) {
+          rmg = { reg, title: `[机房] ${room}`, xs: [], ys: [] }
+          roomGroups.set(rk, rmg)
+        }
+        rmg.xs.push(b.minX, b.maxX)
+        rmg.ys.push(b.minY, b.maxY)
+      } else if (reg) {
         let rg = regGroups.get(reg)
         if (!rg) {
           rg = { title: `[区域] ${reg}`, xs: [], ys: [], hasInnerRoom: false }
@@ -2909,25 +3028,35 @@ function renderFrameOverlays() {
         }
         rg.xs.push(b.minX, b.maxX)
         rg.ys.push(b.minY, b.maxY)
-        if (room) rg.hasInnerRoom = true
       }
-      if (room) {
-        const rk = `${reg || '__noreg__'}::${room}`
-        let rmg = roomGroups.get(rk)
-        if (!rmg) {
-          rmg = { title: `[机房] ${room}`, xs: [], ys: [] }
-          roomGroups.set(rk, rmg)
+    }
+
+    const roomBoxes: { title: string; minX: number; minY: number; width: number; height: number }[] = []
+    for (const [, rmg] of roomGroups.entries()) {
+      const minX = Math.min(...rmg.xs) - 22
+      const maxX = Math.max(...rmg.xs) + 22
+      const minY = Math.min(...rmg.ys) - 34
+      const maxY = Math.max(...rmg.ys) + 18
+      const width = Math.max(200, maxX - minX)
+      const height = Math.max(110, maxY - minY)
+      roomBoxes.push({ title: rmg.title, minX, minY, width, height })
+      if (rmg.reg) {
+        let rg = regGroups.get(rmg.reg)
+        if (!rg) {
+          rg = { title: `[区域] ${rmg.reg}`, xs: [], ys: [], hasInnerRoom: true }
+          regGroups.set(rmg.reg, rg)
         }
-        rmg.xs.push(b.minX, b.maxX)
-        rmg.ys.push(b.minY, b.maxY)
+        rg.hasInnerRoom = true
+        rg.xs.push(minX, minX + width)
+        rg.ys.push(minY, minY + height)
       }
     }
 
     let colorIdx = 0
     for (const [, rg] of regGroups.entries()) {
-      const padX = rg.hasInnerRoom ? 44 : 26
-      const padTop = rg.hasInnerRoom ? 68 : 38
-      const padBot = rg.hasInnerRoom ? 36 : 22
+      const padX = rg.hasInnerRoom ? 24 : 26
+      const padTop = 38
+      const padBot = rg.hasInnerRoom ? 20 : 22
       const c = palette[colorIdx++ % palette.length]
       const minX = Math.min(...rg.xs) - padX
       const maxX = Math.max(...rg.xs) + padX
@@ -2937,7 +3066,7 @@ function renderFrameOverlays() {
         x: minX,
         y: minY,
         width: Math.max(240, maxX - minX),
-        height: Math.max(130, maxY - minY),
+        height: Math.max(140, maxY - minY),
         zIndex: 1,
         rx: 12,
         fill: c.outerFill,
@@ -2950,23 +3079,19 @@ function renderFrameOverlays() {
         refX: 16
       })
     }
-    for (const [, rmg] of roomGroups.entries()) {
-      const minX = Math.min(...rmg.xs) - 22
-      const maxX = Math.max(...rmg.xs) + 22
-      const minY = Math.min(...rmg.ys) - 34
-      const maxY = Math.max(...rmg.ys) + 18
+    for (const rb of roomBoxes) {
       addFrameNode('room_frame', ++idx, {
-        x: minX,
-        y: minY,
-        width: Math.max(200, maxX - minX),
-        height: Math.max(110, maxY - minY),
+        x: rb.minX,
+        y: rb.minY,
+        width: rb.width,
+        height: rb.height,
         zIndex: 2,
         rx: 8,
         fill: themeColors.value.isDark ? 'rgba(30, 41, 59, 0.5)' : 'rgba(255, 255, 255, 0.55)',
         stroke: '#64748b',
         strokeWidth: 1.5,
         dash: '6 4',
-        title: rmg.title,
+        title: rb.title,
         titleColor: themeColors.value.isDark ? '#cbd5e1' : '#334155',
         fontSize: 12,
         refX: 12
@@ -3096,36 +3221,46 @@ async function autoLayoutByRegion() {
   }
 
   const orderedKeys = buildOrderedRegionKeys(byRegion.keys())
-  const colStep = prefs.nodeStyle === 'compact' ? 185 : 240
-  const nodeRowGap = prefs.nodeStyle === 'compact' ? 68 : 62
+  const colStep = prefs.nodeStyle === 'compact' ? 215 : 248
+  const nodeRowGap = 32
   const maxCols = 4
   const maxRegionCols = 3
-  const gapX = 130
-  const gapY = 130
+  const framePadX = 24
+  const framePadTop = 38
+  const framePadBot = 20
+  const gapX = 56
+  const gapY = 56
 
   const patches: { id: string; on_canvas: boolean; canvas_x: number; canvas_y: number }[] = []
   let gridX = 80
   let gridY = 90
   let gridCol = 0
-  let rowMaxBlockH = 0
+  let rowMaxFrameH = 0
 
   for (const key of orderedKeys) {
     const list = byRegion.get(key) || []
     const subRows = buildTierSubRows(list, degreeMap, haMap, maxCols)
     const block = measureAndLayoutSubRows(subRows, colStep, nodeRowGap)
+    const frameW = Math.max(210, block.width + framePadX * 2)
+    const frameH = Math.max(115, block.height + framePadTop + framePadBot)
 
     if (gridCol >= maxRegionCols) {
       gridX = 80
-      gridY += rowMaxBlockH + gapY
+      gridY += rowMaxFrameH + gapY
       gridCol = 0
-      rowMaxBlockH = 0
+      rowMaxFrameH = 0
     }
 
     for (const item of block.items) {
-      patches.push({ id: item.device.id, on_canvas: true, canvas_x: gridX + item.relX, canvas_y: gridY + item.relY })
+      patches.push({
+        id: item.device.id,
+        on_canvas: true,
+        canvas_x: gridX + framePadX + item.relX,
+        canvas_y: gridY + framePadTop + item.relY
+      })
     }
-    if (block.height > rowMaxBlockH) rowMaxBlockH = block.height
-    gridX += block.width + gapX
+    if (frameH > rowMaxFrameH) rowMaxFrameH = frameH
+    gridX += frameW + gapX
     gridCol++
   }
 
@@ -3151,15 +3286,21 @@ async function autoLayoutByRegionThenRoom() {
   }
 
   const orderedRegionKeys = buildOrderedRegionKeys(byRegion.keys())
-  const colStep = prefs.nodeStyle === 'compact' ? 185 : 240
-  const nodeRowGapY = prefs.nodeStyle === 'compact' ? 68 : 62
+  const colStep = prefs.nodeStyle === 'compact' ? 215 : 248
+  const nodeRowGapY = 32
   const maxDevColsInRoom = 3
   const maxRoomsPerRegionRow = 2
-  const innerRoomGapX = 88
-  const innerRoomGapY = 96
+  const roomPadX = 22
+  const roomPadTop = 34
+  const roomPadBot = 18
+  const innerRoomGapX = 40
+  const innerRoomGapY = 40
+  const regPadX = 24
+  const regPadTop = 38
+  const regPadBot = 20
   const maxRegionCols = 2
-  const outerRegionGapX = 156
-  const outerRegionGapY = 170
+  const outerRegionGapX = 64
+  const outerRegionGapY = 64
 
   const patches: { id: string; on_canvas: boolean; canvas_x: number; canvas_y: number }[] = []
   let gridX = 100
@@ -3178,18 +3319,20 @@ async function autoLayoutByRegionThenRoom() {
     }
     const orderedRooms = buildOrderedRoomKeys(byRoom.keys())
 
-    const roomPlacements: { offsetX: number; offsetY: number; items: { device: ProjectDevice; relX: number; relY: number }[] }[] = []
+    const roomPlacements: { frameX: number; frameY: number; items: { device: ProjectDevice; relX: number; relY: number }[] }[] = []
     let innerX = 0
     let innerY = 0
     let innerCol = 0
     let innerRowMaxH = 0
-    let regionW = currentNodeWidth()
-    let regionH = 74
+    let roomsSpanW = 0
+    let roomsSpanH = 0
 
     for (const rmKey of orderedRooms) {
       const roomDevs = byRoom.get(rmKey) || []
       const subRows = buildTierSubRows(roomDevs, degreeMap, haMap, maxDevColsInRoom)
       const roomBlock = measureAndLayoutSubRows(subRows, colStep, nodeRowGapY)
+      const rmW = Math.max(200, roomBlock.width + roomPadX * 2)
+      const rmH = Math.max(110, roomBlock.height + roomPadTop + roomPadBot)
 
       if (innerCol >= maxRoomsPerRegionRow) {
         innerX = 0
@@ -3198,13 +3341,16 @@ async function autoLayoutByRegionThenRoom() {
         innerRowMaxH = 0
       }
 
-      roomPlacements.push({ offsetX: innerX, offsetY: innerY, items: roomBlock.items })
-      regionW = Math.max(regionW, innerX + roomBlock.width)
-      regionH = Math.max(regionH, innerY + roomBlock.height)
-      if (roomBlock.height > innerRowMaxH) innerRowMaxH = roomBlock.height
-      innerX += roomBlock.width + innerRoomGapX
+      roomPlacements.push({ frameX: innerX, frameY: innerY, items: roomBlock.items })
+      roomsSpanW = Math.max(roomsSpanW, innerX + rmW)
+      roomsSpanH = Math.max(roomsSpanH, innerY + rmH)
+      if (rmH > innerRowMaxH) innerRowMaxH = rmH
+      innerX += rmW + innerRoomGapX
       innerCol++
     }
+
+    const regionW = Math.max(240, roomsSpanW + regPadX * 2)
+    const regionH = Math.max(140, roomsSpanH + regPadTop + regPadBot)
 
     if (gridCol >= maxRegionCols) {
       gridX = 100
@@ -3218,8 +3364,8 @@ async function autoLayoutByRegionThenRoom() {
         patches.push({
           id: item.device.id,
           on_canvas: true,
-          canvas_x: gridX + rp.offsetX + item.relX,
-          canvas_y: gridY + rp.offsetY + item.relY
+          canvas_x: gridX + regPadX + rp.frameX + roomPadX + item.relX,
+          canvas_y: gridY + regPadTop + rp.frameY + roomPadTop + item.relY
         })
       }
     }
@@ -3250,12 +3396,15 @@ async function autoLayoutByRoomOnly() {
   }
 
   const orderedRooms = buildOrderedRoomKeys(byRoom.keys())
-  const colStep = prefs.nodeStyle === 'compact' ? 185 : 240
-  const nodeRowGap = prefs.nodeStyle === 'compact' ? 68 : 62
+  const colStep = prefs.nodeStyle === 'compact' ? 215 : 248
+  const nodeRowGap = 32
   const maxCols = 3
   const maxRoomCols = 3
-  const roomGapX = 130
-  const roomGapY = 130
+  const framePadX = 24
+  const framePadTop = 38
+  const framePadBot = 20
+  const roomGapX = 56
+  const roomGapY = 56
 
   const patches: { id: string; on_canvas: boolean; canvas_x: number; canvas_y: number }[] = []
   let gridX = 80
@@ -3267,6 +3416,8 @@ async function autoLayoutByRoomOnly() {
     const list = byRoom.get(rmKey) || []
     const subRows = buildTierSubRows(list, degreeMap, haMap, maxCols)
     const block = measureAndLayoutSubRows(subRows, colStep, nodeRowGap)
+    const frameW = Math.max(210, block.width + framePadX * 2)
+    const frameH = Math.max(115, block.height + framePadTop + framePadBot)
 
     if (gridCol >= maxRoomCols) {
       gridX = 80
@@ -3276,10 +3427,15 @@ async function autoLayoutByRoomOnly() {
     }
 
     for (const item of block.items) {
-      patches.push({ id: item.device.id, on_canvas: true, canvas_x: gridX + item.relX, canvas_y: gridY + item.relY })
+      patches.push({
+        id: item.device.id,
+        on_canvas: true,
+        canvas_x: gridX + framePadX + item.relX,
+        canvas_y: gridY + framePadTop + item.relY
+      })
     }
-    if (block.height > rowMaxH) rowMaxH = block.height
-    gridX += block.width + roomGapX
+    if (frameH > rowMaxH) rowMaxH = frameH
+    gridX += frameW + roomGapX
     gridCol++
   }
 
@@ -3380,7 +3536,10 @@ function onMiniMapMouseDown(ev: MouseEvent) {
   const onUp = () => {
     window.removeEventListener('mousemove', onMove)
     window.removeEventListener('mouseup', onUp)
+    cleanupMiniMapListeners = null
   }
+  cleanupMiniMapListeners?.()
+  cleanupMiniMapListeners = onUp
   window.addEventListener('mousemove', onMove)
   window.addEventListener('mouseup', onUp)
 }
@@ -3539,6 +3698,10 @@ watch(
     prefs.frameGroupMode
   ],
   () => {
+    if (suppressNextDeviceSync) {
+      suppressNextDeviceSync = false
+      return
+    }
     syncGraphFromStore()
   },
   { deep: true }
@@ -3558,6 +3721,7 @@ onMounted(() => {
 })
 
 onBeforeUnmount(() => {
+  cleanupMiniMapListeners?.()
   window.removeEventListener('keydown', onGlobalKeyDown)
   if (posDebounceTimer) clearTimeout(posDebounceTimer)
   if (viewportDebounceTimer) clearTimeout(viewportDebounceTimer)

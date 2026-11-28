@@ -333,20 +333,6 @@ func (s *ExcelImportService) ImportDevicesExcel(projectID string, fileBytes []by
 			continue
 		}
 
-		// Ensure cabinet exists if room & cabinet specified
-		if room != "" && cabinet != "" {
-			regNorm := region
-			if regNorm == "" {
-				regNorm = "默认区域"
-			}
-			defaultRackU := GetProjectDefaultRackU(tx)
-			cabID := "cab_" + strings.ReplaceAll(uuid.NewString()[:12], "-", "")
-			_, _ = tx.Exec(`
-				INSERT OR IGNORE INTO project_cabinets (id, region, room, cabinet, total_u, sort_order, remark)
-				VALUES (?, ?, ?, ?, ?, 0, '')
-			`, cabID, regNorm, room, cabinet, defaultRackU)
-		}
-
 		// Check if hostname already exists in project -> Upsert (preserve coordinates, chassis cards, and links!)
 		var existingID, existingStatus, existingSN, existingTier string
 		var existingHeight int
@@ -361,6 +347,25 @@ func (s *ExcelImportService) ImportDevicesExcel(projectID string, fileBytes []by
 			}
 			if finalH <= 0 {
 				finalH = 1
+			}
+			if room != "" && cabinet != "" && uStart != nil {
+				hasUConflict, conflictMsg, uValErr := EnsureCabinetAndValidateUTx(tx, existingID, region, room, cabinet, uStart, finalH)
+				if uValErr != nil {
+					report.RowErrors = append(report.RowErrors, fmt.Sprintf("第 %d 行 [%s] U位校验异常: %v", excelRowNo, hostname, uValErr))
+					continue
+				}
+				if hasUConflict {
+					report.UConflictCount++
+					report.RowErrors = append(report.RowErrors, fmt.Sprintf("第 %d 行 [%s] 已拦截：%s", excelRowNo, hostname, conflictMsg))
+					continue
+				}
+			} else if room != "" && cabinet != "" {
+				regNorm := emptyFallback(region, "默认区域")
+				cabID := "cab_" + strings.ReplaceAll(uuid.NewString()[:12], "-", "")
+				_, _ = tx.Exec(`
+					INSERT OR IGNORE INTO project_cabinets (id, region, room, cabinet, total_u, sort_order, remark)
+					VALUES (?, ?, ?, ?, ?, 0, '')
+				`, cabID, regNorm, room, cabinet, GetProjectDefaultRackU(tx))
 			}
 			finalStatus := devStatus
 			if finalStatus == "" {
@@ -416,6 +421,27 @@ func (s *ExcelImportService) ImportDevicesExcel(projectID string, fileBytes []by
 			finalH = 1
 		}
 
+		devID := "dev_" + strings.ReplaceAll(uuid.NewString()[:12], "-", "")
+		if room != "" && cabinet != "" && uStart != nil {
+			hasUConflict, conflictMsg, uValErr := EnsureCabinetAndValidateUTx(tx, devID, region, room, cabinet, uStart, finalH)
+			if uValErr != nil {
+				report.RowErrors = append(report.RowErrors, fmt.Sprintf("第 %d 行 [%s] U位校验异常: %v", excelRowNo, hostname, uValErr))
+				continue
+			}
+			if hasUConflict {
+				report.UConflictCount++
+				report.RowErrors = append(report.RowErrors, fmt.Sprintf("第 %d 行 [%s] 已拦截：%s", excelRowNo, hostname, conflictMsg))
+				continue
+			}
+		} else if room != "" && cabinet != "" {
+			regNorm := emptyFallback(region, "默认区域")
+			cabID := "cab_" + strings.ReplaceAll(uuid.NewString()[:12], "-", "")
+			_, _ = tx.Exec(`
+				INSERT OR IGNORE INTO project_cabinets (id, region, room, cabinet, total_u, sort_order, remark)
+				VALUES (?, ?, ?, ?, ?, 0, '')
+			`, cabID, regNorm, room, cabinet, GetProjectDefaultRackU(tx))
+		}
+
 		chassisReady := tpl.FormFactor != "chassis"
 		onCanvas := chassisReady
 		if !chassisReady {
@@ -440,7 +466,6 @@ func (s *ExcelImportService) ImportDevicesExcel(projectID string, fileBytes []by
 			finalNewStatus = "new"
 		}
 
-		devID := "dev_" + strings.ReplaceAll(uuid.NewString()[:12], "-", "")
 		snapBytes, _ := json.Marshal(tpl)
 		_, err = tx.Exec(`
 			INSERT INTO project_devices (
@@ -761,6 +786,6 @@ func (s *ExcelImportService) PreviewDevicesExcel(projectID string, fileBytes []b
 		})
 	}
 
-	resp.CanImport = resp.CreateCount > 0 || resp.UpdateCount > 0
+	resp.CanImport = (resp.CreateCount > 0 || resp.UpdateCount > 0) && resp.UConflictCount == 0
 	return resp, nil
 }

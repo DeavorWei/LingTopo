@@ -60,6 +60,7 @@ func setupTestServer(t *testing.T, logMaxBytes int64) *testEnv {
 	backupSvc := service.NewBackupService(globalDB, projMgr, cfg.BackupsDir)
 	projSvc := service.NewProjectService(globalDB, projMgr, devCenter, cfg.ProjectsDir)
 	projSvc.SetBackupService(backupSvc)
+	projSvc.SetExportsDir(cfg.ExportsDir)
 	devSvc := service.NewDeviceService(projMgr, devCenter)
 	rackSvc := service.NewRackService(projMgr)
 	linkSvc := service.NewLinkService(projMgr, devCenter)
@@ -649,6 +650,12 @@ func TestEndToEndMultiProjectTopologyAndLLD(t *testing.T) {
 	if code := env.doJSON(http.MethodGet, fmt.Sprintf("/api/v1/projects/%s/health-check", projA.ID), nil, &hc); code != http.StatusOK {
 		t.Fatalf("GET health-check failed: %d", code)
 	}
+	if len(hc.Issues) != hc.ErrorCount+hc.WarningCount+hc.InfoCount {
+		t.Fatalf("health-check issue total mismatch: len=%d err=%d warn=%d info=%d", len(hc.Issues), hc.ErrorCount, hc.WarningCount, hc.InfoCount)
+	}
+	if hc.Passed != (hc.ErrorCount == 0) {
+		t.Fatalf("health-check Passed=%v inconsistent with ErrorCount=%d", hc.Passed, hc.ErrorCount)
+	}
 	u30 := 30
 	var reusedDev model.ProjectDevice
 	if code := env.doJSON(http.MethodPost, fmt.Sprintf("/api/v1/projects/%s/devices", projA.ID), map[string]any{
@@ -684,8 +691,27 @@ func TestEndToEndMultiProjectTopologyAndLLD(t *testing.T) {
 	defer wb2.Close()
 
 	sheets2 := wb2.GetSheetList()
-	if len(sheets2) != 8 || sheets2[6] != "7.设备与板卡采购汇总表" || sheets2[7] != "8.设计自检报告" {
-		t.Fatalf("expected 8 sheets ending with Sheet 7 & Sheet 8, got %v", sheets2)
+	expectedSheets2 := []string{
+		"1.项目总览与拓扑图",
+		"2.设备清单与位置规划表",
+		"3.物理端口连线表",
+		"4.光模块数量统计表",
+		"5.线缆与跨机房布线统计表",
+		"6.机柜立面排布图",
+		"7.设备与板卡采购汇总表",
+		"8.设计自检报告",
+	}
+	if len(sheets2) != len(expectedSheets2) {
+		t.Fatalf("expected 8 sheets in LLD2, got %v", sheets2)
+	}
+	for i, want := range expectedSheets2 {
+		if sheets2[i] != want {
+			t.Fatalf("expected LLD2 sheet[%d]=%q, got %q", i, want, sheets2[i])
+		}
+	}
+	s8A1, _ := wb2.GetCellValue("8.设计自检报告", "A1")
+	if !strings.Contains(s8A1, "交付前设计自检报告") {
+		t.Fatalf("expected Sheet 8 A1 header, got %q", s8A1)
 	}
 
 	// Verify Sheet 7 procurement totals: 6 devices total, 5 new, 1 reused (not counted as new!)

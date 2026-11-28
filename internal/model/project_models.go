@@ -455,6 +455,23 @@ type CanvasAnnotation struct {
 	UpdatedAt      string  `json:"updated_at"`
 }
 
+// CanvasAnnotationPatch supports partial updates without resetting omitted X/Y coordinates or style fields.
+type CanvasAnnotationPatch struct {
+	Kind           *string  `json:"kind"`
+	Title          *string  `json:"title"`
+	Content        *string  `json:"content"`
+	X              *float64 `json:"x"`
+	Y              *float64 `json:"y"`
+	Width          *float64 `json:"width"`
+	Height         *float64 `json:"height"`
+	BgColor        *string  `json:"bg_color"`
+	BorderColor    *string  `json:"border_color"`
+	TextColor      *string  `json:"text_color"`
+	LinkedDeviceID *string  `json:"linked_device_id"`
+	LinkLabel      *string  `json:"link_label"`
+	ZIndex         *int     `json:"z_index"`
+}
+
 // CanvasViewport stores per-project pan/zoom state in project_meta (D6).
 type CanvasViewport struct {
 	TX   float64 `json:"tx"`
@@ -689,12 +706,15 @@ type ExportHistoryItem struct {
 
 // DeliveryPackageOptions configures one-click ZIP deliverable packaging (A10).
 type DeliveryPackageOptions struct {
-	TopologyPNGDataURL string  `json:"topology_png_data_url"`
-	TopologySVGMarkup  string  `json:"topology_svg_markup"`
-	PaperSize          string  `json:"paper_size"`
-	IncludePDF         bool    `json:"include_pdf"`
-	OpticSpareRatio    float64 `json:"optic_spare_ratio"`
-	CableSpareRatio    float64 `json:"cable_spare_ratio"`
+	TopologyPNGDataURL      string  `json:"topology_png_data_url"`
+	TopologySVGMarkup       string  `json:"topology_svg_markup"`
+	PaperSize               string  `json:"paper_size"`
+	IncludePDF              bool    `json:"include_pdf"`
+	IncludeHealthSheet      *bool   `json:"include_health_sheet,omitempty"`
+	IncludePortAllocSheet   *bool   `json:"include_port_alloc_sheet,omitempty"`
+	IncludeCableLabelsSheet *bool   `json:"include_cable_labels_sheet,omitempty"`
+	OpticSpareRatio         float64 `json:"optic_spare_ratio"`
+	CableSpareRatio         float64 `json:"cable_spare_ratio"`
 }
 
 // ProjectSnapshot bundles all project entities & computed BOM/Health state in a single response (F4).

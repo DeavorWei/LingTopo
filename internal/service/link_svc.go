@@ -283,7 +283,11 @@ func (s *LinkService) CreateLinks(projectID string, inputs []CreateLinkInput) ([
 	var opticMap map[string]model.OpticModuleDict
 	var fiberMap map[string]model.FiberTypeDict
 	if s.devCenter != nil {
-		opticMap, fiberMap, _ = s.devCenter.GetMediaDicts()
+		var dictErr error
+		opticMap, fiberMap, dictErr = s.devCenter.GetMediaDicts()
+		if dictErr != nil {
+			return nil, fmt.Errorf("读取光模块/光纤字典失败，已中止连线校验: %w", dictErr)
+		}
 	}
 
 	tx, err := pdb.Begin()
@@ -294,6 +298,7 @@ func (s *LinkService) CreateLinks(projectID string, inputs []CreateLinkInput) ([
 
 	var createdIDs []any
 	var placeholders []string
+	rateWarnByID := make(map[string]string)
 	now := time.Now().Format("2006-01-02 15:04:05")
 
 	for idx, in := range inputs {
@@ -322,12 +327,15 @@ func (s *LinkService) CreateLinks(projectID string, inputs []CreateLinkInput) ([
 			return nil, fmt.Errorf("目的端接口 [%s : %s] 已被其他连线占用", dstInfo.hostname, dstInfo.portName)
 		}
 
-		effSrcRate, effDstRate, targetSrcRate, targetDstRate, _, rateErr := NegotiatePortRates(
+		effSrcRate, effDstRate, targetSrcRate, targetDstRate, rateWarn, rateErr := NegotiatePortRates(
 			srcInfo.hostname, srcInfo.portName, srcInfo.portRate, srcInfo.supportedRates,
 			dstInfo.hostname, dstInfo.portName, dstInfo.portRate, dstInfo.supportedRates,
 		)
 		if rateErr != "" {
 			return nil, fmt.Errorf("第 %d 条连线速率校验失败：%s", idx+1, rateErr)
+		}
+		if rateWarn != "" {
+			logger.Info("link_svc", "CreateLinks rate negotiation notice proj=%s: %s", projectID, rateWarn)
 		}
 		if targetSrcRate != "" {
 			if _, err := tx.Exec(`UPDATE device_interfaces SET port_rate = ? WHERE id = ?`, targetSrcRate, in.SrcInterfaceID); err != nil {
@@ -399,13 +407,28 @@ func (s *LinkService) CreateLinks(projectID string, inputs []CreateLinkInput) ([
 
 		createdIDs = append(createdIDs, linkID)
 		placeholders = append(placeholders, "?")
+		if rateWarn != "" {
+			rateWarnByID[linkID] = rateWarn
+		}
 	}
 
 	if err := tx.Commit(); err != nil {
 		return nil, err
 	}
 	logger.Info("link_svc", "Created %d physical links in proj=%s", len(createdIDs), projectID)
-	return queryEnrichedLinks(pdb, fmt.Sprintf("l.id IN (%s)", strings.Join(placeholders, ",")), createdIDs)
+	createdLinks, err := queryEnrichedLinks(pdb, fmt.Sprintf("l.id IN (%s)", strings.Join(placeholders, ",")), createdIDs)
+	if err != nil {
+		return nil, err
+	}
+	for i := range createdLinks {
+		if rw := rateWarnByID[createdLinks[i].ID]; rw != "" {
+			if createdLinks[i].MediaWarning != "" {
+				createdLinks[i].MediaWarning += "；"
+			}
+			createdLinks[i].MediaWarning += rw
+		}
+	}
+	return createdLinks, nil
 }
 
 // UpdateLink updates a single physical link (including optional port re-assignment, optics, cable_length, group, usage).
@@ -421,7 +444,11 @@ func (s *LinkService) UpdateLink(projectID, linkID string, in CreateLinkInput) (
 	var opticMap map[string]model.OpticModuleDict
 	var fiberMap map[string]model.FiberTypeDict
 	if s.devCenter != nil {
-		opticMap, fiberMap, _ = s.devCenter.GetMediaDicts()
+		var dictErr error
+		opticMap, fiberMap, dictErr = s.devCenter.GetMediaDicts()
+		if dictErr != nil {
+			return nil, fmt.Errorf("读取光模块/光纤字典失败，已中止连线校验: %w", dictErr)
+		}
 	}
 
 	tx, err := pdb.Begin()
@@ -430,9 +457,9 @@ func (s *LinkService) UpdateLink(projectID, linkID string, in CreateLinkInput) (
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	var oldSrcIf, oldDstIf string
-	err = tx.QueryRow(`SELECT src_interface_id, dst_interface_id FROM project_links WHERE id = ?`, linkID).
-		Scan(&oldSrcIf, &oldDstIf)
+	var oldSrcIf, oldDstIf, oldPartCat, oldSrcOpt, oldDstOpt, oldFiber, oldRemark string
+	err = tx.QueryRow(`SELECT src_interface_id, dst_interface_id, part_category, src_optic_type, dst_optic_type, fiber_type, remark FROM project_links WHERE id = ?`, linkID).
+		Scan(&oldSrcIf, &oldDstIf, &oldPartCat, &oldSrcOpt, &oldDstOpt, &oldFiber, &oldRemark)
 	if err == sql.ErrNoRows {
 		return nil, fmt.Errorf("连线不存在")
 	}
@@ -467,12 +494,15 @@ func (s *LinkService) UpdateLink(projectID, linkID string, in CreateLinkInput) (
 		return nil, fmt.Errorf("目的端接口 [%s : %s] 已被其他连线占用", dstInfo.hostname, dstInfo.portName)
 	}
 
-	effSrcRate, effDstRate, targetSrcRate, targetDstRate, _, rateErr := NegotiatePortRates(
+	effSrcRate, effDstRate, targetSrcRate, targetDstRate, rateWarn, rateErr := NegotiatePortRates(
 		srcInfo.hostname, srcInfo.portName, srcInfo.portRate, srcInfo.supportedRates,
 		dstInfo.hostname, dstInfo.portName, dstInfo.portRate, dstInfo.supportedRates,
 	)
 	if rateErr != "" {
 		return nil, fmt.Errorf("速率校验失败：%s", rateErr)
+	}
+	if rateWarn != "" {
+		logger.Info("link_svc", "UpdateLink rate negotiation notice proj=%s link=%s: %s", projectID, linkID, rateWarn)
 	}
 
 	// Free old interfaces first if changed
@@ -507,7 +537,10 @@ func (s *LinkService) UpdateLink(projectID, linkID string, in CreateLinkInput) (
 		SpaceType:         sp,
 	}, opticMap, fiberMap)
 	if len(valRes.Errors) > 0 {
-		if !in.ForceOverride {
+		mediaUnchangedConfirmed := strings.Contains(oldRemark, "[人工确认]") &&
+			strings.Contains(remark, "[人工确认]") &&
+			oldPartCat == partCat && oldSrcOpt == srcOptic && oldDstOpt == dstOptic && oldFiber == fiber
+		if !in.ForceOverride && !mediaUnchangedConfirmed {
 			return nil, fmt.Errorf("介质/模块校验不通过：%s", strings.Join(valRes.Errors, "；"))
 		}
 		if !strings.Contains(remark, "[人工确认]") {
@@ -661,7 +694,11 @@ func (s *LinkService) ApplyBatchLinkUpdate(projectID string, req model.BatchLink
 	var opticMap map[string]model.OpticModuleDict
 	var fiberMap map[string]model.FiberTypeDict
 	if req.UpdateMedia && s.devCenter != nil {
-		opticMap, fiberMap, _ = s.devCenter.GetMediaDicts()
+		var dictErr error
+		opticMap, fiberMap, dictErr = s.devCenter.GetMediaDicts()
+		if dictErr != nil {
+			return 0, nil, fmt.Errorf("读取光模块/光纤字典失败，已中止批量校验: %w", dictErr)
+		}
 	}
 
 	pdb, err := s.projMgr.GetProjectDB(projectID)

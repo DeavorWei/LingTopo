@@ -204,11 +204,15 @@ func (s *ExportCenterService) BuildDeliveryPackage(projectID string, opts model.
 		return nil, "", err
 	}
 
+	incHealth := opts.IncludeHealthSheet == nil || *opts.IncludeHealthSheet
+	incPorts := opts.IncludePortAllocSheet == nil || *opts.IncludePortAllocSheet
+	incLabels := opts.IncludeCableLabelsSheet == nil || *opts.IncludeCableLabelsSheet
+
 	lldBytes, lldName, err := s.lldSvc.GenerateLLDWorkbook(projectID, LLDExportOptions{
 		TopologyPNGDataURL:      opts.TopologyPNGDataURL,
-		IncludeHealthSheet:      true,
-		IncludePortAllocSheet:   true,
-		IncludeCableLabelsSheet: true,
+		IncludeHealthSheet:      incHealth,
+		IncludePortAllocSheet:   incPorts,
+		IncludeCableLabelsSheet: incLabels,
 		OpticSpareRatio:         opts.OpticSpareRatio,
 		CableSpareRatio:         opts.CableSpareRatio,
 	})
@@ -216,9 +220,13 @@ func (s *ExportCenterService) BuildDeliveryPackage(projectID string, opts model.
 		return nil, "", fmt.Errorf("打包生成 LLD 台账失败: %w", err)
 	}
 
-	labelsBytes, labelsName, err := s.lldSvc.ExportCableLabelsXLSX(projectID)
-	if err != nil {
-		return nil, "", fmt.Errorf("打包生成跳线标签表失败: %w", err)
+	var labelsBytes []byte
+	var labelsName string
+	if incLabels {
+		labelsBytes, labelsName, err = s.lldSvc.ExportCableLabelsXLSX(projectID)
+		if err != nil {
+			return nil, "", fmt.Errorf("打包生成跳线标签表失败: %w", err)
+		}
 	}
 
 	rackSVGBytes, rackSVGName, _ := s.pdfSvc.ExportRackElevationSVG(projectID, "")
@@ -259,8 +267,10 @@ func (s *ExportCenterService) BuildDeliveryPackage(projectID string, opts model.
 	addEntry("01_"+lldName, lldBytes)
 	manifestLines = append(manifestLines, fmt.Sprintf("- 01_%s (完整 LLD 台账，含自检报告/全量端口表/跳线标签表)", lldName))
 
-	addEntry("02_"+labelsName, labelsBytes)
-	manifestLines = append(manifestLines, fmt.Sprintf("- 02_%s (施工跳线标签打印专表)", labelsName))
+	if len(labelsBytes) > 0 {
+		addEntry("02_"+labelsName, labelsBytes)
+		manifestLines = append(manifestLines, fmt.Sprintf("- 02_%s (施工跳线标签打印专表)", labelsName))
+	}
 
 	if pngBytes := decodeDataURLPNG(opts.TopologyPNGDataURL); len(pngBytes) > 0 {
 		pngFile := fmt.Sprintf("03_%s_物理拓扑图.png", sanitizeFilename(proj.Name))

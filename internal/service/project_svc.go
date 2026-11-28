@@ -24,6 +24,7 @@ type ProjectService struct {
 	devCenter   *DeviceCenterService
 	backupSvc   *BackupService
 	projectsDir string
+	exportsDir  string
 }
 
 func NewProjectService(globalDB *sql.DB, projMgr *database.ProjectDBManager, devCenter *DeviceCenterService, projectsDir string) *ProjectService {
@@ -33,6 +34,11 @@ func NewProjectService(globalDB *sql.DB, projMgr *database.ProjectDBManager, dev
 		devCenter:   devCenter,
 		projectsDir: projectsDir,
 	}
+}
+
+// SetExportsDir attaches exportsDir so deleted projects also clean up stored export history files.
+func (s *ProjectService) SetExportsDir(dir string) {
+	s.exportsDir = dir
 }
 
 // SetBackupService attaches BackupService for automatic safety backups before destructive project operations.
@@ -257,6 +263,12 @@ func (s *ProjectService) DeleteProject(id string) error {
 	for _, suffix := range []string{"", "-wal", "-shm"} {
 		_ = os.Remove(fullPath + suffix)
 	}
+	if s.exportsDir != "" {
+		safeHist := sanitizeFilename(filepath.Base(id))
+		if safeHist != "" {
+			_ = os.RemoveAll(filepath.Join(s.exportsDir, "history", safeHist))
+		}
+	}
 	logger.Info("project_svc", "Deleted project id=%s name=%s", id, p.Name)
 	return nil
 }
@@ -431,22 +443,7 @@ func readProjectMeta(pdb *sql.DB) model.ProjectRegistry {
 }
 
 func copyFile(src, dst string) error {
-	in, err := os.Open(src)
-	if err != nil {
-		return err
-	}
-	defer in.Close()
-
-	out, err := os.Create(dst)
-	if err != nil {
-		return err
-	}
-	defer func() { _ = out.Close() }()
-
-	if _, err := io.Copy(out, in); err != nil {
-		return err
-	}
-	return out.Sync()
+	return copyFileAtomic(src, dst)
 }
 
 func sanitizeFilename(name string) string {

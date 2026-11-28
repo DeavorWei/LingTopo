@@ -216,7 +216,7 @@ func TestPhase5_SchemaV4_E1_E2_E3(t *testing.T) {
 }
 
 func TestPhase5_Exports_A5_A6_A9_A10_A11_A12(t *testing.T) {
-	_, _, _, projSvc, devSvc, _, _, _, lldSvc, pdfSvc, expCenter, starterSvc := setupPhase5Env(t)
+	_, _, _, projSvc, _, _, _, _, lldSvc, pdfSvc, expCenter, starterSvc := setupPhase5Env(t)
 
 	// 1. A6 Global TitleBlock inheritance on CreateProject
 	_, err := projSvc.SaveGlobalTitleBlock(model.TitleBlockConfig{
@@ -265,30 +265,73 @@ func TestPhase5_Exports_A5_A6_A9_A10_A11_A12(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer wb.Close()
-	if len(wb.GetSheetList()) != 10 {
-		t.Fatalf("expected 10 sheets in full LLD workbook, got %v", wb.GetSheetList())
+	gotSheets := wb.GetSheetList()
+	wantSheets := []string{
+		"1.项目总览与拓扑图",
+		"2.设备清单与位置规划表",
+		"3.物理端口连线表",
+		"4.光模块数量统计表",
+		"5.线缆与跨机房布线统计表",
+		"6.机柜立面排布图",
+		"7.设备与板卡采购汇总表",
+		"8.设计自检报告",
+		"9.全量端口分配表",
+		"10.跳线标签打印表",
+	}
+	if len(gotSheets) != len(wantSheets) {
+		t.Fatalf("expected %d sheets in full LLD workbook, got %v", len(wantSheets), gotSheets)
+	}
+	for i, w := range wantSheets {
+		if gotSheets[i] != w {
+			t.Fatalf("sheet[%d] = %q, want %q", i, gotSheets[i], w)
+		}
+	}
+
+	// Verify A9 adaptive PNG scaling across small (20-node-like) and large (200-node-like) captures
+	smallPNG := decodeDataURLPNG(makeSamplePNGDataURL(400, 200))
+	largePNG := decodeDataURLPNG(makeSamplePNGDataURL(3200, 1600))
+	smallScale := computeOverviewPNGScale(smallPNG)
+	largeScale := computeOverviewPNGScale(largePNG)
+	if smallScale <= 1.0 || smallScale > 1.6 {
+		t.Fatalf("expected small PNG scale in (1.0, 1.6], got %v", smallScale)
+	}
+	if largeScale >= 0.5 || largeScale < 0.15 {
+		t.Fatalf("expected large PNG scale in [0.15, 0.5), got %v", largeScale)
 	}
 	s3Rows, _ := wb.GetRows("3.物理端口连线表")
 	if len(s3Rows) < 5 || len(s3Rows[1]) < 27 || s3Rows[1][26] != "CAB-0001" {
 		t.Fatalf("expected Sheet 3 col AA to hold CAB-0001, got row1=%v", s3Rows[1])
 	}
 
-	// Standalone A5 Port Allocation & A12 Cable Labels
-	devs, _ := devSvc.ListDevices(proj.ID)
-	var expectedPorts int
-	for _, d := range devs {
-		ifaces, _ := devSvc.ListDeviceInterfaces(proj.ID, d.ID)
-		expectedPorts += len(ifaces)
-	}
+	// Standalone A5 Port Allocation & A12 Cable Labels (smb_stack built-in templates total 137 ports, 8 used by 4 links)
 	paBytes, _, err := lldSvc.ExportPortAllocationXLSX(proj.ID)
 	if err != nil {
 		t.Fatal(err)
 	}
 	paWB, _ := excelize.OpenReader(bytes.NewReader(paBytes))
 	paRows, _ := paWB.GetRows("全量端口分配表")
+	paHeader, _ := paWB.GetCellValue("全量端口分配表", "A1")
 	_ = paWB.Close()
-	if len(paRows) != expectedPorts+2 {
-		t.Fatalf("expected %d port allocation rows (+2 headers), got %d", expectedPorts+2, len(paRows))
+	const wantSMBPorts = 137
+	if len(paRows) != wantSMBPorts+2 {
+		t.Fatalf("expected %d port allocation rows (+2 headers), got %d", wantSMBPorts+2, len(paRows))
+	}
+	usedCnt := 0
+	idleCnt := 0
+	for _, r := range paRows[2:] {
+		if len(r) > 7 {
+			if r[7] == "已占用" {
+				usedCnt++
+			} else if r[7] == "空闲" {
+				idleCnt++
+			}
+		}
+	}
+	if usedCnt != 8 || idleCnt != wantSMBPorts-8 {
+		t.Fatalf("unexpected port status counts: used=%d idle=%d (want 8 / %d)", usedCnt, idleCnt, wantSMBPorts-8)
+	}
+	if !strings.Contains(paHeader, "总端口 137 / 已用 8 / 空闲 129") {
+		t.Fatalf("unexpected Sheet 9 A1 summary header: %q", paHeader)
 	}
 
 	lblBytes, _, err := lldSvc.ExportCableLabelsXLSX(proj.ID)

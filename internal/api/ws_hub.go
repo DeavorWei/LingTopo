@@ -2,6 +2,7 @@ package api
 
 import (
 	"encoding/json"
+	"net"
 	"net/http"
 	"net/url"
 	"strings"
@@ -13,6 +14,17 @@ import (
 	"lingtopo/internal/logger"
 )
 
+func isLoopbackHostname(h string) bool {
+	clean := strings.TrimPrefix(strings.TrimSuffix(strings.TrimSpace(h), "]"), "[")
+	if strings.EqualFold(clean, "localhost") {
+		return true
+	}
+	if ip := net.ParseIP(clean); ip != nil {
+		return ip.IsLoopback()
+	}
+	return false
+}
+
 var wsUpgrader = websocket.Upgrader{
 	CheckOrigin: func(r *http.Request) bool {
 		origin := strings.TrimSpace(r.Header.Get("Origin"))
@@ -23,16 +35,18 @@ var wsUpgrader = websocket.Upgrader{
 		if err != nil {
 			return false
 		}
-		// Allow same host (ignoring scheme) or explicit loopback hostnames
 		if strings.EqualFold(u.Host, r.Host) {
 			return true
 		}
-		h := u.Hostname()
-		if h == "localhost" || h == "127.0.0.1" || h == "::1" {
+		reqHost := r.Host
+		if hostOnly, _, err := net.SplitHostPort(r.Host); err == nil {
+			reqHost = hostOnly
+		}
+		if isLoopbackHostname(u.Hostname()) && isLoopbackHostname(reqHost) {
 			return true
 		}
-		logger.Warn("security", "Non-loopback cross-origin WebSocket connection allowed from origin=%s host=%s", origin, r.Host)
-		return true
+		logger.Warn("security", "Rejected cross-origin WebSocket connection from origin=%s host=%s", origin, r.Host)
+		return false
 	},
 }
 

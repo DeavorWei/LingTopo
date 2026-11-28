@@ -602,7 +602,11 @@
       :initial-dst-interface-id="linkDstIfId"
       :edit-link="editingLink"
     />
-    <BatchLengthModal v-model="batchLengthVisible" :preselected-ids="batchSelectedIds" />
+    <BatchLengthModal
+      v-model="batchLengthVisible"
+      :preselected-ids="batchSelectedIds"
+      @applied="onBatchLinksApplied"
+    />
     <RackViewDrawer v-model="rackDrawerVisible" />
     <TopologyRestoreModal
       v-model="topoRestoreVisible"
@@ -1330,6 +1334,11 @@ const topoRestoreVisible = ref(false)
 function openBatchLength(ids: string[]) {
   batchSelectedIds.value = ids
   batchLengthVisible.value = true
+}
+
+function onBatchLinksApplied() {
+  batchSelectedIds.value = []
+  tablesDrawerRef.value?.clearLinkSelection?.()
 }
 
 function onTopologyRestored() {

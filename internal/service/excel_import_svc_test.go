@@ -195,9 +195,9 @@ func TestImportDevicesExcel_UPositionAndHeightFormats(t *testing.T) {
 		t.Fatalf("RowErrors = %v, want 1 error for invalid height", report.RowErrors)
 	}
 
-	// Verify Upsert also parses 1u / 4U formats on existing devices.
+	// Verify Upsert also parses 1u / 4U formats on existing devices without overlapping U5-U6 / U10-U12.
 	xlsx2 := buildXlsx([][]any{
-		{1, "区1", "机房A", "A01", "2u", "4U", "DEV-NUM", "接入交换机", modelName, "10.0.0.1", ""},
+		{1, "区1", "机房A", "A01", "15u", "4U", "DEV-NUM", "接入交换机", modelName, "10.0.0.1", ""},
 	})
 	report2, err := excelImpSvc.ImportDevicesExcel(proj.ID, xlsx2)
 	if err != nil {
@@ -220,7 +220,7 @@ func TestImportDevicesExcel_UPositionAndHeightFormats(t *testing.T) {
 	}
 
 	want := map[string][2]int{
-		"DEV-NUM":   {2, 4},
+		"DEV-NUM":   {15, 4},
 		"DEV-UPPER": {5, 2},
 		"DEV-LOWER": {10, 3},
 	}

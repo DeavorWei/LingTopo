@@ -320,6 +320,12 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     const url = `${proto}//${window.location.host}/api/v1/ws?projectId=${encodeURIComponent(pid)}&clientId=${encodeURIComponent(CLIENT_ID)}`
     ws = new WebSocket(url)
 
+    ws.onopen = () => {
+      if (currentProject.value?.id) {
+        sendWSSubscribe(currentProject.value.id)
+      }
+    }
+
     ws.onmessage = (ev) => {
       try {
         const msg = JSON.parse(ev.data)

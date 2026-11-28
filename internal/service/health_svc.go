@@ -60,7 +60,11 @@ func (s *HealthService) RunHealthCheck(projectID string) (*model.HealthCheckSumm
 	var opticMap map[string]model.OpticModuleDict
 	var fiberMap map[string]model.FiberTypeDict
 	if s.devCenter != nil {
-		opticMap, fiberMap, _ = s.devCenter.GetMediaDicts()
+		var dictErr error
+		opticMap, fiberMap, dictErr = s.devCenter.GetMediaDicts()
+		if dictErr != nil {
+			return nil, fmt.Errorf("加载光模块与光纤字典失败，无法完成一致性自检: %w", dictErr)
+		}
 	}
 
 	return EvaluateHealthCheck(settings, devices, links, racks, opticMap, fiberMap), nil
@@ -324,6 +328,7 @@ func EvaluateHealthCheck(
 			SpaceType:         l.SpaceType,
 		}, opticMap, fiberMap)
 
+		confirmed := strings.Contains(l.Remark, "[人工确认]")
 		for _, errMsg := range valRes.Errors {
 			ruleID := "R-08"
 			ruleName := "模块、光纤、连接器不一致"
@@ -331,10 +336,16 @@ func EvaluateHealthCheck(
 				ruleID = "R-09"
 				ruleName = "两端模块或速率不匹配"
 			}
+			sev := "error"
+			msg := fmt.Sprintf("连线 [%s]：%s", linkLabel, errMsg)
+			if confirmed {
+				sev = "info"
+				msg = fmt.Sprintf("连线 [%s]：[已人工确认] %s", linkLabel, errMsg)
+			}
 			addIssue(model.HealthCheckIssue{
-				RuleID: ruleID, RuleName: ruleName, Severity: "error",
+				RuleID: ruleID, RuleName: ruleName, Severity: sev,
 				ObjectType: "link", ObjectID: l.ID, ObjectName: linkLabel,
-				Message:   fmt.Sprintf("连线 [%s]：%s", linkLabel, errMsg),
+				Message:   msg,
 				FixAction: "edit_link", FixLabel: "编辑连线",
 			})
 		}

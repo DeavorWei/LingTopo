@@ -480,7 +480,11 @@ function focusLink(keyword: string) {
   linkSearch.value = keyword || ''
 }
 
-defineExpose({ focusDevice, focusLink })
+function clearLinkSelection() {
+  selectedLinkIds.value = []
+}
+
+defineExpose({ focusDevice, focusLink, clearLinkSelection })
 
 function toggleHeight() {
   collapsed.value = false
@@ -552,7 +556,16 @@ async function exportCurrentTabXLSX() {
   if (!store.currentProject) return
   exportingTab.value = true
   try {
-    await api.exportTableXLSX(store.currentProject.id, activeTab.value)
+    const flt: { keyword?: string; usage?: string; oob_only_missing?: boolean } = {}
+    if (activeTab.value === 'devices') {
+      if (deviceSearch.value.trim()) flt.keyword = deviceSearch.value.trim()
+    } else if (activeTab.value === 'links') {
+      if (linkSearch.value.trim()) flt.keyword = linkSearch.value.trim()
+      if (linkUsageFilter.value) flt.usage = linkUsageFilter.value
+    } else if (activeTab.value === 'oob') {
+      if (oobOnlyMissing.value) flt.oob_only_missing = true
+    }
+    await api.exportTableXLSX(store.currentProject.id, activeTab.value, flt)
     message.success('当前台账页签已导出为 .xlsx 文件')
   } catch (e: any) {
     message.error(e.message)

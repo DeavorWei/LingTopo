@@ -205,7 +205,10 @@ const props = defineProps<{
   preselectedIds?: string[]
 }>()
 
-const emit = defineEmits<{ (e: 'update:modelValue', v: boolean): void }>()
+const emit = defineEmits<{
+  (e: 'update:modelValue', v: boolean): void
+  (e: 'applied'): void
+}>()
 
 const store = useWorkspaceStore()
 const message = useMessage()
@@ -213,6 +216,7 @@ const dialog = useDialog()
 const notification = useNotification()
 
 const applying = ref(false)
+let previewSeq = 0
 const targetLenStr = ref('')
 const previewLinks = ref<ProjectLink[]>([])
 
@@ -344,14 +348,18 @@ async function runPreview() {
   } else if (!filter.space_type) {
     filter.space_type = 'intra_cabinet'
   }
+  const seq = ++previewSeq
   try {
     const res = await api.previewBatchLinkUpdate(store.currentProject.id, {
       ...filter,
       usage_filter: filter.usage_filter || ''
     })
+    if (seq !== previewSeq) return
     previewLinks.value = res.links || []
-  } catch {
+  } catch (e: any) {
+    if (seq !== previewSeq) return
     previewLinks.value = []
+    message.error(e?.message || '预览筛选连线失败')
   }
 }
 
@@ -387,6 +395,7 @@ async function applyBatchChanges(forceOverride: boolean) {
     })
     await store.reloadProjectAll()
     message.success(`成功批量修改 ${res.affected_count} 条连线`)
+    emit('applied')
     if (res.media_warnings?.length) {
       notification.warning({
         title: '批量介质核查提醒',

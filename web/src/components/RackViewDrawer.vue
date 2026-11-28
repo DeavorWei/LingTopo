@@ -13,9 +13,14 @@
             <n-button size="small" secondary @click="exportRackSVG">
               导出立面 SVG
             </n-button>
-            <n-button size="small" secondary @click="exportRackPDF">
-              导出立面 PDF
-            </n-button>
+            <n-tooltip :disabled="hasHeadlessPDF" trigger="hover">
+              <template #trigger>
+                <n-button size="small" secondary :disabled="!hasHeadlessPDF" @click="exportRackPDF">
+                  导出立面 PDF
+                </n-button>
+              </template>
+              未检测到本机 Chrome/Edge，无法导出 PDF，请使用矢量 SVG
+            </n-tooltip>
             <n-button size="small" secondary type="primary" @click="openBatchUModal">
               批量调整U高
             </n-button>
@@ -97,6 +102,25 @@
               <span>{{ cab.conflicts.join('；') }}</span>
             </div>
 
+            <div v-if="getOutOfBoundsDevices(cab).length > 0" class="rack-oob-zone">
+              <div class="oob-title">越界 U 位设备（可拖拽回下方空闲 U 位）：</div>
+              <div class="oob-chips">
+                <div
+                  v-for="dv in getOutOfBoundsDevices(cab)"
+                  :key="dv.device_id"
+                  class="oob-chip"
+                  draggable="true"
+                  :title="`${dv.hostname} (当前 U${dv.u_start}-U${dv.u_end} 超出 ${cab.total_u}U 范围，拖拽可归位)`"
+                  @dragstart="onDeviceDragStart(dv, $event)"
+                  @dragend="onDeviceDragEnd"
+                  @click="selectDeviceFromRack(dv.device_id)"
+                >
+                  <span class="mono">{{ dv.hostname }}</span>
+                  <span class="oob-u">U{{ dv.u_start }}-U{{ dv.u_end }}</span>
+                </div>
+              </div>
+            </div>
+
             <div class="rack-rails">
               <div
                 v-for="row in buildRackRows(cab)"
@@ -173,7 +197,7 @@
 
 <script setup lang="ts">
 import { ref, computed } from 'vue'
-import { NDrawer, NDrawerContent, NRadioGroup, NRadioButton, NPopover, NButton, NModal, NInputNumber, useMessage, useDialog } from 'naive-ui'
+import { NDrawer, NDrawerContent, NRadioGroup, NRadioButton, NPopover, NButton, NModal, NInputNumber, NTooltip, useMessage, useDialog } from 'naive-ui'
 import { AlertTriangle } from 'lucide-vue-next'
 import RackUHeightPicker from '@/components/RackUHeightPicker.vue'
 import { useWorkspaceStore } from '@/stores/workspace'
@@ -190,6 +214,11 @@ const selectedRoom = ref('')
 const batchUModalVisible = ref(false)
 const batchRackU = ref(42)
 const savingBatchU = ref(false)
+const hasHeadlessPDF = computed(() => Boolean(store.systemInfo?.headless_pdf))
+
+function getOutOfBoundsDevices(cab: ProjectCabinet): RackDeviceSlot[] {
+  return cab.devices.filter((dv) => dv.u_start < 1 || dv.u_start > cab.total_u || dv.u_end > cab.total_u)
+}
 
 const rackRooms = computed(() => {
   const s = new Set<string>()
@@ -540,6 +569,43 @@ function selectDeviceFromRack(deviceId: string) {
   font-size: 11px;
   padding: 6px 10px;
   border-bottom: 1px solid #fecaca;
+}
+
+.rack-oob-zone {
+  background: #fffbeb;
+  border-bottom: 1px solid #fde68a;
+  padding: 6px 8px;
+}
+
+.oob-title {
+  font-size: 10.5px;
+  font-weight: 600;
+  color: #92400e;
+  margin-bottom: 4px;
+}
+
+.oob-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+.oob-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  background: #fef3c7;
+  border: 1px dashed #d97706;
+  color: #78350f;
+  border-radius: 4px;
+  padding: 2px 6px;
+  font-size: 10.5px;
+  cursor: grab;
+}
+
+.oob-u {
+  font-size: 10px;
+  opacity: 0.85;
 }
 
 .rack-rails {

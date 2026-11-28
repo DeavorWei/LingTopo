@@ -1107,12 +1107,13 @@ func matchDeviceInterfaceWithAliases(dev *planDeviceRecord, ports []*planInterfa
 			return p, nil
 		}
 	}
-	// 3. Multi-vendor CLI full-name / short alias expansion match (e.g. XGigabitEthernet1/0/1, Te1/0/1 -> 10GE1/0/1)
+	// 3. Symmetric multi-vendor CLI full-name / short alias expansion match (e.g. XGigabitEthernet1/0/1 <-> 10GE1/0/1)
 	aliasCompact := canonicalizePortAliasWithRules(wantCompact, aliases)
-	if aliasCompact != "" && aliasCompact != wantCompact {
+	if aliasCompact != "" {
 		var matched []*planInterfaceRecord
 		for _, p := range ports {
-			pNorm := canonicalizePortAliasWithRules(strings.ToLower(strings.ReplaceAll(strings.TrimSpace(p.PortName), " ", "")), aliases)
+			pCompact := strings.ToLower(strings.ReplaceAll(strings.TrimSpace(p.PortName), " ", ""))
+			pNorm := canonicalizePortAliasWithRules(pCompact, aliases)
 			if pNorm == aliasCompact {
 				matched = append(matched, p)
 			}

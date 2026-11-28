@@ -637,7 +637,12 @@ func NewRouter(deps *ServerDeps) *gin.Engine {
 				var opticMap map[string]model.OpticModuleDict
 				var fiberMap map[string]model.FiberTypeDict
 				if deps.DevCenter != nil {
-					opticMap, fiberMap, _ = deps.DevCenter.GetMediaDicts()
+					var dictErr error
+					opticMap, fiberMap, dictErr = deps.DevCenter.GetMediaDicts()
+					if dictErr != nil {
+						errResp(c, http.StatusInternalServerError, fmt.Errorf("读取光模块/光纤字典失败: %w", dictErr))
+						return
+					}
 				}
 				hc := service.EvaluateHealthCheck(settings, devices, links, racks, opticMap, fiberMap)
 
@@ -1313,7 +1318,12 @@ func NewRouter(deps *ServerDeps) *gin.Engine {
 			})
 
 			proj.GET("/export/table", func(c *gin.Context) {
-				b, dlName, err := deps.LLDExpSvc.ExportTableXLSX(c.Param("pid"), c.Query("tab"))
+				onlyMissing := strings.EqualFold(c.Query("oob_only_missing"), "1") || strings.EqualFold(c.Query("oob_only_missing"), "true")
+				b, dlName, err := deps.LLDExpSvc.ExportTableXLSXFiltered(c.Param("pid"), c.Query("tab"), service.TableExportFilter{
+					Keyword:        c.Query("keyword"),
+					UsageFilter:    c.Query("usage"),
+					OOBOnlyMissing: onlyMissing,
+				})
 				if err != nil {
 					errResp(c, http.StatusBadRequest, err)
 					return
@@ -1619,7 +1629,7 @@ func NewRouter(deps *ServerDeps) *gin.Engine {
 			})
 
 			proj.PUT("/canvas/annotations/:aid", func(c *gin.Context) {
-				var req model.CanvasAnnotation
+				var req model.CanvasAnnotationPatch
 				if err := c.ShouldBindJSON(&req); err != nil {
 					errResp(c, http.StatusBadRequest, err)
 					return

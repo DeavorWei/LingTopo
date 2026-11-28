@@ -1251,20 +1251,26 @@ func (s *DeviceService) BatchUpdateDevices(projectID string, req model.BatchUpda
 	updated := 0
 
 	for _, id := range req.DeviceIDs {
-		var curReg, curRm, curCab, curRole, curTier, curStatus string
-		err := tx.QueryRow(`SELECT region, room, cabinet, role, tier, status FROM project_devices WHERE id = ?`, id).
-			Scan(&curReg, &curRm, &curCab, &curRole, &curTier, &curStatus)
+		var hostname, curReg, curRm, curCab, curRole, curTier, curStatus string
+		var curUStart sql.NullInt64
+		var curUH int
+		err := tx.QueryRow(`SELECT hostname, region, room, cabinet, u_start, u_height, role, tier, status FROM project_devices WHERE id = ?`, id).
+			Scan(&hostname, &curReg, &curRm, &curCab, &curUStart, &curUH, &curRole, &curTier, &curStatus)
 		if err != nil {
 			continue
 		}
+		locChanged := false
 		if req.Region != nil {
 			curReg = strings.TrimSpace(*req.Region)
+			locChanged = true
 		}
 		if req.Room != nil {
 			curRm = strings.TrimSpace(*req.Room)
+			locChanged = true
 		}
 		if req.Cabinet != nil {
 			curCab = strings.TrimSpace(*req.Cabinet)
+			locChanged = true
 		}
 		if req.Role != nil {
 			curRole = strings.TrimSpace(*req.Role)
@@ -1277,15 +1283,23 @@ func (s *DeviceService) BatchUpdateDevices(projectID string, req model.BatchUpda
 		}
 
 		if curRm != "" && curCab != "" {
-			regNorm := curReg
-			if regNorm == "" {
-				regNorm = "默认区域"
+			if locChanged && curUStart.Valid && curUStart.Int64 > 0 {
+				uVal := int(curUStart.Int64)
+				hasConflict, conflictMsg, uErr := EnsureCabinetAndValidateUTx(tx, id, curReg, curRm, curCab, &uVal, maxInt(1, curUH))
+				if uErr != nil {
+					return nil, uErr
+				}
+				if hasConflict {
+					return nil, fmt.Errorf("设备 [%s] 批量变更机房/机柜失败：%s", hostname, conflictMsg)
+				}
+			} else {
+				regNorm := emptyFallback(curReg, "默认区域")
+				cabID := "cab_" + strings.ReplaceAll(uuid.NewString()[:12], "-", "")
+				_, _ = tx.Exec(`
+					INSERT OR IGNORE INTO project_cabinets (id, region, room, cabinet, total_u, sort_order, remark)
+					VALUES (?, ?, ?, ?, ?, 0, '')
+				`, cabID, regNorm, curRm, curCab, defaultRackU)
 			}
-			cabID := "cab_" + strings.ReplaceAll(uuid.NewString()[:12], "-", "")
-			_, _ = tx.Exec(`
-				INSERT OR IGNORE INTO project_cabinets (id, region, room, cabinet, total_u, sort_order, remark)
-				VALUES (?, ?, ?, ?, ?, 0, '')
-			`, cabID, regNorm, curRm, curCab, defaultRackU)
 		}
 
 		if _, err := tx.Exec(`

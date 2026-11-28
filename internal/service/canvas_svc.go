@@ -200,7 +200,10 @@ func (s *CanvasService) CreateAnnotation(projectID string, req *model.CanvasAnno
 }
 
 // UpdateAnnotation updates attributes or coordinates of a canvas annotation.
-func (s *CanvasService) UpdateAnnotation(projectID, annID string, req *model.CanvasAnnotation) (*model.CanvasAnnotation, error) {
+func (s *CanvasService) UpdateAnnotation(projectID, annID string, req *model.CanvasAnnotationPatch) (*model.CanvasAnnotation, error) {
+	if req == nil {
+		return nil, fmt.Errorf("更新参数不能为空")
+	}
 	pdb, err := s.projMgr.GetProjectDB(projectID)
 	if err != nil {
 		return nil, err
@@ -224,35 +227,48 @@ func (s *CanvasService) UpdateAnnotation(projectID, annID string, req *model.Can
 		return nil, err
 	}
 
-	if strings.TrimSpace(req.Kind) != "" {
-		k, kErr := normalizeAnnotationKind(req.Kind)
+	if req.Kind != nil && strings.TrimSpace(*req.Kind) != "" {
+		k, kErr := normalizeAnnotationKind(*req.Kind)
 		if kErr != nil {
 			return nil, kErr
 		}
 		cur.Kind = k
 	}
-	// Allow partial coordinate-only update when Title/Content are both omitted? Only if Title is passed or kept.
-	if req.Title != "" || req.Content != "" {
-		cur.Title = strings.TrimSpace(req.Title)
-		cur.Content = strings.TrimSpace(req.Content)
+	if req.Title != nil {
+		cur.Title = strings.TrimSpace(*req.Title)
 	}
-	if req.Width > 0 {
-		cur.Width = req.Width
+	if req.Content != nil {
+		cur.Content = strings.TrimSpace(*req.Content)
 	}
-	if req.Height > 0 {
-		cur.Height = req.Height
+	if req.Width != nil && *req.Width > 0 {
+		cur.Width = *req.Width
 	}
-	if req.ZIndex != 0 {
-		cur.ZIndex = req.ZIndex
+	if req.Height != nil && *req.Height > 0 {
+		cur.Height = *req.Height
 	}
-	cur.X = req.X
-	cur.Y = req.Y
-	if req.BgColor != "" || req.Title != "" || req.Content != "" {
-		cur.BgColor = strings.TrimSpace(req.BgColor)
-		cur.BorderColor = strings.TrimSpace(req.BorderColor)
-		cur.TextColor = strings.TrimSpace(req.TextColor)
-		cur.LinkedDeviceID = strings.TrimSpace(req.LinkedDeviceID)
-		cur.LinkLabel = strings.TrimSpace(req.LinkLabel)
+	if req.ZIndex != nil {
+		cur.ZIndex = *req.ZIndex
+	}
+	if req.X != nil {
+		cur.X = *req.X
+	}
+	if req.Y != nil {
+		cur.Y = *req.Y
+	}
+	if req.BgColor != nil {
+		cur.BgColor = strings.TrimSpace(*req.BgColor)
+	}
+	if req.BorderColor != nil {
+		cur.BorderColor = strings.TrimSpace(*req.BorderColor)
+	}
+	if req.TextColor != nil {
+		cur.TextColor = strings.TrimSpace(*req.TextColor)
+	}
+	if req.LinkedDeviceID != nil {
+		cur.LinkedDeviceID = strings.TrimSpace(*req.LinkedDeviceID)
+	}
+	if req.LinkLabel != nil {
+		cur.LinkLabel = strings.TrimSpace(*req.LinkLabel)
 	}
 	cur.UpdatedAt = time.Now().Format("2006-01-02 15:04:05")
 

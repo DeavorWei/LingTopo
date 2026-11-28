@@ -836,6 +836,7 @@ async function handleSwitchPortRate(p: DeviceInterface, rate: string) {
   const runSwitch = async (confirmLinked: boolean) => {
     const res = await api.switchInterfaceRate(pid, p.id, rate, confirmLinked)
     p.port_rate = rate
+    await store.reloadProjectAll()
     message.success(`接口 ${p.port_name} 速率已切换为 ${rate}`)
     if (res?.warnings?.length) {
       message.warning(`速率变更提示：${res.warnings[0]}`)

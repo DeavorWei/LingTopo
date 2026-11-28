@@ -87,9 +87,10 @@ func (s *StarterTemplateService) CreateProjectFromStarter(starterID string, req 
 	if req == nil {
 		req = &model.ProjectRegistry{}
 	}
+	starterID = strings.TrimSpace(starterID)
 	var chosen *model.StarterTemplateInfo
 	for _, st := range s.ListStarterTemplates() {
-		if st.ID == strings.TrimSpace(starterID) {
+		if st.ID == starterID {
 			copySt := st
 			chosen = &copySt
 			break
@@ -109,6 +110,12 @@ func (s *StarterTemplateService) CreateProjectFromStarter(starterID string, req 
 	if err != nil {
 		return nil, err
 	}
+	rollbackOnErr := true
+	defer func() {
+		if rollbackOnErr && proj != nil {
+			_ = s.projSvc.DeleteProject(proj.ID)
+		}
+	}()
 
 	region := "核心办公区"
 	room := "1F-中心机房"
@@ -186,7 +193,7 @@ func (s *StarterTemplateService) CreateProjectFromStarter(starterID string, req 
 		}
 	}
 
-	_, _ = s.projSvc.UpdateProjectSettings(proj.ID, model.UpdateProjectSettingsRequest{
+	if _, sErr := s.projSvc.UpdateProjectSettings(proj.ID, model.UpdateProjectSettingsRequest{
 		Regions:              []string{region},
 		Rooms:                []model.ProjectRoomItem{{Region: region, Name: room}},
 		DefaultRegion:        region,
@@ -195,7 +202,9 @@ func (s *StarterTemplateService) CreateProjectFromStarter(starterID string, req 
 		SetupCompleted:       true,
 		MgmtSubnetCIDR:       mgmtCIDR,
 		AutoRoundCableLength: true,
-	})
+	}); sErr != nil {
+		return nil, fmt.Errorf("初始化示例工程配置失败: %w", sErr)
+	}
 
 	createdDevs := make(map[string]*model.ProjectDevice)
 	devIfaces := make(map[string][]model.DeviceInterface)
@@ -274,6 +283,7 @@ func (s *StarterTemplateService) CreateProjectFromStarter(starterID string, req 
 		}
 	}
 
+	rollbackOnErr = false
 	logger.Info("starter_tpl", "Created project from starter=%s id=%s devices=%d links=%d", starterID, proj.ID, len(createdDevs), len(linkInputs))
 	return s.projSvc.GetProject(proj.ID, false)
 }

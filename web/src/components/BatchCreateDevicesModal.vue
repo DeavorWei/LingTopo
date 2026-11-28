@@ -84,7 +84,12 @@
     <template #footer>
       <div class="modal-footer-end">
         <n-button @click="$emit('update:modelValue', false)">取消</n-button>
-        <n-button type="primary" :loading="saving" :disabled="previewRows.length === 0 || conflictCount > 0" @click="submitBatch">
+        <n-button
+          type="primary"
+          :loading="saving"
+          :disabled="!cfg.prefix.trim() || previewRows.length === 0 || conflictCount > 0"
+          @click="submitBatch"
+        >
           确认批量创建 {{ previewRows.length }} 台设备
         </n-button>
       </div>
@@ -236,7 +241,8 @@ const previewRows = computed<PreviewRow[]>(() => {
     const mgmtIP = incrementIPv4(cfg.startIP, i)
 
     let issue = ''
-    if (!hostname) issue = '名称空'
+    if (!cfg.prefix.trim()) issue = '命名前缀必填'
+    else if (!hostname) issue = '名称空'
     else if (existingHosts.has(hostname.toLowerCase())) issue = '项目内重名'
     else if (uStart !== null && uStart + uH - 1 > defaultMaxU) issue = `超出${defaultMaxU}U`
 
@@ -287,6 +293,10 @@ const previewColumns: DataTableColumns<PreviewRow> = [
 async function submitBatch() {
   if (!store.currentProject || !cfg.template_id) {
     message.warning('请选择设备型号模板')
+    return
+  }
+  if (!cfg.prefix.trim()) {
+    message.warning('请填写设备命名前缀')
     return
   }
   saving.value = true

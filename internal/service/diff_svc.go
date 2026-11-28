@@ -42,6 +42,7 @@ type diffDeviceSnap struct {
 	Cabinet  string
 	URange   string
 	MgmtIP   string
+	SerialNo string
 	PowerW   string
 	WeightKg string
 	Remark   string
@@ -104,9 +105,9 @@ func loadSnapshotState(dbPath string) (map[string]diffDeviceSnap, map[string]dif
 		colRows.Close()
 	}
 
-	devSQL := `SELECT hostname, model, role, tier, status, region, room, cabinet, u_start, u_height, mgmt_ip, remark, 0.0, 0.0 FROM project_devices`
+	devSQL := `SELECT hostname, model, role, tier, status, region, room, cabinet, u_start, u_height, mgmt_ip, COALESCE(serial_no,''), remark, 0.0, 0.0 FROM project_devices`
 	if hasPW {
-		devSQL = `SELECT hostname, model, role, tier, status, region, room, cabinet, u_start, u_height, mgmt_ip, remark, COALESCE(power_w,0), COALESCE(weight_kg,0) FROM project_devices`
+		devSQL = `SELECT hostname, model, role, tier, status, region, room, cabinet, u_start, u_height, mgmt_ip, COALESCE(serial_no,''), remark, COALESCE(power_w,0), COALESCE(weight_kg,0) FROM project_devices`
 	}
 	dRows, err := db.Query(devSQL)
 	if err != nil {
@@ -120,7 +121,7 @@ func loadSnapshotState(dbPath string) (map[string]diffDeviceSnap, map[string]dif
 		var uStart sql.NullInt64
 		var uH int
 		var pw, wk float64
-		if err := dRows.Scan(&d.Hostname, &d.Model, &d.Role, &d.Tier, &d.Status, &d.Region, &d.Room, &d.Cabinet, &uStart, &uH, &d.MgmtIP, &d.Remark, &pw, &wk); err != nil {
+		if err := dRows.Scan(&d.Hostname, &d.Model, &d.Role, &d.Tier, &d.Status, &d.Region, &d.Room, &d.Cabinet, &uStart, &uH, &d.MgmtIP, &d.SerialNo, &d.Remark, &pw, &wk); err != nil {
 			return nil, nil, err
 		}
 		var uPtr *int
@@ -266,6 +267,7 @@ func (s *DesignDiffService) CompareSnapshots(projectID, baseID, targetID string)
 		addField("cabinet", "机柜", b.Cabinet, t.Cabinet)
 		addField("u_range", "U位", b.URange, t.URange)
 		addField("mgmt_ip", "管理IP", b.MgmtIP, t.MgmtIP)
+		addField("serial_no", "序列号", b.SerialNo, t.SerialNo)
 		addField("power_w", "功耗", b.PowerW, t.PowerW)
 		addField("weight_kg", "重量", b.WeightKg, t.WeightKg)
 		addField("remark", "备注", b.Remark, t.Remark)

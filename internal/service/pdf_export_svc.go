@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"time"
 
@@ -406,10 +407,28 @@ func BuildRackElevationSVG(proj *model.ProjectRegistry, tb *model.TitleBlockConf
 	return b.String()
 }
 
+var (
+	reSVGScriptBlock        = regexp.MustCompile(`(?is)<\s*script\b[^>]*>.*?<\s*/\s*script\s*>|<\s*script\b[^>]*\/?>`)
+	reSVGForeignObjectBlock = regexp.MustCompile(`(?is)<\s*foreignObject\b[^>]*>.*?<\s*/\s*foreignObject\s*>|<\s*foreignObject\b[^>]*\/?>`)
+	reSVGIframeBlock        = regexp.MustCompile(`(?is)<\s*(?:iframe|object|embed|meta|link)\b[^>]*>.*?<\s*/\s*(?:iframe|object|embed|meta|link)\s*>|<\s*(?:iframe|object|embed|meta|link)\b[^>]*\/?>`)
+	reSVGEventAttr          = regexp.MustCompile(`(?is)\s+on[a-z0-9_-]+\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)`)
+	reSVGJavascriptHref     = regexp.MustCompile(`(?is)((?:xlink:)?href\s*=\s*["']\s*)javascript:[^"']*`)
+)
+
+// sanitizeSVGMarkup removes active scripts, foreignObject HTML embeds, inline event handlers, and javascript: URIs from uploaded SVG before headless rendering.
+func sanitizeSVGMarkup(raw string) string {
+	s := reSVGScriptBlock.ReplaceAllString(raw, "")
+	s = reSVGForeignObjectBlock.ReplaceAllString(s, "")
+	s = reSVGIframeBlock.ReplaceAllString(s, "")
+	s = reSVGEventAttr.ReplaceAllString(s, "")
+	s = reSVGJavascriptHref.ReplaceAllString(s, `${1}#`)
+	return s
+}
+
 func buildEngineeringFrameHTML(proj *model.ProjectRegistry, tb *model.TitleBlockConfig, paperCSS, defaultTitle, svgMarkup, imageDataURL string) string {
 	var bodyGraphic string
 	if strings.TrimSpace(svgMarkup) != "" && strings.Contains(svgMarkup, "<svg") {
-		bodyGraphic = svgMarkup
+		bodyGraphic = sanitizeSVGMarkup(svgMarkup)
 	} else {
 		bodyGraphic = fmt.Sprintf(`<img src="%s" style="max-width:100%%;max-height:100%%;object-fit:contain;" />`, html.EscapeString(imageDataURL))
 	}

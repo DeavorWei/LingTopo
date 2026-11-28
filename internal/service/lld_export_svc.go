@@ -100,7 +100,11 @@ func (s *LLDExportService) GenerateLLDWorkbook(projectID string, opts LLDExportO
 	var opticMap map[string]model.OpticModuleDict
 	var fiberMap map[string]model.FiberTypeDict
 	if s.devCenter != nil {
-		opticMap, fiberMap, _ = s.devCenter.GetMediaDicts()
+		var dictErr error
+		opticMap, fiberMap, dictErr = s.devCenter.GetMediaDicts()
+		if dictErr != nil {
+			return nil, "", fmt.Errorf("读取光模块/光纤字典失败，无法生成自检与台账: %w", dictErr)
+		}
 	}
 	health := EvaluateHealthCheck(settings, devices, links, racks, opticMap, fiberMap)
 
@@ -269,17 +273,7 @@ func (s *LLDExportService) buildSheet1Overview(
 	_ = f.SetCellStyle(sheet, "B12", "G12", st.sectionHeader)
 
 	if imgBytes := decodeDataURLPNG(pngDataURL); len(imgBytes) > 0 {
-		scale := 0.55
-		if cfg, _, decErr := image.DecodeConfig(bytes.NewReader(imgBytes)); decErr == nil && cfg.Width > 0 {
-			// A9: Fit nicely across columns B..G (~960px target width) without shrinking large topologies too tiny
-			targetW := 960.0
-			scale = targetW / float64(cfg.Width)
-			if scale > 1.0 {
-				scale = 1.0
-			} else if scale < 0.15 {
-				scale = 0.15
-			}
-		}
+		scale := computeOverviewPNGScale(imgBytes)
 		_ = f.AddPictureFromBytes(sheet, "B13", &excelize.Picture{
 			Extension: ".png",
 			File:      imgBytes,
@@ -572,10 +566,14 @@ func (s *LLDExportService) buildSheet5CablesBOM(f *excelize.File, sheet string, 
 	totalPurchase := 0
 	for idx, cp := range bom.CablePurchase {
 		_ = f.SetRowHeight(sheet, row, 22)
-		sumMeters = roundMeters(sumMeters + cp.TotalMeters)
+		rowMeters := cp.PlannedMeters
+		if rowMeters == 0 && cp.TotalMeters > 0 {
+			rowMeters = cp.TotalMeters
+		}
+		sumMeters = roundMeters(sumMeters + rowMeters)
 		var metersCell any = "-"
 		if cp.LengthVal != nil {
-			metersCell = cp.TotalMeters
+			metersCell = rowMeters
 		}
 		lenCell := cp.LengthLabel
 		if cp.Rounded {
@@ -1067,6 +1065,30 @@ func decodeDataURLPNG(dataURL string) []byte {
 	return b
 }
 
+// computeOverviewPNGScale computes a proportional graphic scale so both small (e.g. 20-node)
+// and large (e.g. 200-node) topology captures fit cleanly within Sheet 1's overview columns.
+func computeOverviewPNGScale(imgBytes []byte) float64 {
+	cfg, _, err := image.DecodeConfig(bytes.NewReader(imgBytes))
+	if err != nil || cfg.Width <= 0 || cfg.Height <= 0 {
+		return 0.65
+	}
+	const targetWidthPx = 960.0
+	const maxHeightPx = 620.0
+	scaleW := targetWidthPx / float64(cfg.Width)
+	scaleH := maxHeightPx / float64(cfg.Height)
+	scale := scaleW
+	if scaleH < scale {
+		scale = scaleH
+	}
+	if scale > 1.6 {
+		scale = 1.6
+	}
+	if scale < 0.15 {
+		scale = 0.15
+	}
+	return math.Round(scale*1000) / 1000
+}
+
 func partCategoryLabel(cat string) string {
 	switch cat {
 	case "optic_fiber":
@@ -1469,8 +1491,20 @@ func (s *LLDExportService) buildSheet8HealthReport(f *excelize.File, sheet strin
 	freezeTopRow(f, sheet)
 }
 
+// TableExportFilter carries optional C8 table search/filter conditions for ExportTableXLSXFiltered.
+type TableExportFilter struct {
+	Keyword        string
+	UsageFilter    string
+	OOBOnlyMissing bool
+}
+
 // ExportTableXLSX exports a single BottomTablesDrawer tab ("devices" | "links" | "optics" | "cables" | "oob") as a formatted .xlsx file (C5).
 func (s *LLDExportService) ExportTableXLSX(projectID, tab string) ([]byte, string, error) {
+	return s.ExportTableXLSXFiltered(projectID, tab, TableExportFilter{})
+}
+
+// ExportTableXLSXFiltered exports a single BottomTablesDrawer tab with active UI search/filter constraints applied.
+func (s *LLDExportService) ExportTableXLSXFiltered(projectID, tab string, flt TableExportFilter) ([]byte, string, error) {
 	proj, err := s.projSvc.GetProject(projectID, false)
 	if err != nil {
 		return nil, "", err
@@ -1478,6 +1512,9 @@ func (s *LLDExportService) ExportTableXLSX(projectID, tab string) ([]byte, strin
 	f := excelize.NewFile()
 	defer func() { _ = f.Close() }()
 	st := buildLLDStyles(f)
+
+	kw := strings.ToLower(strings.TrimSpace(flt.Keyword))
+	usageFlt := strings.ToLower(strings.TrimSpace(flt.UsageFilter))
 
 	var sheetName, tabLabel string
 	switch strings.ToLower(strings.TrimSpace(tab)) {
@@ -1488,6 +1525,25 @@ func (s *LLDExportService) ExportTableXLSX(projectID, tab string) ([]byte, strin
 		links, lErr := s.linkSvc.ListLinks(projectID)
 		if lErr != nil {
 			return nil, "", lErr
+		}
+		if kw != "" || (usageFlt != "" && usageFlt != "all") {
+			filtered := make([]model.ProjectLink, 0, len(links))
+			for _, l := range links {
+				if usageFlt != "" && usageFlt != "all" && strings.ToLower(l.LinkUsage) != usageFlt {
+					continue
+				}
+				if kw != "" {
+					hay := strings.ToLower(strings.Join([]string{
+						l.SrcHostname, l.DstHostname, l.SrcPortName, l.DstPortName,
+						l.SrcOpticType, l.DstOpticType, l.FiberType, l.LinkGroup, l.Remark,
+					}, " "))
+					if !strings.Contains(hay, kw) {
+						continue
+					}
+				}
+				filtered = append(filtered, l)
+			}
+			links = filtered
 		}
 		s.buildSheet3CableMatrix(f, sheetName, st, links)
 	case "optics":
@@ -1520,6 +1576,29 @@ func (s *LLDExportService) ExportTableXLSX(projectID, tab string) ([]byte, strin
 		if lErr != nil {
 			return nil, "", lErr
 		}
+		if flt.OOBOnlyMissing || kw != "" {
+			oobSet := make(map[string]bool)
+			for _, l := range links {
+				if l.LinkUsage == "mgmt" || l.LinkUsage == "console" {
+					oobSet[l.SrcDeviceID] = true
+					oobSet[l.DstDeviceID] = true
+				}
+			}
+			filteredDevs := make([]model.ProjectDevice, 0, len(devices))
+			for _, d := range devices {
+				if flt.OOBOnlyMissing && oobSet[d.ID] {
+					continue
+				}
+				if kw != "" {
+					hay := strings.ToLower(strings.Join([]string{d.Hostname, d.MgmtIP, d.Tier, d.Room, d.Cabinet}, " "))
+					if !strings.Contains(hay, kw) {
+						continue
+					}
+				}
+				filteredDevs = append(filteredDevs, d)
+			}
+			devices = filteredDevs
+		}
 		buildOOBCoverageSheet(f, sheetName, st, devices, links)
 	default:
 		sheetName = "设备位置台账"
@@ -1528,6 +1607,18 @@ func (s *LLDExportService) ExportTableXLSX(projectID, tab string) ([]byte, strin
 		devices, dErr := s.devSvc.ListDevices(projectID)
 		if dErr != nil {
 			return nil, "", dErr
+		}
+		if kw != "" {
+			filteredDevs := make([]model.ProjectDevice, 0, len(devices))
+			for _, d := range devices {
+				hay := strings.ToLower(strings.Join([]string{
+					d.Hostname, d.Model, d.MgmtIP, d.Region, d.Room, d.Cabinet, d.Tier, d.Role, d.SerialNo, d.Remark,
+				}, " "))
+				if strings.Contains(hay, kw) {
+					filteredDevs = append(filteredDevs, d)
+				}
+			}
+			devices = filteredDevs
 		}
 		s.buildSheet2Devices(f, sheetName, st, devices)
 	}

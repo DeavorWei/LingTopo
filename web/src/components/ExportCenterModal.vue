@@ -79,9 +79,20 @@
             <div class="dc-title">物理拓扑架构图</div>
             <div class="dc-desc">自动套用 A6 工程图签与所选纸张幅面 ({{ paperSize }} 横版)，支持矢量 SVG 与多倍率白底 PNG。</div>
             <div class="dc-btns">
-              <n-button size="small" type="primary" :loading="busy === 'topo_pdf'" @click="handleTopoPDF">
-                导出拓扑 PDF ({{ paperSize }})
-              </n-button>
+              <n-tooltip :disabled="hasHeadlessPDF" trigger="hover">
+                <template #trigger>
+                  <n-button
+                    size="small"
+                    type="primary"
+                    :disabled="!hasHeadlessPDF"
+                    :loading="busy === 'topo_pdf'"
+                    @click="handleTopoPDF"
+                  >
+                    导出拓扑 PDF ({{ paperSize }})
+                  </n-button>
+                </template>
+                未检测到本机 Chrome/Edge，无法导出 PDF，请使用矢量 SVG 或 PNG
+              </n-tooltip>
               <n-button size="small" secondary @click="handleTopoSVG">导出矢量 SVG</n-button>
               <n-button size="small" secondary @click="handleTopoPNG(2)">导出 2x PNG</n-button>
               <n-button size="small" secondary @click="handleTopoPNG(4)">导出 4x PNG</n-button>
@@ -92,9 +103,20 @@
             <div class="dc-title">机柜立面安装布置图 (A11)</div>
             <div class="dc-desc">独立生成 U 位标尺、色标设备块、功耗与承重汇总及工程图签的矢量安装立面图。</div>
             <div class="dc-btns">
-              <n-button size="small" type="primary" :loading="busy === 'rack_pdf'" @click="handleRackPDF">
-                导出机柜立面 PDF ({{ paperSize }})
-              </n-button>
+              <n-tooltip :disabled="hasHeadlessPDF" trigger="hover">
+                <template #trigger>
+                  <n-button
+                    size="small"
+                    type="primary"
+                    :disabled="!hasHeadlessPDF"
+                    :loading="busy === 'rack_pdf'"
+                    @click="handleRackPDF"
+                  >
+                    导出机柜立面 PDF ({{ paperSize }})
+                  </n-button>
+                </template>
+                未检测到本机 Chrome/Edge，无法导出 PDF，请使用矢量 SVG
+              </n-tooltip>
               <n-button size="small" secondary :loading="busy === 'rack_svg'" @click="handleRackSVG">
                 导出机柜立面 SVG
               </n-button>
@@ -186,6 +208,7 @@ import {
   NDivider,
   NDataTable,
   NTag,
+  NTooltip,
   useMessage,
   type DataTableColumns
 } from 'naive-ui'
@@ -210,6 +233,7 @@ const paperSize = ref('A3')
 const rackRoom = ref<string | null>(null)
 const logoInputRef = ref<HTMLInputElement | null>(null)
 const historyList = ref<ExportHistoryItem[]>([])
+const hasHeadlessPDF = computed(() => Boolean(store.systemInfo?.headless_pdf))
 
 const lldForm = reactive({
   includeHealthSheet: true,
@@ -282,7 +306,7 @@ async function handleDeliveryZip() {
       topology_png_data_url: png,
       topology_svg_markup: svg,
       paper_size: paperSize.value,
-      include_pdf: true,
+      include_pdf: hasHeadlessPDF.value,
       include_health_sheet: lldForm.includeHealthSheet,
       include_port_alloc_sheet: lldForm.includePortAllocSheet,
       include_cable_labels_sheet: lldForm.includeCableLabelsSheet,

@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"lingtopo/internal/config"
 	"lingtopo/internal/database"
 	"lingtopo/internal/logger"
 	"lingtopo/internal/model"
@@ -63,17 +64,17 @@ func (s *BackupService) createBackupLocked(projectID, reason string) (*model.Bac
 
 	reasonClean := sanitizeBackupReason(reason)
 	ts := time.Now().Format("20060102_150405")
-	filename := fmt.Sprintf("%s_%s.ltopo", ts, reasonClean)
+	filename := fmt.Sprintf("%s_000_%s.ltopo", ts, reasonClean)
 	dstPath := filepath.Join(projDir, filename)
 	for seq := 1; ; seq++ {
 		if _, err := os.Stat(dstPath); os.IsNotExist(err) {
 			break
 		}
-		filename = fmt.Sprintf("%s_%d_%s.ltopo", ts, seq, reasonClean)
+		filename = fmt.Sprintf("%s_%03d_%s.ltopo", ts, seq, reasonClean)
 		dstPath = filepath.Join(projDir, filename)
 	}
 
-	if err := copyFile(srcPath, dstPath); err != nil {
+	if err := copyFileAtomic(srcPath, dstPath); err != nil {
 		return nil, fmt.Errorf("写入备份文件失败: %w", err)
 	}
 	pruneProjectBackups(projDir, maxBackupsPerProject)
@@ -107,9 +108,10 @@ func (s *BackupService) ArchiveDeletedProject(projectID, srcPath string) {
 		return
 	}
 	dst := filepath.Join(dir, fmt.Sprintf("%s_%s.ltopo", filepath.Base(projectID), time.Now().Format("20060102_150405")))
-	if err := copyFile(srcPath, dst); err != nil {
+	if err := copyFileAtomic(srcPath, dst); err != nil {
 		logger.Warn("backup_svc", "Archive deleted project %s failed: %v", projectID, err)
 	}
+	_ = os.RemoveAll(filepath.Join(s.backupsDir, filepath.Base(projectID)))
 }
 
 // BackupAllOpenProjects creates backups for every currently active/open project (used on graceful shutdown).
@@ -155,10 +157,10 @@ func (s *BackupService) ListBackups(projectID string) ([]model.BackupItem, error
 		})
 	}
 	sort.Slice(items, func(i, j int) bool {
-		if items[i].Filename != items[j].Filename {
-			return items[i].Filename > items[j].Filename
+		if items[i].CreatedAt != items[j].CreatedAt {
+			return items[i].CreatedAt > items[j].CreatedAt
 		}
-		return items[i].CreatedAt > items[j].CreatedAt
+		return items[i].Filename > items[j].Filename
 	})
 	return items, nil
 }
@@ -178,21 +180,33 @@ func (s *BackupService) RestoreBackup(projectID, backupID string) error {
 		return err
 	}
 	backupPath := filepath.Join(s.backupsDir, filepath.Base(projectID), safeID)
-	if !isValidSQLiteFile(backupPath) {
-		return fmt.Errorf("备份文件不存在或已损坏")
+	if err := validateBackupSQLiteIntegrity(backupPath); err != nil {
+		return err
 	}
 
-	// Save safety snapshot before overwriting live project DB
-	_, _ = s.createBackupLocked(projectID, "pre_restore")
+	// Stage backup into sibling temp file first so interrupted copies never corrupt the live .ltopo
+	tmpPath := livePath + ".restore.tmp"
+	if err := copyFileAtomic(backupPath, tmpPath); err != nil {
+		_ = os.Remove(tmpPath)
+		return fmt.Errorf("暂存待恢复备份文件失败: %w", err)
+	}
+
+	// Save safety snapshot before overwriting live project DB (fail fast if snapshot cannot be taken)
+	if _, err := s.createBackupLocked(projectID, "pre_restore"); err != nil {
+		_ = os.Remove(tmpPath)
+		return fmt.Errorf("恢复前创建安全保护快照失败，已中止覆盖: %w", err)
+	}
 
 	if err := s.projMgr.CloseProject(projectID); err != nil {
+		_ = os.Remove(tmpPath)
 		return fmt.Errorf("关闭当前项目连接失败: %w", err)
 	}
 	for _, suffix := range []string{"-wal", "-shm"} {
 		_ = os.Remove(livePath + suffix)
 	}
-	if err := copyFile(backupPath, livePath); err != nil {
-		return fmt.Errorf("恢复备份文件失败: %w", err)
+	if err := os.Rename(tmpPath, livePath); err != nil {
+		_ = os.Remove(tmpPath)
+		return fmt.Errorf("原子替换工程文件失败: %w", err)
 	}
 
 	pdb, err := s.projMgr.GetProjectDB(projectID)
@@ -518,6 +532,7 @@ func (s *BackupService) RestoreRecycleBinItem(projectID, itemID string) (*model.
 		SkippedLinks: []string{},
 	}
 
+	var skippedSnaps []recycleLinkSnapshot
 	switch itemType {
 	case "device":
 		var snap recycleDeviceSnapshot
@@ -569,9 +584,14 @@ func (s *BackupService) RestoreRecycleBinItem(projectID, itemID string) (*model.
 				res.RestoredLinks++
 			} else if reason != "" {
 				res.SkippedLinks = append(res.SkippedLinks, reason)
+				skippedSnaps = append(skippedSnaps, lk)
 			}
 		}
-		res.Message = fmt.Sprintf("已恢复设备 [%s]（恢复关联连线 %d 条）", d.Hostname, res.RestoredLinks)
+		if len(skippedSnaps) > 0 {
+			res.Message = fmt.Sprintf("已恢复设备 [%s]（恢复关联连线 %d 条；%d 条冲突连线已转存为独立回收站条目待二次恢复）", d.Hostname, res.RestoredLinks, len(skippedSnaps))
+		} else {
+			res.Message = fmt.Sprintf("已恢复设备 [%s]（恢复关联连线 %d 条）", d.Hostname, res.RestoredLinks)
+		}
 
 	case "link":
 		var lk recycleLinkSnapshot
@@ -592,6 +612,21 @@ func (s *BackupService) RestoreRecycleBinItem(projectID, itemID string) (*model.
 
 	if _, err := tx.Exec(`DELETE FROM recycle_bin_items WHERE id = ?`, itemID); err != nil {
 		return nil, err
+	}
+	if len(skippedSnaps) > 0 {
+		nowStr := time.Now().Format("2006-01-02 15:04:05")
+		for _, sk := range skippedSnaps {
+			skJSON, _ := json.Marshal(sk)
+			rbID := "rb_" + strings.ReplaceAll(uuid.NewString()[:12], "-", "")
+			title := fmt.Sprintf("%s:%s ↔ %s:%s", sk.SrcHostname, sk.SrcPortName, sk.DstHostname, sk.DstPortName)
+			summary := fmt.Sprintf("%s | %s (恢复设备时端口冲突保留)", UsageDisplayLabel(sk.LinkUsage), emptyFallback(sk.FiberType, sk.PartCategory))
+			if _, err := tx.Exec(`
+				INSERT INTO recycle_bin_items (id, item_type, entity_id, title, summary, payload_json, deleted_at)
+				VALUES (?, 'link', ?, ?, ?, ?, ?)
+			`, rbID, sk.ID, title, summary, string(skJSON), nowStr); err != nil {
+				return nil, err
+			}
+		}
 	}
 	if err := tx.Commit(); err != nil {
 		return nil, err
@@ -672,27 +707,40 @@ func pruneProjectBackups(projDir string, keep int) {
 	if err != nil {
 		return
 	}
-	var files []os.DirEntry
+	type bkFile struct {
+		name    string
+		modTime time.Time
+	}
+	var files []bkFile
 	for _, ent := range entries {
 		if !ent.IsDir() && strings.HasSuffix(ent.Name(), ".ltopo") {
-			files = append(files, ent)
+			info, iErr := ent.Info()
+			mt := time.Time{}
+			if iErr == nil {
+				mt = info.ModTime()
+			}
+			files = append(files, bkFile{name: ent.Name(), modTime: mt})
 		}
 	}
 	if len(files) <= keep {
 		return
 	}
 	sort.Slice(files, func(i, j int) bool {
-		return files[i].Name() > files[j].Name()
+		if !files[i].modTime.Equal(files[j].modTime) {
+			return files[i].modTime.After(files[j].modTime)
+		}
+		return files[i].name > files[j].name
 	})
 	for _, f := range files[keep:] {
-		_ = os.Remove(filepath.Join(projDir, f.Name()))
+		_ = os.Remove(filepath.Join(projDir, f.name))
 	}
 }
 
 func sanitizeBackupReason(reason string) string {
 	r := sanitizeFilename(strings.TrimSpace(reason))
 	r = strings.ReplaceAll(r, " ", "_")
-	if r == "" {
+	r = strings.ReplaceAll(r, "..", "_")
+	if r == "" || r == "." {
 		return "manual"
 	}
 	return r
@@ -700,12 +748,79 @@ func sanitizeBackupReason(reason string) string {
 
 func extractBackupReason(filename string) string {
 	stem := strings.TrimSuffix(filename, ".ltopo")
-	// Expected format: 20060102_150405_reason or 20060102_150405_1_reason
-	parts := strings.SplitN(stem, "_", 3)
-	if len(parts) < 3 {
+	// Format: 20060102_150405_000_reason or legacy 20060102_150405_reason
+	parts := strings.SplitN(stem, "_", 4)
+	if len(parts) == 4 && len(parts[2]) == 3 {
+		return parts[3]
+	}
+	legacy := strings.SplitN(stem, "_", 3)
+	if len(legacy) < 3 {
 		return stem
 	}
-	return parts[2]
+	return legacy[2]
+}
+
+func copyFileAtomic(src, dst string) error {
+	in, err := os.Open(src)
+	if err != nil {
+		return err
+	}
+	defer in.Close()
+
+	tmp := dst + ".tmp"
+	out, err := os.OpenFile(tmp, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0644)
+	if err != nil {
+		return err
+	}
+	_, cpErr := io.Copy(out, in)
+	syncErr := out.Sync()
+	closeErr := out.Close()
+	if cpErr != nil {
+		_ = os.Remove(tmp)
+		return cpErr
+	}
+	if syncErr != nil {
+		_ = os.Remove(tmp)
+		return syncErr
+	}
+	if closeErr != nil {
+		_ = os.Remove(tmp)
+		return closeErr
+	}
+	if err := os.Rename(tmp, dst); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	return nil
+}
+
+func validateBackupSQLiteIntegrity(path string) error {
+	if !isValidSQLiteFile(path) {
+		return fmt.Errorf("备份文件不存在或非有效 SQLite 文件")
+	}
+	db, err := sql.Open("sqlite", path)
+	if err != nil {
+		return fmt.Errorf("无法打开备份数据库: %w", err)
+	}
+	defer db.Close()
+	_, _ = db.Exec(`PRAGMA query_only = ON;`)
+
+	var qc string
+	if err := db.QueryRow(`PRAGMA quick_check`).Scan(&qc); err != nil || !strings.EqualFold(strings.TrimSpace(qc), "ok") {
+		return fmt.Errorf("备份数据库完整性校验失败 (%v / %s)", err, qc)
+	}
+	var uv int
+	if err := db.QueryRow(`PRAGMA user_version`).Scan(&uv); err != nil {
+		return fmt.Errorf("读取备份版本号失败: %w", err)
+	}
+	if uv > config.ProjectSchemaVersion {
+		return fmt.Errorf("备份版本 (v%d) 高于当前软件支持版本 (v%d)", uv, config.ProjectSchemaVersion)
+	}
+	var tbl string
+	if err := db.QueryRow(`SELECT name FROM sqlite_master WHERE type='table' AND name='project_devices'`).Scan(&tbl); err != nil {
+		return fmt.Errorf("备份缺少核心数据表 project_devices，无法恢复")
+	}
+	return nil
 }
 
 func isValidSQLiteFile(path string) bool {
