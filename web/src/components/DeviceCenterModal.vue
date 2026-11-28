@@ -13,8 +13,16 @@
         <n-tab name="cards">框式业务板卡库 (LPU)</n-tab>
         <n-tab name="specs">标准接口类型</n-tab>
         <n-tab name="media">光模块与光纤字典</n-tab>
+        <n-tab name="aliases">多厂商接口别名</n-tab>
       </n-tabs>
       <div class="dc-actions">
+        <n-button size="small" secondary @click="exportDevicePack">
+          导出库 (JSON)
+        </n-button>
+        <n-button size="small" secondary @click="packInputRef?.click()">
+          导入库 (JSON)
+        </n-button>
+        <input ref="packInputRef" type="file" accept=".json" style="display: none" @change="onPackFileChosen" />
         <n-button v-if="activeTab === 'fixed'" type="primary" size="small" @click="openCreateDevice('fixed')">
           <template #icon><Plus :size="14" /></template>
           新增自定义设备型号
@@ -30,6 +38,10 @@
         <n-button v-if="activeTab === 'media'" type="primary" size="small" @click="openCreateMedia">
           <template #icon><Plus :size="14" /></template>
           {{ mediaSubTab === 'optics' ? '新增自定义光模块' : '新增自定义光纤/线缆' }}
+        </n-button>
+        <n-button v-if="activeTab === 'aliases'" type="primary" size="small" @click="openCreateAlias">
+          <template #icon><Plus :size="14" /></template>
+          新增接口别名
         </n-button>
       </div>
     </div>
@@ -193,6 +205,75 @@
       />
     </div>
 
+    <!-- Tab 6: Multi-Vendor Port Aliases (B7) -->
+    <div v-if="activeTab === 'aliases'">
+      <div class="filter-bar">
+        <n-radio-group v-model:value="aliasVendorFilter" size="small">
+          <n-radio-button value="">全部厂商</n-radio-button>
+          <n-radio-button value="Huawei">Huawei</n-radio-button>
+          <n-radio-button value="H3C">H3C</n-radio-button>
+          <n-radio-button value="Cisco">Cisco</n-radio-button>
+          <n-radio-button value="Ruijie">Ruijie</n-radio-button>
+          <n-radio-button value="Custom">自定义</n-radio-button>
+        </n-radio-group>
+        <n-input
+          v-model:value="aliasKeyword"
+          placeholder="搜索接口别名前缀或规范名..."
+          clearable
+          size="small"
+          style="width: 260px"
+        >
+          <template #prefix><Search :size="13" class="text-muted" /></template>
+        </n-input>
+      </div>
+      <n-data-table
+        :columns="aliasColumns"
+        :data="filteredPortAliases"
+        :row-key="(r: PortAliasDict) => r.alias"
+        size="small"
+        striped
+        :bordered="true"
+        :max-height="460"
+      />
+    </div>
+
+    <!-- Centered Sub-Modal: Create Custom Port Alias -->
+    <n-modal v-model:show="aliasModalVisible" preset="card" title="新增多厂商接口前缀别名 (B7)" style="width: min(520px, 92vw)">
+      <n-form :model="aliasForm" label-placement="top" @submit.prevent="submitPortAlias">
+        <n-grid :cols="2" :x-gap="14">
+          <n-form-item-gi label="CLI 接口别名前缀" required>
+            <n-input v-model:value="aliasForm.alias" placeholder="如 FiftyGigE 或 Eth" />
+          </n-form-item-gi>
+          <n-form-item-gi label="映射标准前缀" required>
+            <n-input v-model:value="aliasForm.canonical" placeholder="如 50GE 或 10GE" />
+          </n-form-item-gi>
+          <n-form-item-gi label="所属厂商">
+            <n-select
+              v-model:value="aliasForm.vendor"
+              :options="[
+                { label: 'Custom', value: 'Custom' },
+                { label: 'Huawei', value: 'Huawei' },
+                { label: 'H3C', value: 'H3C' },
+                { label: 'Cisco', value: 'Cisco' },
+                { label: 'Ruijie', value: 'Ruijie' }
+              ]"
+              filterable
+              tag
+            />
+          </n-form-item-gi>
+          <n-form-item-gi label="说明">
+            <n-input v-model:value="aliasForm.remark" placeholder="选填说明" />
+          </n-form-item-gi>
+        </n-grid>
+      </n-form>
+      <template #footer>
+        <div class="modal-footer-end">
+          <n-button @click="aliasModalVisible = false">取消</n-button>
+          <n-button type="primary" :loading="saving" @click="submitPortAlias">保存接口别名</n-button>
+        </div>
+      </template>
+    </n-modal>
+
     <!-- Centered Sub-Modal: Create Custom Optic Module -->
     <n-modal v-model:show="opticModalVisible" preset="card" title="新增自定义光模块特性" style="width: min(640px, 92vw)">
       <n-form :model="opticForm" label-placement="top" @submit.prevent="submitOpticModule">
@@ -303,6 +384,20 @@
             placeholder="用英文逗号分隔槽位编号，如: 1,2,3,4,5,6,7,8"
           />
         </n-form-item>
+
+        <!-- C4 Quick Spec Text Builder -->
+        <div class="spec-quick-bar">
+          <n-input
+            v-model:value="specTextInput"
+            size="small"
+            clearable
+            placeholder="C4 规格文本快建，如：48×10GE SFP+ + 6×40/100GE QSFP28 + 1×ETH + 1×Console"
+            style="flex: 1"
+          />
+          <n-button size="small" type="info" secondary @click="parseSpecTextForDevice">
+            文本解析生成端口组
+          </n-button>
+        </div>
 
         <!-- Port Groups Visual Builder -->
         <div class="pg-header">
@@ -447,6 +542,19 @@
           </n-form-item-gi>
         </n-grid>
 
+        <div class="spec-quick-bar">
+          <n-input
+            v-model:value="cardSpecTextInput"
+            size="small"
+            clearable
+            placeholder="C4 板卡规格快建，如：24×25G SFP28 + 4×100G QSFP28"
+            style="flex: 1"
+          />
+          <n-button size="small" type="info" secondary @click="parseSpecTextForCard">
+            文本解析生成端口组
+          </n-button>
+        </div>
+
         <div class="pg-header">
           <span><strong>单板接口组定义</strong></span>
           <n-button size="small" type="primary" secondary @click="addCardPortGroup">+ 添加板卡接口组</n-button>
@@ -561,7 +669,7 @@ import { Plus, Search, GripVertical } from 'lucide-vue-next'
 import { useWorkspaceStore } from '@/stores/workspace'
 import { api } from '@/api/client'
 import { usePromptDialog } from '@/composables/usePromptDialog'
-import type { DeviceTemplate, FiberTypeDict, LinecardTemplate, OpticModuleDict, PortGroupDef } from '@/types/models'
+import type { DeviceTemplate, FiberTypeDict, LinecardTemplate, OpticModuleDict, PortAliasDict, PortGroupDef } from '@/types/models'
 
 defineProps<{ modelValue: boolean }>()
 defineEmits<{ (e: 'update:modelValue', v: boolean): void }>()
@@ -571,9 +679,21 @@ const message = useMessage()
 const dialog = useDialog()
 const { prompt } = usePromptDialog()
 
-const activeTab = ref<'fixed' | 'chassis' | 'cards' | 'specs' | 'media'>('fixed')
+const packInputRef = ref<HTMLInputElement | null>(null)
+const activeTab = ref<'fixed' | 'chassis' | 'cards' | 'specs' | 'media' | 'aliases'>('fixed')
 const mediaSubTab = ref<'optics' | 'fibers'>('optics')
 const mediaKeyword = ref('')
+const aliasVendorFilter = ref('')
+const aliasKeyword = ref('')
+const aliasModalVisible = ref(false)
+const aliasForm = reactive<Partial<PortAliasDict>>({
+  alias: '',
+  canonical: '10GE',
+  vendor: 'Custom',
+  remark: ''
+})
+const specTextInput = ref('')
+const cardSpecTextInput = ref('')
 const opticModalVisible = ref(false)
 const fiberModalVisible = ref(false)
 const opticForm = reactive<Partial<OpticModuleDict>>({
@@ -1321,6 +1441,151 @@ async function removeFiberType(row: FiberTypeDict) {
     message.error(e.message)
   }
 }
+
+const filteredPortAliases = computed(() => {
+  const kw = aliasKeyword.value.trim().toLowerCase()
+  const vf = aliasVendorFilter.value
+  return (store.portAliases || []).filter((a) => {
+    if (vf === 'Custom' && a.is_builtin) return false
+    if (vf && vf !== 'Custom' && a.vendor !== vf) return false
+    if (!kw) return true
+    return (
+      a.alias.toLowerCase().includes(kw) ||
+      a.canonical.toLowerCase().includes(kw) ||
+      a.vendor.toLowerCase().includes(kw)
+    )
+  })
+})
+
+const aliasColumns: DataTableColumns<PortAliasDict> = [
+  {
+    title: '来源',
+    key: 'is_builtin',
+    width: 80,
+    align: 'center',
+    render: (row) => h(NTag, { size: 'small', bordered: false, type: row.is_builtin ? 'default' : 'success' }, { default: () => (row.is_builtin ? '预置' : '自建') })
+  },
+  { title: '厂商', key: 'vendor', width: 95, align: 'center' },
+  { title: 'CLI 别名前缀', key: 'alias', minWidth: 190, className: 'mono' },
+  { title: '映射标准前缀', key: 'canonical', width: 120, align: 'center', className: 'mono' },
+  { title: '说明', key: 'remark', minWidth: 180, ellipsis: { tooltip: true } },
+  {
+    title: '操作',
+    key: 'actions',
+    width: 75,
+    align: 'center',
+    render: (row) =>
+      row.is_builtin
+        ? h('span', { class: 'muted-tip' }, '内置')
+        : h(NButton, { text: true, type: 'error', size: 'small', onClick: () => removePortAlias(row) }, { default: () => '删除' })
+  }
+]
+
+function openCreateAlias() {
+  aliasForm.alias = ''
+  aliasForm.canonical = '10GE'
+  aliasForm.vendor = 'Custom'
+  aliasForm.remark = ''
+  aliasModalVisible.value = true
+}
+
+async function submitPortAlias() {
+  if (!aliasForm.alias?.trim() || !aliasForm.canonical?.trim()) {
+    message.warning('请填写接口别名前缀和映射标准前缀')
+    return
+  }
+  saving.value = true
+  try {
+    await api.savePortAlias(aliasForm)
+    await store.refreshDeviceCenter()
+    aliasModalVisible.value = false
+    message.success('自定义接口别名已保存')
+  } catch (e: any) {
+    message.error(e.message)
+  } finally {
+    saving.value = false
+  }
+}
+
+async function removePortAlias(row: PortAliasDict) {
+  try {
+    await api.deletePortAlias(row.alias)
+    await store.refreshDeviceCenter()
+    message.success('已删除接口别名')
+  } catch (e: any) {
+    message.error(e.message)
+  }
+}
+
+async function exportDevicePack() {
+  try {
+    await api.exportDeviceCenterPack(false)
+    message.success('自定义设备库与字典已导出为 JSON')
+  } catch (e: any) {
+    message.error(e.message)
+  }
+}
+
+async function onPackFileChosen(ev: Event) {
+  const input = ev.target as HTMLInputElement
+  const file = input.files?.[0]
+  input.value = ''
+  if (!file) return
+  try {
+    const res = await api.importDeviceCenterPack(file, false)
+    await store.refreshDeviceCenter()
+    message.success(
+      `设备库导入成功：模板 +${res.imported_templates}，板卡 +${res.imported_linecards}，模块 +${res.imported_optics}，光纤 +${res.imported_fibers}，别名 +${res.imported_aliases}（跳过 ${res.skipped_count}）`
+    )
+    if (res.warnings?.length) {
+      message.warning(`部分条目提示：${res.warnings[0]}`)
+    }
+  } catch (e: any) {
+    message.error(e.message)
+  }
+}
+
+async function parseSpecTextForDevice() {
+  if (!specTextInput.value.trim()) {
+    message.warning('请输入规格文本，如：48×10GE SFP+ + 6×40/100GE QSFP28')
+    return
+  }
+  try {
+    const res = await api.parseSpecTextToPortGroups(specTextInput.value)
+    devForm.port_groups = res.port_groups
+    message.success(`已解析生成 ${res.port_groups.length} 个端口组`)
+    if (res.warnings?.length) {
+      message.warning(res.warnings[0])
+    }
+  } catch (e: any) {
+    message.error(e.message)
+  }
+}
+
+async function parseSpecTextForCard() {
+  if (!cardSpecTextInput.value.trim()) {
+    message.warning('请输入板卡规格文本，如：24×25G SFP28 + 4×100G QSFP28')
+    return
+  }
+  try {
+    const res = await api.parseSpecTextToPortGroups(cardSpecTextInput.value)
+    for (const g of res.port_groups) {
+      if (!g.no_index) {
+        g.prefix = g.prefix.replace(/1\/0\/$/, '{slot}/0/')
+        if (!g.prefix.includes('{slot}')) {
+          g.prefix = `{slot}/0/${g.prefix}`
+        }
+      }
+    }
+    cardForm.port_groups = res.port_groups
+    message.success(`已解析生成 ${res.port_groups.length} 个板卡端口组`)
+    if (res.warnings?.length) {
+      message.warning(res.warnings[0])
+    }
+  } catch (e: any) {
+    message.error(e.message)
+  }
+}
 </script>
 
 <style scoped>
@@ -1342,7 +1607,17 @@ async function removeFiberType(row: FiberTypeDict) {
 }
 
 .dc-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
   padding-bottom: 6px;
+}
+
+.spec-quick-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: 8px;
 }
 
 .filter-bar {

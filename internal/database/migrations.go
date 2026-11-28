@@ -43,6 +43,12 @@ func MigrateGlobalDB(db *sql.DB, dbPath string) error {
 		}
 	}
 
+	if curVer < 3 {
+		if _, err := db.Exec(globalV3DDL); err != nil {
+			return fmt.Errorf("迁移 global.db 至 v3 失败: %w", err)
+		}
+	}
+
 	if _, err := db.Exec(fmt.Sprintf(`PRAGMA user_version = %d;`, config.GlobalSchemaVersion)); err != nil {
 		return fmt.Errorf("更新 global.db user_version 失败: %w", err)
 	}

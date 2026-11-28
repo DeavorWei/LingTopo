@@ -832,11 +832,34 @@ async function loadDstInterfaces() {
 
 async function handleSwitchPortRate(p: DeviceInterface, rate: string) {
   if (!store.currentProject) return
-  try {
-    await api.switchInterfaceRate(store.currentProject.id, p.id, rate)
+  const pid = store.currentProject.id
+  const runSwitch = async (confirmLinked: boolean) => {
+    const res = await api.switchInterfaceRate(pid, p.id, rate, confirmLinked)
     p.port_rate = rate
     message.success(`接口 ${p.port_name} 速率已切换为 ${rate}`)
+    if (res?.warnings?.length) {
+      message.warning(`速率变更提示：${res.warnings[0]}`)
+    }
+  }
+  try {
+    await runSwitch(false)
   } catch (e: any) {
+    if (e?.status === 409 && e?.data?.requires_confirm) {
+      dialog.warning({
+        title: '已连线端口速率切换保护',
+        content: e.message,
+        positiveText: '确认切换并复核链路',
+        negativeText: '取消',
+        onPositiveClick: async () => {
+          try {
+            await runSwitch(true)
+          } catch (err2: any) {
+            message.error(err2.message)
+          }
+        }
+      })
+      return
+    }
     message.error(e.message)
   }
 }

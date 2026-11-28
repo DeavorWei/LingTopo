@@ -55,7 +55,10 @@ http.interceptors.response.use(
   (err) => {
     const msg = err?.response?.data?.message || err?.message || '网络请求异常'
     feLogger.error('api_client', `HTTP error on ${err?.config?.url}: ${msg}`)
-    return Promise.reject(new Error(msg))
+    const wrapped: any = new Error(msg)
+    wrapped.status = err?.response?.status
+    wrapped.data = err?.response?.data?.data
+    return Promise.reject(wrapped)
   }
 )
 
@@ -148,6 +151,29 @@ export const api = {
     http.post<any, FiberTypeDict>('/device-center/fiber-types', payload),
   deleteFiberType: (name: string) =>
     http.delete<any, { deleted: boolean }>('/device-center/fiber-types', { params: { name } }),
+  listPortAliases: () => http.get<any, import('@/types/models').PortAliasDict[]>('/device-center/port-aliases'),
+  savePortAlias: (payload: Partial<import('@/types/models').PortAliasDict>) =>
+    http.post<any, import('@/types/models').PortAliasDict>('/device-center/port-aliases', payload),
+  deletePortAlias: (alias: string) =>
+    http.delete<any, { deleted: boolean }>('/device-center/port-aliases', { params: { alias } }),
+  exportDeviceCenterPack: async (includeBuiltin = false) => {
+    const resp = await axios.get('/api/v1/device-center/export-pack', {
+      params: { include_builtin: includeBuiltin ? '1' : '0' },
+      responseType: 'blob'
+    })
+    const name = parseContentDispositionFilename(resp.headers['content-disposition'], 'LingTopo_DeviceCenter_Pack.json')
+    triggerBlobDownload(resp.data, name)
+  },
+  importDeviceCenterPack: (file: File, overwrite = false) => {
+    const fd = new FormData()
+    fd.append('file', file)
+    fd.append('overwrite', overwrite ? 'true' : 'false')
+    return http.post<any, import('@/types/models').ImportDevicePackResult>('/device-center/import-pack', fd)
+  },
+  parseSpecTextToPortGroups: (specText: string) =>
+    http.post<any, { port_groups: PortGroupDef[]; warnings: string[] }>('/device-center/parse-spec-text', {
+      spec_text: specText
+    }),
 
   // Project Devices & Chassis Linecards
   listDevices: (pid: string) => http.get<any, ProjectDevice[]>(`/projects/${pid}/devices`),
@@ -220,8 +246,27 @@ export const api = {
     }),
   listDeviceInterfaces: (pid: string, deviceId: string) =>
     http.get<any, DeviceInterface[]>(`/projects/${pid}/devices/${deviceId}/interfaces`),
-  switchInterfaceRate: (pid: string, interfaceId: string, portRate: string) =>
-    http.patch<any, { updated: boolean }>(`/projects/${pid}/interfaces/${interfaceId}`, { port_rate: portRate }),
+  switchInterfaceRate: (pid: string, interfaceId: string, portRate: string, confirmLinked = false) =>
+    http.patch<any, import('@/types/models').SwitchInterfaceRateResult>(`/projects/${pid}/interfaces/${interfaceId}`, {
+      port_rate: portRate,
+      confirm_linked: confirmLinked
+    }),
+  allocateMgmtIP: (pid: string, payload: import('@/types/models').AllocateMgmtIPRequest) =>
+    http.post<any, import('@/types/models').AllocateMgmtIPResult>(`/projects/${pid}/devices/allocate-mgmt-ip`, payload),
+  previewChangeDeviceTemplate: (pid: string, deviceId: string, newTemplateId: string) =>
+    http.post<any, import('@/types/models').ChangeTemplatePreview>(
+      `/projects/${pid}/devices/${deviceId}/change-template/preview`,
+      { new_template_id: newTemplateId }
+    ),
+  changeDeviceTemplate: (
+    pid: string,
+    deviceId: string,
+    payload: import('@/types/models').ChangeDeviceTemplateRequest
+  ) =>
+    http.post<any, import('@/types/models').ChangeTemplateResult>(
+      `/projects/${pid}/devices/${deviceId}/change-template`,
+      payload
+    ),
 
   // Links & Batch Cable Length
   listLinks: (pid: string) => http.get<any, ProjectLink[]>(`/projects/${pid}/links`),
@@ -258,10 +303,13 @@ export const api = {
 
   // Racks & BOM
   listRacks: (pid: string) => http.get<any, ProjectCabinet[]>(`/projects/${pid}/racks`),
-  updateRack: (pid: string, rackId: string, payload: { total_u: number; sort_order: number; remark: string }) =>
+  updateRack: (pid: string, rackId: string, payload: { total_u: number; sort_order: number; remark: string; force?: boolean }) =>
     http.put<any, { updated: boolean }>(`/projects/${pid}/racks/${rackId}`, payload),
-  batchUpdateRackU: (pid: string, totalU: number) =>
-    http.patch<any, { affected_count: number; total_u: number }>(`/projects/${pid}/racks/batch-u`, { total_u: totalU }),
+  batchUpdateRackU: (pid: string, totalU: number, onlyDefault = false) =>
+    http.patch<any, { affected_count: number; total_u: number }>(`/projects/${pid}/racks/batch-u`, {
+      total_u: totalU,
+      only_default: onlyDefault
+    }),
   getBOMSummary: (pid: string) => http.get<any, BOMSummaryResponse>(`/projects/${pid}/stats/bom`),
 
   // Excel & LLD / PDF Downloads

@@ -123,3 +123,35 @@ type FiberTypeDict struct {
 	IsBuiltin        bool   `json:"is_builtin"`
 	Remark           string `json:"remark"`
 }
+
+// PortAliasDict maps multi-vendor CLI interface prefixes to canonical LingTopo prefixes (B7).
+type PortAliasDict struct {
+	Alias     string `json:"alias"`
+	Canonical string `json:"canonical"`
+	Vendor    string `json:"vendor"`
+	IsBuiltin bool   `json:"is_builtin"`
+	Remark    string `json:"remark"`
+}
+
+// DeviceCenterPack is the JSON export/import bundle for custom device templates, linecards, media dicts, and port aliases (C4).
+type DeviceCenterPack struct {
+	FormatVersion string              `json:"format_version"`
+	ExportedAt    string              `json:"exported_at"`
+	AppVersion    string              `json:"app_version"`
+	Templates     []DeviceTemplate    `json:"templates"`
+	Linecards     []LinecardTemplate  `json:"linecards"`
+	OpticModules  []OpticModuleDict   `json:"optic_modules"`
+	FiberTypes    []FiberTypeDict     `json:"fiber_types"`
+	PortAliases   []PortAliasDict     `json:"port_aliases"`
+}
+
+// ImportDevicePackResult summarizes a C4 JSON Device Center pack import.
+type ImportDevicePackResult struct {
+	ImportedTemplates int      `json:"imported_templates"`
+	ImportedLinecards int      `json:"imported_linecards"`
+	ImportedOptics    int      `json:"imported_optics"`
+	ImportedFibers    int      `json:"imported_fibers"`
+	ImportedAliases   int      `json:"imported_aliases"`
+	SkippedCount      int      `json:"skipped_count"`
+	Warnings          []string `json:"warnings"`
+}

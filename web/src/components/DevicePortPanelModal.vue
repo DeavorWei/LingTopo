@@ -121,7 +121,7 @@
 
 <script setup lang="ts">
 import { ref, computed, watch } from 'vue'
-import { NModal, NTag, NProgress, NRadioGroup, NRadioButton, NInput, NButton, NDropdown, useMessage } from 'naive-ui'
+import { NModal, NTag, NProgress, NRadioGroup, NRadioButton, NInput, NButton, NDropdown, useMessage, useDialog } from 'naive-ui'
 import { api } from '@/api/client'
 import { useWorkspaceStore } from '@/stores/workspace'
 import type { DeviceInterface, ProjectDevice, ProjectLink } from '@/types/models'
@@ -140,6 +140,7 @@ const emit = defineEmits<{
 
 const store = useWorkspaceStore()
 const message = useMessage()
+const dialog = useDialog()
 
 const loading = ref(false)
 const ports = ref<DeviceInterface[]>([])
@@ -268,11 +269,34 @@ function onSelectPort(p: DeviceInterface) {
 
 async function switchPortRate(p: DeviceInterface, rate: string) {
   if (!store.currentProject) return
-  try {
-    await api.switchInterfaceRate(store.currentProject.id, p.id, rate)
+  const pid = store.currentProject.id
+  const runSwitch = async (confirmLinked: boolean) => {
+    const res = await api.switchInterfaceRate(pid, p.id, rate, confirmLinked)
     await Promise.all([loadPorts(), store.reloadProjectAll()])
     message.success(`${p.port_name} 已切换为 ${rate}`)
+    if (res?.warnings?.length) {
+      message.warning(`速率变更提示：${res.warnings[0]}`)
+    }
+  }
+  try {
+    await runSwitch(false)
   } catch (e: any) {
+    if (e?.status === 409 && e?.data?.requires_confirm) {
+      dialog.warning({
+        title: '已连线端口速率切换保护',
+        content: e.message,
+        positiveText: '确认切换并复核链路',
+        negativeText: '取消',
+        onPositiveClick: async () => {
+          try {
+            await runSwitch(true)
+          } catch (err2: any) {
+            message.error(err2.message)
+          }
+        }
+      })
+      return
+    }
     message.error(e.message)
   }
 }

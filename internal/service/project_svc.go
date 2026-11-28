@@ -467,15 +467,28 @@ func (s *ProjectService) GetProjectSettings(projectID string) (*model.ProjectSet
 	rows.Close()
 
 	settings := &model.ProjectSettings{
-		Regions:             []string{},
-		Rooms:               []model.ProjectRoomItem{},
-		DefaultRegion:       strings.TrimSpace(meta["settings_default_region"]),
-		DefaultRoom:         strings.TrimSpace(meta["settings_default_room"]),
-		DefaultRackU:        GetProjectDefaultRackU(pdb),
-		HealthDisabledRules: []string{},
-		HostnameRegex:       strings.TrimSpace(meta["settings_hostname_regex"]),
+		Regions:              []string{},
+		Rooms:                []model.ProjectRoomItem{},
+		DefaultRegion:        strings.TrimSpace(meta["settings_default_region"]),
+		DefaultRoom:          strings.TrimSpace(meta["settings_default_room"]),
+		DefaultRackU:         GetProjectDefaultRackU(pdb),
+		HealthDisabledRules:  []string{},
+		HostnameRegex:        strings.TrimSpace(meta["settings_hostname_regex"]),
+		MgmtSubnetCIDR:       strings.TrimSpace(meta["settings_mgmt_subnet_cidr"]),
+		AutoRoundCableLength: meta["settings_auto_round_cable_length"] == "1" || strings.EqualFold(meta["settings_auto_round_cable_length"], "true"),
+		StandardCableLengths: DefaultStandardCableLengths(),
 	}
 
+	if raw := strings.TrimSpace(meta["settings_standard_cable_lengths_json"]); raw != "" {
+		var parsed map[string][]float64
+		if json.Unmarshal([]byte(raw), &parsed) == nil && len(parsed) > 0 {
+			for k, v := range parsed {
+				if len(v) > 0 {
+					settings.StandardCableLengths[k] = v
+				}
+			}
+		}
+	}
 	if raw := strings.TrimSpace(meta["settings_health_disabled_rules_json"]); raw != "" {
 		_ = json.Unmarshal([]byte(raw), &settings.HealthDisabledRules)
 	}
@@ -640,7 +653,7 @@ func (s *ProjectService) UpdateProjectSettings(projectID string, req model.Updat
 	defer func() { _ = tx.Rollback() }()
 
 	if req.ApplyRackUToAll || (req.DefaultRackU > 0 && targetRackU != oldDefaultRackU) {
-		if _, err := BatchUpdateProjectRackUTx(tx, targetRackU); err != nil {
+		if _, err := BatchUpdateProjectRackUSmartTx(tx, oldDefaultRackU, targetRackU, req.ApplyRackUToAll); err != nil {
 			return nil, err
 		}
 	}
@@ -696,20 +709,34 @@ func (s *ProjectService) UpdateProjectSettings(projectID string, req model.Updat
 	regionsJSON, _ := json.Marshal(regions)
 	roomsJSON, _ := json.Marshal(rooms)
 	disabledRulesJSON, _ := json.Marshal(req.HealthDisabledRules)
+	stdLengths := DefaultStandardCableLengths()
+	for k, v := range req.StandardCableLengths {
+		if len(v) > 0 {
+			stdLengths[k] = v
+		}
+	}
+	stdLengthsJSON, _ := json.Marshal(stdLengths)
+	autoRoundStr := "0"
+	if req.AutoRoundCableLength {
+		autoRoundStr = "1"
+	}
 	setupStr := "0"
 	if req.SetupCompleted {
 		setupStr = "1"
 	}
 
 	pairs := map[string]string{
-		"settings_regions_json":               string(regionsJSON),
-		"settings_rooms_json":                 string(roomsJSON),
-		"settings_default_region":             defaultRegion,
-		"settings_default_room":               defaultRoom,
-		"settings_default_rack_u":             strconv.Itoa(targetRackU),
-		"settings_setup_completed":            setupStr,
-		"settings_health_disabled_rules_json": string(disabledRulesJSON),
-		"settings_hostname_regex":             strings.TrimSpace(req.HostnameRegex),
+		"settings_regions_json":                string(regionsJSON),
+		"settings_rooms_json":                  string(roomsJSON),
+		"settings_default_region":              defaultRegion,
+		"settings_default_room":                defaultRoom,
+		"settings_default_rack_u":              strconv.Itoa(targetRackU),
+		"settings_setup_completed":             setupStr,
+		"settings_health_disabled_rules_json":  string(disabledRulesJSON),
+		"settings_hostname_regex":              strings.TrimSpace(req.HostnameRegex),
+		"settings_mgmt_subnet_cidr":            strings.TrimSpace(req.MgmtSubnetCIDR),
+		"settings_auto_round_cable_length":     autoRoundStr,
+		"settings_standard_cable_lengths_json": string(stdLengthsJSON),
 	}
 	for k, v := range pairs {
 		if _, err := tx.Exec(`INSERT INTO project_meta(key, value) VALUES(?, ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value`, k, v); err != nil {

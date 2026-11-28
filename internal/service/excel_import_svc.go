@@ -303,8 +303,14 @@ func (s *ExcelImportService) ImportDevicesExcel(projectID string, fileBytes []by
 		tier := getCell(row, "网络层级", "层级")
 		statusRaw := getCell(row, "设备状态", "状态")
 		serialNo := getCell(row, "序列号", "SN", "设备序列号")
-		mgmtIP := getCell(row, "管理IP")
+		mgmtIPRaw := getCell(row, "管理IP")
 		remark := getCell(row, "备注")
+
+		mgmtIP, ipErr := ValidateOptionalMgmtIP(mgmtIPRaw)
+		if ipErr != nil {
+			report.RowErrors = append(report.RowErrors, fmt.Sprintf("第 %d 行 [%s]：%v", excelRowNo, hostname, ipErr))
+			continue
+		}
 
 		devStatus := ""
 		if statusRaw != "" {
@@ -600,6 +606,7 @@ func (s *ExcelImportService) PreviewDevicesExcel(projectID string, fileBytes []b
 		uRaw := getCell(row, "起始U位", "U位", "U位区间", "U位区间(如U40-U41)")
 		uHeightRaw := getCell(row, "占用U高")
 		statusRaw := getCell(row, "设备状态", "状态")
+		mgmtIPRaw := getCell(row, "管理IP")
 		locDesc := strings.TrimSpace(fmt.Sprintf("%s %s %s", room, cabinet, uRaw))
 
 		if hostname == "" {
@@ -622,6 +629,16 @@ func (s *ExcelImportService) PreviewDevicesExcel(projectID string, fileBytes []b
 				})
 				continue
 			}
+		}
+
+		if _, ipErr := ValidateOptionalMgmtIP(mgmtIPRaw); ipErr != nil {
+			msg := fmt.Sprintf("第 %d 行 [%s]：%v", excelRowNo, hostname, ipErr)
+			resp.ErrorCount++
+			resp.RowErrors = append(resp.RowErrors, msg)
+			resp.Rows = append(resp.Rows, model.ExcelImportPreviewRow{
+				RowNo: excelRowNo, Action: "error", Hostname: hostname, Model: modelName, Location: locDesc, Status: statusRaw, Message: msg,
+			})
+			continue
 		}
 
 		uStart, inferredH, uErr := ParseUText(uRaw)

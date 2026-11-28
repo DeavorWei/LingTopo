@@ -105,6 +105,9 @@
           >
             批量修改设备 ({{ selectedDeviceRowIds.length }})
           </n-button>
+          <n-button size="small" secondary @click="openAllocateIPModal(false)">
+            自动分配管理 IP
+          </n-button>
           <n-input
             v-model:value="deviceSearch"
             size="small"
@@ -117,6 +120,9 @@
         </template>
 
         <template v-if="!collapsed && activeTab === 'oob'">
+          <n-button size="small" secondary @click="openAllocateIPModal(false)">
+            自动分配管理 IP
+          </n-button>
           <n-checkbox v-model:checked="oobOnlyMissing" size="small">仅显示未接入带外</n-checkbox>
         </template>
 
@@ -311,6 +317,29 @@
         </div>
       </template>
     </n-modal>
+
+    <!-- B6 Auto-allocate Mgmt IP Modal -->
+    <n-modal v-model:show="allocIPVisible" preset="card" title="自动顺序分配设备管理 IP (B6)" style="width: min(480px, 92vw)">
+      <n-form :model="allocIPForm" label-placement="top" @submit.prevent="submitAllocateMgmtIP">
+        <n-form-item label="目标管理网段 CIDR" required>
+          <n-input v-model:value="allocIPForm.cidr" placeholder="如 10.10.0.0/24" />
+        </n-form-item>
+        <n-form-item label="起始 IP (选填，默认从网段第一个可用主机开始)">
+          <n-input v-model:value="allocIPForm.start_ip" placeholder="如 10.10.0.10" clearable />
+        </n-form-item>
+        <n-form-item :show-feedback="false">
+          <n-checkbox v-model:checked="allocIPForm.overwrite">
+            覆盖已有管理 IP（默认跳过已配置 IP 的设备与退网设备）
+          </n-checkbox>
+        </n-form-item>
+      </n-form>
+      <template #footer>
+        <div class="modal-footer-end">
+          <n-button @click="allocIPVisible = false">取消</n-button>
+          <n-button type="primary" :loading="allocatingIP" @click="submitAllocateMgmtIP">立即分配</n-button>
+        </div>
+      </template>
+    </n-modal>
   </div>
 </template>
 
@@ -326,6 +355,7 @@ import {
   NCheckbox,
   NModal,
   NForm,
+  NFormItem,
   NFormItemGi,
   NGrid,
   useMessage,
@@ -363,6 +393,7 @@ import type {
 
 const emit = defineEmits<{
   (e: 'edit-device', dev: ProjectDevice): void
+  (e: 'change-template', dev: ProjectDevice): void
   (e: 'config-chassis', dev: ProjectDevice): void
   (e: 'create-link'): void
   (e: 'create-mgmt-link', devId: string): void
@@ -740,7 +771,7 @@ const deviceColumns = computed<DataTableColumns<ProjectDevice>>(() => [
   {
     title: '操作',
     key: 'actions',
-    width: 200,
+    width: 245,
     align: 'center',
     fixed: 'right',
     render: (row) => {
@@ -780,6 +811,19 @@ const deviceColumns = computed<DataTableColumns<ProjectDevice>>(() => [
         )
       }
       btns.push(
+        h(
+          NButton,
+          {
+            text: true,
+            type: 'info',
+            size: 'small',
+            onClick: (e: MouseEvent) => {
+              e.stopPropagation()
+              emit('change-template', row)
+            }
+          },
+          { default: () => '换型' }
+        ),
         h(
           NButton,
           {
@@ -982,6 +1026,45 @@ const oobColumns: DataTableColumns<OOBRow> = [
       )
   }
 ]
+
+const allocIPVisible = ref(false)
+const allocatingIP = ref(false)
+const allocIPForm = reactive({
+  cidr: '10.0.0.0/24',
+  start_ip: '',
+  overwrite: false
+})
+
+function openAllocateIPModal(overwrite = false) {
+  allocIPForm.cidr = store.projectSettings.mgmt_subnet_cidr?.trim() || '10.0.0.0/24'
+  allocIPForm.start_ip = ''
+  allocIPForm.overwrite = overwrite
+  allocIPVisible.value = true
+}
+
+async function submitAllocateMgmtIP() {
+  if (!store.currentProject) return
+  if (!allocIPForm.cidr.trim()) {
+    message.warning('请输入管理网段 CIDR')
+    return
+  }
+  allocatingIP.value = true
+  try {
+    const res = await api.allocateMgmtIP(store.currentProject.id, {
+      cidr: allocIPForm.cidr.trim(),
+      start_ip: allocIPForm.start_ip.trim(),
+      device_ids: selectedDeviceRowIds.value.length > 0 ? selectedDeviceRowIds.value : undefined,
+      overwrite: allocIPForm.overwrite
+    })
+    await store.reloadProjectAll()
+    allocIPVisible.value = false
+    message.success(`管理 IP 分配完成：新增分配 ${res.assigned_count} 台，跳过 ${res.skipped_count} 台`)
+  } catch (e: any) {
+    message.error(e.message)
+  } finally {
+    allocatingIP.value = false
+  }
+}
 
 async function quickSaveLength(row: ProjectLink, rawVal: string) {
   if (!store.currentProject) return

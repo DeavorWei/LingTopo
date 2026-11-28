@@ -12,6 +12,7 @@ import type {
   InterfaceTypeDict,
   LinecardTemplate,
   OpticModuleDict,
+  PortAliasDict,
   ProjectCabinet,
   ProjectDevice,
   ProjectLink,
@@ -31,6 +32,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
   const linecards = ref<LinecardTemplate[]>([])
   const opticModules = ref<OpticModuleDict[]>([])
   const fiberTypes = ref<FiberTypeDict[]>([])
+  const portAliases = ref<PortAliasDict[]>([])
 
   // Current isolated project state
   const devices = ref<ProjectDevice[]>([])
@@ -159,14 +161,15 @@ export const useWorkspaceStore = defineStore('workspace', () => {
   })
 
   async function initGlobalData() {
-    const [sys, projs, ifSpecs, tpls, cards, optics, fibers] = await Promise.all([
+    const [sys, projs, ifSpecs, tpls, cards, optics, fibers, aliases] = await Promise.all([
       api.getSystemInfo(),
       api.listProjects(),
       api.listInterfaceTypes(),
       api.listTemplates(),
       api.listLinecards(),
       api.listOpticModules(),
-      api.listFiberTypes()
+      api.listFiberTypes(),
+      api.listPortAliases()
     ])
     systemInfo.value = sys
     projects.value = projs || []
@@ -175,6 +178,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     linecards.value = cards || []
     opticModules.value = optics || []
     fiberTypes.value = fibers || []
+    portAliases.value = aliases || []
     connectWebSocket()
   }
 
@@ -183,18 +187,20 @@ export const useWorkspaceStore = defineStore('workspace', () => {
   }
 
   async function refreshDeviceCenter() {
-    const [ifSpecs, tpls, cards, optics, fibers] = await Promise.all([
+    const [ifSpecs, tpls, cards, optics, fibers, aliases] = await Promise.all([
       api.listInterfaceTypes(),
       api.listTemplates(),
       api.listLinecards(),
       api.listOpticModules(),
-      api.listFiberTypes()
+      api.listFiberTypes(),
+      api.listPortAliases()
     ])
     interfaceTypes.value = ifSpecs || []
     templates.value = tpls || []
     linecards.value = cards || []
     opticModules.value = optics || []
     fiberTypes.value = fibers || []
+    portAliases.value = aliases || []
   }
 
   async function openProject(projectId: string) {
@@ -341,6 +347,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     interfaceSpecMap,
     opticModules,
     fiberTypes,
+    portAliases,
     opticModuleMap,
     fiberTypeMap,
     templates,

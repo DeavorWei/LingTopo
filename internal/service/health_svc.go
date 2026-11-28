@@ -2,7 +2,9 @@ package service
 
 import (
 	"fmt"
+	"net/netip"
 	"regexp"
+	"sort"
 	"strings"
 
 	"lingtopo/internal/database"
@@ -352,11 +354,282 @@ func EvaluateHealthCheck(
 				FixAction: "manual", FixLabel: "人工确认",
 			})
 		}
+
+		// R-21 (B4): Non-standard or over-limit DAC/AOC/Stack finished cable lengths
+		if l.CableLength != nil && (l.PartCategory == "dac" || l.PartCategory == "aoc" || l.PartCategory == "stack_cable") {
+			var stdMap map[string][]float64
+			if settings != nil {
+				stdMap = settings.StandardCableLengths
+			}
+			roundedVal, isStd, exceedsMax := NormalizeStandardCableLength(l.PartCategory, *l.CableLength, stdMap)
+			if exceedsMax {
+				addIssue(model.HealthCheckIssue{
+					RuleID: "R-21", RuleName: "成品线缆超出常规最大长度", Severity: "warning",
+					ObjectType: "link", ObjectID: l.ID, ObjectName: linkLabel,
+					Message:   fmt.Sprintf("连线 [%s] 使用 %s 成品线缆，规划长度 %.1fm 超出常规成品规格上限，建议改用光模块+光纤", linkLabel, l.PartCategory, *l.CableLength),
+					FixAction: "edit_link", FixLabel: "调整介质",
+				})
+			} else if !isStd {
+				addIssue(model.HealthCheckIssue{
+					RuleID: "R-21", RuleName: "成品线缆非标长度提示", Severity: "info",
+					ObjectType: "link", ObjectID: l.ID, ObjectName: linkLabel,
+					Message:   fmt.Sprintf("连线 [%s] 使用 %s 成品线缆，规划长度 %.1fm 非标准采购规格，建议向上选用 %gm 成品线缆", linkLabel, l.PartCategory, *l.CableLength, roundedVal),
+					FixAction: "edit_link", FixLabel: "调整长度",
+				})
+			}
+		}
 	}
+
+	// B5: M-LAG / Stack / Eth-Trunk aggregation integrity rules (R-11 ~ R-14)
+	evaluateHAClusterAndLAGHealth(devices, links, addIssue)
+
+	// B6: Management IP duplicate & subnet consistency check (R-16)
+	evaluateMgmtIPHealth(settings, devices, addIssue)
 
 	// Keep unused racks check hook cleanly acknowledged
 	_ = racks
 
 	summary.Passed = summary.ErrorCount == 0
 	return summary
+}
+
+func evaluateHAClusterAndLAGHealth(
+	devices []model.ProjectDevice,
+	links []model.ProjectLink,
+	addIssue func(model.HealthCheckIssue),
+) {
+	devName := make(map[string]string, len(devices))
+	for _, d := range devices {
+		devName[d.ID] = d.Hostname
+	}
+
+	type pairStats struct {
+		a, b       string
+		peerLinks  int
+		dadLinks   int
+		stackLinks int
+	}
+	pairs := make(map[string]*pairStats)
+	haLinkedPairs := make(map[string]bool)
+
+	getPair := func(id1, id2 string) *pairStats {
+		a, b := canonicalPair(id1, id2)
+		k := a + "::" + b
+		st, ok := pairs[k]
+		if !ok {
+			st = &pairStats{a: a, b: b}
+			pairs[k] = st
+		}
+		return st
+	}
+
+	type lagKey struct {
+		devID string
+		group string
+	}
+	type lagMember struct {
+		peerID   string
+		peerName string
+		portRate string
+		linkID   string
+	}
+	lagMembers := make(map[lagKey][]lagMember)
+
+	for _, l := range links {
+		if l.SrcDeviceID != "" && l.DstDeviceID != "" && l.SrcDeviceID != l.DstDeviceID {
+			ps := getPair(l.SrcDeviceID, l.DstDeviceID)
+			switch l.LinkUsage {
+			case "peer-link":
+				ps.peerLinks++
+				haLinkedPairs[ps.a+"::"+ps.b] = true
+			case "dad":
+				ps.dadLinks++
+			case "stack-link":
+				ps.stackLinks++
+				haLinkedPairs[ps.a+"::"+ps.b] = true
+			}
+		}
+
+		grp := strings.TrimSpace(l.LinkGroup)
+		if grp != "" && l.SrcDeviceID != "" && l.DstDeviceID != "" {
+			kSrc := lagKey{devID: l.SrcDeviceID, group: strings.ToLower(grp)}
+			lagMembers[kSrc] = append(lagMembers[kSrc], lagMember{
+				peerID: l.DstDeviceID, peerName: l.DstHostname, portRate: l.SrcPortRate, linkID: l.ID,
+			})
+			if l.DstDeviceID != l.SrcDeviceID {
+				kDst := lagKey{devID: l.DstDeviceID, group: strings.ToLower(grp)}
+				lagMembers[kDst] = append(lagMembers[kDst], lagMember{
+					peerID: l.SrcDeviceID, peerName: l.SrcHostname, portRate: l.DstPortRate, linkID: l.ID,
+				})
+			}
+		}
+	}
+
+	var pairKeys []string
+	for k := range pairs {
+		pairKeys = append(pairKeys, k)
+	}
+	sort.Strings(pairKeys)
+
+	for _, k := range pairKeys {
+		ps := pairs[k]
+		pairLabel := fmt.Sprintf("%s ↔ %s", emptyFallback(devName[ps.a], ps.a), emptyFallback(devName[ps.b], ps.b))
+		// R-11: M-LAG peer-link without DAD
+		if ps.peerLinks > 0 && ps.dadLinks == 0 {
+			addIssue(model.HealthCheckIssue{
+				RuleID: "R-11", RuleName: "M-LAG缺少双主检测(DAD)", Severity: "warning",
+				ObjectType: "device", ObjectID: ps.a, ObjectName: pairLabel,
+				Message:   fmt.Sprintf("设备对 [%s] 已规划 %d 条 peer-link，但缺少双主检测 (dad) 心跳链路", pairLabel, ps.peerLinks),
+				FixAction: "manual", FixLabel: "人工确认",
+			})
+		}
+		// R-12: DAD without peer-link
+		if ps.dadLinks > 0 && ps.peerLinks == 0 {
+			addIssue(model.HealthCheckIssue{
+				RuleID: "R-12", RuleName: "DAD孤立缺少peer-link", Severity: "warning",
+				ObjectType: "device", ObjectID: ps.a, ObjectName: pairLabel,
+				Message:   fmt.Sprintf("设备对 [%s] 已规划双主检测 (dad) 链路，但未找到对应的 peer-link 主控链路", pairLabel),
+				FixAction: "manual", FixLabel: "人工确认",
+			})
+		}
+		// R-13: Single stack-link redundancy warning
+		if ps.stackLinks == 1 {
+			addIssue(model.HealthCheckIssue{
+				RuleID: "R-13", RuleName: "堆叠链路单链路无冗余", Severity: "warning",
+				ObjectType: "device", ObjectID: ps.a, ObjectName: pairLabel,
+				Message:   fmt.Sprintf("设备对 [%s] 仅规划了 1 条 stack-link，建议至少配置 2 条交叉堆叠链路以保证可靠性", pairLabel),
+				FixAction: "manual", FixLabel: "人工确认",
+			})
+		}
+	}
+
+	// R-14: Eth-Trunk / logical group rate and peer consistency
+	var lagKeys []lagKey
+	for k := range lagMembers {
+		lagKeys = append(lagKeys, k)
+	}
+	sort.Slice(lagKeys, func(i, j int) bool {
+		if lagKeys[i].devID != lagKeys[j].devID {
+			return lagKeys[i].devID < lagKeys[j].devID
+		}
+		return lagKeys[i].group < lagKeys[j].group
+	})
+
+	for _, lk := range lagKeys {
+		members := lagMembers[lk]
+		if len(members) < 2 {
+			continue
+		}
+		rateSet := make(map[string]bool)
+		peerIDs := make([]string, 0, 2)
+		peerSet := make(map[string]bool)
+		for _, m := range members {
+			if strings.TrimSpace(m.portRate) != "" {
+				rateSet[strings.ToUpper(strings.TrimSpace(m.portRate))] = true
+			}
+			if !peerSet[m.peerID] {
+				peerSet[m.peerID] = true
+				peerIDs = append(peerIDs, m.peerID)
+			}
+		}
+		host := emptyFallback(devName[lk.devID], lk.devID)
+		objLabel := fmt.Sprintf("%s [%s]", host, lk.group)
+
+		if len(rateSet) > 1 {
+			var rates []string
+			for r := range rateSet {
+				rates = append(rates, r)
+			}
+			sort.Strings(rates)
+			addIssue(model.HealthCheckIssue{
+				RuleID: "R-14", RuleName: "聚合组成员速率不一致", Severity: "warning",
+				ObjectType: "device", ObjectID: lk.devID, ObjectName: objLabel,
+				Message:   fmt.Sprintf("设备 [%s] 逻辑聚合组 [%s] 包含不同速率的成员端口 (%s)，实际运行可能受限于最小速率或无法加入聚合", host, lk.group, strings.Join(rates, " / ")),
+				FixAction: "edit_link", FixLabel: "核查速率",
+			})
+		}
+
+		// Allow cross-device M-LAG Eth-Trunk terminating on 2 peers if those 2 peers have peer-link or stack-link
+		peerAnomaly := false
+		if len(peerIDs) > 2 {
+			peerAnomaly = true
+		} else if len(peerIDs) == 2 {
+			p1, p2 := canonicalPair(peerIDs[0], peerIDs[1])
+			if !haLinkedPairs[p1+"::"+p2] {
+				peerAnomaly = true
+			}
+		}
+		if peerAnomaly {
+			var pNames []string
+			for _, pid := range peerIDs {
+				pNames = append(pNames, emptyFallback(devName[pid], pid))
+			}
+			addIssue(model.HealthCheckIssue{
+				RuleID: "R-14", RuleName: "聚合组对端设备不一致", Severity: "warning",
+				ObjectType: "device", ObjectID: lk.devID, ObjectName: objLabel,
+				Message:   fmt.Sprintf("设备 [%s] 聚合组 [%s] 成员连接了多个对端设备 (%s) 且对端未配置 peer-link/stack-link，可能存在聚合号错填", host, lk.group, strings.Join(pNames, "、")),
+				FixAction: "edit_link", FixLabel: "核查聚合组",
+			})
+		}
+	}
+}
+
+func evaluateMgmtIPHealth(
+	settings *model.ProjectSettings,
+	devices []model.ProjectDevice,
+	addIssue func(model.HealthCheckIssue),
+) {
+	ipOwners := make(map[string][]model.ProjectDevice)
+	var subnetPfx netip.Prefix
+	hasSubnet := false
+	if settings != nil && strings.TrimSpace(settings.MgmtSubnetCIDR) != "" {
+		if pfx, err := netip.ParsePrefix(strings.TrimSpace(settings.MgmtSubnetCIDR)); err == nil && pfx.Addr().Is4() {
+			subnetPfx = pfx.Masked()
+			hasSubnet = true
+		}
+	}
+
+	for _, d := range devices {
+		if d.Status == "retired" {
+			continue
+		}
+		rawIP := strings.TrimSpace(d.MgmtIP)
+		if rawIP == "" {
+			continue
+		}
+		ipOnly := stripCIDRSuffix(rawIP)
+		ipOwners[ipOnly] = append(ipOwners[ipOnly], d)
+
+		if hasSubnet {
+			if addr, err := netip.ParseAddr(ipOnly); err == nil && addr.Is4() && !subnetPfx.Contains(addr) {
+				addIssue(model.HealthCheckIssue{
+					RuleID: "R-16", RuleName: "管理IP不在预设网段内", Severity: "info",
+					ObjectType: "device", ObjectID: d.ID, ObjectName: d.Hostname,
+					Message:   fmt.Sprintf("设备 [%s] 管理 IP (%s) 不在项目预设管理网段 %s 范围内", d.Hostname, d.MgmtIP, subnetPfx.String()),
+					FixAction: "edit_device", FixLabel: "核查管理IP",
+				})
+			}
+		}
+	}
+
+	var dupIPs []string
+	for ip, owners := range ipOwners {
+		if len(owners) > 1 {
+			dupIPs = append(dupIPs, ip)
+		}
+	}
+	sort.Strings(dupIPs)
+	for _, ip := range dupIPs {
+		owners := ipOwners[ip]
+		var hosts []string
+		for _, o := range owners {
+			hosts = append(hosts, o.Hostname)
+		}
+		addIssue(model.HealthCheckIssue{
+			RuleID: "R-16", RuleName: "管理 IP 冲突重复", Severity: "warning",
+			ObjectType: "device", ObjectID: owners[0].ID, ObjectName: owners[0].Hostname,
+			Message:   fmt.Sprintf("管理 IP [%s] 被多台设备重复使用 (%s)", ip, strings.Join(hosts, "、")),
+			FixAction: "edit_device", FixLabel: "修改管理IP",
+		})
+	}
 }

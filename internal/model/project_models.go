@@ -199,12 +199,14 @@ type OpticsDeviceDetailItem struct {
 
 // CablePurchaseBOMItem is Sheet 5-1 aggregated by cable_type + length + space_type.
 type CablePurchaseBOMItem struct {
-	FiberType   string   `json:"fiber_type"`
-	LengthLabel string   `json:"length_label"`
-	LengthVal   *float64 `json:"length_val"`
-	SpaceLabel  string   `json:"space_label"`
-	Count       int      `json:"count"`
-	TotalMeters float64  `json:"total_meters"`
+	FiberType     string   `json:"fiber_type"`
+	LengthLabel   string   `json:"length_label"`
+	LengthVal     *float64 `json:"length_val"`
+	SpaceLabel    string   `json:"space_label"`
+	Count         int      `json:"count"`
+	TotalMeters   float64  `json:"total_meters"`
+	PlannedMeters float64  `json:"planned_meters,omitempty"`
+	Rounded       bool     `json:"rounded,omitempty"`
 }
 
 // CrossRoomRouteItem is Sheet 5-2 trunk cable summary per undirected room pair.
@@ -250,30 +252,36 @@ type ProjectRoomItem struct {
 
 // ProjectSettings stores project-level spatial planning (regions, rooms, default rack U) and initialization state in project_meta.
 type ProjectSettings struct {
-	Regions             []string          `json:"regions"`
-	Rooms               []ProjectRoomItem `json:"rooms"`
-	DefaultRegion       string            `json:"default_region"`
-	DefaultRoom         string            `json:"default_room"`
-	DefaultRackU        int               `json:"default_rack_u"`
-	SetupCompleted      bool              `json:"setup_completed"`
-	HealthDisabledRules []string          `json:"health_disabled_rules"`
-	HostnameRegex       string            `json:"hostname_regex"`
-	MediaWarnings       []string          `json:"media_warnings,omitempty"`
+	Regions              []string             `json:"regions"`
+	Rooms                []ProjectRoomItem    `json:"rooms"`
+	DefaultRegion        string               `json:"default_region"`
+	DefaultRoom          string               `json:"default_room"`
+	DefaultRackU         int                  `json:"default_rack_u"`
+	SetupCompleted       bool                 `json:"setup_completed"`
+	HealthDisabledRules  []string             `json:"health_disabled_rules"`
+	HostnameRegex        string               `json:"hostname_regex"`
+	MgmtSubnetCIDR       string               `json:"mgmt_subnet_cidr"`
+	AutoRoundCableLength bool                 `json:"auto_round_cable_length"`
+	StandardCableLengths map[string][]float64 `json:"standard_cable_lengths,omitempty"`
+	MediaWarnings        []string             `json:"media_warnings,omitempty"`
 }
 
 // UpdateProjectSettingsRequest updates project-level regions/rooms/rack-U and cascades renames or batch rack U updates across devices, cabinets, and links.
 type UpdateProjectSettingsRequest struct {
-	Regions             []string          `json:"regions"`
-	Rooms               []ProjectRoomItem `json:"rooms"`
-	DefaultRegion       string            `json:"default_region"`
-	DefaultRoom         string            `json:"default_room"`
-	DefaultRackU        int               `json:"default_rack_u"`
-	ApplyRackUToAll     bool              `json:"apply_rack_u_to_all,omitempty"`
-	SetupCompleted      bool              `json:"setup_completed"`
-	RegionRenames       map[string]string `json:"region_renames,omitempty"`
-	RoomRenames         map[string]string `json:"room_renames,omitempty"`
-	HealthDisabledRules []string          `json:"health_disabled_rules,omitempty"`
-	HostnameRegex       string            `json:"hostname_regex,omitempty"`
+	Regions              []string             `json:"regions"`
+	Rooms                []ProjectRoomItem    `json:"rooms"`
+	DefaultRegion        string               `json:"default_region"`
+	DefaultRoom          string               `json:"default_room"`
+	DefaultRackU         int                  `json:"default_rack_u"`
+	ApplyRackUToAll      bool                 `json:"apply_rack_u_to_all,omitempty"`
+	SetupCompleted       bool                 `json:"setup_completed"`
+	RegionRenames        map[string]string    `json:"region_renames,omitempty"`
+	RoomRenames          map[string]string    `json:"room_renames,omitempty"`
+	HealthDisabledRules  []string             `json:"health_disabled_rules,omitempty"`
+	HostnameRegex        string               `json:"hostname_regex,omitempty"`
+	MgmtSubnetCIDR       string               `json:"mgmt_subnet_cidr,omitempty"`
+	AutoRoundCableLength bool                 `json:"auto_round_cable_length"`
+	StandardCableLengths map[string][]float64 `json:"standard_cable_lengths,omitempty"`
 }
 
 // TopologyRestoreOptions configures how a link-matrix Excel restores links and canvas layout.
@@ -548,4 +556,103 @@ type ExcelImportPreviewResponse struct {
 	ChassisPending int                     `json:"chassis_pending"`
 	Rows           []ExcelImportPreviewRow `json:"rows"`
 	RowErrors      []string                `json:"row_errors"`
+}
+
+// SwitchInterfaceRateResult returns the result of B3 rate switching on a port (including attached link warnings).
+type SwitchInterfaceRateResult struct {
+	Updated             bool     `json:"updated"`
+	AffectedLinkID      string   `json:"affected_link_id,omitempty"`
+	AffectedLinkSummary string   `json:"affected_link_summary,omitempty"`
+	Warnings            []string `json:"warnings,omitempty"`
+}
+
+// AllocateMgmtIPRequest specifies B6 automatic sequential management IPv4 assignment parameters.
+type AllocateMgmtIPRequest struct {
+	CIDR      string   `json:"cidr"`
+	StartIP   string   `json:"start_ip"`
+	DeviceIDs []string `json:"device_ids"`
+	Overwrite bool     `json:"overwrite"`
+}
+
+// AllocateMgmtIPItem describes one assigned management IP.
+type AllocateMgmtIPItem struct {
+	DeviceID string `json:"device_id"`
+	Hostname string `json:"hostname"`
+	MgmtIP   string `json:"mgmt_ip"`
+}
+
+// AllocateMgmtIPResult summarizes B6 management IP allocation.
+type AllocateMgmtIPResult struct {
+	AssignedCount int                  `json:"assigned_count"`
+	SkippedCount  int                  `json:"skipped_count"`
+	Assignments   []AllocateMgmtIPItem `json:"assignments"`
+}
+
+// ChangeTemplatePortMapping represents one occupied port mapping candidate when changing device template (B9).
+type ChangeTemplatePortMapping struct {
+	LinkID          string `json:"link_id"`
+	LinkSide        string `json:"link_side"` // src | dst
+	PeerSummary     string `json:"peer_summary"`
+	OldInterfaceID  string `json:"old_interface_id"`
+	OldPortName     string `json:"old_port_name"`
+	OldPortRate     string `json:"old_port_rate"`
+	OldConnector    string `json:"old_connector"`
+	NewPortName     string `json:"new_port_name"`
+	NewPortRate     string `json:"new_port_rate"`
+	NewConnector    string `json:"new_connector"`
+	MatchReason     string `json:"match_reason"` // exact | alias | role_index | manual
+}
+
+// ChangeTemplateUnmatchedLink describes an occupied link that has no automatic port match in the target template (B9).
+type ChangeTemplateUnmatchedLink struct {
+	LinkID         string `json:"link_id"`
+	LinkSide       string `json:"link_side"`
+	PeerSummary    string `json:"peer_summary"`
+	OldInterfaceID string `json:"old_interface_id"`
+	OldPortName    string `json:"old_port_name"`
+	OldPortRate    string `json:"old_port_rate"`
+	OldConnector   string `json:"old_connector"`
+	Reason         string `json:"reason"`
+}
+
+// ChangeTemplateTargetPort lists selectable ports expanded from the target template for manual override in B9 UI.
+type ChangeTemplateTargetPort struct {
+	PortName       string   `json:"port_name"`
+	Connector      string   `json:"connector"`
+	PortRate       string   `json:"port_rate"`
+	SupportedRates []string `json:"supported_rates"`
+	PortRole       string   `json:"port_role"`
+}
+
+// ChangeTemplatePreview previews impact and port migration mapping before changing a device's template (B9).
+type ChangeTemplatePreview struct {
+	DeviceID             string                        `json:"device_id"`
+	Hostname             string                        `json:"hostname"`
+	OldModel             string                        `json:"old_model"`
+	OldUHeight           int                           `json:"old_u_height"`
+	NewTemplateID        string                        `json:"new_template_id"`
+	NewModel             string                        `json:"new_model"`
+	NewUHeight           int                           `json:"new_u_height"`
+	TargetIsChassis      bool                          `json:"target_is_chassis"`
+	CanMigrateSafely     bool                          `json:"can_migrate_safely"`
+	MatchedMappings      []ChangeTemplatePortMapping   `json:"matched_mappings"`
+	UnmatchedLinks       []ChangeTemplateUnmatchedLink `json:"unmatched_links"`
+	AvailableTargetPorts []ChangeTemplateTargetPort    `json:"available_target_ports"`
+	Warnings             []string                      `json:"warnings"`
+}
+
+// ChangeDeviceTemplateRequest commits a B9 device model/template change.
+type ChangeDeviceTemplateRequest struct {
+	NewTemplateID        string            `json:"new_template_id"`
+	ManualMappings       map[string]string `json:"manual_mappings,omitempty"` // old_interface_id -> new_port_name
+	UpdateUHeight        bool              `json:"update_u_height"`
+	DeleteUnmatchedLinks bool              `json:"delete_unmatched_links"`
+}
+
+// ChangeTemplateResult returns the migrated device and summary counts (B9).
+type ChangeTemplateResult struct {
+	Device        *ProjectDevice `json:"device"`
+	MigratedLinks int            `json:"migrated_links"`
+	DeletedLinks  int            `json:"deleted_links"`
+	Warnings      []string       `json:"warnings"`
 }

@@ -137,10 +137,11 @@ func TestOpenGlobalDB_SeedsMediaDictsAndSetsVersion(t *testing.T) {
 		t.Fatalf("expected global user_version=%d, got %d", config.GlobalSchemaVersion, ver)
 	}
 
-	var opticCount, fiberCount int
+	var opticCount, fiberCount, aliasCount int
 	_ = db.QueryRow(`SELECT COUNT(*) FROM optic_module_dict`).Scan(&opticCount)
 	_ = db.QueryRow(`SELECT COUNT(*) FROM fiber_type_dict`).Scan(&fiberCount)
-	if opticCount < 20 || fiberCount < 15 {
-		t.Fatalf("expected seeded media dicts, got optics=%d fibers=%d", opticCount, fiberCount)
+	_ = db.QueryRow(`SELECT COUNT(*) FROM port_alias_dict`).Scan(&aliasCount)
+	if opticCount < 20 || fiberCount < 15 || aliasCount < 20 {
+		t.Fatalf("expected seeded dicts, got optics=%d fibers=%d aliases=%d", opticCount, fiberCount, aliasCount)
 	}
 }

@@ -93,7 +93,7 @@ func (s *LLDExportService) GenerateLLDWorkbook(projectID string, opts LLDExportO
 		return nil, "", err
 	}
 	// G2: Reuse already-loaded links & entities without re-querying DB
-	bom := BuildBOMSummaryFromLinks(links)
+	bom := BuildBOMSummaryFromLinksWithSettings(links, settings)
 	var opticMap map[string]model.OpticModuleDict
 	var fiberMap map[string]model.FiberTypeDict
 	if s.devCenter != nil {
@@ -553,15 +553,19 @@ func (s *LLDExportService) buildSheet5CablesBOM(f *excelize.File, sheet string, 
 		if cp.LengthVal != nil {
 			metersCell = cp.TotalMeters
 		}
+		lenCell := cp.LengthLabel
+		if cp.Rounded {
+			lenCell = fmt.Sprintf("%s (归整)", cp.LengthLabel)
+		}
 		var vals []any
 		if withSpare {
 			sp := calcSpareCount(cp.Count, spareRatio)
 			pur := cp.Count + sp
 			totalSpare += sp
 			totalPurchase += pur
-			vals = []any{idx + 1, cp.FiberType, cp.LengthLabel, cp.SpaceLabel, cp.Count, sp, pur, metersCell}
+			vals = []any{idx + 1, cp.FiberType, lenCell, cp.SpaceLabel, cp.Count, sp, pur, metersCell}
 		} else {
-			vals = []any{idx + 1, cp.FiberType, cp.LengthLabel, cp.SpaceLabel, cp.Count, metersCell}
+			vals = []any{idx + 1, cp.FiberType, lenCell, cp.SpaceLabel, cp.Count, metersCell}
 		}
 		for cIdx, v := range vals {
 			col, _ := excelize.ColumnNumberToName(cIdx + 1)

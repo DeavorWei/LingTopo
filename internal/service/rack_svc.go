@@ -62,19 +62,31 @@ func EnsureProjectCabinetsMaterializedTx(q interface {
 
 // BatchUpdateProjectRackUTx updates project_meta default rack U and batch-updates all cabinets in the project.
 func BatchUpdateProjectRackUTx(tx *sql.Tx, totalU int) (int64, error) {
-	if err := ValidateRackU(totalU); err != nil {
+	return BatchUpdateProjectRackUSmartTx(tx, 0, totalU, true)
+}
+
+// BatchUpdateProjectRackUSmartTx updates project default rack U and selectively updates cabinets (B8):
+// when applyToAll is false and oldDefaultU > 0, only cabinets matching oldDefaultU are updated so manually customized cabinets stay intact.
+func BatchUpdateProjectRackUSmartTx(tx *sql.Tx, oldDefaultU, targetU int, applyToAll bool) (int64, error) {
+	if err := ValidateRackU(targetU); err != nil {
 		return 0, err
 	}
-	if err := EnsureProjectCabinetsMaterializedTx(tx, totalU); err != nil {
+	if err := EnsureProjectCabinetsMaterializedTx(tx, targetU); err != nil {
 		return 0, err
 	}
 	if _, err := tx.Exec(
 		`INSERT INTO project_meta(key, value) VALUES('settings_default_rack_u', ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value`,
-		strconv.Itoa(totalU),
+		strconv.Itoa(targetU),
 	); err != nil {
 		return 0, err
 	}
-	res, err := tx.Exec(`UPDATE project_cabinets SET total_u = ?`, totalU)
+	var res sql.Result
+	var err error
+	if applyToAll || oldDefaultU <= 0 {
+		res, err = tx.Exec(`UPDATE project_cabinets SET total_u = ?`, targetU)
+	} else {
+		res, err = tx.Exec(`UPDATE project_cabinets SET total_u = ? WHERE total_u = ?`, targetU, oldDefaultU)
+	}
 	if err != nil {
 		return 0, err
 	}
@@ -359,8 +371,8 @@ func (s *RackService) ListRacks(projectID string) ([]model.ProjectCabinet, error
 	return cabinets, nil
 }
 
-// UpdateCabinet modifies cabinet total_u (4~60), sort_order, or remark.
-func (s *RackService) UpdateCabinet(projectID, cabinetID string, totalU, sortOrder int, remark string) error {
+// UpdateCabinet modifies cabinet total_u (4~60), sort_order, or remark with B8 shrink-overflow guard unless force is true.
+func (s *RackService) UpdateCabinet(projectID, cabinetID string, totalU, sortOrder int, remark string, force ...bool) error {
 	if err := ValidateRackU(totalU); err != nil {
 		return err
 	}
@@ -368,6 +380,55 @@ func (s *RackService) UpdateCabinet(projectID, cabinetID string, totalU, sortOrd
 	if err != nil {
 		return err
 	}
+
+	var cabRegion, cabRoom, cabName string
+	err = pdb.QueryRow(`SELECT region, room, cabinet FROM project_cabinets WHERE id = ?`, cabinetID).
+		Scan(&cabRegion, &cabRoom, &cabName)
+	if err == sql.ErrNoRows {
+		return fmt.Errorf("未找到指定机柜记录")
+	}
+	if err != nil {
+		return err
+	}
+
+	forceShrink := len(force) > 0 && force[0]
+	if !forceShrink {
+		dRows, err := pdb.Query(`
+			SELECT hostname, u_start, u_height FROM project_devices
+			WHERE COALESCE(NULLIF(TRIM(region), ''), '默认区域') = ?
+			  AND TRIM(room) = ?
+			  AND TRIM(cabinet) = ?
+			  AND u_start IS NOT NULL
+			ORDER BY u_start DESC
+		`, cabRegion, cabRoom, cabName)
+		if err != nil {
+			return err
+		}
+		var overflows []string
+		highestU := 0
+		for dRows.Next() {
+			var host string
+			var us, uh int
+			if dRows.Scan(&host, &us, &uh) == nil {
+				if uh < 1 {
+					uh = 1
+				}
+				uEnd := us + uh - 1
+				if uEnd > totalU {
+					if uEnd > highestU {
+						highestU = uEnd
+					}
+					overflows = append(overflows, fmt.Sprintf("%s(%s)", host, model.FormatURange(&us, uh)))
+				}
+			}
+		}
+		dRows.Close()
+		if len(overflows) > 0 {
+			return fmt.Errorf("缩容保护：机柜 [%s-%s] 当前最高已占至 U%d（超出目标 %dU），涉及设备：%s。请先调整设备 U 位或开启强制缩小",
+				cabRoom, cabName, highestU, totalU, strings.Join(overflows, "、"))
+		}
+	}
+
 	res, err := pdb.Exec(`UPDATE project_cabinets SET total_u=?, sort_order=?, remark=? WHERE id=?`,
 		totalU, sortOrder, remark, cabinetID)
 	if err != nil {
@@ -380,8 +441,8 @@ func (s *RackService) UpdateCabinet(projectID, cabinetID string, totalU, sortOrd
 	return nil
 }
 
-// BatchUpdateTotalU sets the project default rack U height and batch-updates all cabinets in the project.
-func (s *RackService) BatchUpdateTotalU(projectID string, totalU int) (int64, error) {
+// BatchUpdateTotalU sets the project default rack U height and batch-updates cabinets in the project.
+func (s *RackService) BatchUpdateTotalU(projectID string, totalU int, onlyDefault ...bool) (int64, error) {
 	if err := ValidateRackU(totalU); err != nil {
 		return 0, err
 	}
@@ -395,7 +456,9 @@ func (s *RackService) BatchUpdateTotalU(projectID string, totalU int) (int64, er
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	affected, err := BatchUpdateProjectRackUTx(tx, totalU)
+	onlyDef := len(onlyDefault) > 0 && onlyDefault[0]
+	oldDef := GetProjectDefaultRackU(tx)
+	affected, err := BatchUpdateProjectRackUSmartTx(tx, oldDef, totalU, !onlyDef)
 	if err != nil {
 		return 0, err
 	}

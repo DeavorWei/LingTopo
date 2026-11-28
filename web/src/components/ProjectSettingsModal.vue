@@ -131,14 +131,14 @@
         <section class="cfg-card">
           <div class="cfg-head">
             <strong>3. 项目机柜 U 高 (Rack U Height)</strong>
-            <span class="preset-lbl">默认新建机柜高度，调整后将批量更新当前项目机柜</span>
+            <span class="preset-lbl">更改默认 U 高时仅同步原默认机柜，保留单独定制机柜</span>
           </div>
 
           <RackUHeightPicker v-model="defaultRackU" />
 
           <div v-if="!initMode" class="rack-u-sync-row">
             <n-checkbox v-model:checked="applyRackUToAll">
-              保存时同步批量调整当前项目全部机柜 U 高为 {{ defaultRackU }}U
+              同时强制覆盖已单独定制过 U 高的机柜（统一重置为 {{ defaultRackU }}U）
             </n-checkbox>
           </div>
         </section>
@@ -191,8 +191,54 @@
         </n-form>
       </div>
 
-      <!-- Tab 3: Health Check Rules & Naming Regex (A1) -->
+      <!-- Tab 3: Health Check Rules, Mgmt Subnet & Cable Rounding (A1 / B4 / B6) -->
       <div v-if="!initMode && activeTab === 'health'" class="health-panel">
+        <section class="cfg-card" style="margin-bottom: 12px">
+          <div class="cfg-head">
+            <strong>管理网段规划 (B6)</strong>
+            <span class="preset-lbl">用于 R-16 网段核查与自动顺序分配设备管理 IP</span>
+          </div>
+          <div class="add-row">
+            <n-input
+              v-model:value="mgmtSubnetCIDR"
+              size="small"
+              clearable
+              placeholder="例如：10.10.0.0/24"
+              style="flex: 1"
+            />
+            <n-button size="small" secondary type="primary" :loading="allocatingIP" @click="quickAllocateMgmtIP">
+              按此网段分配空缺管理 IP
+            </n-button>
+          </div>
+        </section>
+
+        <section class="cfg-card" style="margin-bottom: 12px">
+          <div class="cfg-head">
+            <strong>线缆采购标准长度归整 (B4)</strong>
+            <n-switch v-model:value="autoRoundCableLength" size="small">
+              <template #checked>BOM 自动向上归整至标准规格</template>
+              <template #unchecked>按规划实际长度汇总</template>
+            </n-switch>
+          </div>
+          <n-grid :cols="3" :x-gap="10" :y-gap="8">
+            <n-form-item-gi label="DAC 高速铜缆 (m)" :show-feedback="false">
+              <n-input v-model:value="stdLengthsText.dac" size="small" placeholder="1,2,3,5,7" />
+            </n-form-item-gi>
+            <n-form-item-gi label="AOC 有源光缆 (m)" :show-feedback="false">
+              <n-input v-model:value="stdLengthsText.aoc" size="small" placeholder="3,5,7,10,15,20,30" />
+            </n-form-item-gi>
+            <n-form-item-gi label="专用堆叠线 (m)" :show-feedback="false">
+              <n-input v-model:value="stdLengthsText.stack_cable" size="small" placeholder="1,2,3,5" />
+            </n-form-item-gi>
+            <n-form-item-gi label="光纤跳线 (m)" :show-feedback="false">
+              <n-input v-model:value="stdLengthsText.fiber" size="small" placeholder="1,2,3,5,7,10,15,20,30,50,80,100" />
+            </n-form-item-gi>
+            <n-form-item-gi label="网线 / Console (m)" :span="2" :show-feedback="false">
+              <n-input v-model:value="stdLengthsText.copper" size="small" placeholder="1,2,3,5,10,15,20,30,50" />
+            </n-form-item-gi>
+          </n-grid>
+        </section>
+
         <section class="cfg-card" style="margin-bottom: 12px">
           <div class="cfg-head">
             <strong>设备主机名命名规范正则 (R-18)</strong>
@@ -258,6 +304,7 @@ import {
   NFormItemGi,
   NGrid,
   NCheckbox,
+  NSwitch,
   useMessage,
   type DataTableColumns
 } from 'naive-ui'
@@ -313,14 +360,61 @@ const healthRuleCatalog = [
   { id: 'R-08', label: '模块/光纤/连接器不一致', severity: 'error', sevLabel: '错误' },
   { id: 'R-09', label: '两端模块或速率不匹配', severity: 'error', sevLabel: '错误' },
   { id: 'R-10', label: '光口链路未填模块型号', severity: 'warning', sevLabel: '警告' },
+  { id: 'R-11', label: 'M-LAG缺少双主检测(DAD)', severity: 'warning', sevLabel: '警告' },
+  { id: 'R-12', label: 'DAD孤立缺少peer-link', severity: 'warning', sevLabel: '警告' },
+  { id: 'R-13', label: '堆叠链路单链路无冗余', severity: 'warning', sevLabel: '警告' },
+  { id: 'R-14', label: '聚合组速率/对端一致性异常', severity: 'warning', sevLabel: '警告' },
   { id: 'R-15', label: '孤立设备或单上联', severity: 'info', sevLabel: '提示' },
+  { id: 'R-16', label: '管理IP重复或跨出预设网段', severity: 'warning', sevLabel: '警告' },
   { id: 'R-17', label: '设备未入画布', severity: 'info', sevLabel: '提示' },
   { id: 'R-18', label: '命名不符合规范', severity: 'info', sevLabel: '提示' },
   { id: 'R-19', label: '端口耗尽', severity: 'info', sevLabel: '提示' },
-  { id: 'R-20', label: '未接入带外管理', severity: 'info', sevLabel: '提示' }
+  { id: 'R-20', label: '未接入带外管理', severity: 'info', sevLabel: '提示' },
+  { id: 'R-21', label: '成品线缆非标或超长', severity: 'info', sevLabel: '提示' }
 ]
 const disabledHealthRules = ref<string[]>([])
 const hostnameRegex = ref('')
+const mgmtSubnetCIDR = ref('')
+const allocatingIP = ref(false)
+const autoRoundCableLength = ref(false)
+const stdLengthsText = reactive<Record<string, string>>({
+  dac: '1,2,3,5,7',
+  aoc: '3,5,7,10,15,20,30',
+  stack_cable: '1,2,3,5',
+  fiber: '1,2,3,5,7,10,15,20,30,50,80,100',
+  copper: '1,2,3,5,10,15,20,30,50'
+})
+
+function parseLengthNums(raw: string): number[] {
+  return raw
+    .split(/[,，\s]+/)
+    .map((x) => Number(x.trim()))
+    .filter((n) => !Number.isNaN(n) && n > 0)
+    .sort((a, b) => a - b)
+}
+
+async function quickAllocateMgmtIP() {
+  if (!effectivePid.value) return
+  if (!mgmtSubnetCIDR.value.trim()) {
+    message.warning('请先填写默认管理网段 CIDR（例如 10.10.0.0/24）')
+    return
+  }
+  allocatingIP.value = true
+  try {
+    const res = await api.allocateMgmtIP(effectivePid.value, {
+      cidr: mgmtSubnetCIDR.value.trim(),
+      overwrite: false
+    })
+    if (store.currentProject?.id === effectivePid.value) {
+      await store.reloadProjectAll()
+    }
+    message.success(`管理 IP 分配完成：新增分配 ${res.assigned_count} 台，跳过已有/退网设备 ${res.skipped_count} 台`)
+  } catch (e: any) {
+    message.error(e.message)
+  } finally {
+    allocatingIP.value = false
+  }
+}
 
 function toggleHealthRule(ruleId: string, enabled: boolean) {
   const idx = disabledHealthRules.value.indexOf(ruleId)
@@ -584,6 +678,14 @@ watch(
       applyRackUToAll.value = false
       disabledHealthRules.value = [...(settings.health_disabled_rules || [])]
       hostnameRegex.value = settings.hostname_regex || ''
+      mgmtSubnetCIDR.value = settings.mgmt_subnet_cidr || ''
+      autoRoundCableLength.value = !!settings.auto_round_cable_length
+      const std = settings.standard_cable_lengths || {}
+      stdLengthsText.dac = (std.dac?.length ? std.dac : [1, 2, 3, 5, 7]).join(',')
+      stdLengthsText.aoc = (std.aoc?.length ? std.aoc : [3, 5, 7, 10, 15, 20, 30]).join(',')
+      stdLengthsText.stack_cable = (std.stack_cable?.length ? std.stack_cable : [1, 2, 3, 5]).join(',')
+      stdLengthsText.fiber = (std.fiber?.length ? std.fiber : [1, 2, 3, 5, 7, 10, 15, 20, 30, 50, 80, 100]).join(',')
+      stdLengthsText.copper = (std.copper?.length ? std.copper : [1, 2, 3, 5, 10, 15, 20, 30, 50]).join(',')
 
       if (proj) {
         metaForm.name = proj.name
@@ -600,12 +702,6 @@ watch(
     }
   }
 )
-
-watch(defaultRackU, (val) => {
-  if (!props.initMode && val !== loadedDefaultRackU.value) {
-    applyRackUToAll.value = true
-  }
-})
 
 function buildRenames() {
   const regionRenames: Record<string, string> = {}
@@ -658,18 +754,28 @@ async function saveSettings() {
   saving.value = true
   try {
     const pid = effectivePid.value
+    const stdPayload: Record<string, number[]> = {
+      dac: parseLengthNums(stdLengthsText.dac),
+      aoc: parseLengthNums(stdLengthsText.aoc),
+      stack_cable: parseLengthNums(stdLengthsText.stack_cable),
+      fiber: parseLengthNums(stdLengthsText.fiber),
+      copper: parseLengthNums(stdLengthsText.copper)
+    }
     const savedSettings = await api.updateProjectSettings(pid, {
       regions,
       rooms,
       default_region: defaultRegion.value || '',
       default_room: defaultRoom.value || '',
       default_rack_u: defaultRackU.value,
-      apply_rack_u_to_all: applyRackUToAll.value || defaultRackU.value !== loadedDefaultRackU.value,
+      apply_rack_u_to_all: applyRackUToAll.value,
       setup_completed: true,
       region_renames: regionRenames,
       room_renames: roomRenames,
       health_disabled_rules: disabledHealthRules.value,
-      hostname_regex: hostnameRegex.value.trim()
+      hostname_regex: hostnameRegex.value.trim(),
+      mgmt_subnet_cidr: mgmtSubnetCIDR.value.trim(),
+      auto_round_cable_length: autoRoundCableLength.value,
+      standard_cable_lengths: stdPayload
     })
     if (!props.initMode && metaForm.name.trim()) {
       await api.updateProject(pid, {

@@ -256,6 +256,7 @@
         <BottomTablesDrawer
           ref="tablesDrawerRef"
           @edit-device="openEditDeviceDialog"
+          @change-template="openChangeTemplateModal"
           @config-chassis="openChassisCardConfig"
           @create-link="openCreateLinkModal('', '')"
           @create-mgmt-link="(did: string) => openCreateLinkModal(did, '')"
@@ -426,6 +427,9 @@
           <div class="insp-secondary-actions">
             <n-button size="tiny" secondary type="info" @click="openPortPanelModal(store.selectedDevice)">
               端口面板
+            </n-button>
+            <n-button size="tiny" secondary @click="openChangeTemplateModal(store.selectedDevice)">
+              更换机型
             </n-button>
             <n-button
               v-if="store.selectedDevice.form_factor === 'chassis'"
@@ -607,6 +611,7 @@
       @edit-link="openEditLinkModal"
       @focus-device="(did: string) => canvasRef?.focusDevice(did)"
     />
+    <ChangeDeviceTemplateModal v-model="changeTemplateVisible" :device="changeTemplateDevice" />
 
     <!-- LLD Export Options Modal (A1 + A2) -->
     <n-modal v-model:show="lldExportModalVisible" preset="card" title="导出 Excel LLD 交付台账" style="width: min(520px, 92vw)">
@@ -696,6 +701,7 @@ import BackupRecycleModal from '@/components/BackupRecycleModal.vue'
 import DevicePortPanelModal from '@/components/DevicePortPanelModal.vue'
 import BatchCreateDevicesModal from '@/components/BatchCreateDevicesModal.vue'
 import ExcelImportPreviewModal from '@/components/ExcelImportPreviewModal.vue'
+import ChangeDeviceTemplateModal from '@/components/ChangeDeviceTemplateModal.vue'
 import { NODE_COLOR_PRESETS } from '@/utils/canvas_theme'
 import type {
   DeviceStatus,
@@ -725,6 +731,13 @@ const savingInsp = ref(false)
 const healthDrawerVisible = ref(false)
 const backupModalVisible = ref(false)
 const batchCreateVisible = ref(false)
+const changeTemplateVisible = ref(false)
+const changeTemplateDevice = ref<ProjectDevice | null>(null)
+
+function openChangeTemplateModal(dev: ProjectDevice) {
+  changeTemplateDevice.value = dev
+  changeTemplateVisible.value = true
+}
 const excelPreviewVisible = ref(false)
 const excelPreviewData = ref<ExcelImportPreviewResponse | null>(null)
 const pendingExcelFile = ref<File | null>(null)

@@ -93,6 +93,16 @@ CREATE TABLE IF NOT EXISTS fiber_type_dict (
 );
 `
 
+const globalV3DDL = `
+CREATE TABLE IF NOT EXISTS port_alias_dict (
+    alias      TEXT PRIMARY KEY,
+    canonical  TEXT NOT NULL,
+    vendor     TEXT NOT NULL DEFAULT 'Generic',
+    is_builtin INTEGER NOT NULL DEFAULT 0,
+    remark     TEXT NOT NULL DEFAULT ''
+);
+`
+
 // OpenGlobalDB opens and migrates ./lingTopoData/db/global.db, seeding standard builtin data.
 func OpenGlobalDB(dbPath string) (*sql.DB, error) {
 	db, err := sql.Open("sqlite", dbPath)

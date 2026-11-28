@@ -3,6 +3,7 @@ package api
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"io/fs"
@@ -403,6 +404,121 @@ func NewRouter(deps *ServerDeps) *gin.Engine {
 				deps.WSHub.BroadcastProjectUpdate("", c.GetHeader("X-Client-ID"), "fiber_dict_updated", "device_center")
 				okResp(c, gin.H{"deleted": true})
 			})
+
+			// B7: Multi-vendor Port Aliases CRUD
+			dc.GET("/port-aliases", func(c *gin.Context) {
+				list, err := deps.DevCenter.ListPortAliases()
+				if err != nil {
+					errResp(c, http.StatusInternalServerError, err)
+					return
+				}
+				okResp(c, list)
+			})
+
+			dc.POST("/port-aliases", func(c *gin.Context) {
+				var req model.PortAliasDict
+				if err := c.ShouldBindJSON(&req); err != nil {
+					errResp(c, http.StatusBadRequest, err)
+					return
+				}
+				saved, err := deps.DevCenter.SavePortAlias(&req)
+				if err != nil {
+					errResp(c, http.StatusBadRequest, err)
+					return
+				}
+				deps.WSHub.BroadcastProjectUpdate("", c.GetHeader("X-Client-ID"), "port_alias_updated", "device_center")
+				okResp(c, saved)
+			})
+
+			dc.DELETE("/port-aliases", func(c *gin.Context) {
+				if err := deps.DevCenter.DeletePortAlias(c.Query("alias")); err != nil {
+					errResp(c, http.StatusBadRequest, err)
+					return
+				}
+				deps.WSHub.BroadcastProjectUpdate("", c.GetHeader("X-Client-ID"), "port_alias_updated", "device_center")
+				okResp(c, gin.H{"deleted": true})
+			})
+
+			// C4: JSON Pack Export / Import & Spec Text Quick Builder
+			dc.GET("/export-pack", func(c *gin.Context) {
+				includeBuiltin := c.Query("include_builtin") == "1" || c.Query("include_builtin") == "true"
+				pack, err := deps.DevCenter.ExportDeviceCenterPack(includeBuiltin)
+				if err != nil {
+					errResp(c, http.StatusInternalServerError, err)
+					return
+				}
+				raw, err := json.MarshalIndent(pack, "", "  ")
+				if err != nil {
+					errResp(c, http.StatusInternalServerError, err)
+					return
+				}
+				c.Header("Content-Disposition", `attachment; filename="LingTopo_DeviceCenter_Pack.json"`)
+				c.Data(http.StatusOK, "application/json; charset=utf-8", raw)
+			})
+
+			dc.POST("/import-pack", func(c *gin.Context) {
+				overwrite := c.Query("overwrite") == "1" || c.Query("overwrite") == "true" || c.PostForm("overwrite") == "true"
+				var pack model.DeviceCenterPack
+				if fh, err := c.FormFile("file"); err == nil && fh != nil {
+					f, fErr := fh.Open()
+					if fErr != nil {
+						errResp(c, http.StatusBadRequest, fErr)
+						return
+					}
+					defer f.Close()
+					raw, rErr := io.ReadAll(io.LimitReader(f, 16*1024*1024))
+					if rErr != nil {
+						errResp(c, http.StatusBadRequest, rErr)
+						return
+					}
+					if err := json.Unmarshal(raw, &pack); err != nil {
+						errResp(c, http.StatusBadRequest, fmt.Errorf("JSON 设备库数据包解析失败: %w", err))
+						return
+					}
+				} else {
+					var wrapper struct {
+						Pack      *model.DeviceCenterPack `json:"pack"`
+						Overwrite bool                    `json:"overwrite"`
+					}
+					raw, rErr := io.ReadAll(io.LimitReader(c.Request.Body, 16*1024*1024))
+					if rErr != nil {
+						errResp(c, http.StatusBadRequest, rErr)
+						return
+					}
+					if json.Unmarshal(raw, &wrapper) == nil && wrapper.Pack != nil {
+						pack = *wrapper.Pack
+						if wrapper.Overwrite {
+							overwrite = true
+						}
+					} else if err := json.Unmarshal(raw, &pack); err != nil {
+						errResp(c, http.StatusBadRequest, fmt.Errorf("JSON 设备库数据包解析失败: %w", err))
+						return
+					}
+				}
+				res, err := deps.DevCenter.ImportDeviceCenterPack(&pack, overwrite)
+				if err != nil {
+					errResp(c, http.StatusBadRequest, err)
+					return
+				}
+				deps.WSHub.BroadcastProjectUpdate("", c.GetHeader("X-Client-ID"), "device_pack_imported", "device_center")
+				okResp(c, res)
+			})
+
+			dc.POST("/parse-spec-text", func(c *gin.Context) {
+				var req struct {
+					SpecText string `json:"spec_text"`
+				}
+				if err := c.ShouldBindJSON(&req); err != nil {
+					errResp(c, http.StatusBadRequest, err)
+					return
+				}
+				groups, warnings, err := deps.DevCenter.ParseSpecTextToPortGroups(req.SpecText)
+				if err != nil {
+					errResp(c, http.StatusBadRequest, err)
+					return
+				}
+				okResp(c, gin.H{"port_groups": groups, "warnings": warnings})
+			})
 		}
 
 		// 6. Per-Project Isolated Scope Endpoints (/api/v1/projects/:pid/...)
@@ -529,6 +645,23 @@ func NewRouter(deps *ServerDeps) *gin.Engine {
 				okResp(c, res)
 			})
 
+			// B6: Sequential management IP auto-allocation
+			proj.POST("/devices/allocate-mgmt-ip", func(c *gin.Context) {
+				var req model.AllocateMgmtIPRequest
+				if err := c.ShouldBindJSON(&req); err != nil {
+					errResp(c, http.StatusBadRequest, err)
+					return
+				}
+				pid := c.Param("pid")
+				res, err := deps.DeviceSvc.AllocateMgmtIPs(pid, req)
+				if err != nil {
+					errResp(c, http.StatusBadRequest, err)
+					return
+				}
+				deps.WSHub.BroadcastProjectUpdate(pid, c.GetHeader("X-Client-ID"), "mgmt_ip_allocated", "devices", "racks")
+				okResp(c, res)
+			})
+
 			proj.POST("/devices", func(c *gin.Context) {
 				var req service.CreateDeviceRequest
 				if err := c.ShouldBindJSON(&req); err != nil {
@@ -634,6 +767,39 @@ func NewRouter(deps *ServerDeps) *gin.Engine {
 				okResp(c, dev)
 			})
 
+			// B9: Change device template / model migration
+			proj.POST("/devices/:id/change-template/preview", func(c *gin.Context) {
+				var req struct {
+					NewTemplateID string `json:"new_template_id"`
+				}
+				if err := c.ShouldBindJSON(&req); err != nil {
+					errResp(c, http.StatusBadRequest, err)
+					return
+				}
+				preview, err := deps.DeviceSvc.PreviewChangeDeviceTemplate(c.Param("pid"), c.Param("id"), req.NewTemplateID)
+				if err != nil {
+					errResp(c, http.StatusBadRequest, err)
+					return
+				}
+				okResp(c, preview)
+			})
+
+			proj.POST("/devices/:id/change-template", func(c *gin.Context) {
+				var req model.ChangeDeviceTemplateRequest
+				if err := c.ShouldBindJSON(&req); err != nil {
+					errResp(c, http.StatusBadRequest, err)
+					return
+				}
+				pid := c.Param("pid")
+				res, err := deps.DeviceSvc.ChangeDeviceTemplate(pid, c.Param("id"), req)
+				if err != nil {
+					errResp(c, http.StatusBadRequest, err)
+					return
+				}
+				deps.WSHub.BroadcastProjectUpdate(pid, c.GetHeader("X-Client-ID"), "device_template_changed", "devices", "links", "racks", "bom")
+				okResp(c, res)
+			})
+
 			proj.GET("/devices/:id/interfaces", func(c *gin.Context) {
 				list, err := deps.DeviceSvc.ListDeviceInterfaces(c.Param("pid"), c.Param("id"))
 				if err != nil {
@@ -645,19 +811,34 @@ func NewRouter(deps *ServerDeps) *gin.Engine {
 
 			proj.PATCH("/interfaces/:iid", func(c *gin.Context) {
 				var req struct {
-					PortRate string `json:"port_rate"`
+					PortRate      string `json:"port_rate"`
+					ConfirmLinked bool   `json:"confirm_linked"`
 				}
 				if err := c.ShouldBindJSON(&req); err != nil {
 					errResp(c, http.StatusBadRequest, err)
 					return
 				}
 				pid := c.Param("pid")
-				if err := deps.DeviceSvc.SwitchInterfaceRate(pid, c.Param("iid"), req.PortRate); err != nil {
+				res, err := deps.DeviceSvc.SwitchInterfaceRateWithConfirm(pid, c.Param("iid"), req.PortRate, req.ConfirmLinked)
+				if err != nil {
+					var linkedErr *service.ErrLinkedPortRateSwitch
+					if errors.As(err, &linkedErr) {
+						c.JSON(http.StatusConflict, gin.H{
+							"code":    -1,
+							"message": linkedErr.Message,
+							"data": gin.H{
+								"requires_confirm":      true,
+								"affected_link_id":      linkedErr.AffectedLinkID,
+								"affected_link_summary": linkedErr.AffectedLinkSummary,
+							},
+						})
+						return
+					}
 					errResp(c, http.StatusBadRequest, err)
 					return
 				}
 				deps.WSHub.BroadcastProjectUpdate(pid, c.GetHeader("X-Client-ID"), "interface_rate_switched", "links", "bom")
-				okResp(c, gin.H{"updated": true})
+				okResp(c, res)
 			})
 
 			// Project Links & Multi-Dimensional Batch Cable Length Adjustment
@@ -809,13 +990,14 @@ func NewRouter(deps *ServerDeps) *gin.Engine {
 					TotalU    int    `json:"total_u"`
 					SortOrder int    `json:"sort_order"`
 					Remark    string `json:"remark"`
+					Force     bool   `json:"force"`
 				}
 				if err := c.ShouldBindJSON(&req); err != nil {
 					errResp(c, http.StatusBadRequest, err)
 					return
 				}
 				pid := c.Param("pid")
-				if err := deps.RackSvc.UpdateCabinet(pid, c.Param("id"), req.TotalU, req.SortOrder, req.Remark); err != nil {
+				if err := deps.RackSvc.UpdateCabinet(pid, c.Param("id"), req.TotalU, req.SortOrder, req.Remark, req.Force); err != nil {
 					errResp(c, http.StatusBadRequest, err)
 					return
 				}
@@ -825,14 +1007,15 @@ func NewRouter(deps *ServerDeps) *gin.Engine {
 
 			proj.PATCH("/racks/batch-u", func(c *gin.Context) {
 				var req struct {
-					TotalU int `json:"total_u"`
+					TotalU      int  `json:"total_u"`
+					OnlyDefault bool `json:"only_default"`
 				}
 				if err := c.ShouldBindJSON(&req); err != nil {
 					errResp(c, http.StatusBadRequest, err)
 					return
 				}
 				pid := c.Param("pid")
-				affected, err := deps.RackSvc.BatchUpdateTotalU(pid, req.TotalU)
+				affected, err := deps.RackSvc.BatchUpdateTotalU(pid, req.TotalU, req.OnlyDefault)
 				if err != nil {
 					errResp(c, http.StatusBadRequest, err)
 					return

@@ -122,7 +122,7 @@
 
 <script setup lang="ts">
 import { ref, computed } from 'vue'
-import { NDrawer, NDrawerContent, NRadioGroup, NRadioButton, NPopover, NButton, NModal, useMessage } from 'naive-ui'
+import { NDrawer, NDrawerContent, NRadioGroup, NRadioButton, NPopover, NButton, NModal, useMessage, useDialog } from 'naive-ui'
 import { AlertTriangle } from 'lucide-vue-next'
 import RackUHeightPicker from '@/components/RackUHeightPicker.vue'
 import { useWorkspaceStore } from '@/stores/workspace'
@@ -134,6 +134,7 @@ const emit = defineEmits<{ (e: 'update:modelValue', v: boolean): void }>()
 
 const store = useWorkspaceStore()
 const message = useMessage()
+const dialog = useDialog()
 const selectedRoom = ref('')
 const batchUModalVisible = ref(false)
 const batchRackU = ref(42)
@@ -206,8 +207,9 @@ function deviceColorClass(dv: RackDeviceSlot): string {
 
 async function changeCabinetTotalU(cab: ProjectCabinet, newTotalU: number) {
   if (!store.currentProject || newTotalU === cab.total_u) return
+  const pid = store.currentProject.id
   try {
-    await api.updateRack(store.currentProject.id, cab.id, {
+    await api.updateRack(pid, cab.id, {
       total_u: newTotalU,
       sort_order: cab.sort_order,
       remark: cab.remark
@@ -215,6 +217,29 @@ async function changeCabinetTotalU(cab: ProjectCabinet, newTotalU: number) {
     await store.reloadProjectAll()
     message.success(`机柜 ${cab.cabinet} 高度已更新为 ${newTotalU}U`)
   } catch (e: any) {
+    if (String(e.message || '').includes('缩容保护')) {
+      dialog.warning({
+        title: '机柜缩容安全保护',
+        content: e.message,
+        positiveText: '仍要强制缩小 (标红冲突)',
+        negativeText: '取消',
+        onPositiveClick: async () => {
+          try {
+            await api.updateRack(pid, cab.id, {
+              total_u: newTotalU,
+              sort_order: cab.sort_order,
+              remark: cab.remark,
+              force: true
+            })
+            await store.reloadProjectAll()
+            message.warning(`机柜 ${cab.cabinet} 已强制调整为 ${newTotalU}U，请及时处理 U 位超限冲突`)
+          } catch (err2: any) {
+            message.error(err2.message)
+          }
+        }
+      })
+      return
+    }
     message.error(e.message)
   }
 }

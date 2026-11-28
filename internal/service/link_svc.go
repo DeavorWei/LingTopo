@@ -834,17 +834,93 @@ func matchPair(actualSrc, actualDst, wantA, wantB string, bidir bool) bool {
 	return false
 }
 
+// DefaultStandardCableLengths returns standard purchasable lengths (in meters) per part_category (B4).
+func DefaultStandardCableLengths() map[string][]float64 {
+	return map[string][]float64{
+		"dac":         {1, 2, 3, 5, 7},
+		"aoc":         {3, 5, 7, 10, 15, 20, 30},
+		"stack_cable": {1, 2, 3, 5},
+		"fiber":       {1, 2, 3, 5, 7, 10, 15, 20, 30, 50, 80, 100},
+		"copper":      {1, 2, 3, 5, 10, 15, 20, 30, 50},
+	}
+}
+
+func cableLengthCategoryKey(partCategory string) string {
+	switch strings.TrimSpace(partCategory) {
+	case "dac":
+		return "dac"
+	case "aoc":
+		return "aoc"
+	case "stack_cable":
+		return "stack_cable"
+	case "rj45_cable", "console_cable", "copper_module":
+		return "copper"
+	default:
+		return "fiber"
+	}
+}
+
+// NormalizeStandardCableLength snaps length up to the next standard purchasable specification and reports whether it is standard or exceeds max (B4).
+func NormalizeStandardCableLength(partCategory string, length float64, stdMap map[string][]float64) (rounded float64, isStandard bool, exceedsMax bool) {
+	if len(stdMap) == 0 {
+		stdMap = DefaultStandardCableLengths()
+	}
+	key := cableLengthCategoryKey(partCategory)
+	candidates := stdMap[key]
+	if len(candidates) == 0 {
+		candidates = DefaultStandardCableLengths()[key]
+	}
+	if len(candidates) == 0 {
+		return length, true, false
+	}
+	sorted := append([]float64(nil), candidates...)
+	sort.Float64s(sorted)
+	for _, c := range sorted {
+		if math.Abs(length-c) < 1e-6 {
+			return c, true, false
+		}
+		if c > length {
+			return c, false, false
+		}
+	}
+	// Length exceeds maximum standard preset -> return raw rounded up to ceiling meter, mark exceedsMax
+	return math.Ceil(length), false, true
+}
+
 // GetBOMSummary computes Sheet 4 (Optics BOM) and Sheet 5 (Cables & Cross-Room/Cabinet BOM) in real time.
 func (s *LinkService) GetBOMSummary(projectID string) (*model.BOMSummaryResponse, error) {
+	pdb, err := s.projMgr.GetProjectDB(projectID)
+	if err != nil {
+		return nil, err
+	}
 	links, err := s.ListLinks(projectID)
 	if err != nil {
 		return nil, err
 	}
-	return BuildBOMSummaryFromLinks(links), nil
+	settings := &model.ProjectSettings{StandardCableLengths: DefaultStandardCableLengths()}
+	var rawAuto, rawStd string
+	_ = pdb.QueryRow(`SELECT value FROM project_meta WHERE key = 'settings_auto_round_cable_length'`).Scan(&rawAuto)
+	settings.AutoRoundCableLength = rawAuto == "1" || strings.EqualFold(rawAuto, "true")
+	if _ = pdb.QueryRow(`SELECT value FROM project_meta WHERE key = 'settings_standard_cable_lengths_json'`).Scan(&rawStd); strings.TrimSpace(rawStd) != "" {
+		var parsed map[string][]float64
+		if json.Unmarshal([]byte(rawStd), &parsed) == nil && len(parsed) > 0 {
+			for k, v := range parsed {
+				if len(v) > 0 {
+					settings.StandardCableLengths[k] = v
+				}
+			}
+		}
+	}
+	return BuildBOMSummaryFromLinksWithSettings(links, settings), nil
 }
 
 // BuildBOMSummaryFromLinks computes BOM statistics from an already-loaded slice of ProjectLink (avoiding duplicate DB queries).
 func BuildBOMSummaryFromLinks(links []model.ProjectLink) *model.BOMSummaryResponse {
+	return BuildBOMSummaryFromLinksWithSettings(links, nil)
+}
+
+// BuildBOMSummaryFromLinksWithSettings computes BOM statistics with optional B4 standard cable length normalization.
+func BuildBOMSummaryFromLinksWithSettings(links []model.ProjectLink, settings *model.ProjectSettings) *model.BOMSummaryResponse {
 
 	res := &model.BOMSummaryResponse{
 		OpticsTotals:       []model.OpticsBOMItem{},
@@ -928,35 +1004,50 @@ func BuildBOMSummaryFromLinks(links []model.ProjectLink) *model.BOMSummaryRespon
 		addOptic(l.SrcOpticType, l.SrcPortRate, l.SrcConnector, l.SrcRoom, l.SrcHostname, l.SrcModel, l.PartCategory)
 		addOptic(l.DstOpticType, l.DstPortRate, l.DstConnector, l.DstRoom, l.DstHostname, l.DstModel, l.PartCategory)
 
-		// 2. Sheet 5-1 Cable Purchase Totals
+		// 2. Sheet 5-1 Cable Purchase Totals (with optional B4 upward standard length normalization)
 		fiber := emptyFallback(l.FiberType, "未指定线缆类型")
-		lenLabel := FormatLengthLabel(l.CableLength)
+		rawLenLabel := FormatLengthLabel(l.CableLength)
+		bomLenPtr := l.CableLength
+		bomLenLabel := rawLenLabel
+		roundedThis := false
+		if settings != nil && settings.AutoRoundCableLength && l.CableLength != nil {
+			normVal, _, _ := NormalizeStandardCableLength(l.PartCategory, *l.CableLength, settings.StandardCableLengths)
+			bomLenPtr = &normVal
+			bomLenLabel = FormatLengthLabel(bomLenPtr)
+			if math.Abs(normVal-*l.CableLength) > 1e-6 {
+				roundedThis = true
+			}
+		}
 		spaceLabel := SpaceTypeLabel(l.SpaceType)
-		cKey := fiber + "||" + lenLabel + "||" + spaceLabel
+		cKey := fiber + "||" + bomLenLabel + "||" + spaceLabel
 		cp, ok := cableMap[cKey]
 		if !ok {
 			var copyLen *float64
-			if l.CableLength != nil {
-				v := *l.CableLength
+			if bomLenPtr != nil {
+				v := *bomLenPtr
 				copyLen = &v
 			}
 			cp = &model.CablePurchaseBOMItem{
 				FiberType:   fiber,
-				LengthLabel: lenLabel,
+				LengthLabel: bomLenLabel,
 				LengthVal:   copyLen,
 				SpaceLabel:  spaceLabel,
 			}
 			cableMap[cKey] = cp
 		}
 		cp.Count++
+		if roundedThis {
+			cp.Rounded = true
+		}
 		if l.CableLength != nil {
-			cp.TotalMeters = roundMeters(cp.TotalMeters + *l.CableLength)
+			cp.PlannedMeters = roundMeters(cp.PlannedMeters + *l.CableLength)
+			cp.TotalMeters = roundMeters(cp.TotalMeters + *bomLenPtr)
 		}
 
 		// 3. Sheet 5-2 Cross-Room Trunk Routes
 		if l.SpaceType == "cross_room" {
 			ep1, ep2 := canonicalPair(formatRegionRoom(l.SrcRegion, l.SrcRoom), formatRegionRoom(l.DstRegion, l.DstRoom))
-			rKey := ep1 + "||" + ep2 + "||" + fiber + "||" + lenLabel
+			rKey := ep1 + "||" + ep2 + "||" + fiber + "||" + rawLenLabel
 			cr, ok := crossRoomMap[rKey]
 			if !ok {
 				cr = &crossRoomAgg{
@@ -964,7 +1055,7 @@ func BuildBOMSummaryFromLinks(links []model.ProjectLink) *model.BOMSummaryRespon
 						EndpointA:   ep1,
 						EndpointB:   ep2,
 						FiberType:   fiber,
-						LengthLabel: lenLabel,
+						LengthLabel: rawLenLabel,
 					},
 					usages: make(map[string]bool),
 				}
@@ -982,14 +1073,14 @@ func BuildBOMSummaryFromLinks(links []model.ProjectLink) *model.BOMSummaryRespon
 			c1, c2 := canonicalPair(l.SrcCabinet, l.DstCabinet)
 			pairStr := fmt.Sprintf("%s <-> %s", c1, c2)
 			rm := emptyFallback(l.SrcRoom, "默认机房")
-			ccKey := rm + "||" + pairStr + "||" + fiber + "||" + lenLabel
+			ccKey := rm + "||" + pairStr + "||" + fiber + "||" + rawLenLabel
 			ccItem, ok := crossCabMap[ccKey]
 			if !ok {
 				ccItem = &model.CrossCabinetRouteItem{
 					Room:        rm,
 					CabinetPair: pairStr,
 					FiberType:   fiber,
-					LengthLabel: lenLabel,
+					LengthLabel: rawLenLabel,
 				}
 				crossCabMap[ccKey] = ccItem
 			}

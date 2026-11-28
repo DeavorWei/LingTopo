@@ -266,6 +266,8 @@ export interface CablePurchaseBOMItem {
   space_label: string
   count: number
   total_meters: number
+  planned_meters?: number
+  rounded?: boolean
 }
 
 export interface CrossRoomRouteItem {
@@ -324,6 +326,9 @@ export interface ProjectSettings {
   setup_completed: boolean
   health_disabled_rules?: string[]
   hostname_regex?: string
+  mgmt_subnet_cidr?: string
+  auto_round_cable_length?: boolean
+  standard_cable_lengths?: Record<string, number[]>
   media_warnings?: string[]
 }
 
@@ -596,4 +601,116 @@ export interface ExcelImportPreviewResponse {
   chassis_pending: number
   rows: ExcelImportPreviewRow[]
   row_errors: string[]
+}
+
+export interface PortAliasDict {
+  alias: string
+  canonical: string
+  vendor: string
+  is_builtin: boolean
+  remark: string
+}
+
+export interface DeviceCenterPack {
+  format_version: string
+  exported_at: string
+  app_version: string
+  templates: DeviceTemplate[]
+  linecards: LinecardTemplate[]
+  optic_modules: OpticModuleDict[]
+  fiber_types: FiberTypeDict[]
+  port_aliases: PortAliasDict[]
+}
+
+export interface ImportDevicePackResult {
+  imported_templates: number
+  imported_linecards: number
+  imported_optics: number
+  imported_fibers: number
+  imported_aliases: number
+  skipped_count: number
+  warnings: string[]
+}
+
+export interface SwitchInterfaceRateResult {
+  updated: boolean
+  affected_link_id?: string
+  affected_link_summary?: string
+  warnings?: string[]
+}
+
+export interface AllocateMgmtIPRequest {
+  cidr: string
+  start_ip?: string
+  device_ids?: string[]
+  overwrite?: boolean
+}
+
+export interface AllocateMgmtIPResult {
+  assigned_count: number
+  skipped_count: number
+  assignments: { device_id: string; hostname: string; mgmt_ip: string }[]
+}
+
+export interface ChangeTemplatePortMapping {
+  link_id: string
+  link_side: 'src' | 'dst'
+  peer_summary: string
+  old_interface_id: string
+  old_port_name: string
+  old_port_rate: string
+  old_connector: string
+  new_port_name: string
+  new_port_rate: string
+  new_connector: string
+  match_reason: string
+}
+
+export interface ChangeTemplateUnmatchedLink {
+  link_id: string
+  link_side: 'src' | 'dst'
+  peer_summary: string
+  old_interface_id: string
+  old_port_name: string
+  old_port_rate: string
+  old_connector: string
+  reason: string
+}
+
+export interface ChangeTemplateTargetPort {
+  port_name: string
+  connector: string
+  port_rate: string
+  supported_rates: string[]
+  port_role: string
+}
+
+export interface ChangeTemplatePreview {
+  device_id: string
+  hostname: string
+  old_model: string
+  old_u_height: number
+  new_template_id: string
+  new_model: string
+  new_u_height: number
+  target_is_chassis: boolean
+  can_migrate_safely: boolean
+  matched_mappings: ChangeTemplatePortMapping[]
+  unmatched_links: ChangeTemplateUnmatchedLink[]
+  available_target_ports: ChangeTemplateTargetPort[]
+  warnings: string[]
+}
+
+export interface ChangeDeviceTemplateRequest {
+  new_template_id: string
+  manual_mappings?: Record<string, string>
+  update_u_height: boolean
+  delete_unmatched_links: boolean
+}
+
+export interface ChangeTemplateResult {
+  device: ProjectDevice
+  migrated_links: number
+  deleted_links: number
+  warnings: string[]
 }

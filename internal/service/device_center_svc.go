@@ -5,10 +5,13 @@ import (
 	"encoding/json"
 	"fmt"
 	"regexp"
+	"sort"
+	"strconv"
 	"strings"
 	"time"
 
 	"github.com/google/uuid"
+	"lingtopo/internal/config"
 	"lingtopo/internal/logger"
 	"lingtopo/internal/model"
 )
@@ -822,4 +825,550 @@ func scanDeviceTemplateRow(row *sql.Row) (model.DeviceTemplate, error) {
 	_ = json.Unmarshal([]byte(csJSON), &t.ChassisSlots)
 	t.TotalPorts = countPortGroups(t.PortGroups)
 	return t, nil
+}
+
+// --- B7: Multi-Vendor Port Alias Dictionary CRUD ---
+
+// ListPortAliases returns all configured multi-vendor interface aliases ordered by builtin status, vendor, and alias.
+func (s *DeviceCenterService) ListPortAliases() ([]model.PortAliasDict, error) {
+	rows, err := s.globalDB.Query(`
+		SELECT alias, canonical, vendor, is_builtin, remark
+		FROM port_alias_dict
+		ORDER BY is_builtin DESC, LENGTH(alias) DESC, vendor ASC, alias ASC
+	`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	list := []model.PortAliasDict{}
+	for rows.Next() {
+		var it model.PortAliasDict
+		var isBuiltin int
+		if err := rows.Scan(&it.Alias, &it.Canonical, &it.Vendor, &isBuiltin, &it.Remark); err != nil {
+			return nil, err
+		}
+		it.IsBuiltin = isBuiltin == 1
+		list = append(list, it)
+	}
+	return list, rows.Err()
+}
+
+// SavePortAlias creates or updates a custom interface alias entry (builtin entries are protected).
+func (s *DeviceCenterService) SavePortAlias(req *model.PortAliasDict) (*model.PortAliasDict, error) {
+	req.Alias = strings.TrimSpace(req.Alias)
+	req.Canonical = strings.TrimSpace(req.Canonical)
+	req.Vendor = strings.TrimSpace(req.Vendor)
+	if req.Alias == "" || req.Canonical == "" {
+		return nil, fmt.Errorf("别名前缀和标准规范前缀均不能为空")
+	}
+	if strings.ContainsAny(req.Alias, " \t\r\n/") || strings.ContainsAny(req.Canonical, " \t\r\n") {
+		return nil, fmt.Errorf("别名前缀与规范前缀不能包含空格或斜杠")
+	}
+	if req.Vendor == "" {
+		req.Vendor = "Custom"
+	}
+
+	var existingBuiltin int
+	err := s.globalDB.QueryRow(`SELECT is_builtin FROM port_alias_dict WHERE LOWER(alias) = LOWER(?)`, req.Alias).Scan(&existingBuiltin)
+	if err == nil && existingBuiltin == 1 {
+		return nil, fmt.Errorf("系统预置接口别名 [%s] 不可直接修改", req.Alias)
+	}
+
+	_, err = s.globalDB.Exec(`
+		INSERT INTO port_alias_dict (alias, canonical, vendor, is_builtin, remark)
+		VALUES (?, ?, ?, 0, ?)
+		ON CONFLICT(alias) DO UPDATE SET
+			canonical=excluded.canonical,
+			vendor=excluded.vendor,
+			remark=excluded.remark
+	`, req.Alias, req.Canonical, req.Vendor, strings.TrimSpace(req.Remark))
+	if err != nil {
+		return nil, err
+	}
+	req.IsBuiltin = false
+	return req, nil
+}
+
+// DeletePortAlias deletes a custom port alias entry (builtin entries cannot be deleted).
+func (s *DeviceCenterService) DeletePortAlias(alias string) error {
+	clean := strings.TrimSpace(alias)
+	if clean == "" {
+		return fmt.Errorf("接口别名不能为空")
+	}
+	var isBuiltin int
+	err := s.globalDB.QueryRow(`SELECT is_builtin FROM port_alias_dict WHERE alias = ?`, clean).Scan(&isBuiltin)
+	if err == sql.ErrNoRows {
+		return fmt.Errorf("接口别名 [%s] 不存在", clean)
+	}
+	if err != nil {
+		return err
+	}
+	if isBuiltin == 1 {
+		return fmt.Errorf("系统预置接口别名 [%s] 不可删除", clean)
+	}
+	_, err = s.globalDB.Exec(`DELETE FROM port_alias_dict WHERE alias = ? AND is_builtin = 0`, clean)
+	return err
+}
+
+// --- C4: Device Center Pack Export / Import & Spec-Text Quick Port Group Builder ---
+
+// ExportDeviceCenterPack bundles custom (or all) templates, linecards, media dicts, and port aliases as JSON.
+func (s *DeviceCenterService) ExportDeviceCenterPack(includeBuiltin bool) (*model.DeviceCenterPack, error) {
+	allTpls, err := s.ListTemplates("", "", "")
+	if err != nil {
+		return nil, err
+	}
+	allCards, err := s.ListLinecards()
+	if err != nil {
+		return nil, err
+	}
+	allOptics, err := s.ListOpticModules()
+	if err != nil {
+		return nil, err
+	}
+	allFibers, err := s.ListFiberTypes()
+	if err != nil {
+		return nil, err
+	}
+	allAliases, err := s.ListPortAliases()
+	if err != nil {
+		return nil, err
+	}
+
+	pack := &model.DeviceCenterPack{
+		FormatVersion: "1.0",
+		ExportedAt:    time.Now().Format("2006-01-02 15:04:05"),
+		AppVersion:    config.AppVersion,
+		Templates:     []model.DeviceTemplate{},
+		Linecards:     []model.LinecardTemplate{},
+		OpticModules:  []model.OpticModuleDict{},
+		FiberTypes:    []model.FiberTypeDict{},
+		PortAliases:   []model.PortAliasDict{},
+	}
+
+	for _, t := range allTpls {
+		if includeBuiltin || !t.IsBuiltin {
+			pack.Templates = append(pack.Templates, t)
+		}
+	}
+	for _, c := range allCards {
+		if includeBuiltin || !c.IsBuiltin {
+			pack.Linecards = append(pack.Linecards, c)
+		}
+	}
+	for _, o := range allOptics {
+		if includeBuiltin || !o.IsBuiltin {
+			pack.OpticModules = append(pack.OpticModules, o)
+		}
+	}
+	for _, f := range allFibers {
+		if includeBuiltin || !f.IsBuiltin {
+			pack.FiberTypes = append(pack.FiberTypes, f)
+		}
+	}
+	for _, a := range allAliases {
+		if includeBuiltin || !a.IsBuiltin {
+			pack.PortAliases = append(pack.PortAliases, a)
+		}
+	}
+	return pack, nil
+}
+
+// ImportDeviceCenterPack imports a C4 JSON Device Center bundle idempotently without modifying builtin entries.
+func (s *DeviceCenterService) ImportDeviceCenterPack(pack *model.DeviceCenterPack, overwrite bool) (*model.ImportDevicePackResult, error) {
+	if pack == nil {
+		return nil, fmt.Errorf("导入数据包不能为空")
+	}
+
+	specMap, err := s.GetInterfaceTypeMap()
+	if err != nil {
+		return nil, err
+	}
+
+	res := &model.ImportDevicePackResult{Warnings: []string{}}
+	now := time.Now().Format("2006-01-02 15:04:05")
+
+	tx, err := s.globalDB.Begin()
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	// 1. Templates (match by case-insensitive model)
+	for _, rawTpl := range pack.Templates {
+		if rawTpl.IsBuiltin {
+			continue
+		}
+		tpl := rawTpl
+		if err := normalizeAndValidateTemplateWithSpecs(&tpl, false, specMap); err != nil {
+			res.Warnings = append(res.Warnings, fmt.Sprintf("跳过设备型号 [%s]: %v", rawTpl.Model, err))
+			res.SkippedCount++
+			continue
+		}
+
+		var existID string
+		var isBuiltin int
+		qErr := tx.QueryRow(`SELECT id, is_builtin FROM device_templates WHERE LOWER(TRIM(model)) = LOWER(TRIM(?)) LIMIT 1`, tpl.Model).Scan(&existID, &isBuiltin)
+		pgJSON, _ := json.Marshal(tpl.PortGroups)
+		csJSON, _ := json.Marshal(tpl.ChassisSlots)
+
+		switch {
+		case qErr == sql.ErrNoRows:
+			newID := "custom_dev_" + strings.ReplaceAll(uuid.NewString()[:12], "-", "")
+			if _, err := tx.Exec(`
+				INSERT INTO device_templates (
+					id, vendor, category, form_factor, model, display_name, u_height, icon_type,
+					port_groups_json, chassis_slots_json, remark, is_builtin, created_at, updated_at
+				) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)
+			`, newID, tpl.Vendor, tpl.Category, tpl.FormFactor, tpl.Model, tpl.DisplayName,
+				tpl.UHeight, tpl.IconType, string(pgJSON), string(csJSON), tpl.Remark, now, now); err != nil {
+				return nil, err
+			}
+			res.ImportedTemplates++
+		case qErr == nil && isBuiltin == 0 && overwrite:
+			if _, err := tx.Exec(`
+				UPDATE device_templates SET
+					vendor=?, category=?, form_factor=?, display_name=?, u_height=?,
+					icon_type=?, port_groups_json=?, chassis_slots_json=?, remark=?, updated_at=?
+				WHERE id=? AND is_builtin=0
+			`, tpl.Vendor, tpl.Category, tpl.FormFactor, tpl.DisplayName, tpl.UHeight,
+				tpl.IconType, string(pgJSON), string(csJSON), tpl.Remark, now, existID); err != nil {
+				return nil, err
+			}
+			res.ImportedTemplates++
+		default:
+			res.SkippedCount++
+		}
+	}
+
+	// 2. Linecards (match by case-insensitive card_model)
+	for _, rawCard := range pack.Linecards {
+		if rawCard.IsBuiltin {
+			continue
+		}
+		card := rawCard
+		card.CardModel = strings.TrimSpace(card.CardModel)
+		if card.CardModel == "" || len(card.PortGroups) == 0 {
+			res.SkippedCount++
+			continue
+		}
+		if strings.TrimSpace(card.Vendor) == "" {
+			card.Vendor = "Custom"
+		}
+		if err := enrichAndValidatePortGroups(card.PortGroups, specMap, "1"); err != nil {
+			res.Warnings = append(res.Warnings, fmt.Sprintf("跳过板卡 [%s]: %v", card.CardModel, err))
+			res.SkippedCount++
+			continue
+		}
+
+		var existID string
+		var isBuiltin int
+		qErr := tx.QueryRow(`SELECT id, is_builtin FROM linecard_templates WHERE LOWER(TRIM(card_model)) = LOWER(TRIM(?)) LIMIT 1`, card.CardModel).Scan(&existID, &isBuiltin)
+		pgJSON, _ := json.Marshal(card.PortGroups)
+
+		switch {
+		case qErr == sql.ErrNoRows:
+			newID := "custom_card_" + strings.ReplaceAll(uuid.NewString()[:12], "-", "")
+			if _, err := tx.Exec(`
+				INSERT INTO linecard_templates (id, vendor, card_model, card_desc, port_groups_json, is_builtin, created_at)
+				VALUES (?, ?, ?, ?, ?, 0, ?)
+			`, newID, card.Vendor, card.CardModel, card.CardDesc, string(pgJSON), now); err != nil {
+				return nil, err
+			}
+			res.ImportedLinecards++
+		case qErr == nil && isBuiltin == 0 && overwrite:
+			if _, err := tx.Exec(`
+				UPDATE linecard_templates SET vendor=?, card_desc=?, port_groups_json=? WHERE id=? AND is_builtin=0
+			`, card.Vendor, card.CardDesc, string(pgJSON), existID); err != nil {
+				return nil, err
+			}
+			res.ImportedLinecards++
+		default:
+			res.SkippedCount++
+		}
+	}
+
+	// 3. Optic Modules
+	for _, om := range pack.OpticModules {
+		if om.IsBuiltin {
+			continue
+		}
+		om.Model = strings.TrimSpace(om.Model)
+		if om.Model == "" {
+			res.SkippedCount++
+			continue
+		}
+		var isBuiltin int
+		qErr := tx.QueryRow(`SELECT is_builtin FROM optic_module_dict WHERE model = ?`, om.Model).Scan(&isBuiltin)
+		if qErr == nil && (isBuiltin == 1 || !overwrite) {
+			res.SkippedCount++
+			continue
+		}
+		if om.FiberCores <= 0 && om.FiberMode != "Copper" {
+			om.FiberCores = 2
+		}
+		if _, err := tx.Exec(`
+			INSERT INTO optic_module_dict (
+				model, rate, connector, fiber_mode, fiber_cores, optical_interface,
+				nominal_distance, interop_group, pair_group, is_builtin, remark
+			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?)
+			ON CONFLICT(model) DO UPDATE SET
+				rate=excluded.rate, connector=excluded.connector, fiber_mode=excluded.fiber_mode,
+				fiber_cores=excluded.fiber_cores, optical_interface=excluded.optical_interface,
+				nominal_distance=excluded.nominal_distance, interop_group=excluded.interop_group,
+				pair_group=excluded.pair_group, remark=excluded.remark
+		`, om.Model, om.Rate, om.Connector, om.FiberMode, om.FiberCores, om.OpticalInterface,
+			om.NominalDistance, om.InteropGroup, om.PairGroup, om.Remark); err != nil {
+			return nil, err
+		}
+		res.ImportedOptics++
+	}
+
+	// 4. Fiber Types
+	for _, ft := range pack.FiberTypes {
+		if ft.IsBuiltin {
+			continue
+		}
+		ft.Name = strings.TrimSpace(ft.Name)
+		if ft.Name == "" {
+			res.SkippedCount++
+			continue
+		}
+		var isBuiltin int
+		qErr := tx.QueryRow(`SELECT is_builtin FROM fiber_type_dict WHERE name = ?`, ft.Name).Scan(&isBuiltin)
+		if qErr == nil && (isBuiltin == 1 || !overwrite) {
+			res.SkippedCount++
+			continue
+		}
+		if _, err := tx.Exec(`
+			INSERT INTO fiber_type_dict (name, fiber_mode, fiber_cores, optical_interface, is_builtin, remark)
+			VALUES (?, ?, ?, ?, 0, ?)
+			ON CONFLICT(name) DO UPDATE SET
+				fiber_mode=excluded.fiber_mode, fiber_cores=excluded.fiber_cores,
+				optical_interface=excluded.optical_interface, remark=excluded.remark
+		`, ft.Name, ft.FiberMode, ft.FiberCores, ft.OpticalInterface, ft.Remark); err != nil {
+			return nil, err
+		}
+		res.ImportedFibers++
+	}
+
+	// 5. Port Aliases
+	for _, pa := range pack.PortAliases {
+		if pa.IsBuiltin {
+			continue
+		}
+		pa.Alias = strings.TrimSpace(pa.Alias)
+		pa.Canonical = strings.TrimSpace(pa.Canonical)
+		if pa.Alias == "" || pa.Canonical == "" {
+			res.SkippedCount++
+			continue
+		}
+		var isBuiltin int
+		qErr := tx.QueryRow(`SELECT is_builtin FROM port_alias_dict WHERE alias = ?`, pa.Alias).Scan(&isBuiltin)
+		if qErr == nil && (isBuiltin == 1 || !overwrite) {
+			res.SkippedCount++
+			continue
+		}
+		if _, err := tx.Exec(`
+			INSERT INTO port_alias_dict (alias, canonical, vendor, is_builtin, remark)
+			VALUES (?, ?, ?, 0, ?)
+			ON CONFLICT(alias) DO UPDATE SET
+				canonical=excluded.canonical, vendor=excluded.vendor, remark=excluded.remark
+		`, pa.Alias, pa.Canonical, emptyFallback(strings.TrimSpace(pa.Vendor), "Custom"), pa.Remark); err != nil {
+			return nil, err
+		}
+		res.ImportedAliases++
+	}
+
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+	logger.Info("device_center", "Imported device pack: tpls=%d cards=%d optics=%d fibers=%d aliases=%d skipped=%d",
+		res.ImportedTemplates, res.ImportedLinecards, res.ImportedOptics, res.ImportedFibers, res.ImportedAliases, res.SkippedCount)
+	return res, nil
+}
+
+func normalizeAndValidateTemplateWithSpecs(req *model.DeviceTemplate, isLinecard bool, specMap map[string]model.InterfaceTypeDict) error {
+	req.Model = strings.TrimSpace(req.Model)
+	if req.Model == "" {
+		return fmt.Errorf("设备型号名称不能为空")
+	}
+	if strings.TrimSpace(req.Vendor) == "" {
+		req.Vendor = "Custom"
+	}
+	if strings.TrimSpace(req.Category) == "" {
+		req.Category = "Switch"
+	}
+	if req.FormFactor != "chassis" {
+		req.FormFactor = "fixed"
+	}
+	if req.UHeight < 1 || req.UHeight > 48 {
+		return fmt.Errorf("设备占用 U 高需在 1 ~ 48U 之间")
+	}
+	if req.IconType == "" {
+		switch {
+		case req.FormFactor == "chassis":
+			req.IconType = "switch_chassis"
+		case req.Category == "Firewall":
+			req.IconType = "firewall"
+		case req.Category == "Router":
+			req.IconType = "router"
+		case req.Category == "Server":
+			req.IconType = "server"
+		default:
+			req.IconType = "switch_fixed"
+		}
+	}
+	if req.FormFactor == "fixed" && len(req.PortGroups) == 0 && !isLinecard {
+		return fmt.Errorf("固定接口设备至少需要配置 1 个接口组")
+	}
+	if req.FormFactor == "chassis" && len(req.ChassisSlots.LPUSlots) == 0 {
+		return fmt.Errorf("框式设备至少需要定义 1 个业务板槽位")
+	}
+	if len(req.PortGroups) > 0 {
+		if err := enrichAndValidatePortGroups(req.PortGroups, specMap, ""); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+var specTextCountPattern = regexp.MustCompile(`^(\d+)\s*[xX×\*]\s*(.+)$`)
+
+// ParseSpecTextToPortGroups parses concise spec strings such as "48×10GE SFP+ + 6×40/100GE QSFP28 + 1×ETH" into PortGroupDef slices (C4).
+func (s *DeviceCenterService) ParseSpecTextToPortGroups(specText string) ([]model.PortGroupDef, []string, error) {
+	raw := strings.TrimSpace(specText)
+	if raw == "" {
+		return nil, nil, fmt.Errorf("请输入规格描述文本，例如：48×10GE SFP+ + 6×40/100GE QSFP28")
+	}
+
+	specMap, err := s.GetInterfaceTypeMap()
+	if err != nil {
+		return nil, nil, err
+	}
+
+	// Split by +, comma, semicolon, or newline (preserve '/' for 40/100GE!)
+	tokens := strings.FieldsFunc(raw, func(r rune) bool {
+		return r == '+' || r == ',' || r == '，' || r == ';' || r == '；' || r == '\n' || r == '\r' || r == '、'
+	})
+
+	var groups []model.PortGroupDef
+	var warnings []string
+	prefixNextIdx := make(map[string]int)
+
+	for _, tok := range tokens {
+		part := strings.TrimSpace(tok)
+		if part == "" {
+			continue
+		}
+		count := 1
+		desc := part
+		if m := specTextCountPattern.FindStringSubmatch(part); len(m) == 3 {
+			n, convErr := strconv.Atoi(m[1])
+			if convErr != nil || n <= 0 || n > 512 {
+				warnings = append(warnings, fmt.Sprintf("片段 [%s] 数量无效 (需在 1~512 之间)，已跳过", part))
+				continue
+			}
+			count = n
+			desc = strings.TrimSpace(m[2])
+		}
+
+		specCode := matchSpecCodeFromText(desc, specMap)
+		sp, ok := specMap[specCode]
+		if !ok {
+			warnings = append(warnings, fmt.Sprintf("无法识别规格片段 [%s]，请手动选择接口类型", part))
+			continue
+		}
+
+		startIdx := 1
+		noIndex := count == 1 && (sp.DefaultPrefix == "ETH" || sp.DefaultPrefix == "Console" || sp.DefaultPrefix == "MEth0/0/0")
+		if !noIndex {
+			if prevNext, used := prefixNextIdx[sp.DefaultPrefix]; used && prevNext > 0 {
+				startIdx = prevNext
+			}
+			prefixNextIdx[sp.DefaultPrefix] = startIdx + count
+		}
+
+		groups = append(groups, model.PortGroupDef{
+			GroupName:         fmt.Sprintf("%s (%s)", sp.Name, desc),
+			InterfaceSpecCode: sp.Code,
+			Connector:         sp.Connector,
+			DefaultRate:       sp.DefaultRate,
+			SupportedRates:    sp.SupportedRates,
+			Prefix:            sp.DefaultPrefix,
+			StartIndex:        startIdx,
+			Count:             count,
+			NoIndex:           noIndex,
+			PortRole:          sp.PortRole,
+		})
+	}
+
+	if len(groups) == 0 {
+		return nil, warnings, fmt.Errorf("未能从规格文本解析出任何有效端口组（示例：24×GE电口 + 4×10GE SFP+ + 2×100G QSFP28）")
+	}
+
+	// Deterministic sort only not needed: keep user order!
+	_ = sort.StringsAreSorted
+	return groups, warnings, nil
+}
+
+func matchSpecCodeFromText(desc string, specMap map[string]model.InterfaceTypeDict) string {
+	u := strings.ToUpper(strings.TrimSpace(desc))
+	compact := strings.ReplaceAll(u, " ", "")
+	pick := func(candidates ...string) string {
+		for _, c := range candidates {
+			if _, ok := specMap[c]; ok {
+				return c
+			}
+		}
+		return ""
+	}
+
+	switch {
+	case strings.Contains(compact, "CONSOLE") || strings.Contains(desc, "串口") || strings.Contains(desc, "控制口"):
+		return pick("CONSOLE_RJ45")
+	case strings.Contains(compact, "METH") || compact == "ETH" || strings.Contains(compact, "MGMT") || strings.Contains(desc, "带外") || strings.Contains(desc, "管理口"):
+		return pick("MGMT_ETH_RJ45")
+	case strings.Contains(compact, "STACK") || strings.Contains(desc, "堆叠"):
+		return pick("STACK_SFP_PLUS")
+	case strings.Contains(compact, "COMBO") || strings.Contains(desc, "光电复用"):
+		return pick("COMBO_GE_RJ45_SFP")
+	case strings.Contains(compact, "CFP2") || strings.Contains(compact, "160G"):
+		return pick("OPTIC_CFP2_PEN")
+	case strings.Contains(compact, "800G") || strings.Contains(compact, "OSFP"):
+		return pick("OPTIC_OSFP_800G")
+	case strings.Contains(compact, "QSFP112"):
+		return pick("OPTIC_QSFP112_400G")
+	case strings.Contains(compact, "400G") || strings.Contains(compact, "QSFP-DD") || strings.Contains(compact, "QSFPDD"):
+		return pick("OPTIC_QSFPD_400G", "OPTIC_QSFP112_400G")
+	case strings.Contains(compact, "200G") || strings.Contains(compact, "QSFP56"):
+		return pick("OPTIC_QSFP56_200G")
+	case strings.Contains(compact, "DSFP"):
+		return pick("OPTIC_DSFP_100G")
+	case strings.Contains(compact, "40/100G") || strings.Contains(compact, "100G") || strings.Contains(compact, "QSFP28"):
+		return pick("OPTIC_QSFP28_40_100G")
+	case strings.Contains(compact, "40G") || strings.Contains(compact, "QSFP+"):
+		return pick("OPTIC_QSFP_PLUS_40G")
+	case strings.Contains(compact, "50G") || strings.Contains(compact, "SFP56"):
+		return pick("OPTIC_SFP56_50G")
+	case strings.Contains(compact, "25G") || strings.Contains(compact, "SFP28") || strings.Contains(compact, "10/25G"):
+		return pick("OPTIC_SFP28_25G")
+	case strings.Contains(compact, "MULTIGE") || strings.Contains(compact, "5G"):
+		return pick("ETH_RJ45_MULTIGE")
+	case strings.Contains(compact, "10G") && (strings.Contains(compact, "RJ45") || strings.Contains(compact, "BASE-T") || strings.Contains(desc, "电口")):
+		return pick("ETH_RJ45_10G", "ETH_RJ45_MULTIGE")
+	case strings.Contains(compact, "10G") || strings.Contains(compact, "XGE") || strings.Contains(compact, "SFP+"):
+		return pick("OPTIC_SFP_PLUS_10G")
+	case strings.Contains(compact, "2.5G") && (strings.Contains(compact, "SFP") || strings.Contains(desc, "光口")):
+		return pick("OPTIC_SFP_2_5G")
+	case strings.Contains(compact, "2.5G"):
+		return pick("ETH_RJ45_2_5G", "OPTIC_SFP_2_5G")
+	case (strings.Contains(compact, "1G") || strings.Contains(compact, "GE") || strings.Contains(compact, "1000M") || strings.Contains(compact, "SFP")) &&
+		(strings.Contains(compact, "SFP") || strings.Contains(compact, "ESFP") || strings.Contains(desc, "光口")):
+		return pick("OPTIC_ESFP_1G")
+	case strings.Contains(compact, "1G") || strings.Contains(compact, "GE") || strings.Contains(compact, "RJ45") || strings.Contains(compact, "1000M") || strings.Contains(desc, "电口"):
+		return pick("ETH_RJ45_1G")
+	}
+	return ""
 }

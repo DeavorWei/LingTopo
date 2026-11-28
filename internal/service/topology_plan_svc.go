@@ -296,7 +296,8 @@ func (s *TopologyPlanService) PreviewTopologyFromExcel(
 		return nil, err
 	}
 	opticMap, fiberMap, _ := s.devCenter.GetMediaDicts()
-	return buildAndValidateTopologyPlan(pdb, fileBytes, opts, specMap, opticMap, fiberMap)
+	portAliases, _ := s.devCenter.ListPortAliases()
+	return buildAndValidateTopologyPlan(pdb, fileBytes, opts, specMap, opticMap, fiberMap, portAliases)
 }
 
 // RestoreTopologyFromExcel atomically validates the link table against project devices/interfaces,
@@ -320,6 +321,7 @@ func (s *TopologyPlanService) RestoreTopologyFromExcel(
 		return nil, err
 	}
 	opticMap, fiberMap, _ := s.devCenter.GetMediaDicts()
+	portAliases, _ := s.devCenter.ListPortAliases()
 
 	if opts.ReplaceExistingLinks && s.backupSvc != nil {
 		if _, bErr := s.backupSvc.CreateBackup(projectID, "before_topology_replace"); bErr != nil {
@@ -333,7 +335,7 @@ func (s *TopologyPlanService) RestoreTopologyFromExcel(
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	plan, err := buildAndValidateTopologyPlan(tx, fileBytes, opts, specMap, opticMap, fiberMap)
+	plan, err := buildAndValidateTopologyPlan(tx, fileBytes, opts, specMap, opticMap, fiberMap, portAliases)
 	if err != nil {
 		return nil, err
 	}
@@ -459,6 +461,7 @@ func buildAndValidateTopologyPlan(
 	specMap map[string]model.InterfaceTypeDict,
 	opticMap map[string]model.OpticModuleDict,
 	fiberMap map[string]model.FiberTypeDict,
+	portAliases []model.PortAliasDict,
 ) (*model.TopologyPlanPreviewResponse, error) {
 	f, err := excelize.OpenReader(bytes.NewReader(fileBytes))
 	if err != nil {
@@ -643,7 +646,7 @@ func buildAndValidateTopologyPlan(
 			continue
 		}
 
-		srcIf, srcPortErr := matchDeviceInterface(srcDev, ifsByDev[srcDev.ID], srcPortRaw)
+		srcIf, srcPortErr := matchDeviceInterfaceWithAliases(srcDev, ifsByDev[srcDev.ID], srcPortRaw, portAliases)
 		if srcPortErr != nil {
 			resp.RowIssues = append(resp.RowIssues, model.LinkPlanRowIssue{
 				RowNo:        excelRowNo,
@@ -652,7 +655,7 @@ func buildAndValidateTopologyPlan(
 				Message:      srcPortErr.Error(),
 			})
 		}
-		dstIf, dstPortErr := matchDeviceInterface(dstDev, ifsByDev[dstDev.ID], dstPortRaw)
+		dstIf, dstPortErr := matchDeviceInterfaceWithAliases(dstDev, ifsByDev[dstDev.ID], dstPortRaw, portAliases)
 		if dstPortErr != nil {
 			resp.RowIssues = append(resp.RowIssues, model.LinkPlanRowIssue{
 				RowNo:        excelRowNo,
@@ -1082,6 +1085,10 @@ func normalizeHeaderKey(s string) string {
 }
 
 func matchDeviceInterface(dev *planDeviceRecord, ports []*planInterfaceRecord, rawPort string) (*planInterfaceRecord, error) {
+	return matchDeviceInterfaceWithAliases(dev, ports, rawPort, nil)
+}
+
+func matchDeviceInterfaceWithAliases(dev *planDeviceRecord, ports []*planInterfaceRecord, rawPort string, aliases []model.PortAliasDict) (*planInterfaceRecord, error) {
 	if len(ports) == 0 {
 		return nil, fmt.Errorf("设备 [%s] 没有任何物理接口", dev.Hostname)
 	}
@@ -1100,12 +1107,12 @@ func matchDeviceInterface(dev *planDeviceRecord, ports []*planInterfaceRecord, r
 			return p, nil
 		}
 	}
-	// 3. Common CLI full-name alias expansion match (e.g. XGigabitEthernet1/0/1 -> 10GE1/0/1)
-	aliasCompact := canonicalizePortAlias(wantCompact)
+	// 3. Multi-vendor CLI full-name / short alias expansion match (e.g. XGigabitEthernet1/0/1, Te1/0/1 -> 10GE1/0/1)
+	aliasCompact := canonicalizePortAliasWithRules(wantCompact, aliases)
 	if aliasCompact != "" && aliasCompact != wantCompact {
 		var matched []*planInterfaceRecord
 		for _, p := range ports {
-			pNorm := canonicalizePortAlias(strings.ToLower(strings.ReplaceAll(strings.TrimSpace(p.PortName), " ", "")))
+			pNorm := canonicalizePortAliasWithRules(strings.ToLower(strings.ReplaceAll(strings.TrimSpace(p.PortName), " ", "")), aliases)
 			if pNorm == aliasCompact {
 				matched = append(matched, p)
 			}
@@ -1120,32 +1127,71 @@ func matchDeviceInterface(dev *planDeviceRecord, ports []*planInterfaceRecord, r
 }
 
 func canonicalizePortAlias(lowerCompact string) string {
-	replacements := []struct{ full, short string }{
-		{"eighthundredgigabitethernet", "800ge"},
-		{"eighthundredgige", "800ge"},
-		{"fourhundredgigabitethernet", "400ge"},
-		{"fourhundredgige", "400ge"},
-		{"twohundredgigabitethernet", "200ge"},
-		{"twohundredgige", "200ge"},
-		{"hundredgigabitethernet", "100ge"},
-		{"hundredgige", "100ge"},
-		{"fortygigabitethernet", "40ge"},
-		{"fortygige", "40ge"},
-		{"twenty-fivegigabitethernet", "25ge"},
-		{"twentyfivegigabitethernet", "25ge"},
-		{"twenty-fivegige", "25ge"},
-		{"twentyfivegige", "25ge"},
-		{"ten-gigabitethernet", "10ge"},
-		{"tengigabitethernet", "10ge"},
-		{"xgigabitethernet", "10ge"},
-		{"gigabitethernet", "ge"},
-		{"meth0/0/0", "eth"},
-		{"eth-mgmt", "eth"},
-	}
-	for _, rp := range replacements {
-		if strings.HasPrefix(lowerCompact, rp.full) {
-			return rp.short + strings.TrimPrefix(lowerCompact, rp.full)
+	return canonicalizePortAliasWithRules(lowerCompact, nil)
+}
+
+func canonicalizePortAliasWithRules(lowerCompact string, aliases []model.PortAliasDict) string {
+	// Always ensure longer prefixes match before shorter prefixes.
+	rules := make([]model.PortAliasDict, 0, len(aliases)+20)
+	if len(aliases) > 0 {
+		rules = append(rules, aliases...)
+	} else {
+		fallback := []struct{ full, short string }{
+			{"eighthundredgigabitethernet", "800ge"},
+			{"eighthundredgige", "800ge"},
+			{"fourhundredgigabitethernet", "400ge"},
+			{"fourhundredgige", "400ge"},
+			{"twohundredgigabitethernet", "200ge"},
+			{"twohundredgige", "200ge"},
+			{"hundredgigabitethernet", "100ge"},
+			{"hundredgige", "100ge"},
+			{"fortygigabitethernet", "40ge"},
+			{"fortygige", "40ge"},
+			{"twenty-fivegigabitethernet", "25ge"},
+			{"twentyfivegigabitethernet", "25ge"},
+			{"twenty-fivegige", "25ge"},
+			{"twentyfivegige", "25ge"},
+			{"ten-gigabitethernet", "10ge"},
+			{"tengigabitethernet", "10ge"},
+			{"xgigabitethernet", "10ge"},
+			{"gigabitethernet", "ge"},
+			{"te", "10ge"},
+			{"gi", "ge"},
+			{"tw", "25ge"},
+			{"fo", "40ge"},
+			{"hu", "100ge"},
+			{"meth0/0/0", "eth"},
+			{"eth-mgmt", "eth"},
 		}
+		for _, fb := range fallback {
+			rules = append(rules, model.PortAliasDict{Alias: fb.full, Canonical: fb.short})
+		}
+	}
+	sort.SliceStable(rules, func(i, j int) bool {
+		return len(rules[i].Alias) > len(rules[j].Alias)
+	})
+
+	for _, rp := range rules {
+		full := strings.ToLower(strings.ReplaceAll(strings.TrimSpace(rp.Alias), " ", ""))
+		short := strings.ToLower(strings.TrimSpace(rp.Canonical))
+		if full == "" || short == "" {
+			continue
+		}
+		if strings.HasPrefix(lowerCompact, full) {
+			rest := strings.TrimPrefix(lowerCompact, full)
+			// Guard short 2-3 char CLI prefixes (e.g. te, gi, xge, fo, hu, tw): next char must be digit or empty
+			if len(full) <= 3 && rest != "" && (rest[0] < '0' || rest[0] > '9') {
+				continue
+			}
+			// Special handling for MEth0/0/0 style management interfaces normalizing to eth
+			if short == "eth" && (strings.HasPrefix(rest, "0/") || rest == "") {
+				return "eth"
+			}
+			return short + rest
+		}
+	}
+	if lowerCompact == "meth0/0/0" || lowerCompact == "eth-mgmt" || lowerCompact == "m-gigabitethernet0/0/0" {
+		return "eth"
 	}
 	return lowerCompact
 }

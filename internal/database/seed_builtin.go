@@ -163,6 +163,27 @@ func SeedBuiltinData(db *sql.DB) error {
 		}
 	}
 
+	// Seed B7 Multi-vendor Port Aliases
+	stmtAlias, err := tx.Prepare(`
+		INSERT INTO port_alias_dict (alias, canonical, vendor, is_builtin, remark)
+		VALUES (?, ?, ?, 1, ?)
+		ON CONFLICT(alias) DO UPDATE SET
+			canonical=excluded.canonical,
+			vendor=excluded.vendor,
+			remark=excluded.remark
+		WHERE port_alias_dict.is_builtin = 1
+	`)
+	if err != nil {
+		return err
+	}
+	defer stmtAlias.Close()
+
+	for _, pa := range builtinPortAliases() {
+		if _, err := stmtAlias.Exec(pa.Alias, pa.Canonical, pa.Vendor, pa.Remark); err != nil {
+			return err
+		}
+	}
+
 	return tx.Commit()
 }
 
