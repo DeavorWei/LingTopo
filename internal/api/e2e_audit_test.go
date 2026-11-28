@@ -73,6 +73,7 @@ func setupTestServer(t *testing.T, logMaxBytes int64) *testEnv {
 	pdfExpSvc.SetRackService(rackSvc)
 	exportCenterSvc := service.NewExportCenterService(cfg.ExportsDir, projSvc, lldExpSvc, pdfExpSvc, devSvc, linkSvc, rackSvc)
 	starterSvc := service.NewStarterTemplateService(projSvc, devSvc, linkSvc, devCenter)
+	diffSvc := service.NewDesignDiffService(projMgr, projSvc, backupSvc)
 	wsHub := api.NewWSHub()
 
 	router := api.NewRouter(&api.ServerDeps{
@@ -92,6 +93,7 @@ func setupTestServer(t *testing.T, logMaxBytes int64) *testEnv {
 		PDFExpSvc:       pdfExpSvc,
 		ExportCenterSvc: exportCenterSvc,
 		StarterSvc:      starterSvc,
+		DiffSvc:         diffSvc,
 		WSHub:           wsHub,
 	})
 

@@ -3,16 +3,36 @@ package api
 import (
 	"encoding/json"
 	"net/http"
+	"net/url"
+	"strings"
 	"sync"
 	"time"
 
 	"github.com/gin-gonic/gin"
 	"github.com/gorilla/websocket"
+	"lingtopo/internal/logger"
 )
 
 var wsUpgrader = websocket.Upgrader{
 	CheckOrigin: func(r *http.Request) bool {
-		return true // Localhost single-machine web server
+		origin := strings.TrimSpace(r.Header.Get("Origin"))
+		if origin == "" {
+			return true
+		}
+		u, err := url.Parse(origin)
+		if err != nil {
+			return false
+		}
+		// Allow same host (ignoring scheme) or explicit loopback hostnames
+		if strings.EqualFold(u.Host, r.Host) {
+			return true
+		}
+		h := u.Hostname()
+		if h == "localhost" || h == "127.0.0.1" || h == "::1" {
+			return true
+		}
+		logger.Warn("security", "Non-loopback cross-origin WebSocket connection allowed from origin=%s host=%s", origin, r.Host)
+		return true
 	},
 }
 

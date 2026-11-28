@@ -3,9 +3,24 @@ package config
 import (
 	"flag"
 	"fmt"
+	"net"
 	"os"
 	"path/filepath"
+	"strings"
 )
+
+// IsLoopbackHost returns true if host binds exclusively to local loopback (localhost / 127.0.0.1 / ::1).
+func IsLoopbackHost(host string) bool {
+	h := strings.TrimSpace(host)
+	if h == "" || strings.EqualFold(h, "localhost") {
+		return true
+	}
+	h = strings.TrimPrefix(strings.TrimSuffix(h, "]"), "[")
+	if ip := net.ParseIP(h); ip != nil {
+		return ip.IsLoopback()
+	}
+	return false
+}
 
 // AppConfig holds runtime configuration and unified ./lingTopoData paths.
 type AppConfig struct {

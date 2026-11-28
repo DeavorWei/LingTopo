@@ -6,6 +6,8 @@ export interface SystemInfo {
   backups_dir?: string
   headless_pdf: boolean
   headless_browser: string
+  listen_host?: string
+  is_non_loopback?: boolean
 }
 
 export interface ProjectRegistry {
@@ -532,6 +534,54 @@ export interface MoveDeviceRackSlotRequest {
   room: string
   cabinet: string
   u_start: number
+}
+
+export interface ProjectSnapshot {
+  project: ProjectRegistry
+  devices: ProjectDevice[]
+  links: ProjectLink[]
+  racks: ProjectCabinet[]
+  bom: BOMSummaryResponse
+  settings: ProjectSettings
+  health: HealthCheckSummary | null
+  canvas: { viewport?: { tx: number; ty: number; zoom: number } | null; annotations?: CanvasAnnotation[] } | null
+}
+
+export interface FieldDiff {
+  field: string
+  label: string
+  before: string
+  after: string
+}
+
+export interface DeviceDiffItem {
+  action: 'added' | 'removed' | 'modified' | string
+  hostname: string
+  model: string
+  summary: string
+  changes?: FieldDiff[]
+}
+
+export interface LinkDiffItem {
+  action: 'added' | 'removed' | 'modified' | string
+  key: string
+  summary: string
+  changes?: FieldDiff[]
+}
+
+export interface DesignDiffReport {
+  base_id: string
+  target_id: string
+  base_label: string
+  target_label: string
+  added_devices: number
+  removed_devices: number
+  modified_devices: number
+  added_links: number
+  removed_links: number
+  modified_links: number
+  device_diffs: DeviceDiffItem[]
+  link_diffs: LinkDiffItem[]
 }
 
 export interface ExportHistoryItem {

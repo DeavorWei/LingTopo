@@ -37,6 +37,7 @@ type ServerDeps struct {
 	PDFExpSvc       *service.PDFExportService
 	ExportCenterSvc *service.ExportCenterService
 	StarterSvc      *service.StarterTemplateService
+	DiffSvc         *service.DesignDiffService
 	WSHub           *WSHub
 	WebDistFS       fs.FS
 	ShutdownFn      func()
@@ -123,6 +124,8 @@ func NewRouter(deps *ServerDeps) *gin.Engine {
 				"backups_dir":      deps.Config.BackupsDir,
 				"headless_pdf":     hasPDF,
 				"headless_browser": filepath.Base(browserPath),
+				"listen_host":      deps.Config.Host,
+				"is_non_loopback":  !config.IsLoopbackHost(deps.Config.Host),
 			})
 		})
 
@@ -599,6 +602,55 @@ func NewRouter(deps *ServerDeps) *gin.Engine {
 					return
 				}
 				okResp(c, p)
+			})
+
+			// F4: Single-pass unified project snapshot endpoint
+			proj.GET("/snapshot", func(c *gin.Context) {
+				pid := c.Param("pid")
+				projMeta, err := deps.ProjectSvc.GetProject(pid, false)
+				if err != nil {
+					errResp(c, http.StatusNotFound, err)
+					return
+				}
+				settings, err := deps.ProjectSvc.GetProjectSettings(pid)
+				if err != nil {
+					errResp(c, http.StatusBadRequest, err)
+					return
+				}
+				devices, err := deps.DeviceSvc.ListDevices(pid)
+				if err != nil {
+					errResp(c, http.StatusBadRequest, err)
+					return
+				}
+				links, err := deps.LinkSvc.ListLinks(pid)
+				if err != nil {
+					errResp(c, http.StatusBadRequest, err)
+					return
+				}
+				racks, err := deps.RackSvc.ListRacks(pid)
+				if err != nil {
+					errResp(c, http.StatusBadRequest, err)
+					return
+				}
+				canvasState, _ := deps.CanvasSvc.GetCanvasState(pid)
+				bom := service.BuildBOMSummaryFromLinksWithSettings(links, settings)
+				var opticMap map[string]model.OpticModuleDict
+				var fiberMap map[string]model.FiberTypeDict
+				if deps.DevCenter != nil {
+					opticMap, fiberMap, _ = deps.DevCenter.GetMediaDicts()
+				}
+				hc := service.EvaluateHealthCheck(settings, devices, links, racks, opticMap, fiberMap)
+
+				okResp(c, model.ProjectSnapshot{
+					Project:  projMeta,
+					Devices:  devices,
+					Links:    links,
+					Racks:    racks,
+					BOM:      bom,
+					Settings: settings,
+					Health:   hc,
+					Canvas:   canvasState,
+				})
 			})
 
 			proj.PUT("", func(c *gin.Context) {
@@ -1461,6 +1513,34 @@ func NewRouter(deps *ServerDeps) *gin.Engine {
 					return
 				}
 				okResp(c, gin.H{"deleted": true})
+			})
+
+			// F2: Snapshot & Current Project Design Diff Comparison + Export
+			proj.GET("/backups/diff", func(c *gin.Context) {
+				if deps.DiffSvc == nil {
+					errResp(c, http.StatusInternalServerError, fmt.Errorf("设计对比服务未初始化"))
+					return
+				}
+				rep, err := deps.DiffSvc.CompareSnapshots(c.Param("pid"), c.Query("base"), c.Query("target"))
+				if err != nil {
+					errResp(c, http.StatusBadRequest, err)
+					return
+				}
+				okResp(c, rep)
+			})
+
+			proj.GET("/backups/diff/export", func(c *gin.Context) {
+				if deps.DiffSvc == nil {
+					errResp(c, http.StatusInternalServerError, fmt.Errorf("设计对比服务未初始化"))
+					return
+				}
+				b, dlName, err := deps.DiffSvc.ExportDesignDiffXLSX(c.Param("pid"), c.Query("base"), c.Query("target"))
+				if err != nil {
+					errResp(c, http.StatusBadRequest, err)
+					return
+				}
+				c.Header("Content-Disposition", fmt.Sprintf(`attachment; filename*=UTF-8''%s`, urlEncodeFilename(dlName)))
+				c.Data(http.StatusOK, "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", b)
 			})
 
 			proj.GET("/recycle-bin", func(c *gin.Context) {

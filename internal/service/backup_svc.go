@@ -725,3 +725,22 @@ func maxIntLocal(a, b int) int {
 	}
 	return b
 }
+
+// ResolveBackupPath validates and returns the on-disk .ltopo backup path for a project (F2).
+func (s *BackupService) ResolveBackupPath(projectID, backupID string) (string, error) {
+	if s.backupsDir == "" {
+		return "", fmt.Errorf("未配置备份目录")
+	}
+	if _, err := s.projMgr.ResolveProjectDBPath(projectID); err != nil {
+		return "", err
+	}
+	safeName := filepath.Base(strings.TrimSpace(backupID))
+	if safeName == "" || safeName == "." || safeName == ".." || !strings.HasSuffix(safeName, ".ltopo") || strings.Contains(safeName, "..") {
+		return "", fmt.Errorf("无效的快照文件名: %s", backupID)
+	}
+	full := filepath.Join(s.backupsDir, filepath.Base(projectID), safeName)
+	if _, err := os.Stat(full); err != nil {
+		return "", fmt.Errorf("快照文件不存在: %s", safeName)
+	}
+	return full, nil
+}

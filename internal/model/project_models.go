@@ -696,3 +696,56 @@ type DeliveryPackageOptions struct {
 	OpticSpareRatio    float64 `json:"optic_spare_ratio"`
 	CableSpareRatio    float64 `json:"cable_spare_ratio"`
 }
+
+// ProjectSnapshot bundles all project entities & computed BOM/Health state in a single response (F4).
+type ProjectSnapshot struct {
+	Project  *ProjectRegistry    `json:"project"`
+	Devices  []ProjectDevice     `json:"devices"`
+	Links    []ProjectLink       `json:"links"`
+	Racks    []ProjectCabinet    `json:"racks"`
+	BOM      *BOMSummaryResponse `json:"bom"`
+	Settings *ProjectSettings    `json:"settings"`
+	Health   *HealthCheckSummary `json:"health"`
+	Canvas   *CanvasState        `json:"canvas"`
+}
+
+// FieldDiff represents a single changed field value between two snapshots (F2).
+type FieldDiff struct {
+	Field  string `json:"field"`
+	Label  string `json:"label"`
+	Before string `json:"before"`
+	After  string `json:"after"`
+}
+
+// DeviceDiffItem represents a device addition, removal, or modification between snapshots (F2).
+type DeviceDiffItem struct {
+	Action   string      `json:"action"` // added | removed | modified
+	Hostname string      `json:"hostname"`
+	Model    string      `json:"model"`
+	Summary  string      `json:"summary"`
+	Changes  []FieldDiff `json:"changes"`
+}
+
+// LinkDiffItem represents a physical link addition, removal, or modification between snapshots (F2).
+type LinkDiffItem struct {
+	Action  string      `json:"action"` // added | removed | modified
+	Key     string      `json:"key"`
+	Summary string      `json:"summary"`
+	Changes []FieldDiff `json:"changes"`
+}
+
+// DesignDiffReport summarizes differences between a base and target project snapshot (F2).
+type DesignDiffReport struct {
+	BaseID          string           `json:"base_id"`
+	TargetID        string           `json:"target_id"`
+	BaseLabel       string           `json:"base_label"`
+	TargetLabel     string           `json:"target_label"`
+	AddedDevices    int              `json:"added_devices"`
+	RemovedDevices  int              `json:"removed_devices"`
+	ModifiedDevices int              `json:"modified_devices"`
+	AddedLinks      int              `json:"added_links"`
+	RemovedLinks    int              `json:"removed_links"`
+	ModifiedLinks   int              `json:"modified_links"`
+	DeviceDiffs     []DeviceDiffItem `json:"device_diffs"`
+	LinkDiffs       []LinkDiffItem   `json:"link_diffs"`
+}

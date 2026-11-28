@@ -9,7 +9,8 @@
     <div class="br-toolbar">
       <n-tabs v-model:value="activeTab" type="line" style="flex: 1">
         <n-tab name="recycle">回收站 ({{ recycleItems.length }})</n-tab>
-        <n-tab name="backups">备份快照 ({{ backups.length }})</n-tab>
+        <n-tab name="backups">版本与备份快照 ({{ backups.length }})</n-tab>
+        <n-tab name="diff">版本变更对比 (F2)</n-tab>
       </n-tabs>
 
       <div class="br-actions">
@@ -22,15 +23,22 @@
         >
           清空回收站
         </n-button>
-        <n-button
-          v-if="activeTab === 'backups'"
-          size="small"
-          type="primary"
-          :loading="creatingBackup"
-          @click="handleCreateBackup"
-        >
-          立即创建备份
-        </n-button>
+        <div v-if="activeTab === 'backups'" style="display: flex; gap: 6px; align-items: center">
+          <n-input
+            v-model:value="snapshotLabel"
+            size="small"
+            placeholder="版本标签如 v1.0 (选填)"
+            style="width: 170px"
+          />
+          <n-button
+            size="small"
+            type="primary"
+            :loading="creatingBackup"
+            @click="handleCreateBackup"
+          >
+            保存快照
+          </n-button>
+        </div>
       </div>
     </div>
 
@@ -51,9 +59,9 @@
         />
       </div>
 
-      <div v-else>
+      <div v-else-if="activeTab === 'backups'">
         <div v-if="backups.length === 0" class="empty-box">
-          暂无备份记录。点击右上角「立即创建备份」，或系统在破坏性操作前及安全退出时会自动备份。
+          暂无备份记录。点击右上角「保存快照」，或系统在破坏性操作前及安全退出时会自动备份。
         </div>
         <n-data-table
           v-else
@@ -66,16 +74,61 @@
           :max-height="420"
         />
       </div>
+
+      <div v-else>
+        <div class="diff-controls">
+          <span class="diff-lbl">基准版本 (Base):</span>
+          <n-select v-model:value="diffBaseId" :options="snapshotOptions" size="small" style="width: 240px" />
+          <span class="diff-lbl">目标版本 (Target):</span>
+          <n-select v-model:value="diffTargetId" :options="snapshotOptions" size="small" style="width: 240px" />
+          <n-button size="small" type="primary" :loading="comparing" @click="runSnapshotDiff">开始对比</n-button>
+          <n-button size="small" type="success" secondary :disabled="!diffReport" @click="exportDiffXlsx">
+            导出变更说明表 (.xlsx)
+          </n-button>
+        </div>
+
+        <div v-if="!diffReport" class="empty-box">
+          请选择两个快照（或选择某个历史快照与「当前实时工程」）后点击【开始对比】。
+        </div>
+        <div v-else class="diff-result-wrap">
+          <div class="diff-summary-bar">
+            <n-tag type="success" size="small">设备新增 +{{ diffReport.added_devices }}</n-tag>
+            <n-tag type="error" size="small">设备移除 -{{ diffReport.removed_devices }}</n-tag>
+            <n-tag type="warning" size="small">设备修改 ~{{ diffReport.modified_devices }}</n-tag>
+            <n-tag type="success" size="small">连线新增 +{{ diffReport.added_links }}</n-tag>
+            <n-tag type="error" size="small">连线移除 -{{ diffReport.removed_links }}</n-tag>
+            <n-tag type="warning" size="small">连线修改 ~{{ diffReport.modified_links }}</n-tag>
+          </div>
+
+          <div class="diff-section-title">设备变更明细 ({{ diffReport.device_diffs.length }})</div>
+          <n-data-table
+            :columns="diffDevColumns"
+            :data="diffReport.device_diffs"
+            :row-key="(r: DeviceDiffItem) => r.action + '_' + r.hostname"
+            size="small"
+            :max-height="190"
+          />
+
+          <div class="diff-section-title" style="margin-top: 12px">物理连线变更明细 ({{ diffReport.link_diffs.length }})</div>
+          <n-data-table
+            :columns="diffLinkColumns"
+            :data="diffReport.link_diffs"
+            :row-key="(r: LinkDiffItem) => r.action + '_' + r.key"
+            size="small"
+            :max-height="190"
+          />
+        </div>
+      </div>
     </n-spin>
   </n-modal>
 </template>
 
 <script setup lang="ts">
-import { ref, watch, h } from 'vue'
-import { NModal, NTabs, NTab, NButton, NSpin, NDataTable, NTag, useMessage, useDialog, useNotification, type DataTableColumns } from 'naive-ui'
+import { ref, computed, watch, h } from 'vue'
+import { NModal, NTabs, NTab, NButton, NSpin, NDataTable, NTag, NInput, NSelect, useMessage, useDialog, useNotification, type DataTableColumns } from 'naive-ui'
 import { useWorkspaceStore } from '@/stores/workspace'
 import { api } from '@/api/client'
-import type { BackupItem, RecycleBinItem } from '@/types/models'
+import type { BackupItem, RecycleBinItem, DesignDiffReport, DeviceDiffItem, LinkDiffItem } from '@/types/models'
 
 const props = defineProps<{
   modelValue: boolean
@@ -90,11 +143,24 @@ const message = useMessage()
 const dialog = useDialog()
 const notification = useNotification()
 
-const activeTab = ref<'recycle' | 'backups'>('recycle')
+const activeTab = ref<'recycle' | 'backups' | 'diff'>('recycle')
 const loading = ref(false)
 const creatingBackup = ref(false)
+const snapshotLabel = ref('')
 const recycleItems = ref<RecycleBinItem[]>([])
 const backups = ref<BackupItem[]>([])
+const diffBaseId = ref('')
+const diffTargetId = ref('current')
+const comparing = ref(false)
+const diffReport = ref<DesignDiffReport | null>(null)
+
+const snapshotOptions = computed(() => [
+  { label: '当前实时工程 (current)', value: 'current' },
+  ...backups.value.map((b) => ({
+    label: `${b.filename} (${b.reason})`,
+    value: b.id
+  }))
+])
 
 watch(
   () => props.modelValue,
@@ -115,6 +181,9 @@ async function loadAll() {
     ])
     recycleItems.value = rb || []
     backups.value = bk || []
+    if (!diffBaseId.value && backups.value.length > 0) {
+      diffBaseId.value = backups.value[0].id
+    }
   } catch (e: any) {
     message.error(e.message)
   } finally {
@@ -229,13 +298,60 @@ async function handleCreateBackup() {
   if (!store.currentProject) return
   creatingBackup.value = true
   try {
-    await api.createBackup(store.currentProject.id, 'manual')
+    const tag = snapshotLabel.value.trim() || 'manual'
+    await api.createBackup(store.currentProject.id, tag)
+    snapshotLabel.value = ''
     await loadAll()
-    message.success('备份快照创建成功')
+    message.success('版本/备份快照创建成功')
   } catch (e: any) {
     message.error(e.message)
   } finally {
     creatingBackup.value = false
+  }
+}
+
+const diffActionTag = (a: string) => {
+  const map: Record<string, { lbl: string; type: 'success' | 'error' | 'warning' }> = {
+    added: { lbl: '新增', type: 'success' },
+    removed: { lbl: '移除', type: 'error' },
+    modified: { lbl: '修改', type: 'warning' }
+  }
+  const m = map[a] || { lbl: a, type: 'warning' as const }
+  return h(NTag, { size: 'small', bordered: false, type: m.type }, { default: () => m.lbl })
+}
+
+const diffDevColumns: DataTableColumns<DeviceDiffItem> = [
+  { title: '变更', key: 'action', width: 70, align: 'center', render: (r) => diffActionTag(r.action) },
+  { title: '设备名称', key: 'hostname', width: 170, className: 'mono' },
+  { title: '型号', key: 'model', width: 190 },
+  { title: '变更字段与前后对比', key: 'summary', minWidth: 260, ellipsis: { tooltip: true } }
+]
+
+const diffLinkColumns: DataTableColumns<LinkDiffItem> = [
+  { title: '变更', key: 'action', width: 70, align: 'center', render: (r) => diffActionTag(r.action) },
+  { title: '物理链路两端', key: 'key', width: 260, className: 'mono' },
+  { title: '变更字段与前后对比', key: 'summary', minWidth: 260, ellipsis: { tooltip: true } }
+]
+
+async function runSnapshotDiff() {
+  if (!store.currentProject) return
+  comparing.value = true
+  try {
+    diffReport.value = await api.compareProjectSnapshots(store.currentProject.id, diffBaseId.value || 'current', diffTargetId.value || 'current')
+  } catch (e: any) {
+    message.error(e.message)
+  } finally {
+    comparing.value = false
+  }
+}
+
+async function exportDiffXlsx() {
+  if (!store.currentProject) return
+  try {
+    await api.exportDesignDiffXLSX(store.currentProject.id, diffBaseId.value || 'current', diffTargetId.value || 'current')
+    message.success('设计变更说明表 (.xlsx) 已导出')
+  } catch (e: any) {
+    message.error(e.message)
   }
 }
 
@@ -296,5 +412,33 @@ async function deleteBackupItem(row: BackupItem) {
   border: 1px dashed #cbd5e1;
   border-radius: 10px;
   font-size: 13px;
+}
+
+.diff-controls {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-bottom: 12px;
+}
+
+.diff-lbl {
+  font-size: 12px;
+  font-weight: 600;
+  color: #334155;
+}
+
+.diff-summary-bar {
+  display: flex;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-bottom: 10px;
+}
+
+.diff-section-title {
+  font-size: 12.5px;
+  font-weight: 700;
+  color: #0f172a;
+  margin-bottom: 6px;
 }
 </style>

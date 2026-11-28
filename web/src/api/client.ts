@@ -28,6 +28,8 @@ import type {
   StarterTemplateInfo,
   SystemInfo,
   TitleBlockConfig,
+  DesignDiffReport,
+  ProjectSnapshot,
   TopologyPlanPreviewResponse,
   TopologyRestoreOptions,
   TopologyRestoreResult,
@@ -462,5 +464,20 @@ export const api = {
     triggerBlobDownload(resp.data, name)
   },
   deleteExportHistory: (pid: string, hid: string) =>
-    http.delete<any, { deleted: boolean }>(`/projects/${pid}/exports/history/${encodeURIComponent(hid)}`)
+    http.delete<any, { deleted: boolean }>(`/projects/${pid}/exports/history/${encodeURIComponent(hid)}`),
+
+  // Phase 6: F4 Unified Snapshot & F2 Snapshot Diff
+  getProjectSnapshot: (pid: string) => http.get<any, ProjectSnapshot>(`/projects/${pid}/snapshot`),
+  compareProjectSnapshots: (pid: string, baseId: string, targetId: string) =>
+    http.get<any, DesignDiffReport>(`/projects/${pid}/backups/diff`, {
+      params: { base: baseId, target: targetId }
+    }),
+  exportDesignDiffXLSX: async (pid: string, baseId: string, targetId: string) => {
+    const resp = await axios.get(`/api/v1/projects/${pid}/backups/diff/export`, {
+      params: { base: baseId, target: targetId },
+      responseType: 'blob'
+    })
+    const name = parseContentDispositionFilename(resp.headers['content-disposition'], 'LingTopo_设计变更说明表.xlsx')
+    triggerBlobDownload(resp.data, name)
+  }
 }
