@@ -68,6 +68,31 @@ CREATE TABLE IF NOT EXISTS linecard_templates (
 );
 `
 
+const globalV2DDL = `
+CREATE TABLE IF NOT EXISTS optic_module_dict (
+    model             TEXT PRIMARY KEY,
+    rate              TEXT NOT NULL,
+    connector         TEXT NOT NULL,
+    fiber_mode        TEXT NOT NULL,
+    fiber_cores       INTEGER NOT NULL DEFAULT 2,
+    optical_interface TEXT NOT NULL,
+    nominal_distance  TEXT NOT NULL DEFAULT '',
+    interop_group     TEXT NOT NULL,
+    pair_group        TEXT NOT NULL DEFAULT '',
+    is_builtin        INTEGER NOT NULL DEFAULT 0,
+    remark            TEXT NOT NULL DEFAULT ''
+);
+
+CREATE TABLE IF NOT EXISTS fiber_type_dict (
+    name              TEXT PRIMARY KEY,
+    fiber_mode        TEXT NOT NULL,
+    fiber_cores       INTEGER NOT NULL DEFAULT 2,
+    optical_interface TEXT NOT NULL,
+    is_builtin        INTEGER NOT NULL DEFAULT 0,
+    remark            TEXT NOT NULL DEFAULT ''
+);
+`
+
 // OpenGlobalDB opens and migrates ./lingTopoData/db/global.db, seeding standard builtin data.
 func OpenGlobalDB(dbPath string) (*sql.DB, error) {
 	db, err := sql.Open("sqlite", dbPath)
@@ -76,7 +101,7 @@ func OpenGlobalDB(dbPath string) (*sql.DB, error) {
 	}
 	db.SetMaxOpenConns(1)
 
-	if _, err := db.Exec(globalSchemaDDL); err != nil {
+	if err := MigrateGlobalDB(db, dbPath); err != nil {
 		_ = db.Close()
 		return nil, fmt.Errorf("migrate global.db schema: %w", err)
 	}

@@ -25,6 +25,7 @@ import (
 type TopologyPlanService struct {
 	projMgr   *database.ProjectDBManager
 	devCenter *DeviceCenterService
+	backupSvc *BackupService
 }
 
 func NewTopologyPlanService(projMgr *database.ProjectDBManager, devCenter *DeviceCenterService) *TopologyPlanService {
@@ -32,6 +33,11 @@ func NewTopologyPlanService(projMgr *database.ProjectDBManager, devCenter *Devic
 		projMgr:   projMgr,
 		devCenter: devCenter,
 	}
+}
+
+// SetBackupService attaches BackupService for automatic snapshot before ReplaceExistingLinks restore.
+func (s *TopologyPlanService) SetBackupService(b *BackupService) {
+	s.backupSvc = b
 }
 
 type dbQuerier interface {
@@ -288,7 +294,8 @@ func (s *TopologyPlanService) PreviewTopologyFromExcel(
 	if err != nil {
 		return nil, err
 	}
-	return buildAndValidateTopologyPlan(pdb, fileBytes, opts, specMap)
+	opticMap, fiberMap, _ := s.devCenter.GetMediaDicts()
+	return buildAndValidateTopologyPlan(pdb, fileBytes, opts, specMap, opticMap, fiberMap)
 }
 
 // RestoreTopologyFromExcel atomically validates the link table against project devices/interfaces,
@@ -311,6 +318,13 @@ func (s *TopologyPlanService) RestoreTopologyFromExcel(
 	if err != nil {
 		return nil, err
 	}
+	opticMap, fiberMap, _ := s.devCenter.GetMediaDicts()
+
+	if opts.ReplaceExistingLinks && s.backupSvc != nil {
+		if _, bErr := s.backupSvc.CreateBackup(projectID, "before_topology_replace"); bErr != nil {
+			logger.Warn("topo_plan", "Pre-replace backup warning proj=%s: %v", projectID, bErr)
+		}
+	}
 
 	tx, err := pdb.Begin()
 	if err != nil {
@@ -318,7 +332,7 @@ func (s *TopologyPlanService) RestoreTopologyFromExcel(
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	plan, err := buildAndValidateTopologyPlan(tx, fileBytes, opts, specMap)
+	plan, err := buildAndValidateTopologyPlan(tx, fileBytes, opts, specMap, opticMap, fiberMap)
 	if err != nil {
 		return nil, err
 	}
@@ -442,6 +456,8 @@ func buildAndValidateTopologyPlan(
 	fileBytes []byte,
 	opts model.TopologyRestoreOptions,
 	specMap map[string]model.InterfaceTypeDict,
+	opticMap map[string]model.OpticModuleDict,
+	fiberMap map[string]model.FiberTypeDict,
 ) (*model.TopologyPlanPreviewResponse, error) {
 	f, err := excelize.OpenReader(bytes.NewReader(fileBytes))
 	if err != nil {
@@ -732,7 +748,19 @@ func buildAndValidateTopologyPlan(
 		}
 
 		// Rate negotiation across multi-rate ports (e.g., 40G/100G QSFP28 or 1G/10G SFP+)
-		effSrcRate, effDstRate, targetSrcRate, targetDstRate, rateWarn := negotiatePortRates(srcDev.Hostname, srcIf, dstDev.Hostname, dstIf)
+		effSrcRate, effDstRate, targetSrcRate, targetDstRate, rateWarn, rateErr := NegotiatePortRates(
+			srcDev.Hostname, srcIf.PortName, srcIf.PortRate, srcIf.SupportedRates,
+			dstDev.Hostname, dstIf.PortName, dstIf.PortRate, dstIf.SupportedRates,
+		)
+		if rateErr != "" {
+			resp.RowIssues = append(resp.RowIssues, model.LinkPlanRowIssue{
+				RowNo:        excelRowNo,
+				IssueType:    "invalid_row",
+				EndpointDesc: fmt.Sprintf("%s:%s ↔ %s:%s", srcDev.Hostname, srcIf.PortName, dstDev.Hostname, dstIf.PortName),
+				Message:      rateErr,
+			})
+			continue
+		}
 		if rateWarn != "" {
 			addWarn(rateWarn)
 		}
@@ -744,11 +772,33 @@ func buildAndValidateTopologyPlan(
 		linkUsage := inferLinkUsage(usageRaw, groupRaw, srcIf, dstIf)
 		partCat, srcOptic, dstOptic, fiberType := resolveLinkParts(
 			partCatRaw, srcOpticRaw, dstOpticRaw, fiberRaw,
-			linkUsage, spaceType, srcIf, dstIf, effSrcRate, specMap,
+			linkUsage, spaceType, srcIf, dstIf, effSrcRate, specMap, opticMap, fiberMap,
 		)
 
-		if mw := DetectMediaWarning(spaceType, partCat, srcOptic, dstOptic, fiberType); mw != "" {
-			addWarn(fmt.Sprintf("第 %d 行 [%s <-> %s]: %s", excelRowNo, srcDev.Hostname, dstDev.Hostname, mw))
+		valRes := ValidateLinkMedia(LinkMediaContext{
+			SrcHostname:       srcDev.Hostname,
+			SrcPortName:       srcIf.PortName,
+			SrcConnector:      srcIf.Connector,
+			SrcPortRate:       effSrcRate,
+			SrcSupportedRates: srcIf.SupportedRates,
+			SrcPortRole:       srcIf.PortRole,
+			DstHostname:       dstDev.Hostname,
+			DstPortName:       dstIf.PortName,
+			DstConnector:      dstIf.Connector,
+			DstPortRate:       effDstRate,
+			DstSupportedRates: dstIf.SupportedRates,
+			DstPortRole:       dstIf.PortRole,
+			PartCategory:      partCat,
+			SrcOpticType:      srcOptic,
+			DstOpticType:      dstOptic,
+			FiberType:         fiberType,
+			SpaceType:         spaceType,
+		}, opticMap, fiberMap)
+		for _, eMsg := range valRes.Errors {
+			addWarn(fmt.Sprintf("第 %d 行 [%s <-> %s] 介质核查异常: %s", excelRowNo, srcDev.Hostname, dstDev.Hostname, eMsg))
+		}
+		for _, wMsg := range valRes.Warnings {
+			addWarn(fmt.Sprintf("第 %d 行 [%s <-> %s]: %s", excelRowNo, srcDev.Hostname, dstDev.Hostname, wMsg))
 		}
 
 		involvedDevIDs[srcDev.ID] = true
@@ -1165,54 +1215,6 @@ func parseOptionalCableLength(raw string) (*float64, error) {
 	return &v, nil
 }
 
-func negotiatePortRates(
-	srcHost string,
-	srcIf *planInterfaceRecord,
-	dstHost string,
-	dstIf *planInterfaceRecord,
-) (effSrcRate, effDstRate, targetSrcRate, targetDstRate, warn string) {
-	effSrcRate = srcIf.PortRate
-	effDstRate = dstIf.PortRate
-	if effSrcRate == effDstRate {
-		return
-	}
-	// Build common supported rates
-	dstSet := make(map[string]bool)
-	for _, r := range dstIf.SupportedRates {
-		dstSet[r] = true
-	}
-	var common []string
-	for _, r := range srcIf.SupportedRates {
-		if dstSet[r] {
-			common = append(common, r)
-		}
-	}
-	if len(common) > 0 {
-		best := common[len(common)-1]
-		bestRank := rateRank(best)
-		for _, c := range common {
-			if rk := rateRank(c); rk > bestRank {
-				best = c
-				bestRank = rk
-			}
-		}
-		if effSrcRate != best {
-			targetSrcRate = best
-			effSrcRate = best
-		}
-		if effDstRate != best {
-			targetDstRate = best
-			effDstRate = best
-		}
-		warn = fmt.Sprintf("速率自动适配：[%s:%s] 与 [%s:%s] 默认速率不一致，已按共同支持速率自动调整为 %s",
-			srcHost, srcIf.PortName, dstHost, dstIf.PortName, best)
-		return
-	}
-	warn = fmt.Sprintf("速率核查提示：[%s:%s (%s)] 与 [%s:%s (%s)] 速率不同，还原后请核对端口兼容配置",
-		srcHost, srcIf.PortName, effSrcRate, dstHost, dstIf.PortName, effDstRate)
-	return
-}
-
 func rateRank(rate string) int {
 	switch strings.ToUpper(strings.TrimSpace(rate)) {
 	case "800G":
@@ -1312,6 +1314,8 @@ func resolveLinkParts(
 	srcIf, dstIf *planInterfaceRecord,
 	effRate string,
 	specMap map[string]model.InterfaceTypeDict,
+	opticMap map[string]model.OpticModuleDict,
+	fiberMap map[string]model.FiberTypeDict,
 ) (string, string, string, string) {
 	cat := parsePartCategoryAlias(partCatRaw)
 	srcOpt := cleanDash(srcOpticRaw)
@@ -1364,74 +1368,47 @@ func resolveLinkParts(
 	srcSpec := pickSpec(srcIf)
 	dstSpec := pickSpec(dstIf)
 
-	pickOpticFromSpec := func(sp model.InterfaceTypeDict, desiredCat, rate string) string {
-		for _, opt := range sp.AllowedParts {
-			if opt.PartCategory != desiredCat {
-				continue
-			}
-			if rate != "" && opt.Rate != "" && opt.Rate != rate && len(sp.AllowedParts) > 1 {
-				// Look for exact rate match first in subsequent pass
-				continue
-			}
-			return pickBestOpticModel(opt.OpticModels, isCrossRoom)
-		}
-		for _, opt := range sp.AllowedParts {
-			if opt.PartCategory == desiredCat {
-				return pickBestOpticModel(opt.OpticModels, isCrossRoom)
-			}
-		}
-		return ""
-	}
-
-	pickCableFromSpec := func(sp model.InterfaceTypeDict, desiredCat, rate string) string {
-		for _, opt := range sp.AllowedParts {
-			if opt.PartCategory == desiredCat && (rate == "" || opt.Rate == rate) {
-				return pickBestCableType(opt.CableTypes, isCrossRoom)
-			}
-		}
-		for _, opt := range sp.AllowedParts {
-			if opt.PartCategory == desiredCat {
-				return pickBestCableType(opt.CableTypes, isCrossRoom)
-			}
-		}
-		return ""
-	}
+	recSrcOpt, recDstOpt, recFiber := RecommendLinkMediaPair(
+		cat, effRate, srcIf.Connector, dstIf.Connector, isCrossRoom, srcSpec, dstSpec, opticMap, fiberMap,
+	)
 
 	if cat == "optic_fiber" {
-		if srcOpt == "" {
-			srcOpt = pickOpticFromSpec(srcSpec, "optic_fiber", effRate)
+		if srcOpt == "" && dstOpt == "" {
+			srcOpt = recSrcOpt
+			dstOpt = recDstOpt
+		} else {
 			if srcOpt == "" {
-				srcOpt = fallbackOpticByRate(effRate, isCrossRoom)
+				srcOpt = dstOpt
 			}
-		}
-		if dstOpt == "" {
-			dstOpt = pickOpticFromSpec(dstSpec, "optic_fiber", effRate)
 			if dstOpt == "" {
 				dstOpt = srcOpt
 			}
 		}
 	} else if cat == "copper_module" {
 		if srcOpt == "" && isOpticalConnector(srcIf.Connector) {
-			srcOpt = pickOpticFromSpec(srcSpec, "copper_module", effRate)
-			if srcOpt == "" {
-				srcOpt = "GE-SFP-Copper-RJ45 (千兆光电模块)"
-			}
+			srcOpt = recSrcOpt
 		}
 		if dstOpt == "" && isOpticalConnector(dstIf.Connector) {
-			dstOpt = pickOpticFromSpec(dstSpec, "copper_module", effRate)
-			if dstOpt == "" {
-				dstOpt = "GE-SFP-Copper-RJ45 (千兆光电模块)"
-			}
+			dstOpt = recDstOpt
 		}
 	}
 
 	if fiber == "" {
-		fiber = pickCableFromSpec(srcSpec, cat, effRate)
-		if fiber == "" {
-			fiber = pickCableFromSpec(dstSpec, cat, effRate)
+		// If user specified an optic model explicitly, match a compatible fiber from fiberMap first
+		if cat == "optic_fiber" && srcOpt != "" {
+			if om, ok := lookupOpticDict(opticMap, srcOpt); ok {
+				for _, ft := range fiberMap {
+					var tmp MediaValidationResult
+					checkOpticFiberCompatibility("", om, ft, &tmp)
+					if len(tmp.Errors) == 0 {
+						fiber = ft.Name
+						break
+					}
+				}
+			}
 		}
 		if fiber == "" {
-			fiber = fallbackCableByCategory(cat, effRate, srcIf.Connector, isCrossRoom)
+			fiber = recFiber
 		}
 	}
 
@@ -1441,36 +1418,6 @@ func resolveLinkParts(
 func isOpticalConnector(conn string) bool {
 	c := strings.ToUpper(strings.TrimSpace(conn))
 	return c != "" && c != "RJ45"
-}
-
-func pickBestOpticModel(models []string, isCrossRoom bool) string {
-	if len(models) == 0 {
-		return ""
-	}
-	if isCrossRoom {
-		for _, m := range models {
-			u := strings.ToUpper(m)
-			if strings.Contains(u, "LR") || strings.Contains(u, "LX") || strings.Contains(u, "FR") || strings.Contains(m, "单模") {
-				return m
-			}
-		}
-	}
-	return models[0]
-}
-
-func pickBestCableType(cables []string, isCrossRoom bool) string {
-	if len(cables) == 0 {
-		return ""
-	}
-	if isCrossRoom {
-		for _, c := range cables {
-			u := strings.ToUpper(c)
-			if strings.Contains(u, "OS2") || strings.Contains(c, "单模") {
-				return c
-			}
-		}
-	}
-	return cables[0]
 }
 
 func fallbackOpticByRate(rate string, isCrossRoom bool) string {

@@ -16,6 +16,7 @@
       <n-tabs v-if="!initMode" v-model:value="activeTab" type="line" style="margin-bottom: 12px">
         <n-tab name="space">区域与机房设置</n-tab>
         <n-tab name="meta">项目基础信息</n-tab>
+        <n-tab name="health">自检规则与命名规范</n-tab>
       </n-tabs>
 
       <!-- Tab 1: Regions & Rooms -->
@@ -189,6 +190,41 @@
           </n-form-item>
         </n-form>
       </div>
+
+      <!-- Tab 3: Health Check Rules & Naming Regex (A1) -->
+      <div v-if="!initMode && activeTab === 'health'" class="health-panel">
+        <section class="cfg-card" style="margin-bottom: 12px">
+          <div class="cfg-head">
+            <strong>设备主机名命名规范正则 (R-18)</strong>
+            <span class="preset-lbl">留空则不校验主机名格式</span>
+          </div>
+          <n-input
+            v-model:value="hostnameRegex"
+            size="small"
+            clearable
+            placeholder="例如：^[A-Z0-9]+-[A-Za-z0-9-]+$"
+          />
+        </section>
+
+        <section class="cfg-card">
+          <div class="cfg-head">
+            <strong>设计自检规则开关</strong>
+            <span class="preset-lbl">取消勾选即在当前项目中关闭该规则检查</span>
+          </div>
+          <div class="rule-grid">
+            <label v-for="rule in healthRuleCatalog" :key="rule.id" class="rule-check-item">
+              <n-checkbox
+                :checked="!disabledHealthRules.includes(rule.id)"
+                @update:checked="(checked: boolean) => toggleHealthRule(rule.id, checked)"
+              >
+                <span class="rule-id-code">{{ rule.id }}</span>
+                <span>{{ rule.label }}</span>
+                <span class="rule-sev" :class="rule.severity">{{ rule.sevLabel }}</span>
+              </n-checkbox>
+            </label>
+          </div>
+        </section>
+      </div>
     </n-spin>
 
     <template #footer>
@@ -248,6 +284,7 @@ const props = defineProps<{
   modelValue: boolean
   initMode?: boolean
   targetProjectId?: string
+  initialTab?: 'space' | 'meta' | 'health'
 }>()
 
 const emit = defineEmits<{
@@ -258,13 +295,40 @@ const emit = defineEmits<{
 const store = useWorkspaceStore()
 const message = useMessage()
 
-const activeTab = ref<'space' | 'meta'>('space')
+const activeTab = ref<'space' | 'meta' | 'health'>('space')
 const loadingData = ref(false)
 const saving = ref(false)
 let uidSeq = 1
 let actionTakenInInit = false
 
 const regionPresets = ['生产核心区', '业务汇聚区', '办公接入区', 'DMZ区', '灾备区']
+const healthRuleCatalog = [
+  { id: 'R-01', label: 'U位重叠或越界', severity: 'error', sevLabel: '错误' },
+  { id: 'R-02', label: '框式设备未配板卡', severity: 'error', sevLabel: '错误' },
+  { id: 'R-03', label: '设备未落柜', severity: 'warning', sevLabel: '警告' },
+  { id: 'R-04', label: '机房/区域未在项目设置登记', severity: 'warning', sevLabel: '警告' },
+  { id: 'R-05', label: '线缆长度未填', severity: 'warning', sevLabel: '警告' },
+  { id: 'R-06', label: '空间分类待定', severity: 'warning', sevLabel: '警告' },
+  { id: 'R-07', label: '跨机房短距介质', severity: 'warning', sevLabel: '警告' },
+  { id: 'R-08', label: '模块/光纤/连接器不一致', severity: 'error', sevLabel: '错误' },
+  { id: 'R-09', label: '两端模块或速率不匹配', severity: 'error', sevLabel: '错误' },
+  { id: 'R-10', label: '光口链路未填模块型号', severity: 'warning', sevLabel: '警告' },
+  { id: 'R-15', label: '孤立设备或单上联', severity: 'info', sevLabel: '提示' },
+  { id: 'R-17', label: '设备未入画布', severity: 'info', sevLabel: '提示' },
+  { id: 'R-18', label: '命名不符合规范', severity: 'info', sevLabel: '提示' },
+  { id: 'R-19', label: '端口耗尽', severity: 'info', sevLabel: '提示' }
+]
+const disabledHealthRules = ref<string[]>([])
+const hostnameRegex = ref('')
+
+function toggleHealthRule(ruleId: string, enabled: boolean) {
+  const idx = disabledHealthRules.value.indexOf(ruleId)
+  if (enabled && idx >= 0) {
+    disabledHealthRules.value.splice(idx, 1)
+  } else if (!enabled && idx < 0) {
+    disabledHealthRules.value.push(ruleId)
+  }
+}
 
 const regionItems = ref<EditableRegion[]>([])
 const roomItems = ref<EditableRoom[]>([])
@@ -487,7 +551,7 @@ watch(
   async (visible) => {
     if (!visible || !effectivePid.value) return
     actionTakenInInit = false
-    activeTab.value = 'space'
+    activeTab.value = props.initMode ? 'space' : props.initialTab || 'space'
     newRegionInput.value = ''
     newRoomName.value = ''
     newRoomRegion.value = null
@@ -517,6 +581,8 @@ watch(
       defaultRackU.value = settings.default_rack_u || 42
       loadedDefaultRackU.value = defaultRackU.value
       applyRackUToAll.value = false
+      disabledHealthRules.value = [...(settings.health_disabled_rules || [])]
+      hostnameRegex.value = settings.hostname_regex || ''
 
       if (proj) {
         metaForm.name = proj.name
@@ -600,7 +666,9 @@ async function saveSettings() {
       apply_rack_u_to_all: applyRackUToAll.value || defaultRackU.value !== loadedDefaultRackU.value,
       setup_completed: true,
       region_renames: regionRenames,
-      room_renames: roomRenames
+      room_renames: roomRenames,
+      health_disabled_rules: disabledHealthRules.value,
+      hostname_regex: hostnameRegex.value.trim()
     })
     if (!props.initMode && metaForm.name.trim()) {
       await api.updateProject(pid, {
@@ -780,7 +848,49 @@ function onDialogVisibilityChange(val: boolean) {
   border-top: 1px dashed #cbd5e1;
 }
 
-.meta-panel {
+.meta-panel,
+.health-panel {
   padding: 4px 2px;
+}
+
+.rule-grid {
+  display: grid;
+  grid-template-columns: repeat(2, 1fr);
+  gap: 8px 14px;
+}
+
+.rule-check-item {
+  display: flex;
+  align-items: center;
+  font-size: 12.5px;
+}
+
+.rule-id-code {
+  font-family: var(--lt-mono);
+  font-weight: 600;
+  color: #334155;
+  margin-right: 6px;
+}
+
+.rule-sev {
+  margin-left: 6px;
+  font-size: 11px;
+  padding: 0 5px;
+  border-radius: 4px;
+}
+
+.rule-sev.error {
+  background: #fee2e2;
+  color: #dc2626;
+}
+
+.rule-sev.warning {
+  background: #fef3c7;
+  color: #b45309;
+}
+
+.rule-sev.info {
+  background: #eff6ff;
+  color: #2563eb;
 }
 </style>

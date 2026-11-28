@@ -109,6 +109,60 @@ func SeedBuiltinData(db *sql.DB) error {
 		}
 	}
 
+	// Seed B1 Optic Module & Fiber Type characteristics dictionaries
+	stmtOptic, err := tx.Prepare(`
+		INSERT INTO optic_module_dict (
+			model, rate, connector, fiber_mode, fiber_cores, optical_interface,
+			nominal_distance, interop_group, pair_group, is_builtin, remark
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?)
+		ON CONFLICT(model) DO UPDATE SET
+			rate=excluded.rate,
+			connector=excluded.connector,
+			fiber_mode=excluded.fiber_mode,
+			fiber_cores=excluded.fiber_cores,
+			optical_interface=excluded.optical_interface,
+			nominal_distance=excluded.nominal_distance,
+			interop_group=excluded.interop_group,
+			pair_group=excluded.pair_group,
+			remark=excluded.remark
+		WHERE optic_module_dict.is_builtin = 1
+	`)
+	if err != nil {
+		return err
+	}
+	defer stmtOptic.Close()
+
+	for _, om := range builtinOpticModules(specs) {
+		if _, err := stmtOptic.Exec(
+			om.Model, om.Rate, om.Connector, om.FiberMode, om.FiberCores, om.OpticalInterface,
+			om.NominalDistance, om.InteropGroup, om.PairGroup, om.Remark,
+		); err != nil {
+			return err
+		}
+	}
+
+	stmtFiber, err := tx.Prepare(`
+		INSERT INTO fiber_type_dict (
+			name, fiber_mode, fiber_cores, optical_interface, is_builtin, remark
+		) VALUES (?, ?, ?, ?, 1, ?)
+		ON CONFLICT(name) DO UPDATE SET
+			fiber_mode=excluded.fiber_mode,
+			fiber_cores=excluded.fiber_cores,
+			optical_interface=excluded.optical_interface,
+			remark=excluded.remark
+		WHERE fiber_type_dict.is_builtin = 1
+	`)
+	if err != nil {
+		return err
+	}
+	defer stmtFiber.Close()
+
+	for _, ft := range builtinFiberTypes() {
+		if _, err := stmtFiber.Exec(ft.Name, ft.FiberMode, ft.FiberCores, ft.OpticalInterface, ft.Remark); err != nil {
+			return err
+		}
+	}
+
 	return tx.Commit()
 }
 
@@ -468,7 +522,7 @@ func builtinInterfaceSpecs() []model.InterfaceTypeDict {
 					Label:        "400GE QSFP-DD光模块 + 光纤",
 					Rate:         "400G",
 					OpticModels:  []string{"400G-QSFP-DD-SR8 (MPO多模)", "400G-QSFP-DD-DR4 (多通道单模500m)", "400G-QSFP-DD-FR4 (LC单模2km)", "400G-QSFP-DD-LR4 (LC单模10km)"},
-					CableTypes:   []string{"MPO-MPO OM4多模光纤(16/12芯)", "LC-LC OS2单模双芯光纤"},
+					CableTypes:   []string{"MPO-MPO OM4多模光纤(16/12芯)", "MPO-MPO OS2单模光纤", "LC-LC OS2单模双芯光纤"},
 				},
 				{
 					PartCategory: "dac",
@@ -590,7 +644,7 @@ func builtinInterfaceSpecs() []model.InterfaceTypeDict {
 					Label:        "400GE/200GE QSFP112光模块 + 光纤",
 					Rate:         "400G",
 					OpticModels:  []string{"400G-QSFP112-SR4 (MPO多模)", "400G-QSFP112-DR4 (MPO单模500m)", "400G-QSFP112-FR4 (LC单模2km)", "200G-QSFP112-SR2 (MPO多模)"},
-					CableTypes:   []string{"MPO-MPO OM4多模光纤(8/12芯)", "LC-LC OS2单模双芯光纤"},
+					CableTypes:   []string{"MPO-MPO OM4多模光纤(8/12芯)", "MPO-MPO OS2单模光纤", "LC-LC OS2单模双芯光纤"},
 				},
 				{
 					PartCategory: "dac",

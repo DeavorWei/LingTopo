@@ -1,19 +1,27 @@
 import axios from 'axios'
 import { feLogger } from '@/utils/fe_logger'
 import type {
+  BackupItem,
   BatchLengthFilter,
   BOMSummaryResponse,
   DeviceInterface,
+  DeviceStatus,
   DeviceTemplate,
   ExcelImportReport,
+  FiberTypeDict,
+  HealthCheckSummary,
   InterfaceTypeDict,
   LinecardTemplate,
+  LLDExportOptions,
+  OpticModuleDict,
   PortGroupDef,
   ProjectCabinet,
   ProjectDevice,
   ProjectLink,
   ProjectRegistry,
   ProjectSettings,
+  RecycleBinItem,
+  RestoreRecycleResult,
   SystemInfo,
   TopologyPlanPreviewResponse,
   TopologyRestoreOptions,
@@ -130,6 +138,16 @@ export const api = {
   createLinecard: (payload: Partial<LinecardTemplate>) =>
     http.post<any, LinecardTemplate>('/device-center/cards', payload),
   deleteLinecard: (cid: string) => http.delete<any, { deleted: boolean }>(`/device-center/cards/${cid}`),
+  listOpticModules: () => http.get<any, OpticModuleDict[]>('/device-center/optic-modules'),
+  saveOpticModule: (payload: Partial<OpticModuleDict>) =>
+    http.post<any, OpticModuleDict>('/device-center/optic-modules', payload),
+  deleteOpticModule: (model: string) =>
+    http.delete<any, { deleted: boolean }>('/device-center/optic-modules', { params: { model } }),
+  listFiberTypes: () => http.get<any, FiberTypeDict[]>('/device-center/fiber-types'),
+  saveFiberType: (payload: Partial<FiberTypeDict>) =>
+    http.post<any, FiberTypeDict>('/device-center/fiber-types', payload),
+  deleteFiberType: (name: string) =>
+    http.delete<any, { deleted: boolean }>('/device-center/fiber-types', { params: { name } }),
 
   // Project Devices & Chassis Linecards
   listDevices: (pid: string) => http.get<any, ProjectDevice[]>(`/projects/${pid}/devices`),
@@ -139,6 +157,9 @@ export const api = {
       hostname: string
       template_id: string
       role?: string
+      tier?: string
+      status?: DeviceStatus
+      serial_no?: string
       region?: string
       room?: string
       cabinet?: string
@@ -157,6 +178,9 @@ export const api = {
     payload: {
       hostname: string
       role?: string
+      tier?: string
+      status?: DeviceStatus
+      serial_no?: string
       region?: string
       room?: string
       cabinet?: string
@@ -200,6 +224,7 @@ export const api = {
       link_group: string
       link_usage: string
       remark: string
+      force_override?: boolean
     }[]
   ) => http.post<any, ProjectLink[]>(`/projects/${pid}/links`, { links }),
   updateLink: (pid: string, linkId: string, payload: Record<string, any>) =>
@@ -252,12 +277,10 @@ export const api = {
     fd.append('replace_existing_links', opts.replace_existing_links ? 'true' : 'false')
     return http.post<any, TopologyRestoreResult>(`/projects/${pid}/topology-plan/restore`, fd)
   },
-  exportLLDWorkbook: async (pid: string, topologyPngDataUrl = '') => {
-    const resp = await axios.post(
-      `/api/v1/projects/${pid}/export/lld`,
-      { topology_png_data_url: topologyPngDataUrl },
-      { responseType: 'blob' }
-    )
+  exportLLDWorkbook: async (pid: string, opts: string | LLDExportOptions = '') => {
+    const payload: LLDExportOptions =
+      typeof opts === 'string' ? { topology_png_data_url: opts } : opts
+    const resp = await axios.post(`/api/v1/projects/${pid}/export/lld`, payload, { responseType: 'blob' })
     const name = parseContentDispositionFilename(resp.headers['content-disposition'], 'LingTopo_LLD台账.xlsx')
     triggerBlobDownload(resp.data, name)
   },
@@ -265,5 +288,21 @@ export const api = {
     const resp = await axios.post(`/api/v1/projects/${pid}/export/pdf`, payload, { responseType: 'blob' })
     const name = parseContentDispositionFilename(resp.headers['content-disposition'], 'LingTopo_物理拓扑图.pdf')
     triggerBlobDownload(resp.data, name)
-  }
+  },
+
+  // Health Check (A1) & Backups / Recycle Bin (F1)
+  runHealthCheck: (pid: string) => http.get<any, HealthCheckSummary>(`/projects/${pid}/health-check`),
+  listBackups: (pid: string) => http.get<any, BackupItem[]>(`/projects/${pid}/backups`),
+  createBackup: (pid: string, reason = 'manual') =>
+    http.post<any, BackupItem>(`/projects/${pid}/backups`, { reason }),
+  restoreBackup: (pid: string, bid: string) =>
+    http.post<any, { restored: boolean }>(`/projects/${pid}/backups/${encodeURIComponent(bid)}/restore`),
+  deleteBackup: (pid: string, bid: string) =>
+    http.delete<any, { deleted: boolean }>(`/projects/${pid}/backups/${encodeURIComponent(bid)}`),
+  listRecycleBin: (pid: string) => http.get<any, RecycleBinItem[]>(`/projects/${pid}/recycle-bin`),
+  restoreRecycleBinItem: (pid: string, rid: string) =>
+    http.post<any, RestoreRecycleResult>(`/projects/${pid}/recycle-bin/${encodeURIComponent(rid)}/restore`),
+  purgeRecycleBinItem: (pid: string, rid: string) =>
+    http.delete<any, { deleted: boolean }>(`/projects/${pid}/recycle-bin/${encodeURIComponent(rid)}`),
+  emptyRecycleBin: (pid: string) => http.delete<any, { emptied: boolean }>(`/projects/${pid}/recycle-bin`)
 }

@@ -32,6 +32,9 @@ type CreateDeviceRequest struct {
 	Hostname   string  `json:"hostname"`
 	TemplateID string  `json:"template_id"`
 	Role       string  `json:"role"`
+	Tier       string  `json:"tier"`
+	Status     string  `json:"status"`
+	SerialNo   string  `json:"serial_no"`
 	Region     string  `json:"region"`
 	Room       string  `json:"room"`
 	Cabinet    string  `json:"cabinet"`
@@ -46,18 +49,38 @@ type CreateDeviceRequest struct {
 
 // UpdateDeviceRequest defines editable fields of a ProjectDevice.
 type UpdateDeviceRequest struct {
-	Hostname string  `json:"hostname"`
-	Role     string  `json:"role"`
-	Region   string  `json:"region"`
-	Room     string  `json:"room"`
-	Cabinet  string  `json:"cabinet"`
-	UStart   *int    `json:"u_start"`
-	UHeight  int     `json:"u_height"`
-	MgmtIP   string  `json:"mgmt_ip"`
-	OnCanvas *bool   `json:"on_canvas"`
+	Hostname string   `json:"hostname"`
+	Role     string   `json:"role"`
+	Tier     string   `json:"tier"`
+	Status   string   `json:"status"`
+	SerialNo string   `json:"serial_no"`
+	Region   string   `json:"region"`
+	Room     string   `json:"room"`
+	Cabinet  string   `json:"cabinet"`
+	UStart   *int     `json:"u_start"`
+	UHeight  int      `json:"u_height"`
+	MgmtIP   string   `json:"mgmt_ip"`
+	OnCanvas *bool    `json:"on_canvas"`
 	CanvasX  *float64 `json:"canvas_x"`
 	CanvasY  *float64 `json:"canvas_y"`
-	Remark   string  `json:"remark"`
+	Remark   string   `json:"remark"`
+}
+
+// NormalizeDeviceStatus validates and normalizes device lifecycle status ("new", "reused", "relocated", "retired").
+func NormalizeDeviceStatus(raw string) (string, error) {
+	s := strings.TrimSpace(strings.ToLower(raw))
+	switch s {
+	case "", "new", "新增", "新购":
+		return "new", nil
+	case "reused", "利旧":
+		return "reused", nil
+	case "relocated", "搬迁":
+		return "relocated", nil
+	case "retired", "替换退网", "退网", "替换":
+		return "retired", nil
+	default:
+		return "", fmt.Errorf("无效的设备状态 [%s]（可选：新增/利旧/搬迁/替换退网）", raw)
+	}
 }
 
 // UpdateDeviceResult wraps the updated device and any cross-room media change warnings.
@@ -86,7 +109,7 @@ func (s *DeviceService) ListDevices(projectID string) ([]model.ProjectDevice, er
 
 	rows, err := pdb.Query(`
 		SELECT d.id, d.hostname, d.template_id, d.template_snapshot_json, d.vendor, d.category,
-		       d.form_factor, d.model, d.role, d.region, d.room, d.cabinet, d.u_start, d.u_height,
+		       d.form_factor, d.model, d.role, d.tier, d.status, d.serial_no, d.region, d.room, d.cabinet, d.u_start, d.u_height,
 		       d.mgmt_ip, d.chassis_ready, d.on_canvas, d.canvas_x, d.canvas_y, d.remark,
 		       d.created_at, d.updated_at,
 		       (SELECT COUNT(*) FROM device_interfaces i WHERE i.device_id = d.id) AS total_ports,
@@ -107,11 +130,14 @@ func (s *DeviceService) ListDevices(projectID string) ([]model.ProjectDevice, er
 		var chassisReady, onCanvas int
 		if err := rows.Scan(
 			&d.ID, &d.Hostname, &d.TemplateID, &d.TemplateSnapshotJSON, &d.Vendor, &d.Category,
-			&d.FormFactor, &d.Model, &d.Role, &d.Region, &d.Room, &d.Cabinet, &uStart, &d.UHeight,
+			&d.FormFactor, &d.Model, &d.Role, &d.Tier, &d.Status, &d.SerialNo, &d.Region, &d.Room, &d.Cabinet, &uStart, &d.UHeight,
 			&d.MgmtIP, &chassisReady, &onCanvas, &d.CanvasX, &d.CanvasY, &d.Remark,
 			&d.CreatedAt, &d.UpdatedAt, &d.TotalPorts, &d.UsedPorts,
 		); err != nil {
 			return nil, err
+		}
+		if d.Status == "" {
+			d.Status = "new"
 		}
 		if uStart.Valid {
 			v := int(uStart.Int64)
@@ -244,15 +270,20 @@ func (s *DeviceService) CreateDevice(projectID string, req CreateDeviceRequest) 
 	devID := "dev_" + strings.ReplaceAll(uuid.NewString()[:12], "-", "")
 	now := time.Now().Format("2006-01-02 15:04:05")
 	snapBytes, _ := json.Marshal(tpl)
+	devStatus, statusErr := NormalizeDeviceStatus(req.Status)
+	if statusErr != nil {
+		return nil, statusErr
+	}
 
 	_, err = tx.Exec(`
 		INSERT INTO project_devices (
 			id, hostname, template_id, template_snapshot_json, vendor, category, form_factor, model,
-			role, region, room, cabinet, u_start, u_height, mgmt_ip, chassis_ready, on_canvas,
+			role, tier, status, serial_no, region, room, cabinet, u_start, u_height, mgmt_ip, chassis_ready, on_canvas,
 			canvas_x, canvas_y, remark, created_at, updated_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 	`, devID, req.Hostname, tpl.ID, string(snapBytes), tpl.Vendor, tpl.Category, tpl.FormFactor, tpl.Model,
-		strings.TrimSpace(req.Role), strings.TrimSpace(req.Region), strings.TrimSpace(req.Room), strings.TrimSpace(req.Cabinet),
+		strings.TrimSpace(req.Role), strings.TrimSpace(req.Tier), devStatus, strings.TrimSpace(req.SerialNo),
+		strings.TrimSpace(req.Region), strings.TrimSpace(req.Room), strings.TrimSpace(req.Cabinet),
 		req.UStart, uHeight, strings.TrimSpace(req.MgmtIP), boolToInt(chassisReady), boolToInt(onCanvas),
 		req.CanvasX, req.CanvasY, strings.TrimSpace(req.Remark), now, now)
 	if err != nil {
@@ -427,13 +458,13 @@ func (s *DeviceService) UpdateDevice(projectID, deviceID string, req UpdateDevic
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	var formFactor string
+	var formFactor, curStatus string
 	var chassisReady, curOnCanvas, curUHeight int
 	var curX, curY float64
 	err = tx.QueryRow(`
-		SELECT form_factor, chassis_ready, on_canvas, canvas_x, canvas_y, u_height
+		SELECT form_factor, chassis_ready, on_canvas, canvas_x, canvas_y, u_height, status
 		FROM project_devices WHERE id = ?
-	`, deviceID).Scan(&formFactor, &chassisReady, &curOnCanvas, &curX, &curY, &curUHeight)
+	`, deviceID).Scan(&formFactor, &chassisReady, &curOnCanvas, &curX, &curY, &curUHeight, &curStatus)
 	if err == sql.ErrNoRows {
 		return nil, fmt.Errorf("设备不存在")
 	}
@@ -482,14 +513,25 @@ func (s *DeviceService) UpdateDevice(projectID, deviceID string, req UpdateDevic
 		return nil, fmt.Errorf("%s", conflictMsg)
 	}
 
+	devStatus := curStatus
+	if strings.TrimSpace(req.Status) != "" {
+		var statusErr error
+		devStatus, statusErr = NormalizeDeviceStatus(req.Status)
+		if statusErr != nil {
+			return nil, statusErr
+		}
+	} else if devStatus == "" {
+		devStatus = "new"
+	}
+
 	now := time.Now().Format("2006-01-02 15:04:05")
 	_, err = tx.Exec(`
 		UPDATE project_devices SET
-			hostname=?, role=?, region=?, room=?, cabinet=?, u_start=?, u_height=?,
+			hostname=?, role=?, tier=?, status=?, serial_no=?, region=?, room=?, cabinet=?, u_start=?, u_height=?,
 			mgmt_ip=?, on_canvas=?, canvas_x=?, canvas_y=?, remark=?, updated_at=?
 		WHERE id=?
-	`, req.Hostname, strings.TrimSpace(req.Role), strings.TrimSpace(req.Region),
-		strings.TrimSpace(req.Room), strings.TrimSpace(req.Cabinet), req.UStart, uHeight,
+	`, req.Hostname, strings.TrimSpace(req.Role), strings.TrimSpace(req.Tier), devStatus, strings.TrimSpace(req.SerialNo),
+		strings.TrimSpace(req.Region), strings.TrimSpace(req.Room), strings.TrimSpace(req.Cabinet), req.UStart, uHeight,
 		strings.TrimSpace(req.MgmtIP), boolToInt(onCanvas), canvasX, canvasY,
 		strings.TrimSpace(req.Remark), now, deviceID)
 	if err != nil {
@@ -552,7 +594,7 @@ func (s *DeviceService) UpdateDevicePositions(projectID string, patches []model.
 	return tx.Commit()
 }
 
-// DeleteDevice deletes a device and cleanly frees peer interfaces on any connected links.
+// DeleteDevice snapshots the device and its links to recycle_bin_items, deletes it, and frees peer interfaces.
 func (s *DeviceService) DeleteDevice(projectID, deviceID string) error {
 	pdb, err := s.projMgr.GetProjectDB(projectID)
 	if err != nil {
@@ -563,6 +605,10 @@ func (s *DeviceService) DeleteDevice(projectID, deviceID string) error {
 		return err
 	}
 	defer func() { _ = tx.Rollback() }()
+
+	if err := SnapshotDeviceToRecycleBinTx(tx, deviceID); err != nil {
+		return fmt.Errorf("保存设备回收站快照失败: %w", err)
+	}
 
 	// Release peer interfaces occupied by links connected to this device
 	_, err = tx.Exec(`

@@ -54,6 +54,9 @@ type ProjectDevice struct {
 	FormFactor           string              `json:"form_factor"` // fixed | chassis
 	Model                string              `json:"model"`
 	Role                 string              `json:"role"`
+	Tier                 string              `json:"tier"`
+	Status               string              `json:"status"` // new | reused | relocated | retired
+	SerialNo             string              `json:"serial_no"`
 	Region               string              `json:"region"`
 	Room                 string              `json:"room"`
 	Cabinet              string              `json:"cabinet"`
@@ -132,19 +135,21 @@ type ProjectLink struct {
 	SrcRoom      string `json:"src_room"`
 	SrcCabinet   string `json:"src_cabinet"`
 	SrcUText     string `json:"src_u_text"`
-	SrcPortName  string `json:"src_port_name"`
-	SrcConnector string `json:"src_connector"`
-	SrcPortRate  string `json:"src_port_rate"`
+	SrcPortName       string   `json:"src_port_name"`
+	SrcConnector      string   `json:"src_connector"`
+	SrcPortRate       string   `json:"src_port_rate"`
+	SrcSupportedRates []string `json:"src_supported_rates,omitempty"`
 
-	DstHostname  string `json:"dst_hostname"`
-	DstModel     string `json:"dst_model"`
-	DstRegion    string `json:"dst_region"`
-	DstRoom      string `json:"dst_room"`
-	DstCabinet   string `json:"dst_cabinet"`
-	DstUText     string `json:"dst_u_text"`
-	DstPortName  string `json:"dst_port_name"`
-	DstConnector string `json:"dst_connector"`
-	DstPortRate  string `json:"dst_port_rate"`
+	DstHostname       string   `json:"dst_hostname"`
+	DstModel          string   `json:"dst_model"`
+	DstRegion         string   `json:"dst_region"`
+	DstRoom           string   `json:"dst_room"`
+	DstCabinet        string   `json:"dst_cabinet"`
+	DstUText          string   `json:"dst_u_text"`
+	DstPortName       string   `json:"dst_port_name"`
+	DstConnector      string   `json:"dst_connector"`
+	DstPortRate       string   `json:"dst_port_rate"`
+	DstSupportedRates []string `json:"dst_supported_rates,omitempty"`
 
 	MediaWarning string `json:"media_warning"`
 }
@@ -243,25 +248,30 @@ type ProjectRoomItem struct {
 
 // ProjectSettings stores project-level spatial planning (regions, rooms, default rack U) and initialization state in project_meta.
 type ProjectSettings struct {
-	Regions        []string          `json:"regions"`
-	Rooms          []ProjectRoomItem `json:"rooms"`
-	DefaultRegion  string            `json:"default_region"`
-	DefaultRoom    string            `json:"default_room"`
-	DefaultRackU   int               `json:"default_rack_u"`
-	SetupCompleted bool              `json:"setup_completed"`
+	Regions             []string          `json:"regions"`
+	Rooms               []ProjectRoomItem `json:"rooms"`
+	DefaultRegion       string            `json:"default_region"`
+	DefaultRoom         string            `json:"default_room"`
+	DefaultRackU        int               `json:"default_rack_u"`
+	SetupCompleted      bool              `json:"setup_completed"`
+	HealthDisabledRules []string          `json:"health_disabled_rules"`
+	HostnameRegex       string            `json:"hostname_regex"`
+	MediaWarnings       []string          `json:"media_warnings,omitempty"`
 }
 
 // UpdateProjectSettingsRequest updates project-level regions/rooms/rack-U and cascades renames or batch rack U updates across devices, cabinets, and links.
 type UpdateProjectSettingsRequest struct {
-	Regions         []string          `json:"regions"`
-	Rooms           []ProjectRoomItem `json:"rooms"`
-	DefaultRegion   string            `json:"default_region"`
-	DefaultRoom     string            `json:"default_room"`
-	DefaultRackU    int               `json:"default_rack_u"`
-	ApplyRackUToAll bool              `json:"apply_rack_u_to_all,omitempty"`
-	SetupCompleted  bool              `json:"setup_completed"`
-	RegionRenames   map[string]string `json:"region_renames,omitempty"`
-	RoomRenames     map[string]string `json:"room_renames,omitempty"`
+	Regions             []string          `json:"regions"`
+	Rooms               []ProjectRoomItem `json:"rooms"`
+	DefaultRegion       string            `json:"default_region"`
+	DefaultRoom         string            `json:"default_room"`
+	DefaultRackU        int               `json:"default_rack_u"`
+	ApplyRackUToAll     bool              `json:"apply_rack_u_to_all,omitempty"`
+	SetupCompleted      bool              `json:"setup_completed"`
+	RegionRenames       map[string]string `json:"region_renames,omitempty"`
+	RoomRenames         map[string]string `json:"room_renames,omitempty"`
+	HealthDisabledRules []string          `json:"health_disabled_rules,omitempty"`
+	HostnameRegex       string            `json:"hostname_regex,omitempty"`
 }
 
 // TopologyRestoreOptions configures how a link-matrix Excel restores links and canvas layout.
@@ -351,4 +361,56 @@ type TopologyRestoreResult struct {
 	LayoutDevices     int                         `json:"layout_devices"`
 	RateAdjustedPorts int                         `json:"rate_adjusted_ports"`
 	SummaryMessage    string                      `json:"summary_message"`
+}
+
+// BackupItem represents a stored .ltopo snapshot in backups/.
+type BackupItem struct {
+	ID        string `json:"id"`
+	ProjectID string `json:"project_id"`
+	Filename  string `json:"filename"`
+	Reason    string `json:"reason"`
+	SizeBytes int64  `json:"size_bytes"`
+	CreatedAt string `json:"created_at"`
+}
+
+// RecycleBinItem represents a soft-deleted device or link snapshot inside recycle_bin_items.
+type RecycleBinItem struct {
+	ID        string `json:"id"`
+	ItemType  string `json:"item_type"` // device | link
+	EntityID  string `json:"entity_id"`
+	Title     string `json:"title"`
+	Summary   string `json:"summary"`
+	DeletedAt string `json:"deleted_at"`
+}
+
+// RestoreRecycleResult describes the outcome of restoring an item from the recycle bin.
+type RestoreRecycleResult struct {
+	ItemType      string   `json:"item_type"`
+	EntityID      string   `json:"entity_id"`
+	RestoredLinks int      `json:"restored_links"`
+	SkippedLinks  []string `json:"skipped_links"`
+	Message       string   `json:"message"`
+}
+
+// HealthCheckIssue describes a single design quality issue detected by HealthService.
+type HealthCheckIssue struct {
+	RuleID     string `json:"rule_id"`
+	RuleName   string `json:"rule_name"`
+	Severity   string `json:"severity"`    // error | warning | info
+	ObjectType string `json:"object_type"` // device | link | rack | project
+	ObjectID   string `json:"object_id"`
+	ObjectName string `json:"object_name"`
+	Message    string `json:"message"`
+	FixAction  string `json:"fix_action"` // open_racks | config_chassis | edit_device | batch_length | edit_link | place_canvas | project_settings | manual
+	FixLabel   string `json:"fix_label"`
+}
+
+// HealthCheckSummary aggregates all design health check issues for a project.
+type HealthCheckSummary struct {
+	ErrorCount    int                `json:"error_count"`
+	WarningCount  int                `json:"warning_count"`
+	InfoCount     int                `json:"info_count"`
+	Passed        bool               `json:"passed"`
+	DisabledRules []string           `json:"disabled_rules"`
+	Issues        []HealthCheckIssue `json:"issues"`
 }

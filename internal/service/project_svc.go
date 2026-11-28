@@ -22,6 +22,7 @@ type ProjectService struct {
 	globalDB    *sql.DB
 	projMgr     *database.ProjectDBManager
 	devCenter   *DeviceCenterService
+	backupSvc   *BackupService
 	projectsDir string
 }
 
@@ -32,6 +33,11 @@ func NewProjectService(globalDB *sql.DB, projMgr *database.ProjectDBManager, dev
 		devCenter:   devCenter,
 		projectsDir: projectsDir,
 	}
+}
+
+// SetBackupService attaches BackupService for automatic safety backups before destructive project operations.
+func (s *ProjectService) SetBackupService(b *BackupService) {
+	s.backupSvc = b
 }
 
 // ListProjects returns all registered projects with live device & link counts.
@@ -223,7 +229,7 @@ func (s *ProjectService) CloneProject(sourceID, newName string) (*model.ProjectR
 	return s.GetProject(newID, false)
 }
 
-// DeleteProject safely closes the project's SQLite file handle and removes its .ltopo file and registry row.
+// DeleteProject safely closes the project's SQLite file handle, archives a safety backup, and removes its .ltopo file and registry row.
 func (s *ProjectService) DeleteProject(id string) error {
 	p, err := s.GetProject(id, false)
 	if err != nil {
@@ -232,6 +238,9 @@ func (s *ProjectService) DeleteProject(id string) error {
 	_ = s.projMgr.CloseProject(id)
 
 	fullPath := filepath.Join(s.projectsDir, filepath.Base(p.DBFilename))
+	if s.backupSvc != nil {
+		s.backupSvc.ArchiveDeletedProject(id, fullPath)
+	}
 	_, err = s.globalDB.Exec(`DELETE FROM projects_registry WHERE id = ?`, id)
 	if err != nil {
 		return err
@@ -458,13 +467,21 @@ func (s *ProjectService) GetProjectSettings(projectID string) (*model.ProjectSet
 	rows.Close()
 
 	settings := &model.ProjectSettings{
-		Regions:       []string{},
-		Rooms:         []model.ProjectRoomItem{},
-		DefaultRegion: strings.TrimSpace(meta["settings_default_region"]),
-		DefaultRoom:   strings.TrimSpace(meta["settings_default_room"]),
-		DefaultRackU:  GetProjectDefaultRackU(pdb),
+		Regions:             []string{},
+		Rooms:               []model.ProjectRoomItem{},
+		DefaultRegion:       strings.TrimSpace(meta["settings_default_region"]),
+		DefaultRoom:         strings.TrimSpace(meta["settings_default_room"]),
+		DefaultRackU:        GetProjectDefaultRackU(pdb),
+		HealthDisabledRules: []string{},
+		HostnameRegex:       strings.TrimSpace(meta["settings_hostname_regex"]),
 	}
 
+	if raw := strings.TrimSpace(meta["settings_health_disabled_rules_json"]); raw != "" {
+		_ = json.Unmarshal([]byte(raw), &settings.HealthDisabledRules)
+	}
+	if settings.HealthDisabledRules == nil {
+		settings.HealthDisabledRules = []string{}
+	}
 	if raw := strings.TrimSpace(meta["settings_regions_json"]); raw != "" {
 		_ = json.Unmarshal([]byte(raw), &settings.Regions)
 	}
@@ -667,26 +684,32 @@ func (s *ProjectService) UpdateProjectSettings(projectID string, req model.Updat
 		}
 	}
 
+	var mediaWarnings []string
 	if renamed {
-		if err := recalculateAllLinksSpaceTx(tx, now); err != nil {
-			return nil, err
+		var wErr error
+		mediaWarnings, wErr = RecalculateAllLinksSpaceTx(tx, now)
+		if wErr != nil {
+			return nil, wErr
 		}
 	}
 
 	regionsJSON, _ := json.Marshal(regions)
 	roomsJSON, _ := json.Marshal(rooms)
+	disabledRulesJSON, _ := json.Marshal(req.HealthDisabledRules)
 	setupStr := "0"
 	if req.SetupCompleted {
 		setupStr = "1"
 	}
 
 	pairs := map[string]string{
-		"settings_regions_json":    string(regionsJSON),
-		"settings_rooms_json":      string(roomsJSON),
-		"settings_default_region":  defaultRegion,
-		"settings_default_room":    defaultRoom,
-		"settings_default_rack_u":  strconv.Itoa(targetRackU),
-		"settings_setup_completed": setupStr,
+		"settings_regions_json":               string(regionsJSON),
+		"settings_rooms_json":                 string(roomsJSON),
+		"settings_default_region":             defaultRegion,
+		"settings_default_room":               defaultRoom,
+		"settings_default_rack_u":             strconv.Itoa(targetRackU),
+		"settings_setup_completed":            setupStr,
+		"settings_health_disabled_rules_json": string(disabledRulesJSON),
+		"settings_hostname_regex":             strings.TrimSpace(req.HostnameRegex),
 	}
 	for k, v := range pairs {
 		if _, err := tx.Exec(`INSERT INTO project_meta(key, value) VALUES(?, ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value`, k, v); err != nil {
@@ -700,40 +723,10 @@ func (s *ProjectService) UpdateProjectSettings(projectID string, req model.Updat
 
 	logger.Info("project_svc", "Updated project settings proj=%s regions=%d rooms=%d setup_completed=%s",
 		projectID, len(regions), len(rooms), setupStr)
-	return s.GetProjectSettings(projectID)
-}
-
-func recalculateAllLinksSpaceTx(tx *sql.Tx, now string) error {
-	rows, err := tx.Query(`
-		SELECT l.id, sd.region, sd.room, sd.cabinet, dd.region, dd.room, dd.cabinet
-		FROM project_links l
-		JOIN project_devices sd ON l.src_device_id = sd.id
-		JOIN project_devices dd ON l.dst_device_id = dd.id
-	`)
+	res, err := s.GetProjectSettings(projectID)
 	if err != nil {
-		return err
+		return nil, err
 	}
-	type item struct {
-		id, sr, srm, sc, dr, drm, dc string
-	}
-	var list []item
-	for rows.Next() {
-		var it item
-		if err := rows.Scan(&it.id, &it.sr, &it.srm, &it.sc, &it.dr, &it.drm, &it.dc); err != nil {
-			rows.Close()
-			return err
-		}
-		list = append(list, it)
-	}
-	rows.Close()
-
-	for _, it := range list {
-		sp, cr, cc := ComputeSpaceClassification(it.sr, it.srm, it.sc, it.dr, it.drm, it.dc)
-		if _, err := tx.Exec(`
-			UPDATE project_links SET space_type=?, is_cross_room=?, is_cross_cabinet=?, updated_at=? WHERE id=?
-		`, sp, cr, cc, now, it.id); err != nil {
-			return err
-		}
-	}
-	return nil
+	res.MediaWarnings = mediaWarnings
+	return res, nil
 }

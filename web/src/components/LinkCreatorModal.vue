@@ -178,7 +178,7 @@
         </n-gi>
       </n-grid>
 
-      <!-- Real-time Space Derivation & Rate Warning Strip -->
+      <!-- Real-time Space Derivation, Multi-Pair Rate Check & Media Consistency Strip -->
       <div class="space-preview-strip">
         <div class="space-left">
           <span>布线空间：</span>
@@ -187,10 +187,19 @@
             跨机房 = <strong>{{ spacePreview.isCrossRoom }}</strong> ｜ 跨机柜 = <strong>{{ spacePreview.isCrossCab }}</strong>
           </span>
         </div>
-        <div v-if="rateWarning" class="rate-warn">{{ rateWarning }}</div>
-        <div v-else class="pair-count tabular-nums">
+        <div class="pair-count tabular-nums">
           已选源端 <strong>{{ selectedSrcPortIds.length }}</strong> 端口 ⟷ 目的端 <strong>{{ selectedDstPortIds.length }}</strong> 端口
         </div>
+      </div>
+
+      <div v-if="pairRateDiagnostic.errors.length" class="diag-banner err">
+        {{ pairRateDiagnostic.errors.join('；') }}
+      </div>
+      <div v-else-if="pairRateDiagnostic.warns.length" class="diag-banner warn">
+        {{ pairRateDiagnostic.warns.join('；') }}
+      </div>
+      <div v-if="mediaConsistencyError" class="diag-banner err">
+        介质核查拦截：{{ mediaConsistencyError }}
       </div>
 
       <!-- Link Usage, Group, Transceivers & Custom Length -->
@@ -225,6 +234,7 @@
               :options="opticCandidates.map((m) => ({ label: m, value: m }))"
               filterable
               tag
+              @update:value="onSrcOpticChanged"
             />
           </n-form-item-gi>
           <n-form-item-gi label="目的模块型号">
@@ -280,7 +290,8 @@ import {
   NForm,
   NFormItemGi,
   NGrid,
-  useMessage
+  useMessage,
+  useDialog
 } from 'naive-ui'
 import { ArrowLeftRight } from 'lucide-vue-next'
 import { useWorkspaceStore } from '@/stores/workspace'
@@ -303,6 +314,7 @@ const emit = defineEmits<{
 
 const store = useWorkspaceStore()
 const message = useMessage()
+const dialog = useDialog()
 
 const saving = ref(false)
 const showPortSelectors = ref(true)
@@ -402,13 +414,69 @@ const spacePreview = computed(() => {
 const primarySrcPort = computed(() => srcPorts.value.find((p) => p.id === selectedSrcPortIds.value[0]) || null)
 const primaryDstPort = computed(() => dstPorts.value.find((p) => p.id === selectedDstPortIds.value[0]) || null)
 
-const rateWarning = computed(() => {
-  if (!primarySrcPort.value || !primaryDstPort.value) return ''
-  if (primarySrcPort.value.port_rate !== primaryDstPort.value.port_rate) {
-    return `注意：源口速率 (${primarySrcPort.value.port_rate}) 与目口速率 (${primaryDstPort.value.port_rate}) 不一致，请确认降速兼容或点击口旁 [切速率]`
+const pairRateDiagnostic = computed(() => {
+  const errors: string[] = []
+  const warns: string[] = []
+  const count = Math.min(selectedSrcPortIds.value.length, selectedDstPortIds.value.length)
+  for (let i = 0; i < count; i++) {
+    const sp = srcPorts.value.find((p) => p.id === selectedSrcPortIds.value[i])
+    const dp = dstPorts.value.find((p) => p.id === selectedDstPortIds.value[i])
+    if (!sp || !dp || sp.port_rate === dp.port_rate) continue
+    const sSup = sp.supported_rates?.length ? sp.supported_rates : [sp.port_rate]
+    const dSup = dp.supported_rates?.length ? dp.supported_rates : [dp.port_rate]
+    const common = sSup.filter((r) => dSup.includes(r))
+    if (common.length === 0) {
+      errors.push(`第 ${i + 1} 对端口 ${sp.port_name}(${sp.port_rate}) ↔ ${dp.port_name}(${dp.port_rate}) 无共同支持速率`)
+    } else {
+      warns.push(`第 ${i + 1} 对 ${sp.port_name}(${sp.port_rate}) ↔ ${dp.port_name}(${dp.port_rate}) 将协商为共同速率`)
+    }
+  }
+  return { errors, warns }
+})
+
+const mediaConsistencyError = computed(() => {
+  if (form.part_category !== 'optic_fiber') return ''
+  const sOpt = store.opticModuleMap[form.src_optic_type] || store.opticModuleMap[form.src_optic_type.split('(')[0].trim()]
+  const dOpt = store.opticModuleMap[form.dst_optic_type] || store.opticModuleMap[form.dst_optic_type.split('(')[0].trim()]
+  const ft = store.fiberTypeMap[form.fiber_type]
+
+  if (sOpt && dOpt) {
+    if (sOpt.fiber_mode === 'BiDi' || dOpt.fiber_mode === 'BiDi') {
+      if (sOpt.fiber_mode !== 'BiDi' || dOpt.fiber_mode !== 'BiDi' || !sOpt.pair_group || sOpt.pair_group !== dOpt.pair_group || sOpt.interop_group === dOpt.interop_group) {
+        return `两端 BiDi 光模块 [${sOpt.model}] 与 [${dOpt.model}] 波长/配对组不匹配`
+      }
+    } else if (sOpt.interop_group !== dOpt.interop_group) {
+      return `两端光模块互通组不一致：${sOpt.interop_group} vs ${dOpt.interop_group}`
+    }
+  }
+  if (sOpt && ft) {
+    if (sOpt.fiber_mode === 'MM' && ft.fiber_mode !== 'MM') return `多模光模块 [${sOpt.model}] 不可搭配 [${ft.name}]`
+    if ((sOpt.fiber_mode === 'SM' || sOpt.fiber_mode === 'BiDi') && ft.fiber_mode !== 'SM') return `单模光模块 [${sOpt.model}] 不可搭配 [${ft.name}]`
+    if (sOpt.optical_interface === 'LC' && ft.optical_interface.startsWith('MPO')) return `LC 光口模块 [${sOpt.model}] 不可搭配 MPO 光纤`
+    if (sOpt.optical_interface.startsWith('MPO') && ft.optical_interface === 'LC') return `MPO 光口模块 [${sOpt.model}] 不可搭配 LC 光纤`
   }
   return ''
 })
+
+function onSrcOpticChanged(val: string) {
+  if (!form.dst_optic_type || form.part_category === 'optic_fiber') {
+    const om = store.opticModuleMap[val] || store.opticModuleMap[val?.split('(')[0].trim()]
+    if (om && om.fiber_mode === 'BiDi' && om.pair_group) {
+      const peer = store.opticModules.find((x) => x.pair_group === om.pair_group && x.interop_group !== om.interop_group)
+      if (peer) form.dst_optic_type = peer.model
+    } else if (!form.dst_optic_type || store.opticModuleMap[form.dst_optic_type]) {
+      form.dst_optic_type = val
+    }
+    if (om) {
+      const wantMode = om.fiber_mode === 'BiDi' ? 'SM' : om.fiber_mode
+      const matchFiber = cableCandidates.value.find((c) => {
+        const ft = store.fiberTypeMap[c]
+        return ft && ft.fiber_mode === wantMode && ft.optical_interface === om.optical_interface
+      }) || store.fiberTypes.find((ft) => ft.fiber_mode === wantMode && ft.optical_interface === om.optical_interface)?.name
+      if (matchFiber) form.fiber_type = matchFiber
+    }
+  }
+}
 
 const availablePartOptions = computed<AllowedPartOption[]>(() => {
   const p = primarySrcPort.value || srcPorts.value[0]
@@ -633,6 +701,11 @@ async function submitLinks() {
     return
   }
 
+  if (pairRateDiagnostic.value.errors.length > 0) {
+    message.error(pairRateDiagnostic.value.errors[0])
+    return
+  }
+
   let parsedLength: number | null = null
   if (cableLengthInput.value.trim() !== '') {
     const n = Number(cableLengthInput.value.trim())
@@ -643,6 +716,11 @@ async function submitLinks() {
     parsedLength = n
   }
 
+  await executeSubmitLinks(parsedLength, false)
+}
+
+async function executeSubmitLinks(parsedLength: number | null, forceOverride: boolean) {
+  if (!store.currentProject) return
   saving.value = true
   try {
     if (props.editLink) {
@@ -658,7 +736,8 @@ async function submitLinks() {
         cable_length: parsedLength,
         link_group: form.link_group || '',
         link_usage: form.link_usage,
-        remark: form.remark
+        remark: form.remark,
+        force_override: forceOverride
       })
       message.success('物理连线已更新')
     } else {
@@ -674,7 +753,8 @@ async function submitLinks() {
         cable_length: parsedLength,
         link_group: form.link_group || '',
         link_usage: form.link_usage,
-        remark: form.remark
+        remark: form.remark,
+        force_override: forceOverride
       }))
       await api.createLinks(store.currentProject.id, batch)
       message.success(`成功创建 ${batch.length} 条物理连线`)
@@ -683,7 +763,20 @@ async function submitLinks() {
     emit('saved')
     emit('update:modelValue', false)
   } catch (e: any) {
-    message.error(e.message)
+    const errText = e?.message || '保存连线失败'
+    if (!forceOverride && (errText.includes('介质/模块校验') || errText.includes('互通组') || errText.includes('BiDi'))) {
+      dialog.warning({
+        title: '介质与模块一致性校验不通过',
+        content: `${errText}\n\n若现场确有特殊转接/衰耗方案，可选择「人工确认并强制保存」（系统会在备注中自动记录确认标记）。`,
+        positiveText: '人工确认并强制保存',
+        negativeText: '返回修改',
+        onPositiveClick: () => {
+          void executeSubmitLinks(parsedLength, true)
+        }
+      })
+    } else {
+      message.error(errText)
+    }
   } finally {
     saving.value = false
   }
@@ -856,5 +949,26 @@ async function submitLinks() {
 .pair-count {
   font-size: 12.5px;
   color: #1d4ed8;
+}
+
+.diag-banner {
+  margin-top: 8px;
+  padding: 7px 12px;
+  border-radius: 6px;
+  font-size: 12px;
+  line-height: 1.45;
+}
+
+.diag-banner.warn {
+  background: #fffbeb;
+  border: 1px solid #fde68a;
+  color: #b45309;
+}
+
+.diag-banner.err {
+  background: #fef2f2;
+  border: 1px solid #fecaca;
+  color: #dc2626;
+  font-weight: 600;
 }
 </style>

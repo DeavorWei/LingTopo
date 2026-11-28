@@ -9,16 +9,17 @@ import (
 
 // AppConfig holds runtime configuration and unified ./lingTopoData paths.
 type AppConfig struct {
-	Host       string
-	Port       int
-	NoBrowser  bool
-	LogMaxMB   int
-	DataRoot   string
-	LogsDir    string
-	DBDir      string
+	Host        string
+	Port        int
+	NoBrowser   bool
+	LogMaxMB    int
+	DataRoot    string
+	LogsDir     string
+	DBDir       string
 	ProjectsDir string
-	ExportsDir string
-	GlobalDB   string
+	ExportsDir  string
+	BackupsDir  string
+	GlobalDB    string
 }
 
 // ParseFlags parses command line flags without terminating tests.
@@ -70,10 +71,11 @@ func InitDataDirs(dataRoot string, host string, port int, noBrowser bool, logMax
 		DBDir:       filepath.Join(absRoot, "db"),
 		ProjectsDir: filepath.Join(absRoot, "projects"),
 		ExportsDir:  filepath.Join(absRoot, "exports"),
+		BackupsDir:  filepath.Join(absRoot, "backups"),
 		GlobalDB:    filepath.Join(absRoot, "db", "global.db"),
 	}
 
-	for _, dir := range []string{cfg.DataRoot, cfg.LogsDir, cfg.DBDir, cfg.ProjectsDir, cfg.ExportsDir} {
+	for _, dir := range []string{cfg.DataRoot, cfg.LogsDir, cfg.DBDir, cfg.ProjectsDir, cfg.ExportsDir, cfg.BackupsDir} {
 		if err := os.MkdirAll(dir, 0755); err != nil {
 			return nil, fmt.Errorf("create runtime directory %s: %w", dir, err)
 		}

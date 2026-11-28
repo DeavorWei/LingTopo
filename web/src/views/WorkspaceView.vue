@@ -65,11 +65,28 @@
           </n-button>
         </n-badge>
 
+        <n-badge
+          :value="store.healthErrorCount > 0 ? store.healthErrorCount : store.healthWarningCount"
+          :show="store.healthErrorCount > 0 || store.healthWarningCount > 0"
+          :type="store.healthErrorCount > 0 ? 'error' : 'warning'"
+          :offset="[-4, 2]"
+        >
+          <n-button size="small" quaternary class="top-ghost-btn" @click="healthDrawerVisible = true">
+            <template #icon><ShieldCheck :size="14" /></template>
+            交付自检
+          </n-button>
+        </n-badge>
+
+        <n-button size="small" quaternary class="top-ghost-btn" @click="backupModalVisible = true">
+          <template #icon><Archive :size="14" /></template>
+          备份/回收站
+        </n-button>
+
         <div class="top-divider"></div>
 
-        <n-button size="small" type="success" :loading="exportingLLD" @click="handleExportLLD">
+        <n-button size="small" type="success" :loading="exportingLLD" @click="lldExportModalVisible = true">
           <template #icon><FileSpreadsheet :size="14" /></template>
-          导出 6-Sheet LLD
+          导出 LLD 台账
         </n-button>
 
         <n-dropdown trigger="click" :options="exportGraphicOptions" @select="handleExportGraphic">
@@ -230,6 +247,7 @@
         />
 
         <BottomTablesDrawer
+          ref="tablesDrawerRef"
           @edit-device="openEditDeviceDialog"
           @config-chassis="openChassisCardConfig"
           @create-link="openCreateLinkModal('', '')"
@@ -297,6 +315,14 @@
             <n-form-item label="管理 IP">
               <n-input v-model:value="inspForm.mgmt_ip" placeholder="选填，如 10.0.0.1" />
             </n-form-item>
+            <n-grid :cols="2" :x-gap="10">
+              <n-form-item-gi label="设备状态">
+                <n-select v-model:value="inspForm.status" :options="statusOptions" />
+              </n-form-item-gi>
+              <n-form-item-gi label="序列号 (SN)">
+                <n-input v-model:value="inspForm.serial_no" placeholder="选填 SN" />
+              </n-form-item-gi>
+            </n-grid>
 
             <div class="insp-section-title">物理空间与 U 位</div>
             <n-form-item label="所属区域">
@@ -464,6 +490,12 @@
         </n-grid>
 
         <n-grid :cols="2" :x-gap="16">
+          <n-form-item-gi label="设备状态">
+            <n-select v-model:value="addDevForm.status" :options="statusOptions" />
+          </n-form-item-gi>
+          <n-form-item-gi label="序列号 (SN)">
+            <n-input v-model:value="addDevForm.serial_no" placeholder="选填设备序列号" />
+          </n-form-item-gi>
           <n-form-item-gi label="管理 IP">
             <n-input v-model:value="addDevForm.mgmt_ip" placeholder="选填，如 10.10.1.1" />
           </n-form-item-gi>
@@ -484,7 +516,11 @@
     </n-modal>
 
     <!-- Modals & Drawers -->
-    <ProjectSettingsModal v-model="projectSettingsVisible" :init-mode="projectSettingsInitMode" />
+    <ProjectSettingsModal
+      v-model="projectSettingsVisible"
+      :init-mode="projectSettingsInitMode"
+      :initial-tab="projectSettingsInitialTab"
+    />
     <ChassisConfigModal v-model="chassisModalVisible" :device="chassisTargetDevice" />
     <LinkCreatorModal
       v-model="linkModalVisible"
@@ -502,6 +538,41 @@
       @request-import-devices="excelInputRef?.click()"
       @config-chassis="openChassisCardConfig"
     />
+    <HealthCheckDrawer
+      v-model="healthDrawerVisible"
+      @locate-issue="onLocateHealthIssue"
+      @fix-issue="onFixHealthIssue"
+      @open-rules-settings="openHealthRulesSettings"
+    />
+    <BackupRecycleModal v-model="backupModalVisible" />
+
+    <!-- LLD Export Options Modal (A1 + A2) -->
+    <n-modal v-model:show="lldExportModalVisible" preset="card" title="导出 Excel LLD 交付台账" style="width: min(520px, 92vw)">
+      <n-form label-placement="top" @submit.prevent>
+        <n-form-item label="交付附加内容">
+          <n-checkbox v-model:checked="lldOptsForm.includeHealthSheet">
+            附加「8.设计自检报告」Sheet（推荐评审与交付前勾选）
+          </n-checkbox>
+        </n-form-item>
+        <n-grid :cols="2" :x-gap="14">
+          <n-form-item-gi label="光模块备品比例 (%)">
+            <n-input-number v-model:value="lldOptsForm.opticSparePct" :min="0" :max="100" :precision="0" style="width: 100%" />
+          </n-form-item-gi>
+          <n-form-item-gi label="线缆备品比例 (%)">
+            <n-input-number v-model:value="lldOptsForm.cableSparePct" :min="0" :max="100" :precision="0" style="width: 100%" />
+          </n-form-item-gi>
+        </n-grid>
+        <div style="font-size: 12px; color: #64748b">
+          注：备品比例默认 0%（不追加备品列，保持原表结构）；大于 0% 时在表 4-1、表 5-1 自动计算「备品数量」与「采购总数」。表 7 自动输出设备与板卡采购汇总（利旧不计入新购）。
+        </div>
+      </n-form>
+      <template #footer>
+        <div class="modal-footer-end">
+          <n-button @click="lldExportModalVisible = false">取消</n-button>
+          <n-button type="primary" :loading="exportingLLD" @click="confirmExportLLD">确认导出 .xlsx</n-button>
+        </div>
+      </template>
+    </n-modal>
   </div>
 </template>
 
@@ -522,6 +593,7 @@ import {
   NFormItemGi,
   NGrid,
   NProgress,
+  NCheckbox,
   useMessage,
   useDialog,
   useNotification
@@ -543,7 +615,9 @@ import {
   X,
   Save,
   AlertTriangle,
-  Network
+  Network,
+  ShieldCheck,
+  Archive
 } from 'lucide-vue-next'
 import { useWorkspaceStore } from '@/stores/workspace'
 import { api } from '@/api/client'
@@ -555,7 +629,9 @@ import LinkCreatorModal from '@/components/LinkCreatorModal.vue'
 import BatchLengthModal from '@/components/BatchLengthModal.vue'
 import RackViewDrawer from '@/components/RackViewDrawer.vue'
 import TopologyRestoreModal from '@/components/TopologyRestoreModal.vue'
-import type { DeviceTemplate, ProjectDevice, ProjectLink } from '@/types/models'
+import HealthCheckDrawer from '@/components/HealthCheckDrawer.vue'
+import BackupRecycleModal from '@/components/BackupRecycleModal.vue'
+import type { DeviceStatus, DeviceTemplate, HealthCheckIssue, ProjectDevice, ProjectLink } from '@/types/models'
 
 defineEmits<{ (e: 'open-device-center'): void }>()
 
@@ -565,6 +641,7 @@ const dialog = useDialog()
 const notification = useNotification()
 
 const canvasRef = ref<InstanceType<typeof TopologyCanvas> | null>(null)
+const tablesDrawerRef = ref<InstanceType<typeof BottomTablesDrawer> | null>(null)
 const excelInputRef = ref<HTMLInputElement | null>(null)
 
 const leftTab = ref<'fixed' | 'chassis'>('fixed')
@@ -572,6 +649,21 @@ const paletteSearch = ref('')
 const paletteCategory = ref('')
 const exportingLLD = ref(false)
 const savingInsp = ref(false)
+const healthDrawerVisible = ref(false)
+const backupModalVisible = ref(false)
+const lldExportModalVisible = ref(false)
+const lldOptsForm = reactive({
+  includeHealthSheet: true,
+  opticSparePct: 0,
+  cableSparePct: 0
+})
+
+const statusOptions: { label: string; value: DeviceStatus }[] = [
+  { label: '新增 (新购)', value: 'new' },
+  { label: '利旧 (现有)', value: 'reused' },
+  { label: '搬迁', value: 'relocated' },
+  { label: '替换退网', value: 'retired' }
+]
 
 const paletteCategories = [
   { label: '全部', value: '' },
@@ -647,6 +739,8 @@ const portUsagePercent = computed(() => {
 const inspForm = reactive<{
   hostname: string
   role: string
+  status: DeviceStatus
+  serial_no: string
   region: string | null
   room: string | null
   cabinet: string | null
@@ -657,6 +751,8 @@ const inspForm = reactive<{
 }>({
   hostname: '',
   role: '',
+  status: 'new',
+  serial_no: '',
   region: null,
   room: null,
   cabinet: null,
@@ -672,6 +768,8 @@ watch(
     if (!dev) return
     inspForm.hostname = dev.hostname
     inspForm.role = dev.role || ''
+    inspForm.status = dev.status || 'new'
+    inspForm.serial_no = dev.serial_no || ''
     inspForm.region = dev.region || null
     inspForm.room = dev.room || null
     inspForm.cabinet = dev.cabinet || null
@@ -690,6 +788,8 @@ async function saveInspectorDevice() {
     const res = await api.updateDevice(store.currentProject.id, store.selectedDevice.id, {
       hostname: inspForm.hostname,
       role: inspForm.role || '',
+      status: inspForm.status,
+      serial_no: inspForm.serial_no,
       region: inspForm.region || '',
       room: inspForm.room || '',
       cabinet: inspForm.cabinet || '',
@@ -802,6 +902,8 @@ const addDevForm = reactive<{
   template_id: string
   hostname: string
   role: string | null
+  status: DeviceStatus
+  serial_no: string
   region: string | null
   room: string | null
   cabinet: string | null
@@ -817,6 +919,8 @@ const addDevForm = reactive<{
   template_id: '',
   hostname: '',
   role: null,
+  status: 'new',
+  serial_no: '',
   region: null,
   room: null,
   cabinet: null,
@@ -832,10 +936,17 @@ const addDevForm = reactive<{
 // Project Settings & Init Prompt
 const projectSettingsVisible = ref(false)
 const projectSettingsInitMode = ref(false)
+const projectSettingsInitialTab = ref<'space' | 'meta' | 'health'>('space')
 
-function openProjectSettingsModal(initMode = false) {
+function openProjectSettingsModal(initMode = false, initialTab: 'space' | 'meta' | 'health' = 'space') {
   projectSettingsInitMode.value = initMode
+  projectSettingsInitialTab.value = initialTab
   projectSettingsVisible.value = true
+}
+
+function openHealthRulesSettings() {
+  healthDrawerVisible.value = false
+  openProjectSettingsModal(false, 'health')
 }
 
 watch(
@@ -900,6 +1011,8 @@ function openAddDeviceDialog(tpl: DeviceTemplate, x: number, y: number, onCanvas
   addDevForm.cabinet = null
   addDevForm.u_start = null
   addDevForm.u_height = tpl.u_height
+  addDevForm.status = 'new'
+  addDevForm.serial_no = ''
   addDevForm.mgmt_ip = ''
   addDevForm.remark = ''
   addDevForm.on_canvas = onCanvas
@@ -935,6 +1048,8 @@ function openEditDeviceDialog(dev: ProjectDevice) {
   addDevForm.cabinet = dev.cabinet || null
   addDevForm.u_start = dev.u_start ?? null
   addDevForm.u_height = dev.u_height
+  addDevForm.status = dev.status || 'new'
+  addDevForm.serial_no = dev.serial_no || ''
   addDevForm.mgmt_ip = dev.mgmt_ip
   addDevForm.remark = dev.remark
   addDevForm.on_canvas = dev.on_canvas
@@ -954,6 +1069,8 @@ async function submitAddOrEditDevice() {
       const res = await api.updateDevice(store.currentProject.id, editingDevId.value, {
         hostname: addDevForm.hostname,
         role: addDevForm.role || '',
+        status: addDevForm.status,
+        serial_no: addDevForm.serial_no,
         region: addDevForm.region || '',
         room: addDevForm.room || '',
         cabinet: addDevForm.cabinet || '',
@@ -984,6 +1101,8 @@ async function submitAddOrEditDevice() {
         hostname: addDevForm.hostname,
         template_id: addDevForm.template_id,
         role: addDevForm.role || '',
+        status: addDevForm.status,
+        serial_no: addDevForm.serial_no,
         region: addDevForm.region || '',
         room: addDevForm.room || '',
         cabinet: addDevForm.cabinet || '',
@@ -1091,7 +1210,7 @@ async function onExcelFileChosen(ev: Event) {
     await store.reloadProjectAll()
     setTimeout(() => canvasRef.value?.fitView(), 120)
     const msgLines = [
-      `新增设备 ${rep.created_count} 台，增量更新 ${rep.updated_count} 台。`,
+      `新增设备 ${rep.created_count} 台（其中 ${rep.auto_placed_count ?? rep.created_count} 台已自动入画布），增量更新 ${rep.updated_count} 台。`,
       rep.u_conflict_count > 0 ? `检测到 ${rep.u_conflict_count} 台设备存在机柜 U 位冲突，请打开机柜立面图核查。` : '',
       rep.chassis_pending > 0 ? `提示：有 ${rep.chassis_pending} 台框式设备待选配板卡后入画布。` : '',
       rep.row_errors?.length ? `跳过/提示 (${rep.row_errors.length})：${rep.row_errors.slice(0, 3).join('；')}` : ''
@@ -1115,17 +1234,81 @@ async function onExcelFileChosen(ev: Event) {
   }
 }
 
-async function handleExportLLD() {
+async function confirmExportLLD() {
   if (!store.currentProject) return
   exportingLLD.value = true
   try {
     const pngDataUrl = (await canvasRef.value?.exportPNGDataURL(2)) || ''
-    await api.exportLLDWorkbook(store.currentProject.id, pngDataUrl)
-    message.success('6-Sheet Excel LLD 台账（含拓扑图与机柜立面排布图）导出成功')
+    await api.exportLLDWorkbook(store.currentProject.id, {
+      topology_png_data_url: pngDataUrl,
+      include_health_sheet: lldOptsForm.includeHealthSheet,
+      optic_spare_ratio: (lldOptsForm.opticSparePct || 0) / 100,
+      cable_spare_ratio: (lldOptsForm.cableSparePct || 0) / 100
+    })
+    lldExportModalVisible.value = false
+    message.success('Excel LLD 台账（含采购汇总与拓扑/机柜图）导出成功')
   } catch (e: any) {
     message.error(e.message)
   } finally {
     exportingLLD.value = false
+  }
+}
+
+function onLocateHealthIssue(issue: HealthCheckIssue) {
+  if (issue.object_type === 'device') {
+    const dev = store.devices.find((d) => d.id === issue.object_id)
+    if (dev) {
+      store.selectedDeviceId = dev.id
+      tablesDrawerRef.value?.focusDevice(dev.hostname)
+    }
+  } else if (issue.object_type === 'link') {
+    const lnk = store.links.find((l) => l.id === issue.object_id)
+    if (lnk) {
+      tablesDrawerRef.value?.focusLink(lnk.src_hostname)
+    }
+  }
+}
+
+function onFixHealthIssue(issue: HealthCheckIssue) {
+  healthDrawerVisible.value = false
+  switch (issue.fix_action) {
+    case 'open_racks':
+      rackDrawerVisible.value = true
+      break
+    case 'config_chassis': {
+      const dev = store.devices.find((d) => d.id === issue.object_id)
+      if (dev) openChassisCardConfig(dev)
+      break
+    }
+    case 'edit_device': {
+      const dev = store.devices.find((d) => d.id === issue.object_id)
+      if (dev) {
+        openEditDeviceDialog(dev)
+      } else {
+        const lnk = store.links.find((l) => l.id === issue.object_id)
+        if (lnk) {
+          const srcDev = store.devices.find((d) => d.id === lnk.src_device_id)
+          if (srcDev) openEditDeviceDialog(srcDev)
+        }
+      }
+      break
+    }
+    case 'batch_length':
+      openBatchLength([])
+      break
+    case 'edit_link': {
+      const lnk = store.links.find((l) => l.id === issue.object_id)
+      if (lnk) openEditLinkModal(lnk)
+      break
+    }
+    case 'place_canvas': {
+      const dev = store.devices.find((d) => d.id === issue.object_id)
+      if (dev) void placeExistingDeviceSmart(dev)
+      break
+    }
+    case 'project_settings':
+      openProjectSettingsModal(false, 'space')
+      break
   }
 }
 

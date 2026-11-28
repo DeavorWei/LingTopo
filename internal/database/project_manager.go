@@ -108,6 +108,19 @@ CREATE INDEX IF NOT EXISTS idx_links_dst_dev ON project_links(dst_device_id);
 CREATE INDEX IF NOT EXISTS idx_links_space ON project_links(space_type, fiber_type, cable_length);
 `
 
+const projectV2DDL = `
+CREATE TABLE IF NOT EXISTS recycle_bin_items (
+    id           TEXT PRIMARY KEY,
+    item_type    TEXT NOT NULL,
+    entity_id    TEXT NOT NULL,
+    title        TEXT NOT NULL,
+    summary      TEXT NOT NULL,
+    payload_json TEXT NOT NULL,
+    deleted_at   TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_recycle_bin_deleted_at ON recycle_bin_items(deleted_at DESC);
+`
+
 // ProjectDBManager manages isolated per-project SQLite connections in ./lingTopoData/projects/*.ltopo.
 type ProjectDBManager struct {
 	mu          sync.Mutex
@@ -167,11 +180,35 @@ func OpenAndMigrateProjectFile(filePath string) (*sql.DB, error) {
 		return nil, fmt.Errorf("open project db %s: %w", filePath, err)
 	}
 	db.SetMaxOpenConns(1)
-	if _, err := db.Exec(projectSchemaDDL); err != nil {
+	if err := MigrateProjectDB(db, filePath); err != nil {
 		_ = db.Close()
 		return nil, fmt.Errorf("migrate project db %s: %w", filePath, err)
 	}
 	return db, nil
+}
+
+// GetOpenProjectIDs returns IDs of currently cached/open project DBs.
+func (m *ProjectDBManager) GetOpenProjectIDs() []string {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	ids := make([]string, 0, len(m.conns))
+	for id := range m.conns {
+		ids = append(ids, id)
+	}
+	return ids
+}
+
+// ResolveProjectDBPath looks up the absolute path to a project's .ltopo file.
+func (m *ProjectDBManager) ResolveProjectDBPath(projectID string) (string, error) {
+	var dbFilename string
+	err := m.globalDB.QueryRow(`SELECT db_filename FROM projects_registry WHERE id = ?`, projectID).Scan(&dbFilename)
+	if err == sql.ErrNoRows {
+		return "", fmt.Errorf("项目不存在 (id=%s)", projectID)
+	}
+	if err != nil {
+		return "", fmt.Errorf("查询项目注册表失败: %w", err)
+	}
+	return filepath.Join(m.projectsDir, filepath.Base(dbFilename)), nil
 }
 
 // CloseProject closes and evicts a single project's DB handle (used before deleting/exporting/overwriting a project).

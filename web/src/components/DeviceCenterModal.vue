@@ -12,6 +12,7 @@
         <n-tab name="chassis">框式交换机机框库</n-tab>
         <n-tab name="cards">框式业务板卡库 (LPU)</n-tab>
         <n-tab name="specs">标准接口类型</n-tab>
+        <n-tab name="media">光模块与光纤字典</n-tab>
       </n-tabs>
       <div class="dc-actions">
         <n-button v-if="activeTab === 'fixed'" type="primary" size="small" @click="openCreateDevice('fixed')">
@@ -25,6 +26,10 @@
         <n-button v-if="activeTab === 'cards'" type="primary" size="small" @click="openCreateCard">
           <template #icon><Plus :size="14" /></template>
           新增框式业务板卡
+        </n-button>
+        <n-button v-if="activeTab === 'media'" type="primary" size="small" @click="openCreateMedia">
+          <template #icon><Plus :size="14" /></template>
+          {{ mediaSubTab === 'optics' ? '新增自定义光模块' : '新增自定义光纤/线缆' }}
         </n-button>
       </div>
     </div>
@@ -147,6 +152,116 @@
         </tbody>
       </table>
     </div>
+
+    <!-- Tab 5: Optical Module & Fiber Dictionaries (B1) -->
+    <div v-if="activeTab === 'media'">
+      <div class="filter-bar">
+        <n-radio-group v-model:value="mediaSubTab" size="small">
+          <n-radio-button value="optics">光模块特性字典 ({{ store.opticModules.length }})</n-radio-button>
+          <n-radio-button value="fibers">光纤 / 线缆字典 ({{ store.fiberTypes.length }})</n-radio-button>
+        </n-radio-group>
+        <n-input
+          v-model:value="mediaKeyword"
+          placeholder="搜索型号、速率、模式或互通组..."
+          clearable
+          size="small"
+          style="width: 260px"
+        >
+          <template #prefix><Search :size="13" class="text-muted" /></template>
+        </n-input>
+      </div>
+
+      <n-data-table
+        v-if="mediaSubTab === 'optics'"
+        :columns="opticColumns"
+        :data="filteredOpticModules"
+        :row-key="(r: OpticModuleDict) => r.model"
+        size="small"
+        striped
+        :bordered="true"
+        :max-height="460"
+      />
+      <n-data-table
+        v-else
+        :columns="fiberColumns"
+        :data="filteredFiberTypes"
+        :row-key="(r: FiberTypeDict) => r.name"
+        size="small"
+        striped
+        :bordered="true"
+        :max-height="460"
+      />
+    </div>
+
+    <!-- Centered Sub-Modal: Create Custom Optic Module -->
+    <n-modal v-model:show="opticModalVisible" preset="card" title="新增自定义光模块特性" style="width: min(640px, 92vw)">
+      <n-form :model="opticForm" label-placement="top" @submit.prevent="submitOpticModule">
+        <n-grid :cols="2" :x-gap="14">
+          <n-form-item-gi label="模块型号" required :span="2">
+            <n-input v-model:value="opticForm.model" placeholder="如 100G-QSFP28-ER4-Custom" />
+          </n-form-item-gi>
+          <n-form-item-gi label="速率" required>
+            <n-select v-model:value="opticForm.rate" :options="['1G','2.5G','10G','25G','40G','50G','100G','200G','400G','800G'].map(v => ({label:v,value:v}))" filterable tag />
+          </n-form-item-gi>
+          <n-form-item-gi label="封装接口" required>
+            <n-select v-model:value="opticForm.connector" :options="['eSFP','SFP+','SFP28','SFP56','DSFP','QSFP+','QSFP28','QSFP56','QSFP112','QSFP-DD','OSFP800'].map(v => ({label:v,value:v}))" filterable tag />
+          </n-form-item-gi>
+          <n-form-item-gi label="光纤模式" required>
+            <n-select v-model:value="opticForm.fiber_mode" :options="[{label:'多模 (MM)',value:'MM'},{label:'单模 (SM)',value:'SM'},{label:'单纤双向 (BiDi)',value:'BiDi'},{label:'光电模块 (Copper)',value:'Copper'}]" />
+          </n-form-item-gi>
+          <n-form-item-gi label="光口类型" required>
+            <n-select v-model:value="opticForm.optical_interface" :options="[{label:'LC 双芯/单芯',value:'LC'},{label:'MPO-12',value:'MPO-12'},{label:'MPO-16',value:'MPO-16'},{label:'RJ45电口',value:'RJ45'}]" />
+          </n-form-item-gi>
+          <n-form-item-gi label="所需纤芯数">
+            <n-input-number v-model:value="opticForm.fiber_cores" :min="0" :max="32" style="width: 100%" />
+          </n-form-item-gi>
+          <n-form-item-gi label="标称距离">
+            <n-input v-model:value="opticForm.nominal_distance" placeholder="如 10km / 300m" />
+          </n-form-item-gi>
+          <n-form-item-gi label="互通组 (同组可互通)" required>
+            <n-input v-model:value="opticForm.interop_group" placeholder="如 100G-ER4" />
+          </n-form-item-gi>
+          <n-form-item-gi label="BiDi配对组 (非BiDi留空)">
+            <n-input v-model:value="opticForm.pair_group" placeholder="如 10G-BIDI-1270-1330" />
+          </n-form-item-gi>
+        </n-grid>
+      </n-form>
+      <template #footer>
+        <div class="modal-footer-end">
+          <n-button @click="opticModalVisible = false">取消</n-button>
+          <n-button type="primary" :loading="saving" @click="submitOpticModule">保存光模块</n-button>
+        </div>
+      </template>
+    </n-modal>
+
+    <!-- Centered Sub-Modal: Create Custom Fiber Type -->
+    <n-modal v-model:show="fiberModalVisible" preset="card" title="新增自定义光纤 / 线缆类型" style="width: min(560px, 92vw)">
+      <n-form :model="fiberForm" label-placement="top" @submit.prevent="submitFiberType">
+        <n-grid :cols="2" :x-gap="14">
+          <n-form-item-gi label="光纤 / 线缆名称" required :span="2">
+            <n-input v-model:value="fiberForm.name" placeholder="如 LC-LC OS2铠装单模光纤" />
+          </n-form-item-gi>
+          <n-form-item-gi label="模式" required>
+            <n-select v-model:value="fiberForm.fiber_mode" :options="[{label:'多模 (MM)',value:'MM'},{label:'单模 (SM)',value:'SM'},{label:'网线 (Copper)',value:'Copper'},{label:'DAC',value:'DAC'},{label:'AOC',value:'AOC'},{label:'Stack',value:'Stack'}]" />
+          </n-form-item-gi>
+          <n-form-item-gi label="连接器类型" required>
+            <n-select v-model:value="fiberForm.optical_interface" :options="[{label:'LC',value:'LC'},{label:'MPO-12',value:'MPO-12'},{label:'MPO-16',value:'MPO-16'},{label:'RJ45',value:'RJ45'},{label:'DAC',value:'DAC'},{label:'AOC',value:'AOC'},{label:'Stack',value:'Stack'}]" />
+          </n-form-item-gi>
+          <n-form-item-gi label="纤芯数">
+            <n-input-number v-model:value="fiberForm.fiber_cores" :min="0" :max="32" style="width: 100%" />
+          </n-form-item-gi>
+          <n-form-item-gi label="备注">
+            <n-input v-model:value="fiberForm.remark" placeholder="选填说明" />
+          </n-form-item-gi>
+        </n-grid>
+      </n-form>
+      <template #footer>
+        <div class="modal-footer-end">
+          <n-button @click="fiberModalVisible = false">取消</n-button>
+          <n-button type="primary" :loading="saving" @click="submitFiberType">保存光纤类型</n-button>
+        </div>
+      </template>
+    </n-modal>
 
     <!-- Centered Sub-Modal: Create / Edit Custom Device Template -->
     <n-modal
@@ -446,7 +561,7 @@ import { Plus, Search, GripVertical } from 'lucide-vue-next'
 import { useWorkspaceStore } from '@/stores/workspace'
 import { api } from '@/api/client'
 import { usePromptDialog } from '@/composables/usePromptDialog'
-import type { DeviceTemplate, LinecardTemplate, PortGroupDef } from '@/types/models'
+import type { DeviceTemplate, FiberTypeDict, LinecardTemplate, OpticModuleDict, PortGroupDef } from '@/types/models'
 
 defineProps<{ modelValue: boolean }>()
 defineEmits<{ (e: 'update:modelValue', v: boolean): void }>()
@@ -456,7 +571,30 @@ const message = useMessage()
 const dialog = useDialog()
 const { prompt } = usePromptDialog()
 
-const activeTab = ref<'fixed' | 'chassis' | 'cards' | 'specs'>('fixed')
+const activeTab = ref<'fixed' | 'chassis' | 'cards' | 'specs' | 'media'>('fixed')
+const mediaSubTab = ref<'optics' | 'fibers'>('optics')
+const mediaKeyword = ref('')
+const opticModalVisible = ref(false)
+const fiberModalVisible = ref(false)
+const opticForm = reactive<Partial<OpticModuleDict>>({
+  model: '',
+  rate: '10G',
+  connector: 'SFP+',
+  fiber_mode: 'SM',
+  fiber_cores: 2,
+  optical_interface: 'LC',
+  nominal_distance: '10km',
+  interop_group: '10G-LR',
+  pair_group: '',
+  remark: ''
+})
+const fiberForm = reactive<Partial<FiberTypeDict>>({
+  name: '',
+  fiber_mode: 'SM',
+  fiber_cores: 2,
+  optical_interface: 'LC',
+  remark: ''
+})
 const categoryFilter = ref('')
 const keyword = ref('')
 const saving = ref(false)
@@ -1030,6 +1168,158 @@ function handleDeleteCard(row: LinecardTemplate) {
       }
     }
   })
+}
+
+const filteredOpticModules = computed(() => {
+  const kw = mediaKeyword.value.trim().toLowerCase()
+  if (!kw) return store.opticModules
+  return store.opticModules.filter(
+    (m) =>
+      m.model.toLowerCase().includes(kw) ||
+      m.rate.toLowerCase().includes(kw) ||
+      m.fiber_mode.toLowerCase().includes(kw) ||
+      m.interop_group.toLowerCase().includes(kw)
+  )
+})
+
+const filteredFiberTypes = computed(() => {
+  const kw = mediaKeyword.value.trim().toLowerCase()
+  if (!kw) return store.fiberTypes
+  return store.fiberTypes.filter(
+    (f) => f.name.toLowerCase().includes(kw) || f.fiber_mode.toLowerCase().includes(kw)
+  )
+})
+
+const opticColumns: DataTableColumns<OpticModuleDict> = [
+  {
+    title: '来源',
+    key: 'is_builtin',
+    width: 80,
+    align: 'center',
+    render: (row) => h(NTag, { size: 'small', bordered: false, type: row.is_builtin ? 'default' : 'success' }, { default: () => (row.is_builtin ? '预置' : '自建') })
+  },
+  { title: '模块型号', key: 'model', minWidth: 220, className: 'mono' },
+  { title: '速率', key: 'rate', width: 70, align: 'center' },
+  { title: '封装', key: 'connector', width: 85, align: 'center' },
+  { title: '模式', key: 'fiber_mode', width: 75, align: 'center' },
+  { title: '光口', key: 'optical_interface', width: 85, align: 'center' },
+  { title: '芯数', key: 'fiber_cores', width: 65, align: 'center' },
+  { title: '标称距离', key: 'nominal_distance', width: 85, align: 'center' },
+  { title: '互通组', key: 'interop_group', minWidth: 130, className: 'mono' },
+  {
+    title: '操作',
+    key: 'actions',
+    width: 75,
+    align: 'center',
+    render: (row) =>
+      row.is_builtin
+        ? h('span', { class: 'muted-tip' }, '内置')
+        : h(NButton, { text: true, type: 'error', size: 'small', onClick: () => removeOpticModule(row) }, { default: () => '删除' })
+  }
+]
+
+const fiberColumns: DataTableColumns<FiberTypeDict> = [
+  {
+    title: '来源',
+    key: 'is_builtin',
+    width: 80,
+    align: 'center',
+    render: (row) => h(NTag, { size: 'small', bordered: false, type: row.is_builtin ? 'default' : 'success' }, { default: () => (row.is_builtin ? '预置' : '自建') })
+  },
+  { title: '光纤/线缆名称', key: 'name', minWidth: 230 },
+  { title: '模式', key: 'fiber_mode', width: 90, align: 'center' },
+  { title: '接口/类别', key: 'optical_interface', width: 95, align: 'center' },
+  { title: '芯数', key: 'fiber_cores', width: 70, align: 'center' },
+  { title: '说明', key: 'remark', minWidth: 180, ellipsis: { tooltip: true } },
+  {
+    title: '操作',
+    key: 'actions',
+    width: 75,
+    align: 'center',
+    render: (row) =>
+      row.is_builtin
+        ? h('span', { class: 'muted-tip' }, '内置')
+        : h(NButton, { text: true, type: 'error', size: 'small', onClick: () => removeFiberType(row) }, { default: () => '删除' })
+  }
+]
+
+function openCreateMedia() {
+  if (mediaSubTab.value === 'optics') {
+    opticForm.model = ''
+    opticForm.rate = '10G'
+    opticForm.connector = 'SFP+'
+    opticForm.fiber_mode = 'SM'
+    opticForm.fiber_cores = 2
+    opticForm.optical_interface = 'LC'
+    opticForm.nominal_distance = '10km'
+    opticForm.interop_group = '10G-LR'
+    opticForm.pair_group = ''
+    opticForm.remark = ''
+    opticModalVisible.value = true
+  } else {
+    fiberForm.name = ''
+    fiberForm.fiber_mode = 'SM'
+    fiberForm.fiber_cores = 2
+    fiberForm.optical_interface = 'LC'
+    fiberForm.remark = ''
+    fiberModalVisible.value = true
+  }
+}
+
+async function submitOpticModule() {
+  if (!opticForm.model?.trim()) {
+    message.warning('请输入光模块型号')
+    return
+  }
+  saving.value = true
+  try {
+    await api.saveOpticModule(opticForm)
+    await store.refreshDeviceCenter()
+    opticModalVisible.value = false
+    message.success('自定义光模块特性已保存')
+  } catch (e: any) {
+    message.error(e.message)
+  } finally {
+    saving.value = false
+  }
+}
+
+async function submitFiberType() {
+  if (!fiberForm.name?.trim()) {
+    message.warning('请输入光纤/线缆名称')
+    return
+  }
+  saving.value = true
+  try {
+    await api.saveFiberType(fiberForm)
+    await store.refreshDeviceCenter()
+    fiberModalVisible.value = false
+    message.success('自定义光纤/线缆类型已保存')
+  } catch (e: any) {
+    message.error(e.message)
+  } finally {
+    saving.value = false
+  }
+}
+
+async function removeOpticModule(row: OpticModuleDict) {
+  try {
+    await api.deleteOpticModule(row.model)
+    await store.refreshDeviceCenter()
+    message.success('已删除光模块条目')
+  } catch (e: any) {
+    message.error(e.message)
+  }
+}
+
+async function removeFiberType(row: FiberTypeDict) {
+  try {
+    await api.deleteFiberType(row.name)
+    await store.refreshDeviceCenter()
+    message.success('已删除光纤/线缆条目')
+  } catch (e: any) {
+    message.error(e.message)
+  }
 }
 </script>
 

@@ -3,6 +3,7 @@ export interface SystemInfo {
   data_root: string
   logs_dir: string
   projects_dir: string
+  backups_dir?: string
   headless_pdf: boolean
   headless_browser: string
 }
@@ -100,6 +101,8 @@ export interface DeviceChassisCard {
   port_groups: PortGroupDef[]
 }
 
+export type DeviceStatus = 'new' | 'reused' | 'relocated' | 'retired'
+
 export interface ProjectDevice {
   id: string
   hostname: string
@@ -109,6 +112,9 @@ export interface ProjectDevice {
   form_factor: 'fixed' | 'chassis'
   model: string
   role: string
+  tier?: string
+  status: DeviceStatus
+  serial_no: string
   region: string
   room: string
   cabinet: string
@@ -294,6 +300,7 @@ export interface BOMSummaryResponse {
 export interface ExcelImportReport {
   created_count: number
   updated_count: number
+  auto_placed_count?: number
   u_conflict_count: number
   chassis_pending: number
   media_warnings: string[]
@@ -313,6 +320,9 @@ export interface ProjectSettings {
   default_room: string
   default_rack_u: number
   setup_completed: boolean
+  health_disabled_rules?: string[]
+  hostname_regex?: string
+  media_warnings?: string[]
 }
 
 export interface UpdateProjectSettingsPayload extends ProjectSettings {
@@ -401,4 +411,81 @@ export interface TopologyRestoreResult {
   layout_devices: number
   rate_adjusted_ports: number
   summary_message: string
+}
+
+export interface OpticModuleDict {
+  model: string
+  rate: string
+  connector: string
+  fiber_mode: 'MM' | 'SM' | 'BiDi' | 'Copper' | string
+  fiber_cores: number
+  optical_interface: 'LC' | 'MPO-12' | 'MPO-16' | 'RJ45' | string
+  nominal_distance: string
+  interop_group: string
+  pair_group: string
+  is_builtin: boolean
+  remark: string
+}
+
+export interface FiberTypeDict {
+  name: string
+  fiber_mode: string
+  fiber_cores: number
+  optical_interface: string
+  is_builtin: boolean
+  remark: string
+}
+
+export interface BackupItem {
+  id: string
+  project_id: string
+  filename: string
+  reason: string
+  size_bytes: number
+  created_at: string
+}
+
+export interface RecycleBinItem {
+  id: string
+  item_type: 'device' | 'link' | string
+  entity_id: string
+  title: string
+  summary: string
+  deleted_at: string
+}
+
+export interface RestoreRecycleResult {
+  item_type: string
+  entity_id: string
+  restored_links: number
+  skipped_links: string[]
+  message: string
+}
+
+export interface HealthCheckIssue {
+  rule_id: string
+  rule_name: string
+  severity: 'error' | 'warning' | 'info'
+  object_type: 'device' | 'link' | 'rack' | 'project'
+  object_id: string
+  object_name: string
+  message: string
+  fix_action: string
+  fix_label: string
+}
+
+export interface HealthCheckSummary {
+  error_count: number
+  warning_count: number
+  info_count: number
+  passed: boolean
+  disabled_rules: string[]
+  issues: HealthCheckIssue[]
+}
+
+export interface LLDExportOptions {
+  topology_png_data_url?: string
+  include_health_sheet?: boolean
+  optic_spare_ratio?: number
+  cable_spare_ratio?: number
 }

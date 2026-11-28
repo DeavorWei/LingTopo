@@ -57,13 +57,17 @@ func setupTestServer(t *testing.T, logMaxBytes int64) *testEnv {
 
 	projMgr := database.NewProjectDBManager(globalDB, cfg.ProjectsDir)
 	devCenter := service.NewDeviceCenterService(globalDB)
+	backupSvc := service.NewBackupService(globalDB, projMgr, cfg.BackupsDir)
 	projSvc := service.NewProjectService(globalDB, projMgr, devCenter, cfg.ProjectsDir)
+	projSvc.SetBackupService(backupSvc)
 	devSvc := service.NewDeviceService(projMgr, devCenter)
 	rackSvc := service.NewRackService(projMgr)
-	linkSvc := service.NewLinkService(projMgr)
+	linkSvc := service.NewLinkService(projMgr, devCenter)
 	excelImpSvc := service.NewExcelImportService(projMgr, devCenter)
 	topoPlanSvc := service.NewTopologyPlanService(projMgr, devCenter)
-	lldExpSvc := service.NewLLDExportService(projSvc, devSvc, linkSvc, rackSvc)
+	topoPlanSvc.SetBackupService(backupSvc)
+	healthSvc := service.NewHealthService(projMgr, devCenter, projSvc, devSvc, linkSvc, rackSvc)
+	lldExpSvc := service.NewLLDExportService(projSvc, devSvc, linkSvc, rackSvc, devCenter)
 	pdfExpSvc := service.NewPDFExportService(projSvc, cfg.ExportsDir)
 	wsHub := api.NewWSHub()
 
@@ -77,6 +81,8 @@ func setupTestServer(t *testing.T, logMaxBytes int64) *testEnv {
 		LinkSvc:     linkSvc,
 		ExcelImpSvc: excelImpSvc,
 		TopoPlanSvc: topoPlanSvc,
+		HealthSvc:   healthSvc,
+		BackupSvc:   backupSvc,
 		LLDExpSvc:   lldExpSvc,
 		PDFExpSvc:   pdfExpSvc,
 		WSHub:       wsHub,
@@ -569,11 +575,22 @@ func TestEndToEndMultiProjectTopologyAndLLD(t *testing.T) {
 	defer wb.Close()
 
 	sheets := wb.GetSheetList()
-	if len(sheets) != 6 {
-		t.Fatalf("expected 6 sheets in exported LLD, got %d: %v", len(sheets), sheets)
+	expectedSheets := []string{
+		"1.项目总览与拓扑图",
+		"2.设备清单与位置规划表",
+		"3.物理端口连线表",
+		"4.光模块数量统计表",
+		"5.线缆与跨机房布线统计表",
+		"6.机柜立面排布图",
+		"7.设备与板卡采购汇总表",
 	}
-	if sheets[5] != "6.机柜立面排布图" {
-		t.Fatalf("expected 6th sheet to be '6.机柜立面排布图', got %s", sheets[5])
+	if len(sheets) != len(expectedSheets) {
+		t.Fatalf("expected %d sheets in exported LLD, got %d: %v", len(expectedSheets), len(sheets), sheets)
+	}
+	for i, wantName := range expectedSheets {
+		if sheets[i] != wantName {
+			t.Fatalf("expected sheet[%d] to be %q, got %q", i, wantName, sheets[i])
+		}
 	}
 
 	// Test Excel Round-Trip Upsert: add a new row to Sheet 2 of the exported LLD and re-import into Project A!
@@ -616,6 +633,66 @@ func TestEndToEndMultiProjectTopologyAndLLD(t *testing.T) {
 	env.doJSON(http.MethodGet, fmt.Sprintf("/api/v1/projects/%s/links", projA.ID), nil, &linksAfter)
 	if len(linksAfter) != 5 {
 		t.Fatalf("expected all 5 existing links preserved after Excel Upsert, got %d", len(linksAfter))
+	}
+
+	// (g) Verify A1 Health Check API, A3 reused device status, A2 Sheet 7 Procurement & Spare Ratio, and Sheet 8 Health Sheet
+	var hc model.HealthCheckSummary
+	if code := env.doJSON(http.MethodGet, fmt.Sprintf("/api/v1/projects/%s/health-check", projA.ID), nil, &hc); code != http.StatusOK {
+		t.Fatalf("GET health-check failed: %d", code)
+	}
+	u30 := 30
+	var reusedDev model.ProjectDevice
+	if code := env.doJSON(http.MethodPost, fmt.Sprintf("/api/v1/projects/%s/devices", projA.ID), map[string]any{
+		"hostname":    "Reused-Edge-SW01",
+		"template_id": "builtin_sw_24ge_4x",
+		"status":      "reused",
+		"serial_no":   "SN-REUSED-001",
+		"region":      "生产核心区",
+		"room":        "3F-A机房",
+		"cabinet":     "A01",
+		"u_start":     u30,
+	}, &reusedDev); code != http.StatusOK || reusedDev.Status != "reused" || reusedDev.SerialNo != "SN-REUSED-001" {
+		t.Fatalf("expected reused device created with status/serial_no, got code=%d dev=%+v", code, reusedDev)
+	}
+
+	// Export LLD with IncludeHealthSheet=true and 10% spare ratio -> verify Sheet 7 & Sheet 8
+	lldOptsBytes, _ := json.Marshal(map[string]any{
+		"include_health_sheet": true,
+		"optic_spare_ratio":    0.1,
+		"cable_spare_ratio":    0.1,
+	})
+	expResp2, err := http.Post(fmt.Sprintf("%s/api/v1/projects/%s/export/lld", env.server.URL, projA.ID), "application/json", bytes.NewReader(lldOptsBytes))
+	if err != nil || expResp2.StatusCode != http.StatusOK {
+		t.Fatalf("export LLD with options failed: err=%v status=%v", err, expResp2.StatusCode)
+	}
+	lldBytes2, _ := io.ReadAll(expResp2.Body)
+	expResp2.Body.Close()
+
+	wb2, err := excelize.OpenReader(bytes.NewReader(lldBytes2))
+	if err != nil {
+		t.Fatalf("open exported LLD2 failed: %v", err)
+	}
+	defer wb2.Close()
+
+	sheets2 := wb2.GetSheetList()
+	if len(sheets2) != 8 || sheets2[6] != "7.设备与板卡采购汇总表" || sheets2[7] != "8.设计自检报告" {
+		t.Fatalf("expected 8 sheets ending with Sheet 7 & Sheet 8, got %v", sheets2)
+	}
+
+	// Verify Sheet 7 procurement totals: 6 devices total, 5 new, 1 reused (not counted as new!)
+	s7Rows, _ := wb2.GetRows("7.设备与板卡采购汇总表")
+	foundTotalRow := false
+	for _, r := range s7Rows {
+		if len(r) >= 9 && r[0] == "设备总计" {
+			// Columns A..F merged so G=6(total), H=5(new), I=1(reused)
+			if r[6] != "6" || r[7] != "5" || r[8] != "1" {
+				t.Fatalf("unexpected Sheet 7 totals (want total=6, new=5, reused=1): %v", r)
+			}
+			foundTotalRow = true
+		}
+	}
+	if !foundTotalRow {
+		t.Fatalf("did not find 设备总计 row in Sheet 7: %+v", s7Rows)
 	}
 }
 

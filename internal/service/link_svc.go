@@ -2,6 +2,7 @@ package service
 
 import (
 	"database/sql"
+	"encoding/json"
 	"fmt"
 	"math"
 	"sort"
@@ -17,11 +18,12 @@ import (
 // LinkService manages point-to-point physical links, mutually exclusive 3-tier space derivation,
 // multi-dimensional batch cable length updates, and BOM aggregation.
 type LinkService struct {
-	projMgr *database.ProjectDBManager
+	projMgr   *database.ProjectDBManager
+	devCenter *DeviceCenterService
 }
 
-func NewLinkService(projMgr *database.ProjectDBManager) *LinkService {
-	return &LinkService{projMgr: projMgr}
+func NewLinkService(projMgr *database.ProjectDBManager, devCenter *DeviceCenterService) *LinkService {
+	return &LinkService{projMgr: projMgr, devCenter: devCenter}
 }
 
 // CreateLinkInput defines parameters to create a single physical port-to-port link.
@@ -38,6 +40,7 @@ type CreateLinkInput struct {
 	LinkGroup      string   `json:"link_group"`
 	LinkUsage      string   `json:"link_usage"` // peer-link | dad | stack-link | normal | mgmt | console
 	Remark         string   `json:"remark"`
+	ForceOverride  bool     `json:"force_override"`
 }
 
 // ComputeSpaceClassification implements the strictly mutually exclusive 3-tier cabling space rule:
@@ -133,6 +136,56 @@ func RecalculateDeviceLinksSpaceTx(tx *sql.Tx, deviceID string) ([]string, error
 	return warnings, nil
 }
 
+// RecalculateAllLinksSpaceTx recomputes space classification for all links (e.g., after region/room rename) and returns cross-room media warnings.
+func RecalculateAllLinksSpaceTx(tx *sql.Tx, now string) ([]string, error) {
+	rows, err := tx.Query(`
+		SELECT l.id, l.part_category, l.src_optic_type, l.dst_optic_type, l.fiber_type, l.space_type,
+		       sd.hostname, sd.region, sd.room, sd.cabinet,
+		       dd.hostname, dd.region, dd.room, dd.cabinet
+		FROM project_links l
+		JOIN project_devices sd ON l.src_device_id = sd.id
+		JOIN project_devices dd ON l.dst_device_id = dd.id
+	`)
+	if err != nil {
+		return nil, err
+	}
+	type item struct {
+		id, partCat, srcOpt, dstOpt, fiber, oldSpace string
+		sHost, sr, srm, sc                           string
+		dHost, dr, drm, dc                           string
+	}
+	var list []item
+	for rows.Next() {
+		var it item
+		if err := rows.Scan(
+			&it.id, &it.partCat, &it.srcOpt, &it.dstOpt, &it.fiber, &it.oldSpace,
+			&it.sHost, &it.sr, &it.srm, &it.sc,
+			&it.dHost, &it.dr, &it.drm, &it.dc,
+		); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		list = append(list, it)
+	}
+	rows.Close()
+
+	var warnings []string
+	for _, it := range list {
+		sp, cr, cc := ComputeSpaceClassification(it.sr, it.srm, it.sc, it.dr, it.drm, it.dc)
+		if _, err := tx.Exec(`
+			UPDATE project_links SET space_type=?, is_cross_room=?, is_cross_cabinet=?, updated_at=? WHERE id=?
+		`, sp, cr, cc, now, it.id); err != nil {
+			return nil, err
+		}
+		if sp == "cross_room" && it.oldSpace != "cross_room" {
+			if w := DetectMediaWarning(sp, it.partCat, it.srcOpt, it.dstOpt, it.fiber); w != "" {
+				warnings = append(warnings, fmt.Sprintf("[%s <-> %s]: %s", it.sHost, it.dHost, w))
+			}
+		}
+	}
+	return warnings, nil
+}
+
 // ListLinks returns all physical links enriched with live source/destination device location & interface info.
 func (s *LinkService) ListLinks(projectID string) ([]model.ProjectLink, error) {
 	pdb, err := s.projMgr.GetProjectDB(projectID)
@@ -149,9 +202,9 @@ func queryEnrichedLinks(pdb *sql.DB, extraWhere string, args []any) ([]model.Pro
 		       l.link_group, l.link_usage, l.space_type, l.is_cross_room, l.is_cross_cabinet,
 		       l.remark, l.created_at, l.updated_at,
 		       sd.hostname, sd.model, sd.region, sd.room, sd.cabinet, sd.u_start, sd.u_height,
-		       si.port_name, si.connector, si.port_rate,
+		       si.port_name, si.connector, si.port_rate, si.supported_rates_json,
 		       dd.hostname, dd.model, dd.region, dd.room, dd.cabinet, dd.u_start, dd.u_height,
-		       di.port_name, di.connector, di.port_rate
+		       di.port_name, di.connector, di.port_rate, di.supported_rates_json
 		FROM project_links l
 		JOIN project_devices sd ON l.src_device_id = sd.id
 		JOIN device_interfaces si ON l.src_interface_id = si.id
@@ -175,17 +228,24 @@ func queryEnrichedLinks(pdb *sql.DB, extraWhere string, args []any) ([]model.Pro
 		var cableLen sql.NullFloat64
 		var suStart, duStart sql.NullInt64
 		var suHeight, duHeight int
+		var srcSuppJSON, dstSuppJSON string
 		if err := rows.Scan(
 			&l.ID, &l.SrcDeviceID, &l.SrcInterfaceID, &l.DstDeviceID, &l.DstInterfaceID,
 			&l.PartCategory, &l.SrcOpticType, &l.DstOpticType, &l.FiberType, &cableLen,
 			&l.LinkGroup, &l.LinkUsage, &l.SpaceType, &l.IsCrossRoom, &l.IsCrossCabinet,
 			&l.Remark, &l.CreatedAt, &l.UpdatedAt,
 			&l.SrcHostname, &l.SrcModel, &l.SrcRegion, &l.SrcRoom, &l.SrcCabinet, &suStart, &suHeight,
-			&l.SrcPortName, &l.SrcConnector, &l.SrcPortRate,
+			&l.SrcPortName, &l.SrcConnector, &l.SrcPortRate, &srcSuppJSON,
 			&l.DstHostname, &l.DstModel, &l.DstRegion, &l.DstRoom, &l.DstCabinet, &duStart, &duHeight,
-			&l.DstPortName, &l.DstConnector, &l.DstPortRate,
+			&l.DstPortName, &l.DstConnector, &l.DstPortRate, &dstSuppJSON,
 		); err != nil {
 			return nil, err
+		}
+		if srcSuppJSON != "" {
+			_ = json.Unmarshal([]byte(srcSuppJSON), &l.SrcSupportedRates)
+		}
+		if dstSuppJSON != "" {
+			_ = json.Unmarshal([]byte(dstSuppJSON), &l.DstSupportedRates)
 		}
 		if cableLen.Valid {
 			v := cableLen.Float64
@@ -220,6 +280,12 @@ func (s *LinkService) CreateLinks(projectID string, inputs []CreateLinkInput) ([
 		return nil, err
 	}
 
+	var opticMap map[string]model.OpticModuleDict
+	var fiberMap map[string]model.FiberTypeDict
+	if s.devCenter != nil {
+		opticMap, fiberMap, _ = s.devCenter.GetMediaDicts()
+	}
+
 	tx, err := pdb.Begin()
 	if err != nil {
 		return nil, err
@@ -241,24 +307,74 @@ func (s *LinkService) CreateLinks(projectID string, inputs []CreateLinkInput) ([
 			return nil, fmt.Errorf("线缆长度必须大于 0 米（留空则暂不设置）")
 		}
 
-		srcDev, srcPort, srcOcc, err := inspectInterfaceTx(tx, in.SrcInterfaceID)
+		srcInfo, err := inspectInterfaceTx(tx, in.SrcInterfaceID)
 		if err != nil {
 			return nil, err
 		}
-		dstDev, dstPort, dstOcc, err := inspectInterfaceTx(tx, in.DstInterfaceID)
+		dstInfo, err := inspectInterfaceTx(tx, in.DstInterfaceID)
 		if err != nil {
 			return nil, err
 		}
-		if srcOcc != "" {
-			return nil, fmt.Errorf("源端接口 [%s : %s] 已被其他连线占用", srcDev.hostname, srcPort)
+		if srcInfo.occupiedBy != "" {
+			return nil, fmt.Errorf("源端接口 [%s : %s] 已被其他连线占用", srcInfo.hostname, srcInfo.portName)
 		}
-		if dstOcc != "" {
-			return nil, fmt.Errorf("目的端接口 [%s : %s] 已被其他连线占用", dstDev.hostname, dstPort)
+		if dstInfo.occupiedBy != "" {
+			return nil, fmt.Errorf("目的端接口 [%s : %s] 已被其他连线占用", dstInfo.hostname, dstInfo.portName)
+		}
+
+		effSrcRate, effDstRate, targetSrcRate, targetDstRate, _, rateErr := NegotiatePortRates(
+			srcInfo.hostname, srcInfo.portName, srcInfo.portRate, srcInfo.supportedRates,
+			dstInfo.hostname, dstInfo.portName, dstInfo.portRate, dstInfo.supportedRates,
+		)
+		if rateErr != "" {
+			return nil, fmt.Errorf("第 %d 条连线速率校验失败：%s", idx+1, rateErr)
+		}
+		if targetSrcRate != "" {
+			if _, err := tx.Exec(`UPDATE device_interfaces SET port_rate = ? WHERE id = ?`, targetSrcRate, in.SrcInterfaceID); err != nil {
+				return nil, err
+			}
+		}
+		if targetDstRate != "" {
+			if _, err := tx.Exec(`UPDATE device_interfaces SET port_rate = ? WHERE id = ?`, targetDstRate, in.DstInterfaceID); err != nil {
+				return nil, err
+			}
 		}
 
 		partCat, srcOptic, dstOptic, fiber := normalizeLinkParts(in.PartCategory, in.SrcOpticType, in.DstOpticType, in.FiberType)
 		usage := normalizeLinkUsage(in.LinkUsage)
-		sp, cr, cc := ComputeSpaceClassification(srcDev.region, srcDev.room, srcDev.cabinet, dstDev.region, dstDev.room, dstDev.cabinet)
+		sp, cr, cc := ComputeSpaceClassification(srcInfo.region, srcInfo.room, srcInfo.cabinet, dstInfo.region, dstInfo.room, dstInfo.cabinet)
+
+		remark := strings.TrimSpace(in.Remark)
+		valRes := ValidateLinkMedia(LinkMediaContext{
+			SrcHostname:       srcInfo.hostname,
+			SrcPortName:       srcInfo.portName,
+			SrcConnector:      srcInfo.connector,
+			SrcPortRate:       effSrcRate,
+			SrcSupportedRates: srcInfo.supportedRates,
+			SrcPortRole:       srcInfo.portRole,
+			DstHostname:       dstInfo.hostname,
+			DstPortName:       dstInfo.portName,
+			DstConnector:      dstInfo.connector,
+			DstPortRate:       effDstRate,
+			DstSupportedRates: dstInfo.supportedRates,
+			DstPortRole:       dstInfo.portRole,
+			PartCategory:      partCat,
+			SrcOpticType:      srcOptic,
+			DstOpticType:      dstOptic,
+			FiberType:         fiber,
+			SpaceType:         sp,
+		}, opticMap, fiberMap)
+		if len(valRes.Errors) > 0 {
+			if !in.ForceOverride {
+				return nil, fmt.Errorf("第 %d 条连线介质/模块校验不通过：%s", idx+1, strings.Join(valRes.Errors, "；"))
+			}
+			if !strings.Contains(remark, "[人工确认]") {
+				if remark != "" {
+					remark += " | "
+				}
+				remark += "[人工确认] " + strings.Join(valRes.Errors, "；")
+			}
+		}
 
 		linkID := "lnk_" + strings.ReplaceAll(uuid.NewString()[:12], "-", "")
 		_, err = tx.Exec(`
@@ -268,10 +384,10 @@ func (s *LinkService) CreateLinks(projectID string, inputs []CreateLinkInput) ([
 				link_group, link_usage, space_type, is_cross_room, is_cross_cabinet,
 				remark, created_at, updated_at
 			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-		`, linkID, srcDev.id, in.SrcInterfaceID, dstDev.id, in.DstInterfaceID,
+		`, linkID, srcInfo.devID, in.SrcInterfaceID, dstInfo.devID, in.DstInterfaceID,
 			partCat, srcOptic, dstOptic, fiber, in.CableLength,
 			strings.TrimSpace(in.LinkGroup), usage, sp, cr, cc,
-			strings.TrimSpace(in.Remark), now, now)
+			remark, now, now)
 		if err != nil {
 			return nil, fmt.Errorf("保存连线失败: %w", err)
 		}
@@ -302,6 +418,12 @@ func (s *LinkService) UpdateLink(projectID, linkID string, in CreateLinkInput) (
 		return nil, err
 	}
 
+	var opticMap map[string]model.OpticModuleDict
+	var fiberMap map[string]model.FiberTypeDict
+	if s.devCenter != nil {
+		opticMap, fiberMap, _ = s.devCenter.GetMediaDicts()
+	}
+
 	tx, err := pdb.Begin()
 	if err != nil {
 		return nil, err
@@ -330,19 +452,27 @@ func (s *LinkService) UpdateLink(projectID, linkID string, in CreateLinkInput) (
 		return nil, fmt.Errorf("源端口与目的端口不能相同")
 	}
 
-	srcDev, srcPort, srcOcc, err := inspectInterfaceTx(tx, newSrcIf)
+	srcInfo, err := inspectInterfaceTx(tx, newSrcIf)
 	if err != nil {
 		return nil, err
 	}
-	dstDev, dstPort, dstOcc, err := inspectInterfaceTx(tx, newDstIf)
+	dstInfo, err := inspectInterfaceTx(tx, newDstIf)
 	if err != nil {
 		return nil, err
 	}
-	if srcOcc != "" && srcOcc != linkID {
-		return nil, fmt.Errorf("源端接口 [%s : %s] 已被其他连线占用", srcDev.hostname, srcPort)
+	if srcInfo.occupiedBy != "" && srcInfo.occupiedBy != linkID {
+		return nil, fmt.Errorf("源端接口 [%s : %s] 已被其他连线占用", srcInfo.hostname, srcInfo.portName)
 	}
-	if dstOcc != "" && dstOcc != linkID {
-		return nil, fmt.Errorf("目的端接口 [%s : %s] 已被其他连线占用", dstDev.hostname, dstPort)
+	if dstInfo.occupiedBy != "" && dstInfo.occupiedBy != linkID {
+		return nil, fmt.Errorf("目的端接口 [%s : %s] 已被其他连线占用", dstInfo.hostname, dstInfo.portName)
+	}
+
+	effSrcRate, effDstRate, targetSrcRate, targetDstRate, _, rateErr := NegotiatePortRates(
+		srcInfo.hostname, srcInfo.portName, srcInfo.portRate, srcInfo.supportedRates,
+		dstInfo.hostname, dstInfo.portName, dstInfo.portRate, dstInfo.supportedRates,
+	)
+	if rateErr != "" {
+		return nil, fmt.Errorf("速率校验失败：%s", rateErr)
 	}
 
 	// Free old interfaces first if changed
@@ -354,9 +484,52 @@ func (s *LinkService) UpdateLink(projectID, linkID string, in CreateLinkInput) (
 
 	partCat, srcOptic, dstOptic, fiber := normalizeLinkParts(in.PartCategory, in.SrcOpticType, in.DstOpticType, in.FiberType)
 	usage := normalizeLinkUsage(in.LinkUsage)
-	sp, cr, cc := ComputeSpaceClassification(srcDev.region, srcDev.room, srcDev.cabinet, dstDev.region, dstDev.room, dstDev.cabinet)
-	now := time.Now().Format("2006-01-02 15:04:05")
+	sp, cr, cc := ComputeSpaceClassification(srcInfo.region, srcInfo.room, srcInfo.cabinet, dstInfo.region, dstInfo.room, dstInfo.cabinet)
+	remark := strings.TrimSpace(in.Remark)
 
+	valRes := ValidateLinkMedia(LinkMediaContext{
+		SrcHostname:       srcInfo.hostname,
+		SrcPortName:       srcInfo.portName,
+		SrcConnector:      srcInfo.connector,
+		SrcPortRate:       effSrcRate,
+		SrcSupportedRates: srcInfo.supportedRates,
+		SrcPortRole:       srcInfo.portRole,
+		DstHostname:       dstInfo.hostname,
+		DstPortName:       dstInfo.portName,
+		DstConnector:      dstInfo.connector,
+		DstPortRate:       effDstRate,
+		DstSupportedRates: dstInfo.supportedRates,
+		DstPortRole:       dstInfo.portRole,
+		PartCategory:      partCat,
+		SrcOpticType:      srcOptic,
+		DstOpticType:      dstOptic,
+		FiberType:         fiber,
+		SpaceType:         sp,
+	}, opticMap, fiberMap)
+	if len(valRes.Errors) > 0 {
+		if !in.ForceOverride {
+			return nil, fmt.Errorf("介质/模块校验不通过：%s", strings.Join(valRes.Errors, "；"))
+		}
+		if !strings.Contains(remark, "[人工确认]") {
+			if remark != "" {
+				remark += " | "
+			}
+			remark += "[人工确认] " + strings.Join(valRes.Errors, "；")
+		}
+	}
+
+	if targetSrcRate != "" {
+		if _, err := tx.Exec(`UPDATE device_interfaces SET port_rate = ? WHERE id = ?`, targetSrcRate, newSrcIf); err != nil {
+			return nil, err
+		}
+	}
+	if targetDstRate != "" {
+		if _, err := tx.Exec(`UPDATE device_interfaces SET port_rate = ? WHERE id = ?`, targetDstRate, newDstIf); err != nil {
+			return nil, err
+		}
+	}
+
+	now := time.Now().Format("2006-01-02 15:04:05")
 	_, err = tx.Exec(`
 		UPDATE project_links SET
 			src_device_id=?, src_interface_id=?, dst_device_id=?, dst_interface_id=?,
@@ -364,10 +537,10 @@ func (s *LinkService) UpdateLink(projectID, linkID string, in CreateLinkInput) (
 			link_group=?, link_usage=?, space_type=?, is_cross_room=?, is_cross_cabinet=?,
 			remark=?, updated_at=?
 		WHERE id=?
-	`, srcDev.id, newSrcIf, dstDev.id, newDstIf,
+	`, srcInfo.devID, newSrcIf, dstInfo.devID, newDstIf,
 		partCat, srcOptic, dstOptic, fiber, in.CableLength,
 		strings.TrimSpace(in.LinkGroup), usage, sp, cr, cc,
-		strings.TrimSpace(in.Remark), now, linkID)
+		remark, now, linkID)
 	if err != nil {
 		return nil, err
 	}
@@ -388,7 +561,7 @@ func (s *LinkService) UpdateLink(projectID, linkID string, in CreateLinkInput) (
 	return &res[0], nil
 }
 
-// DeleteLink deletes a physical link and frees both endpoints' interfaces.
+// DeleteLink snapshots a physical link to recycle_bin_items, deletes it, and frees both endpoints' interfaces.
 func (s *LinkService) DeleteLink(projectID, linkID string) error {
 	pdb, err := s.projMgr.GetProjectDB(projectID)
 	if err != nil {
@@ -400,6 +573,9 @@ func (s *LinkService) DeleteLink(projectID, linkID string) error {
 	}
 	defer func() { _ = tx.Rollback() }()
 
+	if err := SnapshotLinkToRecycleBinTx(tx, linkID); err != nil {
+		return fmt.Errorf("保存连线回收站快照失败: %w", err)
+	}
 	if _, err := tx.Exec(`UPDATE device_interfaces SET occupied_link_id = NULL WHERE occupied_link_id = ?`, linkID); err != nil {
 		return err
 	}
@@ -543,6 +719,11 @@ func (s *LinkService) GetBOMSummary(projectID string) (*model.BOMSummaryResponse
 	if err != nil {
 		return nil, err
 	}
+	return BuildBOMSummaryFromLinks(links), nil
+}
+
+// BuildBOMSummaryFromLinks computes BOM statistics from an already-loaded slice of ProjectLink (avoiding duplicate DB queries).
+func BuildBOMSummaryFromLinks(links []model.ProjectLink) *model.BOMSummaryResponse {
 
 	res := &model.BOMSummaryResponse{
 		OpticsTotals:       []model.OpticsBOMItem{},
@@ -760,28 +941,48 @@ func (s *LinkService) GetBOMSummary(projectID string) (*model.BOMSummaryResponse
 		return res.CrossCabinetRoutes[i].CabinetPair < res.CrossCabinetRoutes[j].CabinetPair
 	})
 
-	return res, nil
+	return res
 }
 
-type devLocInfo struct {
-	id, hostname, region, room, cabinet string
+type inspectedInterface struct {
+	devID          string
+	hostname       string
+	region         string
+	room           string
+	cabinet        string
+	portName       string
+	connector      string
+	portRate       string
+	supportedRates []string
+	portRole       string
+	occupiedBy     string
 }
 
-func inspectInterfaceTx(tx *sql.Tx, interfaceID string) (dev devLocInfo, portName string, occupiedBy string, err error) {
+func inspectInterfaceTx(tx *sql.Tx, interfaceID string) (inspectedInterface, error) {
+	var info inspectedInterface
 	var occ sql.NullString
-	err = tx.QueryRow(`
-		SELECT d.id, d.hostname, d.region, d.room, d.cabinet, i.port_name, i.occupied_link_id
+	var ratesJSON string
+	err := tx.QueryRow(`
+		SELECT d.id, d.hostname, d.region, d.room, d.cabinet,
+		       i.port_name, i.connector, i.port_rate, i.supported_rates_json, i.port_role, i.occupied_link_id
 		FROM device_interfaces i
 		JOIN project_devices d ON i.device_id = d.id
 		WHERE i.id = ?
-	`, interfaceID).Scan(&dev.id, &dev.hostname, &dev.region, &dev.room, &dev.cabinet, &portName, &occ)
+	`, interfaceID).Scan(
+		&info.devID, &info.hostname, &info.region, &info.room, &info.cabinet,
+		&info.portName, &info.connector, &info.portRate, &ratesJSON, &info.portRole, &occ,
+	)
 	if err == sql.ErrNoRows {
-		return dev, "", "", fmt.Errorf("未找到指定物理接口 (%s)", interfaceID)
+		return info, fmt.Errorf("未找到指定物理接口 (%s)", interfaceID)
 	}
+	if err != nil {
+		return info, err
+	}
+	_ = json.Unmarshal([]byte(ratesJSON), &info.supportedRates)
 	if occ.Valid {
-		occupiedBy = occ.String
+		info.occupiedBy = occ.String
 	}
-	return dev, portName, occupiedBy, err
+	return info, nil
 }
 
 func normalizeLinkParts(partCat, srcOptic, dstOptic, fiber string) (string, string, string, string) {

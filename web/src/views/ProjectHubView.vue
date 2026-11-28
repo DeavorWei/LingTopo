@@ -335,7 +335,7 @@ const sortOptions = [
 const totalDevices = computed(() => store.projects.reduce((s, p) => s + (p.device_count || 0), 0))
 const totalLinks = computed(() => store.projects.reduce((s, p) => s + (p.link_count || 0), 0))
 const displayVersion = computed(() => {
-  const v = store.systemInfo?.version || '1.1.0'
+  const v = store.systemInfo?.version || 'v1.3.0'
   return v.startsWith('v') ? v : `v${v}`
 })
 

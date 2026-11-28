@@ -5,8 +5,11 @@ import { feLogger } from '@/utils/fe_logger'
 import type {
   BOMSummaryResponse,
   DeviceTemplate,
+  FiberTypeDict,
+  HealthCheckSummary,
   InterfaceTypeDict,
   LinecardTemplate,
+  OpticModuleDict,
   ProjectCabinet,
   ProjectDevice,
   ProjectLink,
@@ -24,11 +27,14 @@ export const useWorkspaceStore = defineStore('workspace', () => {
   const interfaceTypes = ref<InterfaceTypeDict[]>([])
   const templates = ref<DeviceTemplate[]>([])
   const linecards = ref<LinecardTemplate[]>([])
+  const opticModules = ref<OpticModuleDict[]>([])
+  const fiberTypes = ref<FiberTypeDict[]>([])
 
   // Current isolated project state
   const devices = ref<ProjectDevice[]>([])
   const links = ref<ProjectLink[]>([])
   const racks = ref<ProjectCabinet[]>([])
+  const healthReport = ref<HealthCheckSummary | null>(null)
   const projectSettings = ref<ProjectSettings>({
     regions: [],
     rooms: [],
@@ -74,6 +80,27 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     }
     return m
   })
+
+  const opticModuleMap = computed(() => {
+    const m: Record<string, OpticModuleDict> = {}
+    for (const om of opticModules.value) {
+      m[om.model] = om
+      const base = om.model.split('(')[0].trim()
+      if (base && !m[base]) m[base] = om
+    }
+    return m
+  })
+
+  const fiberTypeMap = computed(() => {
+    const m: Record<string, FiberTypeDict> = {}
+    for (const ft of fiberTypes.value) {
+      m[ft.name] = ft
+    }
+    return m
+  })
+
+  const healthErrorCount = computed(() => healthReport.value?.error_count || 0)
+  const healthWarningCount = computed(() => healthReport.value?.warning_count || 0)
 
   const uniqueRegions = computed(() => {
     const seen = new Set<string>()
@@ -125,18 +152,22 @@ export const useWorkspaceStore = defineStore('workspace', () => {
   })
 
   async function initGlobalData() {
-    const [sys, projs, ifSpecs, tpls, cards] = await Promise.all([
+    const [sys, projs, ifSpecs, tpls, cards, optics, fibers] = await Promise.all([
       api.getSystemInfo(),
       api.listProjects(),
       api.listInterfaceTypes(),
       api.listTemplates(),
-      api.listLinecards()
+      api.listLinecards(),
+      api.listOpticModules(),
+      api.listFiberTypes()
     ])
     systemInfo.value = sys
     projects.value = projs || []
     interfaceTypes.value = ifSpecs || []
     templates.value = tpls || []
     linecards.value = cards || []
+    opticModules.value = optics || []
+    fiberTypes.value = fibers || []
     connectWebSocket()
   }
 
@@ -145,14 +176,18 @@ export const useWorkspaceStore = defineStore('workspace', () => {
   }
 
   async function refreshDeviceCenter() {
-    const [ifSpecs, tpls, cards] = await Promise.all([
+    const [ifSpecs, tpls, cards, optics, fibers] = await Promise.all([
       api.listInterfaceTypes(),
       api.listTemplates(),
-      api.listLinecards()
+      api.listLinecards(),
+      api.listOpticModules(),
+      api.listFiberTypes()
     ])
     interfaceTypes.value = ifSpecs || []
     templates.value = tpls || []
     linecards.value = cards || []
+    opticModules.value = optics || []
+    fiberTypes.value = fibers || []
   }
 
   async function openProject(projectId: string) {
@@ -175,13 +210,16 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     devices.value = []
     links.value = []
     racks.value = []
+    healthReport.value = null
     projectSettings.value = {
       regions: [],
       rooms: [],
       default_region: '',
       default_room: '',
       default_rack_u: 42,
-      setup_completed: true
+      setup_completed: true,
+      health_disabled_rules: [],
+      hostname_regex: ''
     }
     sendWSSubscribe('')
     void refreshProjects()
@@ -197,24 +235,28 @@ export const useWorkspaceStore = defineStore('workspace', () => {
   async function reloadProjectAll(pid?: string) {
     const targetId = pid || currentProject.value?.id
     if (!targetId) return
-    const [devs, lnks, rks, bomRes, settingsRes] = await Promise.all([
+    const [devs, lnks, rks, bomRes, settingsRes, hcRes] = await Promise.all([
       api.listDevices(targetId),
       api.listLinks(targetId),
       api.listRacks(targetId),
       api.getBOMSummary(targetId),
-      api.getProjectSettings(targetId)
+      api.getProjectSettings(targetId),
+      api.runHealthCheck(targetId).catch(() => null)
     ])
     devices.value = devs || []
     links.value = lnks || []
     racks.value = rks || []
     bom.value = bomRes
+    healthReport.value = hcRes
     projectSettings.value = settingsRes || {
       regions: [],
       rooms: [],
       default_region: '',
       default_room: '',
       default_rack_u: 42,
-      setup_completed: true
+      setup_completed: true,
+      health_disabled_rules: [],
+      hostname_regex: ''
     }
   }
 
@@ -274,6 +316,10 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     currentProject,
     interfaceTypes,
     interfaceSpecMap,
+    opticModules,
+    fiberTypes,
+    opticModuleMap,
+    fiberTypeMap,
     templates,
     fixedTemplates,
     chassisTemplates,
@@ -283,6 +329,9 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     links,
     racks,
     bom,
+    healthReport,
+    healthErrorCount,
+    healthWarningCount,
     projectSettings,
     roomRegionMap,
     selectedDeviceId,

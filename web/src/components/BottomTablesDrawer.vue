@@ -174,8 +174,8 @@
         </div>
       </div>
 
-      <!-- Tab 4: Cables & Cross-Room BOM -->
-      <div v-if="activeTab === 'cables'" class="bom-split">
+      <!-- Tab 4: Cables & Cross-Room/Cross-Cabinet BOM (G7) -->
+      <div v-if="activeTab === 'cables'" class="bom-split-3">
         <div class="bom-col">
           <div class="bom-sub-title">表 5-1：线缆采购汇总表</div>
           <n-data-table
@@ -190,11 +190,24 @@
           />
         </div>
         <div class="bom-col">
-          <div class="bom-sub-title">表 5-2：跨区域/跨机房主干布线路由汇总</div>
+          <div class="bom-sub-title">表 5-2：跨区域/跨机房主干布线路由</div>
           <n-data-table
             :columns="crossRouteColumns"
             :data="store.bom.cross_room_routes"
             :row-key="(r: CrossRoomRouteItem, idx?: number) => `${r.endpoint_a}_${r.endpoint_b}_${idx}`"
+            size="small"
+            striped
+            :bordered="true"
+            flex-height
+            style="height: calc(100% - 26px)"
+          />
+        </div>
+        <div class="bom-col">
+          <div class="bom-sub-title">表 5-3：同机房跨机柜布线统计</div>
+          <n-data-table
+            :columns="crossCabinetColumns"
+            :data="store.bom.cross_cabinet_routes"
+            :row-key="(r: CrossCabinetRouteItem, idx?: number) => `${r.room}_${r.cabinet_pair}_${idx}`"
             size="small"
             striped
             :bordered="true"
@@ -227,6 +240,7 @@ import { useWorkspaceStore } from '@/stores/workspace'
 import { api } from '@/api/client'
 import type {
   CablePurchaseBOMItem,
+  CrossCabinetRouteItem,
   CrossRoomRouteItem,
   OpticsBOMItem,
   OpticsDeviceDetailItem,
@@ -260,6 +274,20 @@ function switchTab(tab: typeof activeTab.value) {
   activeTab.value = tab
   collapsed.value = false
 }
+
+function focusDevice(hostname: string) {
+  activeTab.value = 'devices'
+  collapsed.value = false
+  deviceSearch.value = hostname || ''
+}
+
+function focusLink(keyword: string) {
+  activeTab.value = 'links'
+  collapsed.value = false
+  linkSearch.value = keyword || ''
+}
+
+defineExpose({ focusDevice, focusLink })
 
 function toggleHeight() {
   collapsed.value = false
@@ -342,6 +370,23 @@ const deviceColumns = computed<DataTableColumns<ProjectDevice>>(() => [
     render: (row) => h('strong', { class: 'mono' }, row.hostname)
   },
   { title: '角色', key: 'role', width: 105, ellipsis: { tooltip: true } },
+  {
+    title: '状态',
+    key: 'status',
+    width: 86,
+    align: 'center',
+    render: (row) => {
+      const map: Record<string, { label: string; type: 'info' | 'success' | 'warning' | 'error' }> = {
+        new: { label: '新增', type: 'info' },
+        reused: { label: '利旧', type: 'success' },
+        relocated: { label: '搬迁', type: 'warning' },
+        retired: { label: '退网', type: 'error' }
+      }
+      const meta = map[row.status || 'new'] || map.new
+      return h(NTag, { type: meta.type, size: 'small', bordered: false }, { default: () => meta.label })
+    }
+  },
+  { title: '序列号', key: 'serial_no', width: 130, className: 'mono', ellipsis: { tooltip: true } },
   { title: '设备型号', key: 'model', minWidth: 180, ellipsis: { tooltip: true } },
   {
     title: '端口占用',
@@ -566,11 +611,19 @@ const cablePurchaseColumns: DataTableColumns<CablePurchaseBOMItem> = [
 ]
 
 const crossRouteColumns: DataTableColumns<CrossRoomRouteItem> = [
-  { title: '本端机房', key: 'endpoint_a', minWidth: 120 },
-  { title: '对端机房', key: 'endpoint_b', minWidth: 120 },
-  { title: '线缆类型', key: 'fiber_type', minWidth: 150, ellipsis: { tooltip: true } },
-  { title: '长度', key: 'length_label', width: 90, align: 'center' },
-  { title: '主干根数', key: 'count', width: 85, align: 'center', className: 'tabular-nums' }
+  { title: '本端机房', key: 'endpoint_a', minWidth: 110 },
+  { title: '对端机房', key: 'endpoint_b', minWidth: 110 },
+  { title: '线缆类型', key: 'fiber_type', minWidth: 130, ellipsis: { tooltip: true } },
+  { title: '长度', key: 'length_label', width: 82, align: 'center' },
+  { title: '主干根数', key: 'count', width: 78, align: 'center', className: 'tabular-nums' }
+]
+
+const crossCabinetColumns: DataTableColumns<CrossCabinetRouteItem> = [
+  { title: '所属机房', key: 'room', width: 105, ellipsis: { tooltip: true } },
+  { title: '机柜间路径', key: 'cabinet_pair', minWidth: 115 },
+  { title: '线缆类型', key: 'fiber_type', minWidth: 130, ellipsis: { tooltip: true } },
+  { title: '长度', key: 'length_label', width: 82, align: 'center' },
+  { title: '根数', key: 'count', width: 65, align: 'center', className: 'tabular-nums' }
 ]
 
 async function quickSaveLength(row: ProjectLink, rawVal: string) {
@@ -795,6 +848,12 @@ async function removeLink(lnk: ProjectLink) {
 .bom-split {
   display: flex;
   gap: 12px;
+  height: 100%;
+}
+
+.bom-split-3 {
+  display: flex;
+  gap: 10px;
   height: 100%;
 }
 

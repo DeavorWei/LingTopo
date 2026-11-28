@@ -1078,6 +1078,15 @@ function syncGraphFromStore() {
       const locStr = [dev.cabinet, uLabel].filter(Boolean).join('·') || dev.room || '未落柜'
       const subText = `${truncateText(dev.model, 22)} (${dev.used_ports}/${dev.total_ports})`
       const layout = getDeviceNodeLayout(dev.hostname)
+      const statusTag =
+        dev.status === 'reused'
+          ? '[利旧] '
+          : dev.status === 'relocated'
+            ? '[搬迁] '
+            : dev.status === 'retired'
+              ? '[退网] '
+              : ''
+      const isDashedStatus = dev.status === 'reused' || dev.status === 'relocated' || dev.status === 'retired'
 
       graph.addNode({
         id: dev.id,
@@ -1104,7 +1113,8 @@ function syncGraphFromStore() {
             ry: 7,
             fill: theme.bg,
             stroke: isSelected ? '#f59e0b' : theme.border,
-            strokeWidth: isSelected ? 3.2 : 1.6
+            strokeWidth: isSelected ? 3.2 : 1.6,
+            strokeDasharray: isDashedStatus ? '6 3' : undefined
           },
           headerBar: {
             width: NODE_W,
@@ -1114,7 +1124,7 @@ function syncGraphFromStore() {
             fill: theme.header
           },
           badgeText: {
-            text: theme.badge,
+            text: `${statusTag}${theme.badge}`,
             refX: 8,
             refY: 11,
             textAnchor: 'start',

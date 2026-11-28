@@ -29,6 +29,8 @@ type ServerDeps struct {
 	LinkSvc     *service.LinkService
 	ExcelImpSvc *service.ExcelImportService
 	TopoPlanSvc *service.TopologyPlanService
+	HealthSvc   *service.HealthService
+	BackupSvc   *service.BackupService
 	LLDExpSvc   *service.LLDExportService
 	PDFExpSvc   *service.PDFExportService
 	WSHub       *WSHub
@@ -110,10 +112,11 @@ func NewRouter(deps *ServerDeps) *gin.Engine {
 		v1.GET("/system/info", func(c *gin.Context) {
 			browserPath, hasPDF := service.DetectHeadlessBrowser()
 			okResp(c, gin.H{
-				"version":          "v1.1.0",
+				"version":          config.AppVersion,
 				"data_root":        deps.Config.DataRoot,
 				"logs_dir":         deps.Config.LogsDir,
 				"projects_dir":     deps.Config.ProjectsDir,
+				"backups_dir":      deps.Config.BackupsDir,
 				"headless_pdf":     hasPDF,
 				"headless_browser": filepath.Base(browserPath),
 			})
@@ -331,6 +334,72 @@ func NewRouter(deps *ServerDeps) *gin.Engine {
 					return
 				}
 				deps.WSHub.BroadcastProjectUpdate("", c.GetHeader("X-Client-ID"), "card_deleted", "device_center")
+				okResp(c, gin.H{"deleted": true})
+			})
+
+			dc.GET("/optic-modules", func(c *gin.Context) {
+				list, err := deps.DevCenter.ListOpticModules()
+				if err != nil {
+					errResp(c, http.StatusInternalServerError, err)
+					return
+				}
+				okResp(c, list)
+			})
+
+			dc.POST("/optic-modules", func(c *gin.Context) {
+				var req model.OpticModuleDict
+				if err := c.ShouldBindJSON(&req); err != nil {
+					errResp(c, http.StatusBadRequest, err)
+					return
+				}
+				saved, err := deps.DevCenter.SaveOpticModule(&req)
+				if err != nil {
+					errResp(c, http.StatusBadRequest, err)
+					return
+				}
+				deps.WSHub.BroadcastProjectUpdate("", c.GetHeader("X-Client-ID"), "optic_dict_updated", "device_center")
+				okResp(c, saved)
+			})
+
+			dc.DELETE("/optic-modules", func(c *gin.Context) {
+				if err := deps.DevCenter.DeleteOpticModule(c.Query("model")); err != nil {
+					errResp(c, http.StatusBadRequest, err)
+					return
+				}
+				deps.WSHub.BroadcastProjectUpdate("", c.GetHeader("X-Client-ID"), "optic_dict_updated", "device_center")
+				okResp(c, gin.H{"deleted": true})
+			})
+
+			dc.GET("/fiber-types", func(c *gin.Context) {
+				list, err := deps.DevCenter.ListFiberTypes()
+				if err != nil {
+					errResp(c, http.StatusInternalServerError, err)
+					return
+				}
+				okResp(c, list)
+			})
+
+			dc.POST("/fiber-types", func(c *gin.Context) {
+				var req model.FiberTypeDict
+				if err := c.ShouldBindJSON(&req); err != nil {
+					errResp(c, http.StatusBadRequest, err)
+					return
+				}
+				saved, err := deps.DevCenter.SaveFiberType(&req)
+				if err != nil {
+					errResp(c, http.StatusBadRequest, err)
+					return
+				}
+				deps.WSHub.BroadcastProjectUpdate("", c.GetHeader("X-Client-ID"), "fiber_dict_updated", "device_center")
+				okResp(c, saved)
+			})
+
+			dc.DELETE("/fiber-types", func(c *gin.Context) {
+				if err := deps.DevCenter.DeleteFiberType(c.Query("name")); err != nil {
+					errResp(c, http.StatusBadRequest, err)
+					return
+				}
+				deps.WSHub.BroadcastProjectUpdate("", c.GetHeader("X-Client-ID"), "fiber_dict_updated", "device_center")
 				okResp(c, gin.H{"deleted": true})
 			})
 		}
@@ -798,6 +867,96 @@ func NewRouter(deps *ServerDeps) *gin.Engine {
 				}
 				c.Header("Content-Disposition", fmt.Sprintf(`attachment; filename*=UTF-8''%s`, urlEncodeFilename(dlName)))
 				c.Data(http.StatusOK, "application/pdf", b)
+			})
+
+			// Pre-delivery Design Health Check (A1)
+			proj.GET("/health-check", func(c *gin.Context) {
+				res, err := deps.HealthSvc.RunHealthCheck(c.Param("pid"))
+				if err != nil {
+					errResp(c, http.StatusBadRequest, err)
+					return
+				}
+				okResp(c, res)
+			})
+
+			// Backups & Recycle Bin (F1)
+			proj.GET("/backups", func(c *gin.Context) {
+				list, err := deps.BackupSvc.ListBackups(c.Param("pid"))
+				if err != nil {
+					errResp(c, http.StatusBadRequest, err)
+					return
+				}
+				okResp(c, list)
+			})
+
+			proj.POST("/backups", func(c *gin.Context) {
+				var req struct {
+					Reason string `json:"reason"`
+				}
+				_ = c.ShouldBindJSON(&req)
+				if strings.TrimSpace(req.Reason) == "" {
+					req.Reason = "manual"
+				}
+				item, err := deps.BackupSvc.CreateBackup(c.Param("pid"), req.Reason)
+				if err != nil {
+					errResp(c, http.StatusBadRequest, err)
+					return
+				}
+				okResp(c, item)
+			})
+
+			proj.POST("/backups/:bid/restore", func(c *gin.Context) {
+				pid := c.Param("pid")
+				if err := deps.BackupSvc.RestoreBackup(pid, c.Param("bid")); err != nil {
+					errResp(c, http.StatusBadRequest, err)
+					return
+				}
+				deps.WSHub.BroadcastProjectUpdate(pid, c.GetHeader("X-Client-ID"), "backup_restored", "project", "devices", "links", "bom", "racks")
+				okResp(c, gin.H{"restored": true})
+			})
+
+			proj.DELETE("/backups/:bid", func(c *gin.Context) {
+				if err := deps.BackupSvc.DeleteBackup(c.Param("pid"), c.Param("bid")); err != nil {
+					errResp(c, http.StatusBadRequest, err)
+					return
+				}
+				okResp(c, gin.H{"deleted": true})
+			})
+
+			proj.GET("/recycle-bin", func(c *gin.Context) {
+				list, err := deps.BackupSvc.ListRecycleBin(c.Param("pid"))
+				if err != nil {
+					errResp(c, http.StatusBadRequest, err)
+					return
+				}
+				okResp(c, list)
+			})
+
+			proj.POST("/recycle-bin/:rid/restore", func(c *gin.Context) {
+				pid := c.Param("pid")
+				res, err := deps.BackupSvc.RestoreRecycleBinItem(pid, c.Param("rid"))
+				if err != nil {
+					errResp(c, http.StatusBadRequest, err)
+					return
+				}
+				deps.WSHub.BroadcastProjectUpdate(pid, c.GetHeader("X-Client-ID"), "recycle_restored", "devices", "links", "bom", "racks")
+				okResp(c, res)
+			})
+
+			proj.DELETE("/recycle-bin/:rid", func(c *gin.Context) {
+				if err := deps.BackupSvc.PurgeRecycleBinItem(c.Param("pid"), c.Param("rid")); err != nil {
+					errResp(c, http.StatusBadRequest, err)
+					return
+				}
+				okResp(c, gin.H{"deleted": true})
+			})
+
+			proj.DELETE("/recycle-bin", func(c *gin.Context) {
+				if err := deps.BackupSvc.EmptyRecycleBin(c.Param("pid")); err != nil {
+					errResp(c, http.StatusBadRequest, err)
+					return
+				}
+				okResp(c, gin.H{"emptied": true})
 			})
 		}
 	}

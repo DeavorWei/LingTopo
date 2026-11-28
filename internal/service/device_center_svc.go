@@ -391,6 +391,213 @@ func (s *DeviceCenterService) DeleteLinecard(id string) error {
 	return err
 }
 
+// --- B1: Optical Module & Fiber Type Characteristic Dictionaries ---
+
+// ListOpticModules returns all optical/copper module characteristic entries.
+func (s *DeviceCenterService) ListOpticModules() ([]model.OpticModuleDict, error) {
+	rows, err := s.globalDB.Query(`
+		SELECT model, rate, connector, fiber_mode, fiber_cores, optical_interface,
+		       nominal_distance, interop_group, pair_group, is_builtin, remark
+		FROM optic_module_dict
+		ORDER BY is_builtin DESC, rate ASC, model ASC
+	`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	list := []model.OpticModuleDict{}
+	for rows.Next() {
+		var m model.OpticModuleDict
+		var isBuiltin int
+		if err := rows.Scan(
+			&m.Model, &m.Rate, &m.Connector, &m.FiberMode, &m.FiberCores,
+			&m.OpticalInterface, &m.NominalDistance, &m.InteropGroup, &m.PairGroup, &isBuiltin, &m.Remark,
+		); err != nil {
+			return nil, err
+		}
+		m.IsBuiltin = isBuiltin == 1
+		list = append(list, m)
+	}
+	return list, rows.Err()
+}
+
+// SaveOpticModule upserts a custom optical module characteristic entry.
+func (s *DeviceCenterService) SaveOpticModule(req *model.OpticModuleDict) (*model.OpticModuleDict, error) {
+	req.Model = strings.TrimSpace(req.Model)
+	if req.Model == "" {
+		return nil, fmt.Errorf("光模块型号不能为空")
+	}
+	req.Rate = strings.TrimSpace(req.Rate)
+	if req.Rate == "" {
+		req.Rate = "10G"
+	}
+	req.Connector = strings.TrimSpace(req.Connector)
+	if req.Connector == "" {
+		req.Connector = "SFP+"
+	}
+	req.FiberMode = strings.TrimSpace(req.FiberMode)
+	if req.FiberMode == "" {
+		req.FiberMode = "SM"
+	}
+	if req.FiberCores < 0 {
+		req.FiberCores = 2
+	}
+	req.OpticalInterface = strings.TrimSpace(req.OpticalInterface)
+	if req.OpticalInterface == "" {
+		req.OpticalInterface = "LC"
+	}
+	req.InteropGroup = strings.TrimSpace(req.InteropGroup)
+	if req.InteropGroup == "" {
+		req.InteropGroup = req.Rate + "-" + req.FiberMode
+	}
+
+	var existingBuiltin int
+	err := s.globalDB.QueryRow(`SELECT is_builtin FROM optic_module_dict WHERE model = ?`, req.Model).Scan(&existingBuiltin)
+	if err == nil && existingBuiltin == 1 {
+		return nil, fmt.Errorf("系统预置光模块特性不可修改")
+	}
+
+	_, err = s.globalDB.Exec(`
+		INSERT INTO optic_module_dict (
+			model, rate, connector, fiber_mode, fiber_cores, optical_interface,
+			nominal_distance, interop_group, pair_group, is_builtin, remark
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?)
+		ON CONFLICT(model) DO UPDATE SET
+			rate=excluded.rate,
+			connector=excluded.connector,
+			fiber_mode=excluded.fiber_mode,
+			fiber_cores=excluded.fiber_cores,
+			optical_interface=excluded.optical_interface,
+			nominal_distance=excluded.nominal_distance,
+			interop_group=excluded.interop_group,
+			pair_group=excluded.pair_group,
+			remark=excluded.remark
+	`, req.Model, req.Rate, req.Connector, req.FiberMode, req.FiberCores, req.OpticalInterface,
+		strings.TrimSpace(req.NominalDistance), req.InteropGroup, strings.TrimSpace(req.PairGroup), strings.TrimSpace(req.Remark))
+	if err != nil {
+		return nil, err
+	}
+	req.IsBuiltin = false
+	return req, nil
+}
+
+// DeleteOpticModule deletes a custom optical module dictionary entry.
+func (s *DeviceCenterService) DeleteOpticModule(modelName string) error {
+	var isBuiltin int
+	err := s.globalDB.QueryRow(`SELECT is_builtin FROM optic_module_dict WHERE model = ?`, modelName).Scan(&isBuiltin)
+	if err == sql.ErrNoRows {
+		return fmt.Errorf("光模块条目不存在")
+	}
+	if err != nil {
+		return err
+	}
+	if isBuiltin == 1 {
+		return fmt.Errorf("系统预置光模块受保护不可删除")
+	}
+	_, err = s.globalDB.Exec(`DELETE FROM optic_module_dict WHERE model = ? AND is_builtin = 0`, modelName)
+	return err
+}
+
+// ListFiberTypes returns all fiber/cable characteristic entries.
+func (s *DeviceCenterService) ListFiberTypes() ([]model.FiberTypeDict, error) {
+	rows, err := s.globalDB.Query(`
+		SELECT name, fiber_mode, fiber_cores, optical_interface, is_builtin, remark
+		FROM fiber_type_dict
+		ORDER BY is_builtin DESC, fiber_mode ASC, name ASC
+	`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	list := []model.FiberTypeDict{}
+	for rows.Next() {
+		var ft model.FiberTypeDict
+		var isBuiltin int
+		if err := rows.Scan(&ft.Name, &ft.FiberMode, &ft.FiberCores, &ft.OpticalInterface, &isBuiltin, &ft.Remark); err != nil {
+			return nil, err
+		}
+		ft.IsBuiltin = isBuiltin == 1
+		list = append(list, ft)
+	}
+	return list, rows.Err()
+}
+
+// SaveFiberType upserts a custom fiber/cable characteristic entry.
+func (s *DeviceCenterService) SaveFiberType(req *model.FiberTypeDict) (*model.FiberTypeDict, error) {
+	req.Name = strings.TrimSpace(req.Name)
+	if req.Name == "" {
+		return nil, fmt.Errorf("光纤/线缆名称不能为空")
+	}
+	req.FiberMode = strings.TrimSpace(req.FiberMode)
+	if req.FiberMode == "" {
+		req.FiberMode = "SM"
+	}
+	req.OpticalInterface = strings.TrimSpace(req.OpticalInterface)
+	if req.OpticalInterface == "" {
+		req.OpticalInterface = "LC"
+	}
+	var existingBuiltin int
+	err := s.globalDB.QueryRow(`SELECT is_builtin FROM fiber_type_dict WHERE name = ?`, req.Name).Scan(&existingBuiltin)
+	if err == nil && existingBuiltin == 1 {
+		return nil, fmt.Errorf("系统预置光纤/线缆类型不可修改")
+	}
+
+	_, err = s.globalDB.Exec(`
+		INSERT INTO fiber_type_dict (name, fiber_mode, fiber_cores, optical_interface, is_builtin, remark)
+		VALUES (?, ?, ?, ?, 0, ?)
+		ON CONFLICT(name) DO UPDATE SET
+			fiber_mode=excluded.fiber_mode,
+			fiber_cores=excluded.fiber_cores,
+			optical_interface=excluded.optical_interface,
+			remark=excluded.remark
+	`, req.Name, req.FiberMode, req.FiberCores, req.OpticalInterface, strings.TrimSpace(req.Remark))
+	if err != nil {
+		return nil, err
+	}
+	req.IsBuiltin = false
+	return req, nil
+}
+
+// DeleteFiberType deletes a custom fiber/cable dictionary entry.
+func (s *DeviceCenterService) DeleteFiberType(name string) error {
+	var isBuiltin int
+	err := s.globalDB.QueryRow(`SELECT is_builtin FROM fiber_type_dict WHERE name = ?`, name).Scan(&isBuiltin)
+	if err == sql.ErrNoRows {
+		return fmt.Errorf("光纤/线缆条目不存在")
+	}
+	if err != nil {
+		return err
+	}
+	if isBuiltin == 1 {
+		return fmt.Errorf("系统预置光纤/线缆类型不可删除")
+	}
+	_, err = s.globalDB.Exec(`DELETE FROM fiber_type_dict WHERE name = ? AND is_builtin = 0`, name)
+	return err
+}
+
+// GetMediaDicts loads lookup maps for optical modules and fiber/cable types.
+func (s *DeviceCenterService) GetMediaDicts() (map[string]model.OpticModuleDict, map[string]model.FiberTypeDict, error) {
+	optics, err := s.ListOpticModules()
+	if err != nil {
+		return nil, nil, err
+	}
+	fibers, err := s.ListFiberTypes()
+	if err != nil {
+		return nil, nil, err
+	}
+	om := make(map[string]model.OpticModuleDict, len(optics))
+	for _, o := range optics {
+		om[o.Model] = o
+	}
+	fm := make(map[string]model.FiberTypeDict, len(fibers))
+	for _, f := range fibers {
+		fm[f.Name] = f
+	}
+	return om, fm, nil
+}
+
 func (s *DeviceCenterService) normalizeAndValidateTemplate(req *model.DeviceTemplate, isLinecard bool) error {
 	req.Model = strings.TrimSpace(req.Model)
 	if req.Model == "" {

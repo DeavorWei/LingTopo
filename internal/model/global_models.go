@@ -98,3 +98,28 @@ type FrontendLogItem struct {
 	Message    string `json:"message"`
 	ClientTime string `json:"client_time"`
 }
+
+// OpticModuleDict defines optical/copper transceiver characteristics for media consistency validation.
+type OpticModuleDict struct {
+	Model            string `json:"model"`
+	Rate             string `json:"rate"`
+	Connector        string `json:"connector"`
+	FiberMode        string `json:"fiber_mode"`        // MM | SM | BiDi | Copper
+	FiberCores       int    `json:"fiber_cores"`       // 1 | 2 | 8 | 12 | 16
+	OpticalInterface string `json:"optical_interface"` // LC | MPO-12 | MPO-16 | RJ45
+	NominalDistance  string `json:"nominal_distance"`
+	InteropGroup     string `json:"interop_group"`
+	PairGroup        string `json:"pair_group"`
+	IsBuiltin        bool   `json:"is_builtin"`
+	Remark           string `json:"remark"`
+}
+
+// FiberTypeDict defines cable/fiber physical characteristics for media consistency validation.
+type FiberTypeDict struct {
+	Name             string `json:"name"`
+	FiberMode        string `json:"fiber_mode"`        // MM | SM | Copper | DAC | AOC | Stack | Console
+	FiberCores       int    `json:"fiber_cores"`       // 1 | 2 | 8 | 12 | 16
+	OpticalInterface string `json:"optical_interface"` // LC | MPO-12 | MPO-16 | RJ45 | DAC | AOC | Stack | Console
+	IsBuiltin        bool   `json:"is_builtin"`
+	Remark           string `json:"remark"`
+}
