@@ -301,8 +301,86 @@ export function buildCompactExternalLines(dev: ProjectDevice, fields: CanvasLabe
   return lines
 }
 
+let _measureCtx: CanvasRenderingContext2D | null | undefined = undefined
+const _textWidthCache = new Map<string, number>()
+
+function fallbackEstimateTextWidth(text: string, fontSize: number, fontWeight: number): number {
+  let units = 0
+  for (const ch of text) {
+    const code = ch.codePointAt(0) || 0
+    if (code > 0x2e7f) {
+      // CJK / fullwidth characters
+      units += 1.05
+    } else if (/[MW@#%&]/.test(ch)) {
+      units += 0.88
+    } else if (/[A-Z]/.test(ch)) {
+      units += 0.72
+    } else if (/[0-9a-z]/.test(ch)) {
+      units += 0.62
+    } else if (/[.\-|/:,;!'"()[\]\s]/.test(ch)) {
+      units += 0.42
+    } else {
+      units += 0.66
+    }
+  }
+  const weightMul = fontWeight >= 600 ? 1.06 : 1.0
+  return Math.ceil(units * fontSize * weightMul)
+}
+
 /**
- * Estimates total vertical extent (icon + external labels below) so frames & exports never clip text.
+ * Measures rendered pixel width of a single canvas text line with caching.
+ * Uses Canvas 2D measureText in browser environments and falls back to per-class estimation.
+ */
+export function measureCanvasTextWidth(
+  text: string,
+  fontSize: number,
+  fontWeight = 500,
+  fontFamily = 'Microsoft YaHei, sans-serif'
+): number {
+  if (!text) return 0
+  const cacheKey = `${fontWeight}|${fontSize}|${fontFamily}|${text}`
+  const cached = _textWidthCache.get(cacheKey)
+  if (cached !== undefined) return cached
+
+  let width = 0
+  if (_measureCtx === undefined) {
+    if (typeof document !== 'undefined') {
+      try {
+        const canvas = document.createElement('canvas')
+        _measureCtx = canvas.getContext('2d')
+      } catch {
+        _measureCtx = null
+      }
+    } else {
+      _measureCtx = null
+    }
+  }
+
+  if (_measureCtx) {
+    _measureCtx.font = `${fontWeight} ${fontSize}px ${fontFamily}`
+    // Add slight safety factor for SVG vs Canvas subpixel kerning differences
+    width = Math.ceil(_measureCtx.measureText(text).width * 1.03)
+  } else {
+    width = fallbackEstimateTextWidth(text, fontSize, fontWeight)
+  }
+
+  if (_textWidthCache.size > 4000) {
+    _textWidthCache.clear()
+  }
+  _textWidthCache.set(cacheKey, width)
+  return width
+}
+
+/**
+ * Computes minimum width of a group frame so its header title never overflows the right border.
+ */
+export function estimateFrameMinWidth(title: string, fontSize: number, refX: number, baseMinW: number): number {
+  const titleW = measureCanvasTextWidth(title, fontSize, 700, 'Microsoft YaHei, sans-serif')
+  return Math.max(baseMinW, Math.ceil(titleW + refX + 18))
+}
+
+/**
+ * Estimates total vertical & horizontal extent (icon + external labels below) so frames & exports never clip text.
  */
 export function computeNodeTotalBounds(
   dev: ProjectDevice,
@@ -319,12 +397,20 @@ export function computeNodeTotalBounds(
   }
   const lines = buildCompactExternalLines(dev, prefs.labelFields)
   const lineCount = lines.length
-  const maxChars = lines.reduce((m, s) => Math.max(m, s.length), 0)
-  const estTextHalfW = Math.max(COMPACT_ICON_W / 2, Math.min(115, maxChars * 4.2))
+  let maxLineW = COMPACT_ICON_W
+  lines.forEach((line, i) => {
+    const fontSize = i === 0 ? 11.5 : 10.5
+    const fontWeight = i === 0 ? 700 : 500
+    const fontFamily = i === 0 ? 'Microsoft YaHei, sans-serif' : 'Consolas, Microsoft YaHei, sans-serif'
+    // +8 accounts for 3.5px paintOrder stroke halo on both ends
+    const w = measureCanvasTextWidth(line, fontSize, fontWeight, fontFamily) + 8
+    if (w > maxLineW) maxLineW = w
+  })
+  const halfExtra = Math.ceil((maxLineW - COMPACT_ICON_W) / 2)
   return {
     width: COMPACT_ICON_W,
     topHeight: COMPACT_ICON_H,
-    bottomExtra: lineCount > 0 ? 8 + lineCount * 15 : 4,
-    sidePad: Math.max(6, Math.round(estTextHalfW - COMPACT_ICON_W / 2))
+    bottomExtra: lineCount > 0 ? 10 + lineCount * 15 : 4,
+    sidePad: Math.max(6, halfExtra + 4)
   }
 }

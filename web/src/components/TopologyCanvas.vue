@@ -587,6 +587,7 @@ import {
   darkenHex,
   deviceShortCode,
   deviceStatusPrefix,
+  estimateFrameMinWidth,
   formatCanvasCabinetUText,
   isLightHex,
   loadCanvasPreferences,
@@ -1472,6 +1473,9 @@ function initGraph() {
 
   graph = new Graph({
     container: containerRef.value,
+    // Synchronous rendering prevents X6 v2's async JobQueue/willRemoveViews from
+    // dropping pending DOM removals when cells are cleared and re-added with the same IDs.
+    async: false,
     background: { color: th.bg },
     grid: {
       visible: prefs.gridMode !== 'none',
@@ -2242,8 +2246,8 @@ function addDeviceNodeToGraph(dev: ProjectDevice, isSelected: boolean) {
       markup.push({ tagName: 'text', selector: sel })
       attrs[sel] = {
         text: line,
-        x: COMPACT_ICON_W / 2,
-        y: COMPACT_ICON_H + 14 + i * 15,
+        refX: 0.5,
+        refY: COMPACT_ICON_H + 14 + i * 15,
         textAnchor: 'middle',
         textVerticalAnchor: 'middle',
         fill: i === 0 ? canvasTh.textPrimary : canvasTh.textSecondary,
@@ -2487,7 +2491,9 @@ function syncGraphFromStore() {
   isSyncingGraph = true
   try {
     applyGraphThemeAndGrid()
-    graph.clearCells()
+    // resetCells([]) triggers Scheduler.onModelReseted -> clearJobs + removeZPivots + resetViews,
+    // guaranteeing no stale SVG cell views or frame overlays can ever linger on the stage.
+    graph.resetCells([])
 
     const onCanvasDevs = store.devices.filter((d) => d.on_canvas)
     const onCanvasSet = new Set(onCanvasDevs.map((d) => d.id))
@@ -2838,25 +2844,63 @@ function buildTierSubRows(devs: ProjectDevice[], degreeMap: Map<string, number>,
   return subRows
 }
 
+const FRAME_LAYOUT_METRICS = {
+  roomPadX: 22,
+  roomPadTop: 34,
+  roomPadBot: 18,
+  roomMinW: 200,
+  roomMinH: 110,
+  roomTitleFont: 12,
+  roomTitleRefX: 12,
+  regPadX: 24,
+  regPadTop: 38,
+  regPadBot: 20,
+  regAlonePadX: 26,
+  regAlonePadBot: 22,
+  regMinW: 240,
+  regMinH: 140,
+  regTitleFont: 13.5,
+  regTitleRefX: 16,
+  singlePadX: 24,
+  singlePadTop: 38,
+  singlePadBot: 20,
+  singleMinW: 210,
+  singleMinH: 115,
+  singleTitleFont: 13,
+  singleTitleRefX: 14
+} as const
+
 function measureAndLayoutSubRows(subRows: ProjectDevice[][], colStep: number, rowGapY: number) {
   const nodeW = currentNodeWidth()
+  const boundsByDev = new Map<string, ReturnType<typeof computeNodeTotalBounds>>()
+  let maxNodeVisualW = nodeW
+  for (const rw of subRows) {
+    for (const d of rw) {
+      const cardH = getCardNodeLayout(d).nodeH
+      const b = computeNodeTotalBounds(d, prefs, cardH)
+      boundsByDev.set(d.id, b)
+      const visualW = nodeW + b.sidePad * 2
+      if (visualW > maxNodeVisualW) maxNodeVisualW = visualW
+    }
+  }
+  // Ensure adjacent nodes in the same row never overlap their external labels
+  const effectiveColStep = Math.max(colStep, Math.ceil(maxNodeVisualW + 24))
   const blockMaxCols = Math.max(1, ...subRows.map((rw) => rw.length))
-  const rowCanvasW = (blockMaxCols - 1) * colStep + nodeW
+  const rowCanvasW = (blockMaxCols - 1) * effectiveColStep + nodeW
   const items: { device: ProjectDevice; relX: number; relY: number }[] = []
   let localY = 0
   let visMinX = Infinity
   let visMaxX = -Infinity
   let visMaxY = 0
   for (const rw of subRows) {
-    const rwW = (rw.length - 1) * colStep + nodeW
+    const rwW = (rw.length - 1) * effectiveColStep + nodeW
     const offsetX = Math.round((rowCanvasW - rwW) / 2)
     let maxRowH = 54
     rw.forEach((d, cIdx) => {
-      const cardH = getCardNodeLayout(d).nodeH
-      const b = computeNodeTotalBounds(d, prefs, cardH)
+      const b = boundsByDev.get(d.id) || computeNodeTotalBounds(d, prefs, getCardNodeLayout(d).nodeH)
       const totalH = b.topHeight + b.bottomExtra
       if (totalH > maxRowH) maxRowH = totalH
-      const rx = offsetX + cIdx * colStep
+      const rx = offsetX + cIdx * effectiveColStep
       const ry = localY
       visMinX = Math.min(visMinX, rx - b.sidePad)
       visMaxX = Math.max(visMaxX, rx + nodeW + b.sidePad)
@@ -2868,7 +2912,7 @@ function measureAndLayoutSubRows(subRows: ProjectDevice[][], colStep: number, ro
   if (!Number.isFinite(visMinX)) {
     return { width: nodeW, height: 80, items }
   }
-  const shiftX = Math.round(-visMinX)
+  const shiftX = Math.ceil(-visMinX)
   for (const it of items) {
     it.relX += shiftX
   }
@@ -3065,12 +3109,18 @@ function renderFrameOverlays() {
 
     const roomBoxes: { title: string; minX: number; minY: number; width: number; height: number }[] = []
     for (const [, rmg] of roomGroups.entries()) {
-      const minX = Math.min(...rmg.xs) - 22
-      const maxX = Math.max(...rmg.xs) + 22
-      const minY = Math.min(...rmg.ys) - 34
-      const maxY = Math.max(...rmg.ys) + 18
-      const width = Math.max(200, maxX - minX)
-      const height = Math.max(110, maxY - minY)
+      const minX = Math.min(...rmg.xs) - FRAME_LAYOUT_METRICS.roomPadX
+      const maxX = Math.max(...rmg.xs) + FRAME_LAYOUT_METRICS.roomPadX
+      const minY = Math.min(...rmg.ys) - FRAME_LAYOUT_METRICS.roomPadTop
+      const maxY = Math.max(...rmg.ys) + FRAME_LAYOUT_METRICS.roomPadBot
+      const minW = estimateFrameMinWidth(
+        rmg.title,
+        FRAME_LAYOUT_METRICS.roomTitleFont,
+        FRAME_LAYOUT_METRICS.roomTitleRefX,
+        FRAME_LAYOUT_METRICS.roomMinW
+      )
+      const width = Math.max(minW, maxX - minX)
+      const height = Math.max(FRAME_LAYOUT_METRICS.roomMinH, maxY - minY)
       roomBoxes.push({ title: rmg.title, minX, minY, width, height })
       if (rmg.reg) {
         let rg = regGroups.get(rmg.reg)
@@ -3086,19 +3136,25 @@ function renderFrameOverlays() {
 
     let colorIdx = 0
     for (const [, rg] of regGroups.entries()) {
-      const padX = rg.hasInnerRoom ? 24 : 26
-      const padTop = 38
-      const padBot = rg.hasInnerRoom ? 20 : 22
+      const padX = rg.hasInnerRoom ? FRAME_LAYOUT_METRICS.regPadX : FRAME_LAYOUT_METRICS.regAlonePadX
+      const padTop = FRAME_LAYOUT_METRICS.regPadTop
+      const padBot = rg.hasInnerRoom ? FRAME_LAYOUT_METRICS.regPadBot : FRAME_LAYOUT_METRICS.regAlonePadBot
       const c = palette[colorIdx++ % palette.length]
       const minX = Math.min(...rg.xs) - padX
       const maxX = Math.max(...rg.xs) + padX
       const minY = Math.min(...rg.ys) - padTop
       const maxY = Math.max(...rg.ys) + padBot
+      const regMinW = estimateFrameMinWidth(
+        rg.title,
+        FRAME_LAYOUT_METRICS.regTitleFont,
+        FRAME_LAYOUT_METRICS.regTitleRefX,
+        FRAME_LAYOUT_METRICS.regMinW
+      )
       addFrameNode('room_frame', ++idx, {
         x: minX,
         y: minY,
-        width: Math.max(240, maxX - minX),
-        height: Math.max(140, maxY - minY),
+        width: Math.max(regMinW, maxX - minX),
+        height: Math.max(FRAME_LAYOUT_METRICS.regMinH, maxY - minY),
         zIndex: 1,
         rx: 12,
         fill: c.outerFill,
@@ -3107,8 +3163,8 @@ function renderFrameOverlays() {
         dash: '12 6',
         title: rg.title,
         titleColor: c.pill,
-        fontSize: 13.5,
-        refX: 16
+        fontSize: FRAME_LAYOUT_METRICS.regTitleFont,
+        refX: FRAME_LAYOUT_METRICS.regTitleRefX
       })
     }
     for (const rb of roomBoxes) {
@@ -3125,8 +3181,8 @@ function renderFrameOverlays() {
         dash: '6 4',
         title: rb.title,
         titleColor: themeColors.value.isDark ? '#cbd5e1' : '#334155',
-        fontSize: 12,
-        refX: 12
+        fontSize: FRAME_LAYOUT_METRICS.roomTitleFont,
+        refX: FRAME_LAYOUT_METRICS.roomTitleRefX
       })
     }
     return
@@ -3177,15 +3233,21 @@ function renderFrameOverlays() {
   let colorIdx = 0
   for (const [, g] of groups.entries()) {
     const c = palette[colorIdx++ % palette.length]
-    const minX = Math.min(...g.xs) - 24
-    const maxX = Math.max(...g.xs) + 24
-    const minY = Math.min(...g.ys) - 38
-    const maxY = Math.max(...g.ys) + 20
+    const minX = Math.min(...g.xs) - FRAME_LAYOUT_METRICS.singlePadX
+    const maxX = Math.max(...g.xs) + FRAME_LAYOUT_METRICS.singlePadX
+    const minY = Math.min(...g.ys) - FRAME_LAYOUT_METRICS.singlePadTop
+    const maxY = Math.max(...g.ys) + FRAME_LAYOUT_METRICS.singlePadBot
+    const minW = estimateFrameMinWidth(
+      g.title,
+      FRAME_LAYOUT_METRICS.singleTitleFont,
+      FRAME_LAYOUT_METRICS.singleTitleRefX,
+      FRAME_LAYOUT_METRICS.singleMinW
+    )
     addFrameNode('room_frame', ++idx, {
       x: minX,
       y: minY,
-      width: Math.max(210, maxX - minX),
-      height: Math.max(115, maxY - minY),
+      width: Math.max(minW, maxX - minX),
+      height: Math.max(FRAME_LAYOUT_METRICS.singleMinH, maxY - minY),
       zIndex: 1,
       rx: 10,
       fill: c.fill,
@@ -3194,10 +3256,31 @@ function renderFrameOverlays() {
       dash: '8 5',
       title: g.title,
       titleColor: c.pill,
-      fontSize: 13,
-      refX: 14
+      fontSize: FRAME_LAYOUT_METRICS.singleTitleFont,
+      refX: FRAME_LAYOUT_METRICS.singleTitleRefX
     })
   }
+}
+
+async function applyAutoLayoutPatches(
+  patches: { id: string; on_canvas: boolean; canvas_x: number; canvas_y: number }[],
+  mode: CanvasPreferences['frameGroupMode'],
+  successMsg: string
+) {
+  if (!store.currentProject) return
+  await api.patchPositions(store.currentProject.id, patches)
+  suppressDeviceSyncCount++
+  try {
+    prefs.showRoomFrames = true
+    prefs.frameGroupMode = mode
+    await store.reloadProjectAll()
+    await nextTick()
+  } finally {
+    suppressDeviceSyncCount = Math.max(0, suppressDeviceSyncCount - 1)
+  }
+  syncGraphFromStore()
+  setTimeout(() => fitView(), 60)
+  message.success(successMsg)
 }
 
 async function autoLayoutByTier() {
@@ -3231,11 +3314,7 @@ async function autoLayoutByTier() {
     canvas_y: 90 + it.relY
   }))
 
-  prefs.frameGroupMode = 'tier'
-  await api.patchPositions(store.currentProject.id, patches)
-  await store.reloadProjectAll()
-  setTimeout(() => fitView(), 60)
-  message.success('已按网络层级自动排版（逻辑组网视图）')
+  await applyAutoLayoutPatches(patches, 'tier', '已按网络层级自动排版（逻辑组网视图）')
 }
 
 async function autoLayoutByRegion() {
@@ -3257,11 +3336,11 @@ async function autoLayoutByRegion() {
   const nodeRowGap = 32
   const maxCols = 4
   const maxRegionCols = 3
-  const framePadX = 24
-  const framePadTop = 38
-  const framePadBot = 20
-  const gapX = 56
-  const gapY = 56
+  const framePadX = FRAME_LAYOUT_METRICS.singlePadX
+  const framePadTop = FRAME_LAYOUT_METRICS.singlePadTop
+  const framePadBot = FRAME_LAYOUT_METRICS.singlePadBot
+  const gapX = 64
+  const gapY = 60
 
   const patches: { id: string; on_canvas: boolean; canvas_x: number; canvas_y: number }[] = []
   let gridX = 80
@@ -3273,8 +3352,14 @@ async function autoLayoutByRegion() {
     const list = byRegion.get(key) || []
     const subRows = buildTierSubRows(list, degreeMap, haMap, maxCols)
     const block = measureAndLayoutSubRows(subRows, colStep, nodeRowGap)
-    const frameW = Math.max(210, block.width + framePadX * 2)
-    const frameH = Math.max(115, block.height + framePadTop + framePadBot)
+    const minW = estimateFrameMinWidth(
+      `[区域] ${key}`,
+      FRAME_LAYOUT_METRICS.singleTitleFont,
+      FRAME_LAYOUT_METRICS.singleTitleRefX,
+      FRAME_LAYOUT_METRICS.singleMinW
+    )
+    const frameW = Math.max(minW, block.width + framePadX * 2)
+    const frameH = Math.max(FRAME_LAYOUT_METRICS.singleMinH, block.height + framePadTop + framePadBot)
 
     if (gridCol >= maxRegionCols) {
       gridX = 80
@@ -3296,11 +3381,7 @@ async function autoLayoutByRegion() {
     gridCol++
   }
 
-  prefs.frameGroupMode = 'region'
-  await api.patchPositions(store.currentProject.id, patches)
-  await store.reloadProjectAll()
-  setTimeout(() => fitView(), 60)
-  message.success('已按区域自动分组排版')
+  await applyAutoLayoutPatches(patches, 'region', '已按区域自动分组排版')
 }
 
 async function autoLayoutByRegionThenRoom() {
@@ -3319,20 +3400,14 @@ async function autoLayoutByRegionThenRoom() {
 
   const orderedRegionKeys = buildOrderedRegionKeys(byRegion.keys())
   const colStep = prefs.nodeStyle === 'compact' ? 215 : 248
-  const nodeRowGapY = 32
+  const nodeRowGapY = 34
   const maxDevColsInRoom = 3
   const maxRoomsPerRegionRow = 2
-  const roomPadX = 22
-  const roomPadTop = 34
-  const roomPadBot = 18
-  const innerRoomGapX = 40
-  const innerRoomGapY = 40
-  const regPadX = 24
-  const regPadTop = 38
-  const regPadBot = 20
+  const innerRoomGapX = 48
+  const innerRoomGapY = 44
   const maxRegionCols = 2
-  const outerRegionGapX = 64
-  const outerRegionGapY = 64
+  const outerRegionGapX = 72
+  const outerRegionGapY = 68
 
   const patches: { id: string; on_canvas: boolean; canvas_x: number; canvas_y: number }[] = []
   let gridX = 100
@@ -3350,8 +3425,18 @@ async function autoLayoutByRegionThenRoom() {
       byRoom.set(rmKey, arr)
     }
     const orderedRooms = buildOrderedRoomKeys(byRoom.keys())
+    const hasInnerRoom = orderedRooms.some((rm) => rm !== '未分配机房')
+    const regPadX = hasInnerRoom ? FRAME_LAYOUT_METRICS.regPadX : FRAME_LAYOUT_METRICS.regAlonePadX
+    const regPadTop = FRAME_LAYOUT_METRICS.regPadTop
+    const regPadBot = hasInnerRoom ? FRAME_LAYOUT_METRICS.regPadBot : FRAME_LAYOUT_METRICS.regAlonePadBot
 
-    const roomPlacements: { frameX: number; frameY: number; items: { device: ProjectDevice; relX: number; relY: number }[] }[] = []
+    const roomPlacements: {
+      frameX: number
+      frameY: number
+      padX: number
+      padTop: number
+      items: { device: ProjectDevice; relX: number; relY: number }[]
+    }[] = []
     let innerX = 0
     let innerY = 0
     let innerCol = 0
@@ -3363,8 +3448,20 @@ async function autoLayoutByRegionThenRoom() {
       const roomDevs = byRoom.get(rmKey) || []
       const subRows = buildTierSubRows(roomDevs, degreeMap, haMap, maxDevColsInRoom)
       const roomBlock = measureAndLayoutSubRows(subRows, colStep, nodeRowGapY)
-      const rmW = Math.max(200, roomBlock.width + roomPadX * 2)
-      const rmH = Math.max(110, roomBlock.height + roomPadTop + roomPadBot)
+      const isNamedRoom = rmKey !== '未分配机房'
+      const padX = isNamedRoom ? FRAME_LAYOUT_METRICS.roomPadX : 0
+      const padTop = isNamedRoom ? FRAME_LAYOUT_METRICS.roomPadTop : 0
+      const padBot = isNamedRoom ? FRAME_LAYOUT_METRICS.roomPadBot : 0
+      const roomMinW = isNamedRoom
+        ? estimateFrameMinWidth(
+            `[机房] ${rmKey}`,
+            FRAME_LAYOUT_METRICS.roomTitleFont,
+            FRAME_LAYOUT_METRICS.roomTitleRefX,
+            FRAME_LAYOUT_METRICS.roomMinW
+          )
+        : 0
+      const rmW = Math.max(roomMinW, roomBlock.width + padX * 2)
+      const rmH = Math.max(isNamedRoom ? FRAME_LAYOUT_METRICS.roomMinH : 0, roomBlock.height + padTop + padBot)
 
       if (innerCol >= maxRoomsPerRegionRow) {
         innerX = 0
@@ -3373,7 +3470,7 @@ async function autoLayoutByRegionThenRoom() {
         innerRowMaxH = 0
       }
 
-      roomPlacements.push({ frameX: innerX, frameY: innerY, items: roomBlock.items })
+      roomPlacements.push({ frameX: innerX, frameY: innerY, padX, padTop, items: roomBlock.items })
       roomsSpanW = Math.max(roomsSpanW, innerX + rmW)
       roomsSpanH = Math.max(roomsSpanH, innerY + rmH)
       if (rmH > innerRowMaxH) innerRowMaxH = rmH
@@ -3381,8 +3478,14 @@ async function autoLayoutByRegionThenRoom() {
       innerCol++
     }
 
-    const regionW = Math.max(240, roomsSpanW + regPadX * 2)
-    const regionH = Math.max(140, roomsSpanH + regPadTop + regPadBot)
+    const regMinW = estimateFrameMinWidth(
+      `[区域] ${regKey}`,
+      FRAME_LAYOUT_METRICS.regTitleFont,
+      FRAME_LAYOUT_METRICS.regTitleRefX,
+      FRAME_LAYOUT_METRICS.regMinW
+    )
+    const regionW = Math.max(regMinW, roomsSpanW + regPadX * 2)
+    const regionH = Math.max(FRAME_LAYOUT_METRICS.regMinH, roomsSpanH + regPadTop + regPadBot)
 
     if (gridCol >= maxRegionCols) {
       gridX = 100
@@ -3396,8 +3499,8 @@ async function autoLayoutByRegionThenRoom() {
         patches.push({
           id: item.device.id,
           on_canvas: true,
-          canvas_x: gridX + regPadX + rp.frameX + roomPadX + item.relX,
-          canvas_y: gridY + regPadTop + rp.frameY + roomPadTop + item.relY
+          canvas_x: gridX + regPadX + rp.frameX + rp.padX + item.relX,
+          canvas_y: gridY + regPadTop + rp.frameY + rp.padTop + item.relY
         })
       }
     }
@@ -3406,11 +3509,7 @@ async function autoLayoutByRegionThenRoom() {
     gridCol++
   }
 
-  prefs.frameGroupMode = 'region_room'
-  await api.patchPositions(store.currentProject.id, patches)
-  await store.reloadProjectAll()
-  setTimeout(() => fitView(), 60)
-  message.success('已在区域排版基础上按机房自动排版')
+  await applyAutoLayoutPatches(patches, 'region_room', '已在区域排版基础上按机房自动排版')
 }
 
 async function autoLayoutByRoomOnly() {
@@ -3432,11 +3531,11 @@ async function autoLayoutByRoomOnly() {
   const nodeRowGap = 32
   const maxCols = 3
   const maxRoomCols = 3
-  const framePadX = 24
-  const framePadTop = 38
-  const framePadBot = 20
-  const roomGapX = 56
-  const roomGapY = 56
+  const framePadX = FRAME_LAYOUT_METRICS.singlePadX
+  const framePadTop = FRAME_LAYOUT_METRICS.singlePadTop
+  const framePadBot = FRAME_LAYOUT_METRICS.singlePadBot
+  const roomGapX = 64
+  const roomGapY = 60
 
   const patches: { id: string; on_canvas: boolean; canvas_x: number; canvas_y: number }[] = []
   let gridX = 80
@@ -3448,8 +3547,14 @@ async function autoLayoutByRoomOnly() {
     const list = byRoom.get(rmKey) || []
     const subRows = buildTierSubRows(list, degreeMap, haMap, maxCols)
     const block = measureAndLayoutSubRows(subRows, colStep, nodeRowGap)
-    const frameW = Math.max(210, block.width + framePadX * 2)
-    const frameH = Math.max(115, block.height + framePadTop + framePadBot)
+    const minW = estimateFrameMinWidth(
+      `[机房] ${rmKey}`,
+      FRAME_LAYOUT_METRICS.singleTitleFont,
+      FRAME_LAYOUT_METRICS.singleTitleRefX,
+      FRAME_LAYOUT_METRICS.singleMinW
+    )
+    const frameW = Math.max(minW, block.width + framePadX * 2)
+    const frameH = Math.max(FRAME_LAYOUT_METRICS.singleMinH, block.height + framePadTop + framePadBot)
 
     if (gridCol >= maxRoomCols) {
       gridX = 80
@@ -3471,11 +3576,7 @@ async function autoLayoutByRoomOnly() {
     gridCol++
   }
 
-  prefs.frameGroupMode = 'room_only'
-  await api.patchPositions(store.currentProject.id, patches)
-  await store.reloadProjectAll()
-  setTimeout(() => fitView(), 60)
-  message.success('已仅按机房自动分组排版')
+  await applyAutoLayoutPatches(patches, 'room_only', '已仅按机房自动分组排版')
 }
 
 // D6 Interactive SVG MiniMap calculation & drag-to-pan
