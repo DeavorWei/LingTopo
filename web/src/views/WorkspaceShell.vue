@@ -166,6 +166,9 @@
           @open-export-center="exportCenterVisible = true"
         />
 
+        <!-- Independent Full-Viewport Project Settings & Title Block View -->
+        <ProjectSettingsView v-if="store.activeView === 'settings'" />
+
         <!-- Global Single Right Dock Slot: HealthIssueSidePanel vs DeviceInspectorPanel -->
         <HealthIssueSidePanel
           v-if="store.healthPanelOpen"
@@ -398,6 +401,7 @@
       v-model="exportCenterVisible"
       :capture-p-n-g="captureCanvasPNG"
       :capture-s-v-g="captureCanvasSVG"
+      @goto-titleblock="onExportGotoTitleBlock"
     />
   </div>
 </template>
@@ -446,6 +450,7 @@ import DeviceLedgerView from '@/views/workspace/DeviceLedgerView.vue'
 import LinkMatrixView from '@/views/workspace/LinkMatrixView.vue'
 import RackStudioView from '@/views/workspace/RackStudioView.vue'
 import BomCenterView from '@/views/workspace/BomCenterView.vue'
+import ProjectSettingsView from '@/views/workspace/ProjectSettingsView.vue'
 import DeviceInspectorPanel from '@/components/common/DeviceInspectorPanel.vue'
 import HealthIssueSidePanel from '@/components/common/HealthIssueSidePanel.vue'
 import GlobalCommandPalette from '@/components/common/GlobalCommandPalette.vue'
@@ -514,18 +519,15 @@ const railItems = computed(() => [
 ])
 
 function isRailActive(key: WorkspaceViewKey): boolean {
-  if (key === 'settings') return projectSettingsVisible.value
   return store.activeView === key
 }
 
 async function handleRailNav(key: WorkspaceViewKey) {
-  if (key === 'topology' || key === 'devices' || key === 'links' || key === 'racks' || key === 'bom') {
-    await store.navigateToView(key)
+  if (key === 'settings') {
+    await store.navigateToView('settings', { settingsTab: 'space' })
     return
   }
-  if (key === 'settings') {
-    openProjectSettingsModal(false, 'space')
-  }
+  await store.navigateToView(key)
 }
 
 async function onPaletteNavigate(view: WorkspaceViewKey, payload?: any) {
@@ -537,7 +539,7 @@ async function onPaletteNavigate(view: WorkspaceViewKey, payload?: any) {
     }
     return
   }
-  if (view === 'links' || view === 'racks' || view === 'bom') {
+  if (view === 'links' || view === 'racks' || view === 'bom' || view === 'settings') {
     await store.navigateToView(view, payload)
     return
   }
@@ -967,7 +969,12 @@ function openProjectSettingsModal(initMode = false, initialTab: 'space' | 'meta'
 }
 function openHealthRulesSettings() {
   store.closeHealthPanel()
-  openProjectSettingsModal(false, 'health')
+  void store.navigateToView('settings', { settingsTab: 'health' })
+}
+
+function onExportGotoTitleBlock() {
+  exportCenterVisible.value = false
+  void store.navigateToView('settings', { settingsTab: 'meta' })
 }
 
 watch(
@@ -1114,7 +1121,7 @@ async function onLocateHealthIssue(issue: HealthCheckIssue) {
   } else if (issue.object_type === 'rack') {
     await store.navigateToView('racks', { highlightCabinetId: issue.object_id })
   } else {
-    openProjectSettingsModal(false, 'space')
+    await store.navigateToView('settings', { settingsTab: 'space' })
   }
 }
 
@@ -1146,7 +1153,7 @@ async function dispatchHealthFix(issue: HealthCheckIssue, list: HealthCheckIssue
     }
     case 'project_settings':
       store.closeHealthPanel()
-      openProjectSettingsModal(false, 'space')
+      await store.navigateToView('settings', { settingsTab: 'space' })
       break
     case 'place_canvas': {
       const dev = store.devices.find((d) => d.id === issue.object_id)
@@ -1213,7 +1220,7 @@ async function dispatchHealthFix(issue: HealthCheckIssue, list: HealthCheckIssue
         await store.navigateToView('racks', { highlightCabinetId: issue.object_id })
       } else {
         store.closeHealthPanel()
-        openProjectSettingsModal(false, 'space')
+        await store.navigateToView('settings', { settingsTab: 'space' })
       }
       break
     }

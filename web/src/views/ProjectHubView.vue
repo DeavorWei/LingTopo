@@ -24,6 +24,10 @@
             <template #icon><Cpu :size="16" /></template>
             全局设备中心 ({{ store.templates.length }})
           </n-button>
+          <n-button quaternary class="hub-header-btn" @click="globalTitleBlockVisible = true">
+            <template #icon><Stamp :size="16" /></template>
+            全局默认图签
+          </n-button>
           <n-button quaternary class="hub-header-btn" @click="triggerImportFile">
             <template #icon><Upload :size="16" /></template>
             导入 .ltopo
@@ -293,6 +297,7 @@
       :target-project-id="settingsTargetId"
       @saved="store.refreshProjects()"
     />
+    <GlobalTitleBlockModal v-model="globalTitleBlockVisible" />
   </div>
 </template>
 
@@ -327,12 +332,14 @@ import {
   Pencil,
   Copy,
   Download,
-  Trash2
+  Trash2,
+  Stamp
 } from 'lucide-vue-next'
 import { useWorkspaceStore } from '@/stores/workspace'
 import { api } from '@/api/client'
 import { usePromptDialog } from '@/composables/usePromptDialog'
 import ProjectSettingsModal from '@/components/ProjectSettingsModal.vue'
+import GlobalTitleBlockModal from '@/components/common/GlobalTitleBlockModal.vue'
 import type { ProjectRegistry, StarterTemplateInfo } from '@/types/models'
 
 defineEmits<{ (e: 'open-device-center'): void }>()
@@ -350,6 +357,7 @@ const starterTemplates = ref<StarterTemplateInfo[]>([])
 const selectedStarterId = ref('')
 const settingsModalVisible = ref(false)
 const settingsTargetId = ref('')
+const globalTitleBlockVisible = ref(false)
 const searchKw = ref('')
 const sortBy = ref<'updated' | 'name'>('updated')
 
@@ -361,7 +369,7 @@ const sortOptions = [
 const totalDevices = computed(() => store.projects.reduce((s, p) => s + (p.device_count || 0), 0))
 const totalLinks = computed(() => store.projects.reduce((s, p) => s + (p.link_count || 0), 0))
 const displayVersion = computed(() => {
-  const v = store.systemInfo?.version || 'v1.4.0'
+  const v = store.systemInfo?.version || 'v2.0.0'
   return v.startsWith('v') ? v : `v${v}`
 })
 

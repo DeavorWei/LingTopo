@@ -58,11 +58,20 @@
           <n-button secondary type="info" :loading="busy === 'labels'" @click="handleExportLabels">
             单独导出 A-B 跳线标签打印表 (.xlsx)
           </n-button>
+          <n-button secondary @click="handleExportLtopo">
+            导出独立工程文件 (.ltopo)
+          </n-button>
         </div>
       </n-tab-pane>
 
       <!-- Tab 2: Vector Drawings & Rack Elevations -->
       <n-tab-pane name="drawings" tab="图纸与机柜独立出图">
+        <div class="tb-redirect-strip">
+          <span>拓扑图及机柜立面图将自动套用当前工程的单位图签与 Logo（图签配置已收口至项目设置）。</span>
+          <n-button size="tiny" type="primary" secondary @click="$emit('goto-titleblock')">
+            前往项目设置配置图签 →
+          </n-button>
+        </div>
         <n-form label-placement="top" size="small">
           <n-grid :cols="2" :x-gap="16">
             <n-form-item-gi label="PDF 工程图框纸张规格">
@@ -117,55 +126,7 @@
         </div>
       </n-tab-pane>
 
-      <!-- Tab 3: Title Block Settings (A6) -->
-      <n-tab-pane name="titleblock" tab="工程图签设置">
-        <n-form :model="tbForm" label-placement="top" size="small">
-          <n-grid :cols="2" :x-gap="14">
-            <n-form-item-gi label="承建/设计单位名称">
-              <n-input v-model:value="tbForm.company" placeholder="如：某某系统集成有限公司" />
-            </n-form-item-gi>
-            <n-form-item-gi label="图纸默认标题">
-              <n-input v-model:value="tbForm.drawing_title" placeholder="如：核心网物理拓扑图" />
-            </n-form-item-gi>
-            <n-form-item-gi label="图号 (Drawing No.)">
-              <n-input v-model:value="tbForm.drawing_no" placeholder="如：NET-LLD-001" />
-            </n-form-item-gi>
-            <n-form-item-gi label="出图日期（留空则自动使用当天）">
-              <n-input v-model:value="tbForm.date" placeholder="YYYY-MM-DD" />
-            </n-form-item-gi>
-            <n-form-item-gi label="设计人 (Designer)">
-              <n-input v-model:value="tbForm.designer" placeholder="姓名" />
-            </n-form-item-gi>
-            <n-form-item-gi label="校核人 (Reviewer)">
-              <n-input v-model:value="tbForm.reviewer" placeholder="姓名" />
-            </n-form-item-gi>
-            <n-form-item-gi label="审核/批准人 (Approver)">
-              <n-input v-model:value="tbForm.approver" placeholder="姓名" />
-            </n-form-item-gi>
-            <n-form-item-gi label="单位 Logo 图片（≤ 512KB PNG/JPG）">
-              <div class="logo-row">
-                <n-button size="small" secondary @click="logoInputRef?.click()">上传 Logo</n-button>
-                <n-button v-if="tbForm.logo_data_url" size="small" text type="error" @click="tbForm.logo_data_url = ''">
-                  清除
-                </n-button>
-                <img v-if="tbForm.logo_data_url" :src="tbForm.logo_data_url" class="logo-preview" alt="logo" />
-                <input ref="logoInputRef" type="file" accept="image/png,image/jpeg,image/webp" style="display: none" @change="onLogoSelected" />
-              </div>
-            </n-form-item-gi>
-          </n-grid>
-        </n-form>
-
-        <div class="tb-actions">
-          <n-button size="small" secondary :loading="busy === 'save_global_tb'" @click="saveGlobalTitleBlock">
-            保存为全局默认图签（供后续新建项目继承）
-          </n-button>
-          <n-button size="small" type="primary" :loading="busy === 'save_proj_tb'" @click="saveProjectTitleBlock">
-            保存到当前项目配置
-          </n-button>
-        </div>
-      </n-tab-pane>
-
-      <!-- Tab 4: Export History (A10) -->
+      <!-- Tab 3: Export History -->
       <n-tab-pane name="history" tab="导出记录档案">
         <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 10px">
           <span class="exp-sub">最近 20 次交付包、Excel、PDF 与 SVG 导出留档</span>
@@ -192,7 +153,6 @@ import {
   NForm,
   NFormItemGi,
   NGrid,
-  NInput,
   NInputNumber,
   NSelect,
   NCheckbox,
@@ -205,7 +165,7 @@ import {
 } from 'naive-ui'
 import { useWorkspaceStore } from '@/stores/workspace'
 import { api } from '@/api/client'
-import type { ExportHistoryItem, TitleBlockConfig } from '@/types/models'
+import type { ExportHistoryItem } from '@/types/models'
 
 const props = defineProps<{
   modelValue: boolean
@@ -213,7 +173,10 @@ const props = defineProps<{
   captureSVG: () => Promise<string>
 }>()
 
-defineEmits<{ (e: 'update:modelValue', v: boolean): void }>()
+defineEmits<{
+  (e: 'update:modelValue', v: boolean): void
+  (e: 'goto-titleblock'): void
+}>()
 
 const store = useWorkspaceStore()
 const message = useMessage()
@@ -222,7 +185,6 @@ const activeTab = ref('package')
 const busy = ref('')
 const paperSize = ref('A3')
 const rackRoom = ref<string | null>(null)
-const logoInputRef = ref<HTMLInputElement | null>(null)
 const historyList = ref<ExportHistoryItem[]>([])
 const hasHeadlessPDF = computed(() => Boolean(store.systemInfo?.headless_pdf))
 
@@ -232,17 +194,6 @@ const lldForm = reactive({
   includeCableLabelsSheet: true,
   opticSparePct: 0,
   cableSparePct: 0
-})
-
-const tbForm = reactive<TitleBlockConfig>({
-  company: '',
-  designer: '',
-  reviewer: '',
-  approver: '',
-  drawing_title: '',
-  drawing_no: '',
-  date: '',
-  logo_data_url: ''
 })
 
 const paperOptions = [
@@ -265,15 +216,6 @@ watch(
   () => props.modelValue,
   (open) => {
     if (!open) return
-    const tb = store.projectSettings.title_block
-    tbForm.company = tb?.company || ''
-    tbForm.designer = tb?.designer || store.currentProject?.author || ''
-    tbForm.reviewer = tb?.reviewer || ''
-    tbForm.approver = tb?.approver || ''
-    tbForm.drawing_title = tb?.drawing_title || ''
-    tbForm.drawing_no = tb?.drawing_no || ''
-    tbForm.date = tb?.date || ''
-    tbForm.logo_data_url = tb?.logo_data_url || ''
     void loadHistory()
   }
 )
@@ -361,6 +303,12 @@ async function handleExportLabels() {
   } finally {
     busy.value = ''
   }
+}
+
+function handleExportLtopo() {
+  if (!store.currentProject) return
+  api.downloadProjectFile(store.currentProject.id)
+  message.success('独立工程文件 (.ltopo) 已开始下载')
 }
 
 async function handleTopoPDF() {
@@ -458,53 +406,6 @@ function triggerUri(uri: string, filename: string) {
   document.body.removeChild(a)
 }
 
-function onLogoSelected(ev: Event) {
-  const input = ev.target as HTMLInputElement
-  const file = input.files?.[0]
-  input.value = ''
-  if (!file) return
-  if (file.size > 512 * 1024) {
-    message.warning('Logo 图片体积不能超过 512KB')
-    return
-  }
-  const reader = new FileReader()
-  reader.onload = () => {
-    if (typeof reader.result === 'string') {
-      tbForm.logo_data_url = reader.result
-    }
-  }
-  reader.readAsDataURL(file)
-}
-
-async function saveGlobalTitleBlock() {
-  busy.value = 'save_global_tb'
-  try {
-    await api.saveGlobalTitleBlock({ ...tbForm })
-    message.success('已保存为全局默认图签（新建工程时自动继承）')
-  } catch (e: any) {
-    message.error(e.message)
-  } finally {
-    busy.value = ''
-  }
-}
-
-async function saveProjectTitleBlock() {
-  if (!store.currentProject) return
-  busy.value = 'save_proj_tb'
-  try {
-    await api.updateProjectSettings(store.currentProject.id, {
-      ...store.projectSettings,
-      title_block: { ...tbForm }
-    })
-    await store.reloadProjectAll()
-    message.success('当前项目图签配置已保存')
-  } catch (e: any) {
-    message.error(e.message)
-  } finally {
-    busy.value = ''
-  }
-}
-
 const historyColumns: DataTableColumns<ExportHistoryItem> = [
   {
     title: '类型',
@@ -560,6 +461,19 @@ const historyColumns: DataTableColumns<ExportHistoryItem> = [
 <style scoped>
 .exp-section {
   margin-top: 4px;
+}
+.tb-redirect-strip {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 12px;
+  margin-bottom: 12px;
+  background: #f8fafc;
+  border: 1px solid #e2e8f0;
+  border-radius: 6px;
+  font-size: 12px;
+  color: #475569;
 }
 
 .exp-banner {
