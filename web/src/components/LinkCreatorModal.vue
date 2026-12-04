@@ -203,7 +203,7 @@
       <!-- C2 Eth-Trunk / Quick Batch Assistant & Last-Used Recall -->
       <div v-if="!editLink" class="trunk-assistant-strip">
         <div class="ta-left">
-          <span class="ta-title">快捷连线助手 (C2)：</span>
+          <span class="ta-title">快捷连线助手：</span>
           <n-button-group size="tiny">
             <n-button @click="quickPickFreePairs(2)">选2对空闲口</n-button>
             <n-button @click="quickPickFreePairs(4)">选4对空闲口</n-button>

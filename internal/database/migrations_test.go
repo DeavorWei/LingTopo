@@ -89,6 +89,14 @@ func TestMigrateProjectDB_V1ToV2AndBackupAndIdempotent(t *testing.T) {
 	if err != nil || !hasAnn {
 		t.Fatalf("expected canvas_annotations table to exist after migration")
 	}
+	var batchIDVal string
+	if err := migrated.QueryRow(`SELECT COALESCE(batch_id, '') FROM recycle_bin_items LIMIT 1`).Scan(&batchIDVal); err != nil && err != sql.ErrNoRows {
+		t.Fatalf("expected recycle_bin_items.batch_id column after v5 migration, got err=%v", err)
+	}
+	var idxCnt int
+	if err := migrated.QueryRow(`SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND name='idx_recycle_bin_batch'`).Scan(&idxCnt); err != nil || idxCnt == 0 {
+		t.Fatalf("expected idx_recycle_bin_batch index after v5 migration, got cnt=%d err=%v", idxCnt, err)
+	}
 
 	// Verify pre-migration backup was created under backups/_migrations/
 	migDir := filepath.Join(backupsDir, "_migrations")

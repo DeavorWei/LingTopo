@@ -55,6 +55,7 @@
           <n-radio-button value="Firewall">防火墙</n-radio-button>
           <n-radio-button value="Router">路由器</n-radio-button>
           <n-radio-button value="Server">服务器</n-radio-button>
+          <n-radio-button value="Storage">存储设备</n-radio-button>
           <n-radio-button value="Accessory">机柜附件</n-radio-button>
           <n-radio-button value="Other">其他</n-radio-button>
         </n-radio-group>
@@ -239,7 +240,7 @@
     </div>
 
     <!-- Centered Sub-Modal: Create Custom Port Alias -->
-    <n-modal v-model:show="aliasModalVisible" preset="card" title="新增多厂商接口前缀别名 (B7)" style="width: min(520px, 92vw)">
+    <n-modal v-model:show="aliasModalVisible" preset="card" title="新增多厂商接口前缀别名" style="width: min(520px, 92vw)">
       <n-form :model="aliasForm" label-placement="top" @submit.prevent="submitPortAlias">
         <n-grid :cols="2" :x-gap="14">
           <n-form-item-gi label="CLI 接口别名前缀" required>
@@ -399,7 +400,7 @@
             v-model:value="specTextInput"
             size="small"
             clearable
-            placeholder="C4 规格文本快建，如：48×10GE SFP+ + 6×40/100GE QSFP28 + 1×ETH + 1×Console"
+            placeholder="规格文本快建，如：48×10GE SFP+ + 6×40/100GE QSFP28 + 1×ETH + 1×Console"
             style="flex: 1"
           />
           <n-button size="small" type="info" secondary @click="parseSpecTextForDevice">
@@ -555,7 +556,7 @@
             v-model:value="cardSpecTextInput"
             size="small"
             clearable
-            placeholder="C4 板卡规格快建，如：24×25G SFP28 + 4×100G QSFP28"
+            placeholder="板卡规格快建，如：24×25G SFP28 + 4×100G QSFP28"
             style="flex: 1"
           />
           <n-button size="small" type="info" secondary @click="parseSpecTextForCard">

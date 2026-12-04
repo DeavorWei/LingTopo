@@ -85,6 +85,16 @@
           >
             批量改连线 ({{ selectedLinkIds.length }})
           </n-button>
+          <n-button
+            v-if="selectedLinkIds.length > 0"
+            size="small"
+            secondary
+            type="error"
+            :loading="batchDeletingLinks"
+            @click="confirmBatchDeleteLinks"
+          >
+            批量删除 ({{ selectedLinkIds.length }})
+          </n-button>
           <n-button size="small" secondary type="primary" @click="$emit('restore-topology')">
             <template #icon><Network :size="14" /></template>
             连线表还原拓扑
@@ -104,6 +114,16 @@
             @click="openBatchDevUpdateModal"
           >
             批量修改设备 ({{ selectedDeviceRowIds.length }})
+          </n-button>
+          <n-button
+            v-if="selectedDeviceRowIds.length > 0"
+            size="small"
+            secondary
+            type="error"
+            :loading="batchDeletingDevices"
+            @click="confirmBatchDeleteDevices"
+          >
+            批量删除 ({{ selectedDeviceRowIds.length }})
           </n-button>
           <n-button size="small" secondary @click="openAllocateIPModal(false)">
             自动分配管理 IP
@@ -280,8 +300,8 @@
       />
     </div>
 
-    <!-- C5 Batch Edit Selected Devices Modal -->
-    <n-modal v-model:show="batchDevModalVisible" preset="card" :title="`批量修改选中的 ${selectedDeviceRowIds.length} 台设备 (C5)`" style="width: min(560px, 94vw)">
+    <!-- Batch Edit Selected Devices Modal -->
+    <n-modal v-model:show="batchDevModalVisible" preset="card" :title="`批量修改选中的 ${selectedDeviceRowIds.length} 台设备`" style="width: min(560px, 94vw)">
       <n-form label-placement="top" size="small">
         <n-grid :cols="2" :x-gap="12">
           <n-form-item-gi>
@@ -318,8 +338,8 @@
       </template>
     </n-modal>
 
-    <!-- B6 Auto-allocate Mgmt IP Modal -->
-    <n-modal v-model:show="allocIPVisible" preset="card" title="自动顺序分配设备管理 IP (B6)" style="width: min(480px, 92vw)">
+    <!-- Auto-allocate Mgmt IP Modal -->
+    <n-modal v-model:show="allocIPVisible" preset="card" title="自动顺序分配设备管理 IP" style="width: min(480px, 92vw)">
       <n-form :model="allocIPForm" label-placement="top" @submit.prevent="submitAllocateMgmtIP">
         <n-form-item label="目标管理网段 CIDR" required>
           <n-input v-model:value="allocIPForm.cidr" placeholder="如 10.10.0.0/24" />
@@ -441,6 +461,8 @@ const oobOnlyMissing = ref(false)
 const exportingTab = ref(false)
 const selectedLinkIds = ref<string[]>([])
 const selectedDeviceRowIds = ref<string[]>([])
+const batchDeletingDevices = ref(false)
+const batchDeletingLinks = ref(false)
 
 const linkUsageFilterOptions = [
   { label: 'normal (业务)', value: 'normal' },
@@ -462,6 +484,22 @@ watch([activeTab, collapsed, drawerHeight], ([t, c, hVal]) => {
 })
 
 const tableBodyMaxHeight = computed(() => Math.max(140, drawerHeight.value - 90))
+
+watch(
+  () => store.devices,
+  (list) => {
+    const idSet = new Set(list.map((d) => d.id))
+    selectedDeviceRowIds.value = selectedDeviceRowIds.value.filter((id) => idSet.has(id))
+  }
+)
+
+watch(
+  () => store.links,
+  (list) => {
+    const idSet = new Set(list.map((l) => l.id))
+    selectedLinkIds.value = selectedLinkIds.value.filter((id) => idSet.has(id))
+  }
+)
 
 function switchTab(tab: typeof activeTab.value) {
   activeTab.value = tab
@@ -1148,6 +1186,130 @@ function removeDevice(dev: ProjectDevice) {
       }
     }
   })
+}
+
+async function confirmBatchDeleteDevices() {
+  if (!store.currentProject || selectedDeviceRowIds.value.length === 0 || batchDeletingDevices.value) return
+  const pid = store.currentProject.id
+  const ids = [...selectedDeviceRowIds.value]
+  batchDeletingDevices.value = true
+  try {
+    const prev = await api.previewBatchDeleteDevices(pid, ids)
+    if (prev.device_count === 0) {
+      selectedDeviceRowIds.value = []
+      return
+    }
+    const sampleTxt = prev.device_hostnames_sample?.length
+      ? `（如 ${prev.device_hostnames_sample.join('、')}${prev.device_count > prev.device_hostnames_sample.length ? ' 等' : ''}）`
+      : ''
+    dialog.warning({
+      title: '批量删除设备确认',
+      content: `即将删除选中的 ${prev.device_count} 台设备${sampleTxt}，其中 ${prev.devices_with_links} 台存在已建连线，共将级联清理 ${prev.affected_link_count} 条物理连线。删除后将作为同一批次存入回收站，支持一键整批恢复。`,
+      positiveText: `确认删除 (${prev.device_count} 台)`,
+      negativeText: '取消',
+      onPositiveClick: async () => {
+        try {
+          const res = await api.batchDeleteDevices(pid, ids)
+          selectedDeviceRowIds.value = []
+          if (store.selectedDeviceId && ids.includes(store.selectedDeviceId)) {
+            store.selectedDeviceId = null
+          }
+          await store.reloadProjectAll()
+          const nRef = notification.info({
+            title: '设备批量删除完成',
+            content: `${res.summary}，已暂存至回收站。`,
+            duration: 6000,
+            keepAliveOnHover: true,
+            action: () =>
+              h(
+                NButton,
+                {
+                  text: true,
+                  type: 'primary',
+                  size: 'small',
+                  onClick: async () => {
+                    nRef.destroy()
+                    try {
+                      const restored = await api.restoreRecycleBatch(pid, res.batch_id)
+                      await store.reloadProjectAll()
+                      message.success(restored.message)
+                    } catch (err2: any) {
+                      message.error(err2?.message || '撤销恢复失败')
+                    }
+                  }
+                },
+                { default: () => '立即撤销整批' }
+              )
+          })
+        } catch (err: any) {
+          message.error(err?.message || '批量删除设备失败')
+        }
+      }
+    })
+  } catch (e: any) {
+    message.error(e?.message || '获取批量删除影响预览失败')
+  } finally {
+    batchDeletingDevices.value = false
+  }
+}
+
+async function confirmBatchDeleteLinks() {
+  if (!store.currentProject || selectedLinkIds.value.length === 0 || batchDeletingLinks.value) return
+  const pid = store.currentProject.id
+  const ids = [...selectedLinkIds.value]
+  batchDeletingLinks.value = true
+  try {
+    const prev = await api.previewBatchDeleteLinks(pid, ids)
+    if (prev.link_count === 0) {
+      selectedLinkIds.value = []
+      return
+    }
+    dialog.warning({
+      title: '批量删除物理连线确认',
+      content: `即将删除选中的 ${prev.link_count} 条物理连线，涉及 ${prev.affected_device_count} 台设备并释放 ${prev.freed_port_count} 个端口。删除后将作为同一批次存入回收站，支持一键整批恢复。`,
+      positiveText: `确认删除 (${prev.link_count} 条)`,
+      negativeText: '取消',
+      onPositiveClick: async () => {
+        try {
+          const res = await api.batchDeleteLinks(pid, ids)
+          selectedLinkIds.value = []
+          await store.reloadProjectAll()
+          const nRef = notification.info({
+            title: '连线批量删除完成',
+            content: `${res.summary}，已暂存至回收站。`,
+            duration: 6000,
+            keepAliveOnHover: true,
+            action: () =>
+              h(
+                NButton,
+                {
+                  text: true,
+                  type: 'primary',
+                  size: 'small',
+                  onClick: async () => {
+                    nRef.destroy()
+                    try {
+                      const restored = await api.restoreRecycleBatch(pid, res.batch_id)
+                      await store.reloadProjectAll()
+                      message.success(restored.message)
+                    } catch (err2: any) {
+                      message.error(err2?.message || '撤销恢复失败')
+                    }
+                  }
+                },
+                { default: () => '立即撤销整批' }
+              )
+          })
+        } catch (err: any) {
+          message.error(err?.message || '批量删除连线失败')
+        }
+      }
+    })
+  } catch (e: any) {
+    message.error(e?.message || '获取批量删除连线预览失败')
+  } finally {
+    batchDeletingLinks.value = false
+  }
 }
 
 async function removeLink(lnk: ProjectLink) {

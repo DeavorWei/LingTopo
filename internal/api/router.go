@@ -843,6 +843,36 @@ func NewRouter(deps *ServerDeps) *gin.Engine {
 				okResp(c, gin.H{"deleted": true})
 			})
 
+			proj.POST("/devices/batch-delete/preview", func(c *gin.Context) {
+				var req model.BatchDeleteDevicesRequest
+				if err := c.ShouldBindJSON(&req); err != nil {
+					errResp(c, http.StatusBadRequest, err)
+					return
+				}
+				prev, err := deps.DeviceSvc.PreviewBatchDeleteDevices(c.Param("pid"), req.DeviceIDs)
+				if err != nil {
+					errResp(c, http.StatusBadRequest, err)
+					return
+				}
+				okResp(c, prev)
+			})
+
+			proj.POST("/devices/batch-delete", func(c *gin.Context) {
+				var req model.BatchDeleteDevicesRequest
+				if err := c.ShouldBindJSON(&req); err != nil {
+					errResp(c, http.StatusBadRequest, err)
+					return
+				}
+				pid := c.Param("pid")
+				res, err := deps.DeviceSvc.BatchDeleteDevices(pid, req.DeviceIDs)
+				if err != nil {
+					errResp(c, http.StatusBadRequest, err)
+					return
+				}
+				deps.WSHub.BroadcastProjectUpdate(pid, c.GetHeader("X-Client-ID"), "devices_batch_deleted", "devices", "links", "racks", "bom", "health")
+				okResp(c, res)
+			})
+
 			proj.PUT("/devices/:id/chassis-cards", func(c *gin.Context) {
 				var req struct {
 					Slots []service.SlotCardConfigInput `json:"slots"`
@@ -1071,6 +1101,36 @@ func NewRouter(deps *ServerDeps) *gin.Engine {
 				}
 				deps.WSHub.BroadcastProjectUpdate(pid, c.GetHeader("X-Client-ID"), "link_deleted", "devices", "links", "bom")
 				okResp(c, gin.H{"deleted": true})
+			})
+
+			proj.POST("/links/batch-delete/preview", func(c *gin.Context) {
+				var req model.BatchDeleteLinksRequest
+				if err := c.ShouldBindJSON(&req); err != nil {
+					errResp(c, http.StatusBadRequest, err)
+					return
+				}
+				prev, err := deps.LinkSvc.PreviewBatchDeleteLinks(c.Param("pid"), req.LinkIDs)
+				if err != nil {
+					errResp(c, http.StatusBadRequest, err)
+					return
+				}
+				okResp(c, prev)
+			})
+
+			proj.POST("/links/batch-delete", func(c *gin.Context) {
+				var req model.BatchDeleteLinksRequest
+				if err := c.ShouldBindJSON(&req); err != nil {
+					errResp(c, http.StatusBadRequest, err)
+					return
+				}
+				pid := c.Param("pid")
+				res, err := deps.LinkSvc.BatchDeleteLinks(pid, req.LinkIDs)
+				if err != nil {
+					errResp(c, http.StatusBadRequest, err)
+					return
+				}
+				deps.WSHub.BroadcastProjectUpdate(pid, c.GetHeader("X-Client-ID"), "links_batch_deleted", "links", "devices", "bom", "health")
+				okResp(c, res)
 			})
 
 			proj.POST("/links/batch-length/preview", func(c *gin.Context) {
@@ -1584,6 +1644,25 @@ func NewRouter(deps *ServerDeps) *gin.Engine {
 					return
 				}
 				okResp(c, list)
+			})
+
+			proj.POST("/recycle-bin/batches/:bid/restore", func(c *gin.Context) {
+				pid := c.Param("pid")
+				res, err := deps.BackupSvc.RestoreRecycleBatch(pid, c.Param("bid"))
+				if err != nil {
+					errResp(c, http.StatusBadRequest, err)
+					return
+				}
+				deps.WSHub.BroadcastProjectUpdate(pid, c.GetHeader("X-Client-ID"), "recycle_batch_restored", "devices", "links", "racks", "bom", "health")
+				okResp(c, res)
+			})
+
+			proj.DELETE("/recycle-bin/batches/:bid", func(c *gin.Context) {
+				if err := deps.BackupSvc.PurgeRecycleBatch(c.Param("pid"), c.Param("bid")); err != nil {
+					errResp(c, http.StatusBadRequest, err)
+					return
+				}
+				okResp(c, gin.H{"deleted": true})
 			})
 
 			proj.POST("/recycle-bin/:rid/restore", func(c *gin.Context) {

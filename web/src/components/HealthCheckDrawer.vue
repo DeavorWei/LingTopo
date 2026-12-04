@@ -1,5 +1,5 @@
 <template>
-  <n-drawer :show="modelValue" :width="680" placement="right" @update:show="$emit('update:show', $event)">
+  <n-drawer :show="modelValue" :width="680" placement="right" @update:show="$emit('update:modelValue', $event)">
     <n-drawer-content title="交付前设计自检报告" closable>
       <div class="hc-summary-bar">
         <div class="hc-chips">
@@ -75,7 +75,7 @@ defineProps<{
 }>()
 
 const emit = defineEmits<{
-  (e: 'update:show', v: boolean): void
+  (e: 'update:modelValue', v: boolean): void
   (e: 'locate-issue', issue: HealthCheckIssue): void
   (e: 'fix-issue', issue: HealthCheckIssue): void
   (e: 'open-rules-settings'): void

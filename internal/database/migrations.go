@@ -147,6 +147,15 @@ func MigrateProjectDB(db *sql.DB, dbPath string) error {
 		}
 	}
 
+	if curVer < 5 {
+		if err := addColumnIfMissing(tx, "recycle_bin_items", "batch_id", "TEXT NOT NULL DEFAULT ''"); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(`CREATE INDEX IF NOT EXISTS idx_recycle_bin_batch ON recycle_bin_items(batch_id);`); err != nil {
+			return fmt.Errorf("迁移工程表结构至 v5 索引失败: %w", err)
+		}
+	}
+
 	if err := tx.Commit(); err != nil {
 		return err
 	}

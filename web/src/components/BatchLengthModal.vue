@@ -2,7 +2,7 @@
   <n-modal
     :show="modelValue"
     preset="card"
-    title="批量修改连线属性与线缆长度 (C3)"
+    title="批量修改连线属性与线缆长度"
     style="width: min(1080px, 94vw)"
     :mask-closable="false"
     @update:show="$emit('update:modelValue', $event)"
@@ -111,7 +111,7 @@
 
         <div class="media-patch-row">
           <n-checkbox v-model:checked="patch.update_media">
-            <strong>批量替换部件与光模块 / 光纤介质</strong>（如将跨机房多模批量换成单模，保存时执行 B1 校验）
+            <strong>批量替换部件与光模块 / 光纤介质</strong>（如将跨机房多模批量换成单模，保存时自动执行介质一致性校验）
           </n-checkbox>
         </div>
         <n-grid v-if="patch.update_media" :cols="4" :x-gap="12" style="margin-top: 8px">

@@ -2,7 +2,7 @@
   <n-modal
     :show="modelValue"
     preset="card"
-    title="批量创建设备 (C1)"
+    title="批量规则创建设备"
     style="width: min(1020px, 95vw)"
     :mask-closable="false"
     @update:show="(v: boolean) => $emit('update:modelValue', v)"
@@ -28,7 +28,7 @@
         <n-form-item-gi label="设备角色">
           <n-select v-model:value="cfg.role" :options="roleOptions" filterable tag clearable />
         </n-form-item-gi>
-        <n-form-item-gi label="网络层级 (C6)">
+        <n-form-item-gi label="网络层级">
           <n-select v-model:value="cfg.tier" :options="tierOptions" filterable tag clearable />
         </n-form-item-gi>
         <n-form-item-gi label="设备状态">

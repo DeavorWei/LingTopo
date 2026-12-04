@@ -54,6 +54,7 @@ func ValidateOptionalMgmtIP(raw string) (string, error) {
 type DeviceService struct {
 	projMgr   *database.ProjectDBManager
 	devCenter *DeviceCenterService
+	backupSvc *BackupService
 }
 
 func NewDeviceService(projMgr *database.ProjectDBManager, devCenter *DeviceCenterService) *DeviceService {
@@ -61,6 +62,11 @@ func NewDeviceService(projMgr *database.ProjectDBManager, devCenter *DeviceCente
 		projMgr:   projMgr,
 		devCenter: devCenter,
 	}
+}
+
+// SetBackupService injects BackupService for pre-mass-delete protective snapshots.
+func (s *DeviceService) SetBackupService(b *BackupService) {
+	s.backupSvc = b
 }
 
 // CreateDeviceRequest defines parameters to instantiate a device inside a project.
@@ -712,11 +718,240 @@ func (s *DeviceService) DeleteDevice(projectID, deviceID string) error {
 	if _, err := tx.Exec(`DELETE FROM project_devices WHERE id = ?`, deviceID); err != nil {
 		return err
 	}
+	if err := PruneRecycleBinTx(tx, ""); err != nil {
+		return err
+	}
 	if err := tx.Commit(); err != nil {
 		return err
 	}
 	logger.Info("device_svc", "Deleted device proj=%s id=%s", projectID, deviceID)
 	return nil
+}
+
+func dedupNonEmptyIDs(raw []string) []string {
+	seen := make(map[string]bool, len(raw))
+	out := make([]string, 0, len(raw))
+	for _, id := range raw {
+		clean := strings.TrimSpace(id)
+		if clean == "" || seen[clean] {
+			continue
+		}
+		seen[clean] = true
+		out = append(out, clean)
+	}
+	return out
+}
+
+// PreviewBatchDeleteDevices returns exact device/link impact counts prior to batch deletion confirmation.
+func (s *DeviceService) PreviewBatchDeleteDevices(projectID string, deviceIDs []string) (*model.BatchDeleteDevicesPreview, error) {
+	cleanIDs := dedupNonEmptyIDs(deviceIDs)
+	if len(cleanIDs) == 0 {
+		return &model.BatchDeleteDevicesPreview{DeviceHostnamesSample: []string{}}, nil
+	}
+	pdb, err := s.projMgr.GetProjectDB(projectID)
+	if err != nil {
+		return nil, err
+	}
+
+	placeholders := strings.TrimRight(strings.Repeat("?,", len(cleanIDs)), ",")
+	args := make([]any, len(cleanIDs))
+	for i, id := range cleanIDs {
+		args[i] = id
+	}
+
+	rows, err := pdb.Query(fmt.Sprintf(`SELECT id, hostname FROM project_devices WHERE id IN (%s) ORDER BY hostname ASC`, placeholders), args...)
+	if err != nil {
+		return nil, err
+	}
+	var validIDs []string
+	var samples []string
+	for rows.Next() {
+		var id, host string
+		if scanErr := rows.Scan(&id, &host); scanErr != nil {
+			rows.Close()
+			return nil, scanErr
+		}
+		validIDs = append(validIDs, id)
+		if len(samples) < 5 {
+			samples = append(samples, host)
+		}
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return nil, err
+	}
+	rows.Close()
+
+	if len(validIDs) == 0 {
+		return &model.BatchDeleteDevicesPreview{DeviceHostnamesSample: []string{}}, nil
+	}
+
+	vp := strings.TrimRight(strings.Repeat("?,", len(validIDs)), ",")
+	vArgs := make([]any, len(validIDs))
+	for i, id := range validIDs {
+		vArgs[i] = id
+	}
+	twoArgs := make([]any, 0, len(validIDs)*2)
+	twoArgs = append(twoArgs, vArgs...)
+	twoArgs = append(twoArgs, vArgs...)
+
+	lRows, err := pdb.Query(fmt.Sprintf(`
+		SELECT id, src_device_id, dst_device_id FROM project_links
+		WHERE src_device_id IN (%s) OR dst_device_id IN (%s)
+	`, vp, vp), twoArgs...)
+	if err != nil {
+		return nil, err
+	}
+	validSet := make(map[string]bool, len(validIDs))
+	for _, id := range validIDs {
+		validSet[id] = true
+	}
+	devsWithLinks := make(map[string]bool)
+	linkCount := 0
+	for lRows.Next() {
+		var lid, srcID, dstID string
+		if scanErr := lRows.Scan(&lid, &srcID, &dstID); scanErr != nil {
+			lRows.Close()
+			return nil, scanErr
+		}
+		linkCount++
+		if validSet[srcID] {
+			devsWithLinks[srcID] = true
+		}
+		if validSet[dstID] {
+			devsWithLinks[dstID] = true
+		}
+	}
+	if err := lRows.Err(); err != nil {
+		lRows.Close()
+		return nil, err
+	}
+	lRows.Close()
+
+	return &model.BatchDeleteDevicesPreview{
+		DeviceCount:           len(validIDs),
+		DevicesWithLinks:      len(devsWithLinks),
+		AffectedLinkCount:     linkCount,
+		DeviceHostnamesSample: samples,
+	}, nil
+}
+
+// BatchDeleteDevices atomically snapshots all selected devices & attached links into one recycle batch,
+// releases peer ports, deletes links & devices, and prunes recycle bin history.
+func (s *DeviceService) BatchDeleteDevices(projectID string, deviceIDs []string) (*model.BatchDeleteDevicesResult, error) {
+	cleanIDs := dedupNonEmptyIDs(deviceIDs)
+	if len(cleanIDs) == 0 {
+		return nil, fmt.Errorf("请至少选择 1 台要删除的设备")
+	}
+	pdb, err := s.projMgr.GetProjectDB(projectID)
+	if err != nil {
+		return nil, err
+	}
+
+	// Resolve valid existing device IDs before taking protective mass-delete backup
+	placeholders := strings.TrimRight(strings.Repeat("?,", len(cleanIDs)), ",")
+	args := make([]any, len(cleanIDs))
+	for i, id := range cleanIDs {
+		args[i] = id
+	}
+	dRows, err := pdb.Query(fmt.Sprintf(`SELECT id, hostname FROM project_devices WHERE id IN (%s) ORDER BY hostname ASC`, placeholders), args...)
+	if err != nil {
+		return nil, err
+	}
+	var validIDs []string
+	var firstHost string
+	for dRows.Next() {
+		var id, host string
+		if scanErr := dRows.Scan(&id, &host); scanErr != nil {
+			dRows.Close()
+			return nil, scanErr
+		}
+		if firstHost == "" {
+			firstHost = host
+		}
+		validIDs = append(validIDs, id)
+	}
+	if err := dRows.Err(); err != nil {
+		dRows.Close()
+		return nil, err
+	}
+	dRows.Close()
+
+	if len(validIDs) == 0 {
+		return nil, fmt.Errorf("所选设备不存在或已被删除")
+	}
+
+	if len(validIDs) >= 100 && s.backupSvc != nil {
+		if _, bErr := s.backupSvc.CreateBackup(projectID, "before_mass_delete"); bErr != nil {
+			return nil, fmt.Errorf("大规模批删前创建保护快照失败: %w", bErr)
+		}
+	}
+
+	tx, err := pdb.Begin()
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	batchID := "batch_" + strings.ReplaceAll(uuid.NewString()[:12], "-", "")
+
+	// Step 1: Snapshot every device BEFORE deleting any links so attached links are captured intact on each snapshot
+	for _, id := range validIDs {
+		if err := SnapshotDeviceToRecycleBinWithBatchTx(tx, id, batchID); err != nil {
+			return nil, fmt.Errorf("保存批量删除回收站快照失败: %w", err)
+		}
+	}
+
+	vp := strings.TrimRight(strings.Repeat("?,", len(validIDs)), ",")
+	vArgs := make([]any, len(validIDs))
+	for i, id := range validIDs {
+		vArgs[i] = id
+	}
+	twoArgs := make([]any, 0, len(validIDs)*2)
+	twoArgs = append(twoArgs, vArgs...)
+	twoArgs = append(twoArgs, vArgs...)
+
+	var affectedLinks int
+	_ = tx.QueryRow(fmt.Sprintf(`SELECT COUNT(*) FROM project_links WHERE src_device_id IN (%s) OR dst_device_id IN (%s)`, vp, vp), twoArgs...).Scan(&affectedLinks)
+
+	// Step 2: Release peer interfaces occupied by links touching any deleted device
+	if _, err := tx.Exec(fmt.Sprintf(`
+		UPDATE device_interfaces
+		SET occupied_link_id = NULL
+		WHERE occupied_link_id IN (
+			SELECT id FROM project_links WHERE src_device_id IN (%s) OR dst_device_id IN (%s)
+		)
+	`, vp, vp), twoArgs...); err != nil {
+		return nil, err
+	}
+
+	// Step 3: Delete links & devices
+	if _, err := tx.Exec(fmt.Sprintf(`DELETE FROM project_links WHERE src_device_id IN (%s) OR dst_device_id IN (%s)`, vp, vp), twoArgs...); err != nil {
+		return nil, err
+	}
+	if _, err := tx.Exec(fmt.Sprintf(`DELETE FROM project_devices WHERE id IN (%s)`, vp), vArgs...); err != nil {
+		return nil, err
+	}
+
+	// Step 4: Prune old recycle bin items while protecting current batchID
+	if err := PruneRecycleBinTx(tx, batchID); err != nil {
+		return nil, err
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+
+	summary := fmt.Sprintf("已批量删除 %d 台设备（%s 等）及 %d 条关联连线", len(validIDs), firstHost, affectedLinks)
+	if len(validIDs) == 1 {
+		summary = fmt.Sprintf("已删除设备 %s 及 %d 条关联连线", firstHost, affectedLinks)
+	}
+	logger.Info("device_svc", "Batch deleted devices proj=%s count=%d links=%d batch=%s", projectID, len(validIDs), affectedLinks, batchID)
+	return &model.BatchDeleteDevicesResult{
+		DeletedDeviceCount: len(validIDs),
+		DeletedLinkCount:   affectedLinks,
+		BatchID:            batchID,
+		Summary:            summary,
+	}, nil
 }
 
 // ListDeviceInterfaces returns all expanded physical ports for a device with peer connection summary.

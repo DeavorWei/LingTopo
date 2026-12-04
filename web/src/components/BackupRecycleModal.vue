@@ -10,7 +10,7 @@
       <n-tabs v-model:value="activeTab" type="line" style="flex: 1">
         <n-tab name="recycle">回收站 ({{ recycleItems.length }})</n-tab>
         <n-tab name="backups">版本与备份快照 ({{ backups.length }})</n-tab>
-        <n-tab name="diff">版本变更对比 (F2)</n-tab>
+        <n-tab name="diff">版本变更对比</n-tab>
       </n-tabs>
 
       <div class="br-actions">
@@ -50,8 +50,9 @@
         <n-data-table
           v-else
           :columns="recycleColumns"
-          :data="recycleItems"
-          :row-key="(r: RecycleBinItem) => r.id"
+          :data="recycleTreeRows"
+          :row-key="(r: RecycleDisplayRow) => r.rowKey"
+          :children-key="'children'"
           size="small"
           striped
           :bordered="true"
@@ -197,32 +198,109 @@ function formatBytes(sz: number): string {
   return `${(sz / 1024 / 1024).toFixed(2)} MB`
 }
 
-const recycleColumns: DataTableColumns<RecycleBinItem> = [
+interface RecycleDisplayRow {
+  rowKey: string
+  isBatchGroup: boolean
+  batch_id?: string
+  item_type: string
+  title: string
+  summary: string
+  deleted_at: string
+  rawItem?: RecycleBinItem
+  children?: RecycleDisplayRow[]
+}
+
+const recycleTreeRows = computed<RecycleDisplayRow[]>(() => {
+  const byBatch = new Map<string, RecycleBinItem[]>()
+  for (const it of recycleItems.value) {
+    if (it.batch_id) {
+      const arr = byBatch.get(it.batch_id) || []
+      arr.push(it)
+      byBatch.set(it.batch_id, arr)
+    }
+  }
+  const seenBatches = new Set<string>()
+  const out: RecycleDisplayRow[] = []
+  for (const it of recycleItems.value) {
+    if (it.batch_id && (byBatch.get(it.batch_id)?.length || 0) > 1) {
+      if (seenBatches.has(it.batch_id)) continue
+      seenBatches.add(it.batch_id)
+      const group = byBatch.get(it.batch_id)!
+      const devCnt = group.filter((x) => x.item_type === 'device').length
+      const lnkCnt = group.filter((x) => x.item_type === 'link').length
+      const parts: string[] = []
+      if (devCnt > 0) parts.push(`${devCnt} 台设备`)
+      if (lnkCnt > 0) parts.push(`${lnkCnt} 条连线`)
+      out.push({
+        rowKey: `batch_${it.batch_id}`,
+        isBatchGroup: true,
+        batch_id: it.batch_id,
+        item_type: 'batch',
+        title: `整批删除 (${parts.join(' + ')})`,
+        summary: `首项：${group[0].title} 等（展开可单独恢复某一项）`,
+        deleted_at: group[0].deleted_at,
+        children: group.map((sub) => ({
+          rowKey: sub.id,
+          isBatchGroup: false,
+          batch_id: sub.batch_id,
+          item_type: sub.item_type,
+          title: sub.title,
+          summary: sub.summary,
+          deleted_at: sub.deleted_at,
+          rawItem: sub
+        }))
+      })
+    } else {
+      out.push({
+        rowKey: it.id,
+        isBatchGroup: false,
+        batch_id: it.batch_id,
+        item_type: it.item_type,
+        title: it.title,
+        summary: it.summary,
+        deleted_at: it.deleted_at,
+        rawItem: it
+      })
+    }
+  }
+  return out
+})
+
+const recycleColumns: DataTableColumns<RecycleDisplayRow> = [
   {
     title: '类型',
     key: 'item_type',
-    width: 80,
+    width: 96,
     align: 'center',
-    render: (row) =>
-      h(
+    render: (row) => {
+      if (row.isBatchGroup) {
+        return h(NTag, { size: 'small', bordered: false, type: 'warning' }, { default: () => '整批' })
+      }
+      return h(
         NTag,
         { size: 'small', bordered: false, type: row.item_type === 'device' ? 'info' : 'success' },
         { default: () => (row.item_type === 'device' ? '设备' : '连线') }
       )
+    }
   },
-  { title: '名称 / 端点', key: 'title', minWidth: 180 },
+  { title: '名称 / 端点', key: 'title', minWidth: 190 },
   { title: '快照摘要', key: 'summary', minWidth: 220, ellipsis: { tooltip: true } },
   { title: '删除时间', key: 'deleted_at', width: 155, className: 'tabular-nums' },
   {
     title: '操作',
     key: 'actions',
-    width: 130,
+    width: 145,
     align: 'center',
     render: (row) =>
-      h('div', { style: 'display: flex; gap: 10px; justify-content: center;' }, [
-        h(NButton, { text: true, type: 'primary', size: 'small', onClick: () => restoreRecycle(row) }, { default: () => '恢复' }),
-        h(NButton, { text: true, type: 'error', size: 'small', onClick: () => purgeRecycle(row) }, { default: () => '彻底删除' })
-      ])
+      row.isBatchGroup
+        ? h('div', { style: 'display: flex; gap: 10px; justify-content: center;' }, [
+            h(NButton, { text: true, type: 'primary', size: 'small', onClick: () => restoreBatch(row.batch_id!) }, { default: () => '整批恢复' }),
+            h(NButton, { text: true, type: 'error', size: 'small', onClick: () => purgeBatch(row.batch_id!) }, { default: () => '整批清除' })
+          ])
+        : h('div', { style: 'display: flex; gap: 10px; justify-content: center;' }, [
+            h(NButton, { text: true, type: 'primary', size: 'small', onClick: () => restoreRecycle(row.rawItem!) }, { default: () => '恢复' }),
+            h(NButton, { text: true, type: 'error', size: 'small', onClick: () => purgeRecycle(row.rawItem!) }, { default: () => '彻底删除' })
+          ])
   }
 ]
 
@@ -274,6 +352,35 @@ async function purgeRecycle(row: RecycleBinItem) {
     await api.purgeRecycleBinItem(store.currentProject.id, row.id)
     await loadAll()
     message.success('已彻底清除')
+  } catch (e: any) {
+    message.error(e.message)
+  }
+}
+
+async function restoreBatch(batchId: string) {
+  if (!store.currentProject || !batchId) return
+  try {
+    const res = await api.restoreRecycleBatch(store.currentProject.id, batchId)
+    await Promise.all([loadAll(), store.reloadProjectAll()])
+    message.success(res.message)
+    if (res.skipped_links?.length) {
+      notification.warning({
+        title: '部分关联连线未能恢复',
+        content: res.skipped_links.join('；'),
+        duration: 8000
+      })
+    }
+  } catch (e: any) {
+    message.error(e.message)
+  }
+}
+
+async function purgeBatch(batchId: string) {
+  if (!store.currentProject || !batchId) return
+  try {
+    await api.purgeRecycleBatch(store.currentProject.id, batchId)
+    await loadAll()
+    message.success('已彻底清除整批记录')
   } catch (e: any) {
     message.error(e.message)
   }

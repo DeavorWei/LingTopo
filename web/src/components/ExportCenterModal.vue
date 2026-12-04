@@ -8,7 +8,7 @@
   >
     <n-tabs v-model:value="activeTab" type="line">
       <!-- Tab 1: Delivery Package & Spreadsheets -->
-      <n-tab-pane name="package" tab="一键交付与台账 (A5/A10/A12)">
+      <n-tab-pane name="package" tab="一键交付与台账">
         <div class="exp-section">
           <div class="exp-banner">
             <div>
@@ -32,10 +32,10 @@
               附加「8.设计自检报告」
             </n-checkbox>
             <n-checkbox v-model:checked="lldForm.includePortAllocSheet">
-              附加「9.全量端口分配表 (A5)」
+              附加「9.全量端口分配表」
             </n-checkbox>
             <n-checkbox v-model:checked="lldForm.includeCableLabelsSheet">
-              附加「10.跳线标签打印表 (A12)」
+              附加「10.跳线标签打印表」
             </n-checkbox>
           </div>
           <n-grid :cols="2" :x-gap="16" style="margin-top: 10px">
@@ -62,13 +62,13 @@
       </n-tab-pane>
 
       <!-- Tab 2: Vector Drawings & Rack Elevations -->
-      <n-tab-pane name="drawings" tab="图纸与机柜独立出图 (A9/A11)">
+      <n-tab-pane name="drawings" tab="图纸与机柜独立出图">
         <n-form label-placement="top" size="small">
           <n-grid :cols="2" :x-gap="16">
-            <n-form-item-gi label="PDF 工程图框大幅面纸张规格 (A9)">
+            <n-form-item-gi label="PDF 工程图框纸张规格">
               <n-select v-model:value="paperSize" :options="paperOptions" />
             </n-form-item-gi>
-            <n-form-item-gi label="机柜立面出图机房范围 (A11)">
+            <n-form-item-gi label="机柜立面出图机房范围">
               <n-select v-model:value="rackRoom" :options="roomOptions" clearable placeholder="全部机房" />
             </n-form-item-gi>
           </n-grid>
@@ -77,7 +77,7 @@
         <div class="drawing-cards">
           <div class="drawing-card">
             <div class="dc-title">物理拓扑架构图</div>
-            <div class="dc-desc">自动套用 A6 工程图签与所选纸张幅面 ({{ paperSize }} 横版)，支持矢量 SVG 与多倍率白底 PNG。</div>
+            <div class="dc-desc">自动套用工程图签与所选纸张幅面 ({{ paperSize }} 横版)，支持矢量 SVG 与多倍率白底 PNG。</div>
             <div class="dc-btns">
               <!-- Align with WorkspaceView: hide PDF actions entirely when no headless browser
                    is available instead of showing a disabled button with a tooltip. -->
@@ -97,7 +97,7 @@
           </div>
 
           <div class="drawing-card">
-            <div class="dc-title">机柜立面安装布置图 (A11)</div>
+            <div class="dc-title">机柜立面安装布置图</div>
             <div class="dc-desc">独立生成 U 位标尺、色标设备块、功耗与承重汇总及工程图签的矢量安装立面图。</div>
             <div class="dc-btns">
               <n-button
@@ -118,7 +118,7 @@
       </n-tab-pane>
 
       <!-- Tab 3: Title Block Settings (A6) -->
-      <n-tab-pane name="titleblock" tab="工程图签设置 (A6)">
+      <n-tab-pane name="titleblock" tab="工程图签设置">
         <n-form :model="tbForm" label-placement="top" size="small">
           <n-grid :cols="2" :x-gap="14">
             <n-form-item-gi label="承建/设计单位名称">

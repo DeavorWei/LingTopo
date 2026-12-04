@@ -623,11 +623,142 @@ func (s *LinkService) DeleteLink(projectID, linkID string) error {
 	if _, err := tx.Exec(`DELETE FROM project_links WHERE id = ?`, linkID); err != nil {
 		return err
 	}
+	if err := PruneRecycleBinTx(tx, ""); err != nil {
+		return err
+	}
 	if err := tx.Commit(); err != nil {
 		return err
 	}
 	logger.Info("link_svc", "Deleted link proj=%s id=%s", projectID, linkID)
 	return nil
+}
+
+// PreviewBatchDeleteLinks summarizes how many links and ports will be released by a batch link deletion.
+func (s *LinkService) PreviewBatchDeleteLinks(projectID string, linkIDs []string) (*model.BatchDeleteLinksPreview, error) {
+	cleanIDs := dedupNonEmptyIDs(linkIDs)
+	if len(cleanIDs) == 0 {
+		return &model.BatchDeleteLinksPreview{}, nil
+	}
+	pdb, err := s.projMgr.GetProjectDB(projectID)
+	if err != nil {
+		return nil, err
+	}
+
+	placeholders := strings.TrimRight(strings.Repeat("?,", len(cleanIDs)), ",")
+	args := make([]any, len(cleanIDs))
+	for i, id := range cleanIDs {
+		args[i] = id
+	}
+	rows, err := pdb.Query(fmt.Sprintf(`SELECT id, src_device_id, dst_device_id FROM project_links WHERE id IN (%s)`, placeholders), args...)
+	if err != nil {
+		return nil, err
+	}
+	linkCount := 0
+	devSet := make(map[string]bool)
+	for rows.Next() {
+		var lid, srcID, dstID string
+		if scanErr := rows.Scan(&lid, &srcID, &dstID); scanErr != nil {
+			rows.Close()
+			return nil, scanErr
+		}
+		linkCount++
+		if srcID != "" {
+			devSet[srcID] = true
+		}
+		if dstID != "" {
+			devSet[dstID] = true
+		}
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return nil, err
+	}
+	rows.Close()
+
+	return &model.BatchDeleteLinksPreview{
+		LinkCount:           linkCount,
+		FreedPortCount:      linkCount * 2,
+		AffectedDeviceCount: len(devSet),
+	}, nil
+}
+
+// BatchDeleteLinks atomically snapshots selected links under one batch_id, releases all attached ports, and deletes the links.
+func (s *LinkService) BatchDeleteLinks(projectID string, linkIDs []string) (*model.BatchDeleteLinksResult, error) {
+	cleanIDs := dedupNonEmptyIDs(linkIDs)
+	if len(cleanIDs) == 0 {
+		return nil, fmt.Errorf("请至少选择 1 条要删除的连线")
+	}
+	pdb, err := s.projMgr.GetProjectDB(projectID)
+	if err != nil {
+		return nil, err
+	}
+
+	placeholders := strings.TrimRight(strings.Repeat("?,", len(cleanIDs)), ",")
+	args := make([]any, len(cleanIDs))
+	for i, id := range cleanIDs {
+		args[i] = id
+	}
+	rows, err := pdb.Query(fmt.Sprintf(`SELECT id FROM project_links WHERE id IN (%s)`, placeholders), args...)
+	if err != nil {
+		return nil, err
+	}
+	var validIDs []string
+	for rows.Next() {
+		var id string
+		if scanErr := rows.Scan(&id); scanErr != nil {
+			rows.Close()
+			return nil, scanErr
+		}
+		validIDs = append(validIDs, id)
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return nil, err
+	}
+	rows.Close()
+
+	if len(validIDs) == 0 {
+		return nil, fmt.Errorf("所选连线不存在或已被删除")
+	}
+
+	tx, err := pdb.Begin()
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	batchID := "batch_" + strings.ReplaceAll(uuid.NewString()[:12], "-", "")
+	for _, id := range validIDs {
+		if err := SnapshotLinkToRecycleBinWithBatchTx(tx, id, batchID); err != nil {
+			return nil, fmt.Errorf("保存连线批量回收站快照失败: %w", err)
+		}
+	}
+
+	vp := strings.TrimRight(strings.Repeat("?,", len(validIDs)), ",")
+	vArgs := make([]any, len(validIDs))
+	for i, id := range validIDs {
+		vArgs[i] = id
+	}
+	if _, err := tx.Exec(fmt.Sprintf(`UPDATE device_interfaces SET occupied_link_id = NULL WHERE occupied_link_id IN (%s)`, vp), vArgs...); err != nil {
+		return nil, err
+	}
+	if _, err := tx.Exec(fmt.Sprintf(`DELETE FROM project_links WHERE id IN (%s)`, vp), vArgs...); err != nil {
+		return nil, err
+	}
+	if err := PruneRecycleBinTx(tx, batchID); err != nil {
+		return nil, err
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+
+	summary := fmt.Sprintf("已批量删除 %d 条物理连线，释放 %d 个端口", len(validIDs), len(validIDs)*2)
+	logger.Info("link_svc", "Batch deleted links proj=%s count=%d batch=%s", projectID, len(validIDs), batchID)
+	return &model.BatchDeleteLinksResult{
+		DeletedLinkCount: len(validIDs),
+		BatchID:          batchID,
+		Summary:          summary,
+	}, nil
 }
 
 // PreviewBatchLength returns all links matching the multi-dimensional filter (region pair / room pair / cabinet pair / space / IDs).

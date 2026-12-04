@@ -482,6 +482,7 @@ export interface RecycleBinItem {
   id: string
   item_type: 'device' | 'link' | string
   entity_id: string
+  batch_id?: string
   title: string
   summary: string
   deleted_at: string
@@ -490,9 +491,37 @@ export interface RecycleBinItem {
 export interface RestoreRecycleResult {
   item_type: string
   entity_id: string
+  batch_id?: string
+  restored_devices?: number
   restored_links: number
   skipped_links: string[]
   message: string
+}
+
+export interface BatchDeleteDevicesPreview {
+  device_count: number
+  devices_with_links: number
+  affected_link_count: number
+  device_hostnames_sample: string[]
+}
+
+export interface BatchDeleteDevicesResult {
+  deleted_device_count: number
+  deleted_link_count: number
+  batch_id: string
+  summary: string
+}
+
+export interface BatchDeleteLinksPreview {
+  link_count: number
+  freed_port_count: number
+  affected_device_count: number
+}
+
+export interface BatchDeleteLinksResult {
+  deleted_link_count: number
+  batch_id: string
+  summary: string
 }
 
 export interface HealthCheckIssue {

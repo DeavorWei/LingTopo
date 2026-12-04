@@ -380,7 +380,7 @@ func (s *DesignDiffService) ExportDesignDiffXLSX(projectID, baseID, targetID str
 	_ = f.SetColWidth(s1, "B", "B", 54)
 	_ = f.MergeCell(s1, "A1", "B1")
 	_ = f.SetRowHeight(s1, 1, 28)
-	_ = f.SetCellValue(s1, "A1", fmt.Sprintf("%s — 设计变更说明表 (F2)", proj.Name))
+	_ = f.SetCellValue(s1, "A1", fmt.Sprintf("%s — 设计变更说明表", proj.Name))
 	_ = f.SetCellStyle(s1, "A1", "B1", st.titleBanner)
 
 	rows1 := [][]any{

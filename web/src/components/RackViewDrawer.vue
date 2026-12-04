@@ -69,7 +69,7 @@
                     @update:model-value="(val: number) => changeCabinetTotalU(cab, val)"
                   />
                   <div style="font-size: 12px; color: #334155; border-top: 1px solid #e2e8f0; padding-top: 8px">
-                    功耗与承重上限告警阈值 (E3，0 表示不限制)：
+                    功耗与承重上限告警阈值（0 表示不限制）：
                   </div>
                   <div style="display: flex; gap: 6px; align-items: center">
                     <span style="font-size: 11px; width: 66px">功耗上限(W)</span>

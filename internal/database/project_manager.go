@@ -113,6 +113,7 @@ CREATE TABLE IF NOT EXISTS recycle_bin_items (
     id           TEXT PRIMARY KEY,
     item_type    TEXT NOT NULL,
     entity_id    TEXT NOT NULL,
+    batch_id     TEXT NOT NULL DEFAULT '',
     title        TEXT NOT NULL,
     summary      TEXT NOT NULL,
     payload_json TEXT NOT NULL,

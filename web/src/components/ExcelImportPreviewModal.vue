@@ -2,7 +2,7 @@
   <n-modal
     :show="modelValue"
     preset="card"
-    title="Excel 设备导入预检 (C10)"
+    title="Excel 设备导入预检"
     style="width: min(980px, 94vw)"
     :mask-closable="false"
     @update:show="(v: boolean) => $emit('update:modelValue', v)"

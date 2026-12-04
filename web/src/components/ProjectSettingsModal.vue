@@ -195,7 +195,7 @@
       <div v-if="!initMode && activeTab === 'health'" class="health-panel">
         <section class="cfg-card" style="margin-bottom: 12px">
           <div class="cfg-head">
-            <strong>管理网段规划 (B6)</strong>
+            <strong>管理网段规划</strong>
             <span class="preset-lbl">用于 R-16 网段核查与自动顺序分配设备管理 IP</span>
           </div>
           <div class="add-row">
@@ -214,7 +214,7 @@
 
         <section class="cfg-card" style="margin-bottom: 12px">
           <div class="cfg-head">
-            <strong>线缆采购标准长度归整 (B4)</strong>
+            <strong>线缆采购标准长度归整</strong>
             <n-switch v-model:value="autoRoundCableLength" size="small">
               <template #checked>BOM 自动向上归整至标准规格</template>
               <template #unchecked>按规划实际长度汇总</template>

@@ -336,6 +336,11 @@ type recycleDeviceSnapshot struct {
 
 // SnapshotDeviceToRecycleBinTx captures full device + cards + interfaces + attached links before deletion.
 func SnapshotDeviceToRecycleBinTx(tx *sql.Tx, deviceID string) error {
+	return SnapshotDeviceToRecycleBinWithBatchTx(tx, deviceID, "")
+}
+
+// SnapshotDeviceToRecycleBinWithBatchTx captures full device + cards + interfaces + attached links with an optional batch_id.
+func SnapshotDeviceToRecycleBinWithBatchTx(tx *sql.Tx, deviceID, batchID string) error {
 	var d recycleDeviceRow
 	var uStart sql.NullInt64
 	err := tx.QueryRow(`
@@ -438,14 +443,19 @@ func SnapshotDeviceToRecycleBinTx(tx *sql.Tx, deviceID string) error {
 	now := time.Now().Format("2006-01-02 15:04:05")
 	summary := fmt.Sprintf("%s | %d 个端口 | 关联 %d 条连线", d.Model, len(snap.Interfaces), len(snap.Links))
 	_, err = tx.Exec(`
-		INSERT INTO recycle_bin_items (id, item_type, entity_id, title, summary, payload_json, deleted_at)
-		VALUES (?, 'device', ?, ?, ?, ?, ?)
-	`, recID, d.ID, d.Hostname, summary, string(payload), now)
+		INSERT INTO recycle_bin_items (id, item_type, entity_id, batch_id, title, summary, payload_json, deleted_at)
+		VALUES (?, 'device', ?, ?, ?, ?, ?, ?)
+	`, recID, d.ID, strings.TrimSpace(batchID), d.Hostname, summary, string(payload), now)
 	return err
 }
 
 // SnapshotLinkToRecycleBinTx captures a physical link snapshot before deletion.
 func SnapshotLinkToRecycleBinTx(tx *sql.Tx, linkID string) error {
+	return SnapshotLinkToRecycleBinWithBatchTx(tx, linkID, "")
+}
+
+// SnapshotLinkToRecycleBinWithBatchTx captures a physical link snapshot with an optional batch_id before deletion.
+func SnapshotLinkToRecycleBinWithBatchTx(tx *sql.Tx, linkID, batchID string) error {
 	var lk recycleLinkSnapshot
 	var cl sql.NullFloat64
 	err := tx.QueryRow(`
@@ -484,10 +494,113 @@ func SnapshotLinkToRecycleBinTx(tx *sql.Tx, linkID string) error {
 	title := fmt.Sprintf("%s(%s) ↔ %s(%s)", lk.SrcHostname, lk.SrcPortName, lk.DstHostname, lk.DstPortName)
 	summary := fmt.Sprintf("%s | %s", UsageDisplayLabel(lk.LinkUsage), emptyFallback(lk.FiberType, "未指定线缆"))
 	_, err = tx.Exec(`
-		INSERT INTO recycle_bin_items (id, item_type, entity_id, title, summary, payload_json, deleted_at)
-		VALUES (?, 'link', ?, ?, ?, ?, ?)
-	`, recID, lk.ID, title, summary, string(payload), now)
+		INSERT INTO recycle_bin_items (id, item_type, entity_id, batch_id, title, summary, payload_json, deleted_at)
+		VALUES (?, 'link', ?, ?, ?, ?, ?, ?)
+	`, recID, lk.ID, strings.TrimSpace(batchID), title, summary, string(payload), now)
 	return err
+}
+
+// PruneRecycleBinTx trims expired (>30 days) and excess (>200 rows, batch-aligned, exempting latestBatchID) recycle bin records.
+func PruneRecycleBinTx(tx *sql.Tx, latestBatchID string) error {
+	cleanLatest := strings.TrimSpace(latestBatchID)
+	cutoff := time.Now().AddDate(0, 0, -30).Format("2006-01-02 15:04:05")
+	if cleanLatest != "" {
+		if _, err := tx.Exec(`DELETE FROM recycle_bin_items WHERE deleted_at != '' AND deleted_at < ? AND COALESCE(batch_id, '') != ?`, cutoff, cleanLatest); err != nil {
+			return err
+		}
+	} else {
+		if _, err := tx.Exec(`DELETE FROM recycle_bin_items WHERE deleted_at != '' AND deleted_at < ?`, cutoff); err != nil {
+			return err
+		}
+	}
+
+	rows, err := tx.Query(`SELECT id, COALESCE(batch_id, '') FROM recycle_bin_items ORDER BY deleted_at DESC, rowid DESC`)
+	if err != nil {
+		return err
+	}
+	type rbEntry struct {
+		id      string
+		batchID string
+	}
+	var all []rbEntry
+	for rows.Next() {
+		var e rbEntry
+		if scanErr := rows.Scan(&e.id, &e.batchID); scanErr != nil {
+			rows.Close()
+			return scanErr
+		}
+		all = append(all, e)
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return err
+	}
+	rows.Close()
+
+	if len(all) <= 200 {
+		return nil
+	}
+
+	type rbGroup struct {
+		key string
+		ids []string
+	}
+	var groups []rbGroup
+	groupIdx := make(map[string]int)
+	for _, e := range all {
+		key := "single:" + e.id
+		if e.batchID != "" {
+			key = "batch:" + e.batchID
+		}
+		if idx, ok := groupIdx[key]; ok {
+			groups[idx].ids = append(groups[idx].ids, e.id)
+		} else {
+			groupIdx[key] = len(groups)
+			groups = append(groups, rbGroup{key: key, ids: []string{e.id}})
+		}
+	}
+
+	keptCount := 0
+	var deleteIDs []string
+	for gIdx, g := range groups {
+		isProtectedLatest := gIdx == 0 || (cleanLatest != "" && g.key == "batch:"+cleanLatest)
+		if isProtectedLatest {
+			keptCount += len(g.ids)
+			continue
+		}
+		if keptCount+len(g.ids) > 200 {
+			deleteIDs = append(deleteIDs, g.ids...)
+			for j := gIdx + 1; j < len(groups); j++ {
+				if cleanLatest != "" && groups[j].key == "batch:"+cleanLatest {
+					continue
+				}
+				deleteIDs = append(deleteIDs, groups[j].ids...)
+			}
+			break
+		}
+		keptCount += len(g.ids)
+	}
+
+	if len(deleteIDs) == 0 {
+		return nil
+	}
+	const chunkSize = 200
+	for start := 0; start < len(deleteIDs); start += chunkSize {
+		end := start + chunkSize
+		if end > len(deleteIDs) {
+			end = len(deleteIDs)
+		}
+		chunk := deleteIDs[start:end]
+		placeholders := strings.TrimRight(strings.Repeat("?,", len(chunk)), ",")
+		args := make([]any, len(chunk))
+		for i, id := range chunk {
+			args[i] = id
+		}
+		if _, err := tx.Exec(fmt.Sprintf(`DELETE FROM recycle_bin_items WHERE id IN (%s)`, placeholders), args...); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // ListRecycleBin returns all soft-deleted items in the project's recycle bin.
@@ -496,7 +609,7 @@ func (s *BackupService) ListRecycleBin(projectID string) ([]model.RecycleBinItem
 	if err != nil {
 		return nil, err
 	}
-	rows, err := pdb.Query(`SELECT id, item_type, entity_id, title, summary, deleted_at FROM recycle_bin_items ORDER BY deleted_at DESC, rowid DESC`)
+	rows, err := pdb.Query(`SELECT id, item_type, entity_id, COALESCE(batch_id, ''), title, summary, deleted_at FROM recycle_bin_items ORDER BY deleted_at DESC, rowid DESC`)
 	if err != nil {
 		return nil, err
 	}
@@ -505,7 +618,7 @@ func (s *BackupService) ListRecycleBin(projectID string) ([]model.RecycleBinItem
 	list := []model.RecycleBinItem{}
 	for rows.Next() {
 		var it model.RecycleBinItem
-		if err := rows.Scan(&it.ID, &it.ItemType, &it.EntityID, &it.Title, &it.Summary, &it.DeletedAt); err != nil {
+		if err := rows.Scan(&it.ID, &it.ItemType, &it.EntityID, &it.BatchID, &it.Title, &it.Summary, &it.DeletedAt); err != nil {
 			return nil, err
 		}
 		list = append(list, it)
@@ -591,11 +704,13 @@ func (s *BackupService) RestoreRecycleBinItem(projectID, itemID string) (*model.
 			ok, reason := tryRestoreLinkTx(tx, lk, now)
 			if ok {
 				res.RestoredLinks++
+				_, _ = tx.Exec(`DELETE FROM recycle_bin_items WHERE item_type = 'link' AND entity_id = ?`, lk.ID)
 			} else if reason != "" {
 				res.SkippedLinks = append(res.SkippedLinks, reason)
 				skippedSnaps = append(skippedSnaps, lk)
 			}
 		}
+		res.RestoredDevices = 1
 		if len(skippedSnaps) > 0 {
 			res.Message = fmt.Sprintf("已恢复设备 [%s]（恢复关联连线 %d 条；%d 条冲突连线已转存为独立回收站条目待二次恢复）", d.Hostname, res.RestoredLinks, len(skippedSnaps))
 		} else {
@@ -630,18 +745,223 @@ func (s *BackupService) RestoreRecycleBinItem(projectID, itemID string) (*model.
 			title := fmt.Sprintf("%s:%s ↔ %s:%s", sk.SrcHostname, sk.SrcPortName, sk.DstHostname, sk.DstPortName)
 			summary := fmt.Sprintf("%s | %s (恢复设备时端口冲突保留)", UsageDisplayLabel(sk.LinkUsage), emptyFallback(sk.FiberType, sk.PartCategory))
 			if _, err := tx.Exec(`
-				INSERT INTO recycle_bin_items (id, item_type, entity_id, title, summary, payload_json, deleted_at)
-				VALUES (?, 'link', ?, ?, ?, ?, ?)
+				INSERT INTO recycle_bin_items (id, item_type, entity_id, batch_id, title, summary, payload_json, deleted_at)
+				VALUES (?, 'link', ?, '', ?, ?, ?, ?)
 			`, rbID, sk.ID, title, summary, string(skJSON), nowStr); err != nil {
 				return nil, err
 			}
 		}
+	}
+	if err := EnsureProjectCabinetsMaterializedTx(tx, GetProjectDefaultRackU(tx)); err != nil {
+		return nil, err
+	}
+	if _, err := RecalculateAllLinksSpaceTx(tx, time.Now().Format("2006-01-02 15:04:05")); err != nil {
+		return nil, err
 	}
 	if err := tx.Commit(); err != nil {
 		return nil, err
 	}
 	logger.Info("backup_svc", "Restored recycle item proj=%s type=%s id=%s links=%d", projectID, itemType, entityID, res.RestoredLinks)
 	return res, nil
+}
+
+// RestoreRecycleBatch performs two-phase transactional restoration for a recycle bin batch:
+// Phase A restores all devices/cards/interfaces first; Phase B deduplicates and restores all links.
+func (s *BackupService) RestoreRecycleBatch(projectID, batchID string) (*model.RestoreRecycleResult, error) {
+	cleanBatch := strings.TrimSpace(batchID)
+	if cleanBatch == "" {
+		return nil, fmt.Errorf("批次编号不能为空")
+	}
+	pdb, err := s.projMgr.GetProjectDB(projectID)
+	if err != nil {
+		return nil, err
+	}
+	tx, err := pdb.Begin()
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	type batchRow struct {
+		id          string
+		itemType    string
+		entityID    string
+		payloadJSON string
+	}
+	rows, err := tx.Query(`SELECT id, item_type, entity_id, payload_json FROM recycle_bin_items WHERE batch_id = ? ORDER BY rowid ASC`, cleanBatch)
+	if err != nil {
+		return nil, err
+	}
+	var entries []batchRow
+	for rows.Next() {
+		var r batchRow
+		if scanErr := rows.Scan(&r.id, &r.itemType, &r.entityID, &r.payloadJSON); scanErr != nil {
+			rows.Close()
+			return nil, scanErr
+		}
+		entries = append(entries, r)
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return nil, err
+	}
+	rows.Close()
+
+	if len(entries) == 0 {
+		return nil, fmt.Errorf("该回收站批次不存在或已被清理")
+	}
+
+	now := time.Now().Format("2006-01-02 15:04:05")
+	res := &model.RestoreRecycleResult{
+		ItemType:     "batch",
+		EntityID:     cleanBatch,
+		BatchID:      cleanBatch,
+		SkippedLinks: []string{},
+	}
+
+	var pendingLinks []recycleLinkSnapshot
+	seenLinkKeys := make(map[string]bool)
+	appendUniqueLink := func(lk recycleLinkSnapshot) {
+		key := lk.ID
+		if key == "" {
+			key = lk.SrcInterfaceID + "::" + lk.DstInterfaceID
+		}
+		if seenLinkKeys[key] {
+			return
+		}
+		seenLinkKeys[key] = true
+		pendingLinks = append(pendingLinks, lk)
+	}
+
+	// Phase A: Restore all devices, chassis linecards, and interfaces first
+	for _, ent := range entries {
+		switch ent.itemType {
+		case "device":
+			var snap recycleDeviceSnapshot
+			if err := json.Unmarshal([]byte(ent.payloadJSON), &snap); err != nil {
+				return nil, fmt.Errorf("解析设备回收站快照失败: %w", err)
+			}
+			d := snap.Device
+			var dup int
+			if err := tx.QueryRow(`SELECT COUNT(*) FROM project_devices WHERE LOWER(hostname) = LOWER(?) OR id = ?`, d.Hostname, d.ID).Scan(&dup); err != nil {
+				return nil, err
+			}
+			if dup > 0 {
+				return nil, fmt.Errorf("整批恢复失败：当前项目中已存在同名或同ID设备 [%s]，请先重命名或删除冲突设备", d.Hostname)
+			}
+			if _, err := tx.Exec(`
+				INSERT INTO project_devices (
+					id, hostname, template_id, template_snapshot_json, vendor, category, form_factor, model,
+					role, tier, status, serial_no, region, room, cabinet, u_start, u_height, power_w, weight_kg, mgmt_ip,
+					chassis_ready, on_canvas, canvas_x, canvas_y, canvas_color, remark, created_at, updated_at
+				) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+			`, d.ID, d.Hostname, d.TemplateID, d.TemplateSnapshotJSON, d.Vendor, d.Category, d.FormFactor, d.Model,
+				d.Role, d.Tier, emptyFallback(d.Status, "new"), d.SerialNo, d.Region, d.Room, d.Cabinet, d.UStart, maxIntLocal(1, d.UHeight), d.PowerW, d.WeightKg, d.MgmtIP,
+				d.ChassisReady, d.OnCanvas, d.CanvasX, d.CanvasY, d.CanvasColor, d.Remark, d.CreatedAt, now); err != nil {
+				return nil, fmt.Errorf("恢复设备 [%s] 失败: %w", d.Hostname, err)
+			}
+			for _, c := range snap.Cards {
+				if _, err := tx.Exec(`
+					INSERT INTO device_chassis_cards (id, device_id, slot_no, card_template_id, card_model, port_groups_json)
+					VALUES (?, ?, ?, ?, ?, ?)
+				`, c.ID, c.DeviceID, c.SlotNo, c.CardTemplateID, c.CardModel, c.PortGroupsJSON); err != nil {
+					return nil, err
+				}
+			}
+			for _, ifc := range snap.Interfaces {
+				if _, err := tx.Exec(`
+					INSERT INTO device_interfaces (
+						id, device_id, slot_no, interface_spec_code, port_name, port_index,
+						connector, port_rate, supported_rates_json, port_role, occupied_link_id
+					) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)
+				`, ifc.ID, ifc.DeviceID, ifc.SlotNo, ifc.InterfaceSpecCode, ifc.PortName, ifc.PortIndex,
+					ifc.Connector, ifc.PortRate, ifc.SupportedRatesJSON, ifc.PortRole); err != nil {
+					return nil, err
+				}
+			}
+			res.RestoredDevices++
+			for _, lk := range snap.Links {
+				appendUniqueLink(lk)
+			}
+		case "link":
+			var lk recycleLinkSnapshot
+			if err := json.Unmarshal([]byte(ent.payloadJSON), &lk); err != nil {
+				return nil, fmt.Errorf("解析连线回收站快照失败: %w", err)
+			}
+			appendUniqueLink(lk)
+		default:
+			return nil, fmt.Errorf("不支持的回收站类型: %s", ent.itemType)
+		}
+	}
+
+	// Phase B: Deduplicated restoration of all attached links across the batch
+	var skippedSnaps []recycleLinkSnapshot
+	for _, lk := range pendingLinks {
+		ok, reason := tryRestoreLinkTx(tx, lk, now)
+		if ok {
+			res.RestoredLinks++
+			_, _ = tx.Exec(`DELETE FROM recycle_bin_items WHERE item_type = 'link' AND entity_id = ?`, lk.ID)
+		} else if reason != "" {
+			res.SkippedLinks = append(res.SkippedLinks, reason)
+			skippedSnaps = append(skippedSnaps, lk)
+		}
+	}
+
+	if res.RestoredDevices == 0 && len(pendingLinks) > 0 && res.RestoredLinks == 0 {
+		return nil, fmt.Errorf("整批连线恢复失败：%s", strings.Join(res.SkippedLinks, "；"))
+	}
+
+	if _, err := tx.Exec(`DELETE FROM recycle_bin_items WHERE batch_id = ?`, cleanBatch); err != nil {
+		return nil, err
+	}
+	for _, sk := range skippedSnaps {
+		skJSON, _ := json.Marshal(sk)
+		rbID := "rb_" + strings.ReplaceAll(uuid.NewString()[:12], "-", "")
+		title := fmt.Sprintf("%s:%s ↔ %s:%s", sk.SrcHostname, sk.SrcPortName, sk.DstHostname, sk.DstPortName)
+		summary := fmt.Sprintf("%s | %s (整批恢复时端口冲突保留)", UsageDisplayLabel(sk.LinkUsage), emptyFallback(sk.FiberType, sk.PartCategory))
+		if _, err := tx.Exec(`
+			INSERT INTO recycle_bin_items (id, item_type, entity_id, batch_id, title, summary, payload_json, deleted_at)
+			VALUES (?, 'link', ?, '', ?, ?, ?, ?)
+		`, rbID, sk.ID, title, summary, string(skJSON), now); err != nil {
+			return nil, err
+		}
+	}
+
+	if err := EnsureProjectCabinetsMaterializedTx(tx, GetProjectDefaultRackU(tx)); err != nil {
+		return nil, err
+	}
+	if _, err := RecalculateAllLinksSpaceTx(tx, now); err != nil {
+		return nil, err
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+
+	if res.RestoredDevices > 0 {
+		if len(skippedSnaps) > 0 {
+			res.Message = fmt.Sprintf("已整批恢复 %d 台设备与 %d 条关联连线（%d 条端口冲突连线已保留在回收站）", res.RestoredDevices, res.RestoredLinks, len(skippedSnaps))
+		} else {
+			res.Message = fmt.Sprintf("已整批恢复 %d 台设备与 %d 条关联连线", res.RestoredDevices, res.RestoredLinks)
+		}
+	} else {
+		res.Message = fmt.Sprintf("已整批恢复 %d 条物理连线", res.RestoredLinks)
+	}
+	logger.Info("backup_svc", "Restored recycle batch proj=%s batch=%s devs=%d links=%d", projectID, cleanBatch, res.RestoredDevices, res.RestoredLinks)
+	return res, nil
+}
+
+// PurgeRecycleBatch permanently removes all recycle bin items belonging to a batch_id.
+func (s *BackupService) PurgeRecycleBatch(projectID, batchID string) error {
+	cleanBatch := strings.TrimSpace(batchID)
+	if cleanBatch == "" {
+		return fmt.Errorf("批次编号不能为空")
+	}
+	pdb, err := s.projMgr.GetProjectDB(projectID)
+	if err != nil {
+		return err
+	}
+	_, err = pdb.Exec(`DELETE FROM recycle_bin_items WHERE batch_id = ?`, cleanBatch)
+	return err
 }
 
 // PurgeRecycleBinItem permanently removes one item from the recycle bin.
@@ -654,11 +974,20 @@ func (s *BackupService) PurgeRecycleBinItem(projectID, itemID string) error {
 	return err
 }
 
-// EmptyRecycleBin permanently clears all items from the project's recycle bin.
+// EmptyRecycleBin creates a safety backup snapshot when non-empty and permanently clears the recycle bin.
 func (s *BackupService) EmptyRecycleBin(projectID string) error {
 	pdb, err := s.projMgr.GetProjectDB(projectID)
 	if err != nil {
 		return err
+	}
+	var cnt int
+	if err := pdb.QueryRow(`SELECT COUNT(*) FROM recycle_bin_items`).Scan(&cnt); err != nil {
+		return err
+	}
+	if cnt > 0 && s.backupsDir != "" {
+		if _, bErr := s.CreateBackup(projectID, "before_empty_recycle"); bErr != nil {
+			return fmt.Errorf("清空回收站前创建保护备份失败: %w", bErr)
+		}
 	}
 	_, err = pdb.Exec(`DELETE FROM recycle_bin_items`)
 	return err

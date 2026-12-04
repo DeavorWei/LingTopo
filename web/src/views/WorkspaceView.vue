@@ -120,14 +120,14 @@
             :class="{ active: leftTab === 'fixed' }"
             @click="leftTab = 'fixed'"
           >
-            标准/自建设备
+            设备机型库
           </button>
           <button
             class="seg-tab"
             :class="{ active: leftTab === 'chassis' }"
             @click="leftTab = 'chassis'"
           >
-            框式交换机
+            待入图 / 框式 ({{ pendingCanvasAndChassisDevices.length }})
           </button>
         </div>
 
@@ -186,7 +186,7 @@
           <div class="palette-footer" style="display: flex; flex-direction: column; gap: 6px">
             <n-button size="small" type="primary" secondary block @click="batchCreateVisible = true">
               <template #icon><Plus :size="14" /></template>
-              批量按规则创建设备 (C1)
+              批量规则创建设备
             </n-button>
             <n-button size="small" dashed block @click="$emit('open-device-center')">
               <template #icon><Plus :size="14" /></template>
@@ -195,38 +195,44 @@
           </div>
         </div>
 
-        <!-- Tab 2: Project Chassis Switch Pool -->
+        <!-- Tab 2: Pending On-Canvas Devices & Project Chassis Pool -->
         <div v-else class="palette-inner">
-          <n-button type="primary" size="small" block @click="openNewChassisInstanceModal">
-            <template #icon><Plus :size="14" /></template>
-            在本项目新增框式交换机
-          </n-button>
+          <div style="display: flex; gap: 6px">
+            <n-button type="primary" size="small" style="flex: 1" @click="openNewChassisInstanceModal">
+              <template #icon><Plus :size="14" /></template>
+              新增框式设备
+            </n-button>
+            <n-button size="small" secondary @click="batchCreateVisible = true">
+              批量创建
+            </n-button>
+          </div>
 
           <div class="tpl-list" style="margin-top: 10px">
-            <div v-if="store.projectChassisDevices.length === 0" class="empty-chassis">
-              当前项目暂无框式交换机实例
+            <div v-if="pendingCanvasAndChassisDevices.length === 0" class="empty-chassis">
+              暂无待入图设备或框式交换机实例
             </div>
             <div
-              v-for="cd in store.projectChassisDevices"
+              v-for="cd in pendingCanvasAndChassisDevices"
               :key="cd.id"
-              class="tpl-card cat-border-chassis"
-              :class="{ locked: !cd.chassis_ready }"
-              :draggable="cd.chassis_ready && !cd.on_canvas"
+              class="tpl-card"
+              :class="[cd.form_factor === 'chassis' ? 'cat-border-chassis' : `cat-border-${cd.category.toLowerCase()}`, { locked: cd.form_factor === 'chassis' && !cd.chassis_ready }]"
+              :draggable="(cd.form_factor !== 'chassis' || cd.chassis_ready) && !cd.on_canvas"
               @dragstart="(e) => onDragStartExistingDevice(e, cd)"
             >
               <div class="tpl-row1">
                 <strong class="chassis-host">{{ cd.hostname }}</strong>
-                <n-tag v-if="!cd.chassis_ready" type="warning" size="tiny" :bordered="false">待配板卡</n-tag>
+                <n-tag v-if="cd.form_factor === 'chassis' && !cd.chassis_ready" type="warning" size="tiny" :bordered="false">待配板卡</n-tag>
                 <n-tag v-else-if="cd.on_canvas" type="success" size="tiny" :bordered="false">已入画布</n-tag>
-                <n-tag v-else type="info" size="tiny" :bordered="false">可拖入画布</n-tag>
+                <n-tag v-else type="info" size="tiny" :bordered="false">待入画布</n-tag>
               </div>
-              <div class="tpl-desc">{{ cd.model }} · {{ cd.total_ports }}口</div>
+              <div class="tpl-desc">{{ cd.category }} · {{ cd.model }} · {{ cd.total_ports }}口</div>
               <div class="chassis-btns">
-                <n-button text type="primary" size="tiny" @click="openChassisCardConfig(cd)">
+                <n-button v-if="cd.form_factor === 'chassis'" text type="primary" size="tiny" @click="openChassisCardConfig(cd)">
                   配置板卡 ({{ cd.chassis_cards?.length || 0 }}槽)
                 </n-button>
+                <span v-else class="u-chip">{{ cd.room || '未设机房' }}{{ cd.cabinet ? ` / ${cd.cabinet}` : '' }}</span>
                 <n-button
-                  v-if="cd.chassis_ready && !cd.on_canvas"
+                  v-if="(cd.form_factor !== 'chassis' || cd.chassis_ready) && !cd.on_canvas"
                   text
                   type="success"
                   size="tiny"
@@ -323,7 +329,7 @@
                   placeholder="角色"
                 />
               </n-form-item-gi>
-              <n-form-item-gi label="网络层级 (C6)">
+              <n-form-item-gi label="网络层级">
                 <n-select
                   v-model:value="inspForm.tier"
                   :options="tierOptions"
@@ -555,7 +561,7 @@
           <n-form-item-gi label="设备状态">
             <n-select v-model:value="addDevForm.status" :options="statusOptions" />
           </n-form-item-gi>
-          <n-form-item-gi label="网络层级 (C6)">
+          <n-form-item-gi label="网络层级">
             <n-select
               v-model:value="addDevForm.tier"
               :options="tierOptions"
@@ -565,11 +571,31 @@
               placeholder="如 核心 / 汇聚 / 接入"
             />
           </n-form-item-gi>
+          <n-form-item-gi label="功耗 (W)">
+            <n-input-number v-model:value="addDevForm.power_w" :min="0" :max="50000" style="width: 100%" />
+          </n-form-item-gi>
+          <n-form-item-gi label="重量 (kg)">
+            <n-input-number v-model:value="addDevForm.weight_kg" :min="0" :max="2000" :step="0.5" style="width: 100%" />
+          </n-form-item-gi>
           <n-form-item-gi label="序列号 (SN)">
             <n-input v-model:value="addDevForm.serial_no" placeholder="选填设备序列号" />
           </n-form-item-gi>
           <n-form-item-gi label="管理 IP">
             <n-input v-model:value="addDevForm.mgmt_ip" placeholder="选填，如 10.10.1.1" />
+          </n-form-item-gi>
+          <n-form-item-gi label="节点画布底色" :span="2">
+            <div class="insp-color-row">
+              <button
+                v-for="p in NODE_COLOR_PRESETS"
+                :key="p.label"
+                type="button"
+                class="insp-color-dot"
+                :class="{ active: (addDevForm.canvas_color || '') === p.value }"
+                :style="{ background: p.preview }"
+                :title="p.label"
+                @click="addDevForm.canvas_color = p.value"
+              />
+            </div>
           </n-form-item-gi>
           <n-form-item-gi label="备注" :span="2">
             <n-input v-model:value="addDevForm.remark" placeholder="选填备注" />
@@ -764,9 +790,15 @@ const paletteCategories = [
   { label: '交换', value: 'Switch' },
   { label: '防火', value: 'Firewall' },
   { label: '路由', value: 'Router' },
+  { label: '存储', value: 'Storage' },
   { label: '服务', value: 'Server' },
-  { label: '附件', value: 'Accessory' }
+  { label: '附件', value: 'Accessory' },
+  { label: '其他', value: 'Other' }
 ]
+
+const pendingCanvasAndChassisDevices = computed(() =>
+  store.devices.filter((d) => !d.on_canvas || d.form_factor === 'chassis')
+)
 
 const projectOptions = computed(() =>
   store.projects.map((p) => ({ label: p.name, value: p.id }))
@@ -1033,6 +1065,9 @@ const addDevForm = reactive<{
   cabinet: string | null
   u_start: number | null
   u_height: number
+  power_w: number
+  weight_kg: number
+  canvas_color: string
   mgmt_ip: string
   remark: string
   on_canvas: boolean
@@ -1051,6 +1086,9 @@ const addDevForm = reactive<{
   cabinet: null,
   u_start: null,
   u_height: 1,
+  power_w: 0,
+  weight_kg: 0,
+  canvas_color: '',
   mgmt_ip: '',
   remark: '',
   on_canvas: true,
@@ -1146,6 +1184,9 @@ function openAddDeviceDialog(tpl: DeviceTemplate, x: number, y: number, onCanvas
   addDevForm.cabinet = null
   addDevForm.u_start = null
   addDevForm.u_height = tpl.u_height
+  addDevForm.power_w = tpl.power_w ?? 0
+  addDevForm.weight_kg = tpl.weight_kg ?? 0
+  addDevForm.canvas_color = ''
   addDevForm.status = 'new'
   addDevForm.serial_no = ''
   addDevForm.mgmt_ip = ''
@@ -1169,6 +1210,8 @@ function onAddTemplateChanged() {
   const tpl = store.templates.find((t) => t.id === addDevForm.template_id)
   if (tpl) {
     addDevForm.u_height = tpl.u_height
+    addDevForm.power_w = tpl.power_w ?? 0
+    addDevForm.weight_kg = tpl.weight_kg ?? 0
   }
 }
 
@@ -1184,6 +1227,9 @@ function openEditDeviceDialog(dev: ProjectDevice) {
   addDevForm.cabinet = dev.cabinet || null
   addDevForm.u_start = dev.u_start ?? null
   addDevForm.u_height = dev.u_height
+  addDevForm.power_w = dev.power_w ?? 0
+  addDevForm.weight_kg = dev.weight_kg ?? 0
+  addDevForm.canvas_color = dev.canvas_color || ''
   addDevForm.status = dev.status || 'new'
   addDevForm.serial_no = dev.serial_no || ''
   addDevForm.mgmt_ip = dev.mgmt_ip
@@ -1213,6 +1259,9 @@ async function submitAddOrEditDevice() {
         cabinet: addDevForm.cabinet || '',
         u_start: addDevForm.u_start ?? null,
         u_height: addDevForm.u_height,
+        power_w: addDevForm.power_w ?? 0,
+        weight_kg: addDevForm.weight_kg ?? 0,
+        canvas_color: addDevForm.canvas_color || '',
         mgmt_ip: addDevForm.mgmt_ip,
         remark: addDevForm.remark
       })
@@ -1246,6 +1295,9 @@ async function submitAddOrEditDevice() {
         cabinet: addDevForm.cabinet || '',
         u_start: addDevForm.u_start ?? null,
         u_height: addDevForm.u_height,
+        power_w: addDevForm.power_w ?? 0,
+        weight_kg: addDevForm.weight_kg ?? 0,
+        canvas_color: addDevForm.canvas_color || '',
         mgmt_ip: addDevForm.mgmt_ip,
         on_canvas: addDevForm.on_canvas,
         canvas_x: cx,
@@ -1753,6 +1805,15 @@ function handleShutdown() {
 .tpl-card.cat-border-server {
   border-left-color: #64748b;
 }
+.tpl-card.cat-border-storage {
+  border-left-color: #7c3aed;
+}
+.tpl-card.cat-border-accessory {
+  border-left-color: #0284c7;
+}
+.tpl-card.cat-border-other {
+  border-left-color: #94a3b8;
+}
 .tpl-card.cat-border-chassis {
   border-left-color: #4f46e5;
 }
@@ -1828,6 +1889,18 @@ function handleShutdown() {
 .cat-chip.server {
   background: #f1f5f9;
   color: #334155;
+}
+.cat-chip.storage {
+  background: #f5f3ff;
+  color: #6d28d9;
+}
+.cat-chip.accessory {
+  background: #e0f2fe;
+  color: #0369a1;
+}
+.cat-chip.other {
+  background: #f8fafc;
+  color: #475569;
 }
 
 .u-chip {

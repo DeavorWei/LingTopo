@@ -220,7 +220,7 @@
       :mask-closable="false"
     >
       <n-form :model="projForm" label-placement="top" @submit.prevent="submitProject">
-        <n-form-item v-if="!editingId && starterTemplates.length > 0" label="工程起点模板 (C7)">
+        <n-form-item v-if="!editingId && starterTemplates.length > 0" label="工程起点模板">
           <div class="starter-grid">
             <div
               class="starter-card"
@@ -361,7 +361,7 @@ const sortOptions = [
 const totalDevices = computed(() => store.projects.reduce((s, p) => s + (p.device_count || 0), 0))
 const totalLinks = computed(() => store.projects.reduce((s, p) => s + (p.link_count || 0), 0))
 const displayVersion = computed(() => {
-  const v = store.systemInfo?.version || 'v1.3.0'
+  const v = store.systemInfo?.version || 'v1.4.0'
   return v.startsWith('v') ? v : `v${v}`
 })
 

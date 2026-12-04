@@ -398,18 +398,61 @@ type RecycleBinItem struct {
 	ID        string `json:"id"`
 	ItemType  string `json:"item_type"` // device | link
 	EntityID  string `json:"entity_id"`
+	BatchID   string `json:"batch_id,omitempty"`
 	Title     string `json:"title"`
 	Summary   string `json:"summary"`
 	DeletedAt string `json:"deleted_at"`
 }
 
-// RestoreRecycleResult describes the outcome of restoring an item from the recycle bin.
+// RestoreRecycleResult describes the outcome of restoring an item or batch from the recycle bin.
 type RestoreRecycleResult struct {
-	ItemType      string   `json:"item_type"`
-	EntityID      string   `json:"entity_id"`
-	RestoredLinks int      `json:"restored_links"`
-	SkippedLinks  []string `json:"skipped_links"`
-	Message       string   `json:"message"`
+	ItemType        string   `json:"item_type"`
+	EntityID        string   `json:"entity_id"`
+	BatchID         string   `json:"batch_id,omitempty"`
+	RestoredDevices int      `json:"restored_devices,omitempty"`
+	RestoredLinks   int      `json:"restored_links"`
+	SkippedLinks    []string `json:"skipped_links"`
+	Message         string   `json:"message"`
+}
+
+// BatchDeleteDevicesRequest specifies a set of devices to soft-delete together into a single recycle batch.
+type BatchDeleteDevicesRequest struct {
+	DeviceIDs []string `json:"device_ids"`
+}
+
+// BatchDeleteDevicesPreview summarizes the impact of deleting multiple devices before confirmation.
+type BatchDeleteDevicesPreview struct {
+	DeviceCount           int      `json:"device_count"`
+	DevicesWithLinks      int      `json:"devices_with_links"`
+	AffectedLinkCount     int      `json:"affected_link_count"`
+	DeviceHostnamesSample []string `json:"device_hostnames_sample"`
+}
+
+// BatchDeleteDevicesResult describes the outcome of a batch device deletion.
+type BatchDeleteDevicesResult struct {
+	DeletedDeviceCount int    `json:"deleted_device_count"`
+	DeletedLinkCount   int    `json:"deleted_link_count"`
+	BatchID            string `json:"batch_id"`
+	Summary            string `json:"summary"`
+}
+
+// BatchDeleteLinksRequest specifies a set of links to soft-delete together into a single recycle batch.
+type BatchDeleteLinksRequest struct {
+	LinkIDs []string `json:"link_ids"`
+}
+
+// BatchDeleteLinksPreview summarizes the impact of deleting multiple links before confirmation.
+type BatchDeleteLinksPreview struct {
+	LinkCount           int `json:"link_count"`
+	FreedPortCount      int `json:"freed_port_count"`
+	AffectedDeviceCount int `json:"affected_device_count"`
+}
+
+// BatchDeleteLinksResult describes the outcome of a batch link deletion.
+type BatchDeleteLinksResult struct {
+	DeletedLinkCount int    `json:"deleted_link_count"`
+	BatchID          string `json:"batch_id"`
+	Summary          string `json:"summary"`
 }
 
 // HealthCheckIssue describes a single design quality issue detected by HealthService.

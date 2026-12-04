@@ -235,6 +235,14 @@ export const api = {
     http.put<any, { device: ProjectDevice; media_warnings: string[] }>(`/projects/${pid}/devices/${deviceId}`, payload),
   deleteDevice: (pid: string, deviceId: string) =>
     http.delete<any, { deleted: boolean }>(`/projects/${pid}/devices/${deviceId}`),
+  previewBatchDeleteDevices: (pid: string, deviceIds: string[]) =>
+    http.post<any, import('@/types/models').BatchDeleteDevicesPreview>(`/projects/${pid}/devices/batch-delete/preview`, {
+      device_ids: deviceIds
+    }),
+  batchDeleteDevices: (pid: string, deviceIds: string[]) =>
+    http.post<any, import('@/types/models').BatchDeleteDevicesResult>(`/projects/${pid}/devices/batch-delete`, {
+      device_ids: deviceIds
+    }),
   batchCreateDevices: (pid: string, payload: import('@/types/models').BatchCreateDevicesRequest) =>
     http.post<any, import('@/types/models').BatchCreateDevicesResult>(`/projects/${pid}/devices/batch`, payload),
   batchUpdateDevices: (pid: string, payload: import('@/types/models').BatchUpdateDevicesRequest) =>
@@ -303,6 +311,14 @@ export const api = {
     http.put<any, ProjectLink>(`/projects/${pid}/links/${linkId}`, payload),
   deleteLink: (pid: string, linkId: string) =>
     http.delete<any, { deleted: boolean }>(`/projects/${pid}/links/${linkId}`),
+  previewBatchDeleteLinks: (pid: string, linkIds: string[]) =>
+    http.post<any, import('@/types/models').BatchDeleteLinksPreview>(`/projects/${pid}/links/batch-delete/preview`, {
+      link_ids: linkIds
+    }),
+  batchDeleteLinks: (pid: string, linkIds: string[]) =>
+    http.post<any, import('@/types/models').BatchDeleteLinksResult>(`/projects/${pid}/links/batch-delete`, {
+      link_ids: linkIds
+    }),
   previewBatchLength: (pid: string, filter: BatchLengthFilter) =>
     http.post<any, { count: number; links: ProjectLink[] }>(`/projects/${pid}/links/batch-length/preview`, filter),
   applyBatchLength: (pid: string, filter: BatchLengthFilter) =>
@@ -404,6 +420,10 @@ export const api = {
     http.post<any, RestoreRecycleResult>(`/projects/${pid}/recycle-bin/${encodeURIComponent(rid)}/restore`),
   purgeRecycleBinItem: (pid: string, rid: string) =>
     http.delete<any, { deleted: boolean }>(`/projects/${pid}/recycle-bin/${encodeURIComponent(rid)}`),
+  restoreRecycleBatch: (pid: string, batchId: string) =>
+    http.post<any, RestoreRecycleResult>(`/projects/${pid}/recycle-bin/batches/${encodeURIComponent(batchId)}/restore`),
+  purgeRecycleBatch: (pid: string, batchId: string) =>
+    http.delete<any, { deleted: boolean }>(`/projects/${pid}/recycle-bin/batches/${encodeURIComponent(batchId)}`),
   emptyRecycleBin: (pid: string) => http.delete<any, { emptied: boolean }>(`/projects/${pid}/recycle-bin`),
 
   // Canvas Viewport & D5 Annotations / External Schematic Nodes
