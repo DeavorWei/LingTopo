@@ -445,6 +445,7 @@
         <button class="ctx-item" @click="ctxAction('port_panel')">端口面板视图</button>
         <button class="ctx-item" @click="ctxAction('edit')">编辑设备属性</button>
         <button v-if="ctxDevice.form_factor === 'chassis'" class="ctx-item" @click="ctxAction('chassis')">配置槽位板卡</button>
+        <button class="ctx-item" @click="ctxAction('change_template')">更换设备型号</button>
         <button class="ctx-item" @click="ctxAction('clone')">复制设备 (Ctrl+D)</button>
         <div class="ctx-sub-label">节点底色：</div>
         <div class="ctx-color-strip">
@@ -548,6 +549,7 @@ import {
   NSelect,
   useMessage,
   useDialog,
+  useNotification,
   type DataTableColumns
 } from 'naive-ui'
 import {
@@ -599,6 +601,7 @@ import type { CanvasAnnotation, CanvasAnnotationKind, DeviceInterface, ProjectDe
 
 const message = useMessage()
 const dialog = useDialog()
+const notification = useNotification()
 
 const bundleColumns: DataTableColumns<ProjectLink> = [
   {
@@ -642,6 +645,15 @@ const bundleColumns: DataTableColumns<ProjectLink> = [
   }
 ]
 
+const props = withDefaults(
+  defineProps<{
+    active?: boolean
+  }>(),
+  {
+    active: true
+  }
+)
+
 const emit = defineEmits<{
   (e: 'request-drop-template', payload: { templateId: string; x: number; y: number }): void
   (e: 'request-place-existing', payload: { deviceId: string; x: number; y: number }): void
@@ -658,6 +670,7 @@ const emit = defineEmits<{
   (e: 'edit-device', dev: ProjectDevice): void
   (e: 'open-port-panel', dev: ProjectDevice): void
   (e: 'config-chassis', dev: ProjectDevice): void
+  (e: 'change-template', dev: ProjectDevice): void
 }>()
 
 const store = useWorkspaceStore()
@@ -694,6 +707,7 @@ let isSyncingGraph = false
 // Counter instead of a single boolean: several async write-backs can be in flight
 // concurrently and each one must suppress exactly one store-driven resync tick.
 let suppressDeviceSyncCount = 0
+let dirtyGraphSync = false
 let lastCanvasSyncFingerprint = ''
 let cleanupMiniMapListeners: (() => void) | null = null
 
@@ -881,7 +895,9 @@ function openContextMenuAt(clientX: number, clientY: number, kind: 'device' | 'a
   ctxMenu.visible = true
 }
 
-async function ctxAction(act: 'connect' | 'port_panel' | 'edit' | 'chassis' | 'clone' | 'remove_canvas' | 'delete_device') {
+async function ctxAction(
+  act: 'connect' | 'port_panel' | 'edit' | 'chassis' | 'change_template' | 'clone' | 'remove_canvas' | 'delete_device'
+) {
   const dev = ctxDevice.value
   closeContextMenu()
   if (!dev || !store.currentProject) return
@@ -894,28 +910,14 @@ async function ctxAction(act: 'connect' | 'port_panel' | 'edit' | 'chassis' | 'c
     emit('edit-device', dev)
   } else if (act === 'chassis') {
     emit('config-chassis', dev)
+  } else if (act === 'change_template') {
+    emit('change-template', dev)
   } else if (act === 'clone') {
     await cloneDeviceList([dev.id])
   } else if (act === 'remove_canvas') {
-    await api.patchPositions(store.currentProject.id, [{ id: dev.id, on_canvas: false, canvas_x: dev.canvas_x, canvas_y: dev.canvas_y }])
-    store.selectedDeviceIds = store.selectedDeviceIds.filter((id) => id !== dev.id)
-    if (store.selectedDeviceId === dev.id) store.selectedDeviceId = null
-    await store.reloadProjectAll()
-    message.success(`已将 [${dev.hostname}] 移出画布`)
+    await softRemoveDevicesFromCanvas([dev])
   } else if (act === 'delete_device') {
-    dialog.warning({
-      title: '删除设备',
-      content: `确认删除设备 [${dev.hostname}] 及其关联连线吗？（可通过回收站恢复）`,
-      positiveText: '确认删除',
-      negativeText: '取消',
-      onPositiveClick: async () => {
-        await api.deleteDevice(store.currentProject!.id, dev.id)
-        store.selectedDeviceIds = store.selectedDeviceIds.filter((id) => id !== dev.id)
-        if (store.selectedDeviceId === dev.id) store.selectedDeviceId = null
-        await store.reloadProjectAll()
-        message.success('设备已移入回收站')
-      }
-    })
+    await softDeleteDevicesToRecycleBin([dev])
   }
 }
 
@@ -1125,6 +1127,15 @@ function categoryTheme(dev: ProjectDevice) {
         break
       case 'Server':
         base = { header: '#334155', border: '#64748b', bg: '#f8fafc', badge: '服务器', textDark: '#1e293b' }
+        break
+      case 'Storage':
+        base = { header: '#0e7490', border: '#0891b2', bg: '#ecfeff', badge: '存储', textDark: '#155e75' }
+        break
+      case 'Accessory':
+        base = { header: '#7c3aed', border: '#8b5cf6', bg: '#f5f3ff', badge: '附件', textDark: '#5b21b6' }
+        break
+      case 'Other':
+        base = { header: '#475569', border: '#64748b', bg: '#f8fafc', badge: '其他', textDark: '#334155' }
         break
       default:
         base = { header: '#1d4ed8', border: '#3b82f6', bg: '#eff6ff', badge: '交换机', textDark: '#1e3a8a' }
@@ -1356,6 +1367,7 @@ function syncMovedPositionsAfterHistory() {
 }
 
 function onGlobalKeyDown(ev: KeyboardEvent) {
+  if (!props.active) return
   const target = ev.target as HTMLElement | null
   if (
     target &&
@@ -1368,8 +1380,14 @@ function onGlobalKeyDown(ev: KeyboardEvent) {
     closeContextMenu()
     if (portPicker.visible || pendingSrc.value) {
       cancelConnectFlow(false)
-    } else if (interactionMode.value !== 'select') {
+      return
+    }
+    if (interactionMode.value !== 'select') {
       setInteractionMode('select')
+      return
+    }
+    if (store.inspectorVisible) {
+      void store.closeInspector()
     }
     return
   }
@@ -1407,7 +1425,14 @@ function onGlobalKeyDown(ev: KeyboardEvent) {
   }
   if (ev.key === 'Delete' && store.selectedDeviceIds.length > 0 && !annModalVisible.value && !bundleDialogVisible.value) {
     ev.preventDefault()
-    void removeSelectedFromCanvas()
+    if (ev.shiftKey) {
+      const devs = store.selectedDeviceIds
+        .map((id) => store.devices.find((d) => d.id === id))
+        .filter((d): d is ProjectDevice => Boolean(d))
+      if (devs.length > 0) void softDeleteDevicesToRecycleBin(devs)
+    } else {
+      void removeSelectedFromCanvas()
+    }
   }
 }
 
@@ -1552,7 +1577,7 @@ function initGraph() {
   graph.on('selection:changed', ({ selected }) => {
     const devIds = selected.map((c) => c.getData()?.deviceId).filter((id): id is string => Boolean(id))
     store.selectedDeviceIds = devIds
-    if (devIds.length === 1) {
+    if (devIds.length === 1 && !store.inspectorVisible) {
       store.selectedDeviceId = devIds[0]
     } else if (devIds.length === 0) {
       store.selectedDeviceId = null
@@ -1583,11 +1608,13 @@ function initGraph() {
       }
       return
     }
-    store.selectedDeviceId = data.deviceId
-    if (!store.selectedDeviceIds.includes(data.deviceId)) {
-      store.selectedDeviceIds = [data.deviceId]
-    }
-    refreshNodeHighlights()
+    void store.openInspector(data.deviceId, store.inspectorVisible ? store.inspectorTab : 'info').then((ok) => {
+      if (!ok) return
+      if (!store.selectedDeviceIds.includes(data.deviceId)) {
+        store.selectedDeviceIds = [data.deviceId]
+      }
+      refreshNodeHighlights()
+    })
   })
 
   graph.on('node:dblclick', ({ node }) => {
@@ -1633,9 +1660,12 @@ function initGraph() {
       refreshNodeHighlights()
       return
     }
-    store.selectedDeviceId = null
-    store.selectedDeviceIds = []
-    refreshNodeHighlights()
+    void store.closeInspector().then((ok) => {
+      if (!ok) return
+      store.selectedDeviceId = null
+      store.selectedDeviceIds = []
+      refreshNodeHighlights()
+    })
   })
 
   graph.on('translate', () => {
@@ -1745,59 +1775,69 @@ function initGraph() {
   })
 
   resizeObserver = new ResizeObserver(() => {
-    if (graph && containerRef.value) {
-      graph.resize(containerRef.value.clientWidth, containerRef.value.clientHeight)
-      viewportTick.value++
-    }
+    if (!props.active || !graph || !containerRef.value) return
+    const cw = containerRef.value.clientWidth
+    const ch = containerRef.value.clientHeight
+    if (cw <= 0 || ch <= 0) return
+    graph.resize(cw, ch)
+    viewportTick.value++
   })
   resizeObserver.observe(containerRef.value)
 
   syncGraphFromStore()
 }
 
+async function flushPositionsNow() {
+  if (posDebounceTimer) {
+    clearTimeout(posDebounceTimer)
+    posDebounceTimer = null
+  }
+  if (!store.currentProject || pendingPositions.size === 0) return
+  const prevPositions = new Map<string, { x: number; y: number }>()
+  const patches = Array.from(pendingPositions.entries()).map(([id, p]) => {
+    const dev = store.devices.find((x) => x.id === id)
+    if (dev) {
+      prevPositions.set(id, { x: dev.canvas_x, y: dev.canvas_y })
+    }
+    return {
+      id,
+      on_canvas: true,
+      canvas_x: p.x,
+      canvas_y: p.y
+    }
+  })
+  pendingPositions.clear()
+  try {
+    await api.patchPositions(store.currentProject.id, patches)
+    updateStorePositionsSilently(patches)
+  } catch (e: any) {
+    if (graph) {
+      isSyncingGraph = true
+      try {
+        graph.batchUpdate('rollback-positions', () => {
+          for (const pt of patches) {
+            const prev = prevPositions.get(pt.id)
+            const cell = graph?.getCellById(pt.id)
+            if (prev && cell && cell.isNode()) {
+              cell.position(prev.x, prev.y)
+              updateParallelEdgesForNode(cell)
+            }
+          }
+        })
+        renderFrameOverlays()
+        viewportTick.value++
+      } finally {
+        isSyncingGraph = false
+      }
+    }
+    message.error(`保存节点坐标失败，已回滚: ${e.message}`)
+  }
+}
+
 function scheduleFlushPositions() {
   if (posDebounceTimer) clearTimeout(posDebounceTimer)
-  posDebounceTimer = setTimeout(async () => {
-    if (!store.currentProject || pendingPositions.size === 0) return
-    const prevPositions = new Map<string, { x: number; y: number }>()
-    const patches = Array.from(pendingPositions.entries()).map(([id, p]) => {
-      const dev = store.devices.find((x) => x.id === id)
-      if (dev) {
-        prevPositions.set(id, { x: dev.canvas_x, y: dev.canvas_y })
-      }
-      return {
-        id,
-        on_canvas: true,
-        canvas_x: p.x,
-        canvas_y: p.y
-      }
-    })
-    pendingPositions.clear()
-    try {
-      await api.patchPositions(store.currentProject.id, patches)
-      updateStorePositionsSilently(patches)
-    } catch (e: any) {
-      if (graph) {
-        isSyncingGraph = true
-        try {
-          graph.batchUpdate('rollback-positions', () => {
-            for (const pt of patches) {
-              const prev = prevPositions.get(pt.id)
-              const cell = graph?.getCellById(pt.id)
-              if (prev && cell && cell.isNode()) {
-                cell.position(prev.x, prev.y)
-                updateParallelEdgesForNode(cell)
-              }
-            }
-          })
-          renderFrameOverlays()
-          viewportTick.value++
-        } finally {
-          isSyncingGraph = false
-        }
-      }
-      message.error(`保存节点坐标失败，已回滚: ${e.message}`)
-    }
+  posDebounceTimer = setTimeout(() => {
+    void flushPositionsNow()
   }, 300)
 }
 
@@ -1956,17 +1996,162 @@ async function cloneDeviceList(ids: string[]) {
   }
 }
 
+async function softRemoveDevicesFromCanvas(devs: ProjectDevice[]) {
+  const pid = store.currentProject?.id
+  if (!pid || devs.length === 0) return
+  const removePatches = devs.map((dev) => ({
+    id: dev.id,
+    on_canvas: false,
+    canvas_x: dev.canvas_x || 0,
+    canvas_y: dev.canvas_y || 0
+  }))
+  const undoPatches = devs.map((dev) => ({
+    id: dev.id,
+    on_canvas: true,
+    canvas_x: dev.canvas_x || 0,
+    canvas_y: dev.canvas_y || 0
+  }))
+  try {
+    await api.patchPositions(pid, removePatches)
+    const removedSet = new Set(devs.map((d) => d.id))
+    store.selectedDeviceIds = store.selectedDeviceIds.filter((id) => !removedSet.has(id))
+    if (store.selectedDeviceId && removedSet.has(store.selectedDeviceId)) {
+      store.selectedDeviceId = null
+    }
+    await store.reloadProjectAll()
+  } catch (e: any) {
+    message.error(e.message)
+    return
+  }
+  const label = devs.length === 1 ? `[${devs[0].hostname}]` : `${devs.length} 台设备`
+  const notif = notification.info({
+    title: '已移出画布（保留设备台账与连线）',
+    content: `已将 ${label} 移出画布，可在左栏「待入图设备」重新拖入。`,
+    duration: 6000,
+    keepAliveOnHover: true,
+    action: () =>
+      h(
+        NButton,
+        {
+          text: true,
+          type: 'primary',
+          onClick: async () => {
+            notif.destroy()
+            try {
+              await api.patchPositions(pid, undoPatches)
+              await store.reloadProjectAll()
+              message.success(`已撤销移出，恢复 ${label} 到画布原位置`)
+            } catch (e: any) {
+              message.error(e.message)
+            }
+          }
+        },
+        { default: () => '撤销移出' }
+      )
+  })
+}
+
+async function softDeleteDevicesToRecycleBin(devs: ProjectDevice[]) {
+  const pid = store.currentProject?.id
+  if (!pid || devs.length === 0) return
+  if (devs.length === 1) {
+    const dev = devs[0]
+    try {
+      const res = await api.deleteDevice(pid, dev.id)
+      store.selectedDeviceIds = store.selectedDeviceIds.filter((id) => id !== dev.id)
+      if (store.selectedDeviceId === dev.id) store.selectedDeviceId = null
+      if (store.inspectorDeviceId === dev.id) void store.closeInspector(true)
+      await store.reloadProjectAll()
+      const notif = notification.success({
+        title: `已删除 ${res.hostname || dev.hostname}`,
+        content: res.deleted_link_count > 0 ? `同步清理 ${res.deleted_link_count} 条关联连线，已移入回收站。` : '已移入回收站。',
+        duration: 6000,
+        keepAliveOnHover: true,
+        action: res.recycle_id
+          ? () =>
+              h(
+                NButton,
+                {
+                  text: true,
+                  type: 'primary',
+                  onClick: async () => {
+                    notif.destroy()
+                    try {
+                      await api.restoreRecycleBinItem(pid, res.recycle_id)
+                      await store.reloadProjectAll()
+                      message.success(`已撤销删除并恢复 [${dev.hostname}]`)
+                    } catch (e: any) {
+                      message.error(e.message)
+                    }
+                  }
+                },
+                { default: () => '立即撤销' }
+              )
+          : undefined
+      })
+    } catch (e: any) {
+      message.error(e.message)
+    }
+    return
+  }
+
+  try {
+    const prev = await api.previewBatchDeleteDevices(
+      pid,
+      devs.map((d) => d.id)
+    )
+    dialog.warning({
+      title: `确认批量删除 ${prev.device_count} 台设备？`,
+      content: `其中 ${prev.devices_with_links} 台设备存在连线，共将清理 ${prev.affected_link_count} 条关联连线并一起移入同一回收站批次。`,
+      positiveText: `确认删除 (${prev.device_count} 台)`,
+      negativeText: '取消',
+      onPositiveClick: async () => {
+        const res = await api.batchDeleteDevices(
+          pid,
+          devs.map((d) => d.id)
+        )
+        store.selectedDeviceIds = []
+        store.selectedDeviceId = null
+        void store.closeInspector(true)
+        await store.reloadProjectAll()
+        const notif = notification.success({
+          title: '批量删除完成',
+          content: res.summary,
+          duration: 6000,
+          keepAliveOnHover: true,
+          action: () =>
+            h(
+              NButton,
+              {
+                text: true,
+                type: 'primary',
+                onClick: async () => {
+                  notif.destroy()
+                  try {
+                    const rest = await api.restoreRecycleBatch(pid, res.batch_id)
+                    await store.reloadProjectAll()
+                    message.success(rest.message || '整批设备与连线已撤销恢复')
+                  } catch (e: any) {
+                    message.error(e.message)
+                  }
+                }
+              },
+              { default: () => '立即撤销整批' }
+            )
+        })
+      }
+    })
+  } catch (e: any) {
+    message.error(e.message)
+  }
+}
+
 async function removeSelectedFromCanvas() {
   if (!store.currentProject || store.selectedDeviceIds.length === 0) return
-  const patches = store.selectedDeviceIds.map((id) => {
-    const dev = store.devices.find((d) => d.id === id)
-    return { id, on_canvas: false, canvas_x: dev?.canvas_x || 0, canvas_y: dev?.canvas_y || 0 }
-  })
-  await api.patchPositions(store.currentProject.id, patches)
-  store.selectedDeviceIds = []
-  store.selectedDeviceId = null
-  await store.reloadProjectAll()
-  message.success(`已将 ${patches.length} 台设备移出画布`)
+  const devs = store.selectedDeviceIds
+    .map((id) => store.devices.find((d) => d.id === id))
+    .filter((d): d is ProjectDevice => Boolean(d))
+  await softRemoveDevicesFromCanvas(devs)
 }
 
 interface PairParallelMetrics {
@@ -3803,11 +3988,25 @@ function exportPNGDataURL(scale = 2): Promise<string> {
   })
 }
 
+function prepareOffscreenCapture(width = 1440, height = 900) {
+  if (!graph) return
+  if (dirtyGraphSync) {
+    dirtyGraphSync = false
+    syncGraphFromStore()
+  }
+  if (width > 0 && height > 0) {
+    graph.resize(width, height)
+  }
+  fitView()
+}
+
 defineExpose({
   fitView,
   focusDevice,
   exportSVGString,
-  exportPNGDataURL
+  exportPNGDataURL,
+  flushPositionsNow,
+  prepareOffscreenCapture
 })
 
 function truncateText(s: string, maxLen: number): string {
@@ -3881,6 +4080,39 @@ function syncGraphPositionsOnly() {
 }
 
 watch(
+  () => props.active,
+  async (isActive, wasActive) => {
+    if (wasActive && !isActive) {
+      void flushPositionsNow()
+      closeContextMenu()
+      if (interactionMode.value !== 'select' || portPicker.visible || pendingSrc.value) {
+        cancelConnectFlow(true)
+      }
+      return
+    }
+    if (!wasActive && isActive) {
+      await nextTick()
+      if (graph && containerRef.value) {
+        const cw = containerRef.value.clientWidth
+        const ch = containerRef.value.clientHeight
+        if (cw > 0 && ch > 0) {
+          graph.resize(cw, ch)
+        }
+      }
+      if (dirtyGraphSync) {
+        dirtyGraphSync = false
+        if (computeCanvasSyncFingerprint() === lastCanvasSyncFingerprint) {
+          syncGraphPositionsOnly()
+        } else {
+          syncGraphFromStore()
+        }
+      }
+      refreshNodeHighlights()
+    }
+  }
+)
+
+watch(
   () => [
     store.devices,
     store.links,
@@ -3897,6 +4129,10 @@ watch(
   ],
   () => {
     if (suppressDeviceSyncCount > 0) return
+    if (!props.active) {
+      dirtyGraphSync = true
+      return
+    }
     if (computeCanvasSyncFingerprint() === lastCanvasSyncFingerprint) {
       syncGraphPositionsOnly()
       return

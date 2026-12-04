@@ -234,7 +234,7 @@ export const api = {
   ) =>
     http.put<any, { device: ProjectDevice; media_warnings: string[] }>(`/projects/${pid}/devices/${deviceId}`, payload),
   deleteDevice: (pid: string, deviceId: string) =>
-    http.delete<any, { deleted: boolean }>(`/projects/${pid}/devices/${deviceId}`),
+    http.delete<any, import('@/types/models').DeleteDeviceResult>(`/projects/${pid}/devices/${deviceId}`),
   previewBatchDeleteDevices: (pid: string, deviceIds: string[]) =>
     http.post<any, import('@/types/models').BatchDeleteDevicesPreview>(`/projects/${pid}/devices/batch-delete/preview`, {
       device_ids: deviceIds
@@ -243,10 +243,19 @@ export const api = {
     http.post<any, import('@/types/models').BatchDeleteDevicesResult>(`/projects/${pid}/devices/batch-delete`, {
       device_ids: deviceIds
     }),
+  previewBatchCreateDevices: (pid: string, payload: import('@/types/models').BatchCreateDevicesRequest) =>
+    http.post<any, import('@/types/models').BatchCreateDevicesPreview>(`/projects/${pid}/devices/batch/preview`, payload),
   batchCreateDevices: (pid: string, payload: import('@/types/models').BatchCreateDevicesRequest) =>
     http.post<any, import('@/types/models').BatchCreateDevicesResult>(`/projects/${pid}/devices/batch`, payload),
   batchUpdateDevices: (pid: string, payload: import('@/types/models').BatchUpdateDevicesRequest) =>
     http.patch<any, { updated_count: number; media_warnings: string[] }>(`/projects/${pid}/devices/batch-update`, payload),
+  batchCloneDevices: (pid: string, payload: import('@/types/models').BatchCloneDevicesRequest) =>
+    http.post<any, import('@/types/models').BatchCloneDevicesResult>(`/projects/${pid}/devices/batch-clone`, payload),
+  batchConfigureChassisCards: (pid: string, payload: import('@/types/models').BatchChassisCardsRequest) =>
+    http.post<any, import('@/types/models').BatchChassisCardsResult>(
+      `/projects/${pid}/devices/batch-chassis-cards`,
+      payload
+    ),
   configureChassisCards: (pid: string, deviceId: string, slots: { slot_no: string; card_template_id: string }[]) =>
     http.put<any, ProjectDevice>(`/projects/${pid}/devices/${deviceId}/chassis-cards`, { slots }),
   patchPositions: (
@@ -358,12 +367,16 @@ export const api = {
   exportTableXLSX: async (
     pid: string,
     tab: string,
-    filters?: { keyword?: string; usage?: string; oob_only_missing?: boolean }
+    filters?: import('@/types/models').TableExportQuery
   ) => {
     const params: Record<string, string | boolean> = { tab }
-    if (filters?.keyword) params.keyword = filters.keyword
-    if (filters?.usage) params.usage = filters.usage
-    if (filters?.oob_only_missing) params.oob_only_missing = true
+    if (filters) {
+      for (const [k, v] of Object.entries(filters)) {
+        if (v !== undefined && v !== null && v !== '' && v !== false) {
+          params[k] = v
+        }
+      }
+    }
     const resp = await axios.get(`/api/v1/projects/${pid}/export/table`, {
       params,
       responseType: 'blob'

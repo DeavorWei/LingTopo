@@ -1,0 +1,1477 @@
+<template>
+  <div class="ledger-shell">
+    <!-- Toolbar Row 1: 44px KPI Quick Pills + Primary Actions -->
+    <div class="ledger-row1">
+      <div class="kpi-pills">
+        <button
+          v-for="pill in kpiPills"
+          :key="pill.key"
+          class="kpi-pill"
+          :class="{ active: kpiFilter === pill.key, warn: pill.warn && pill.count > 0 }"
+          @click="kpiFilter = pill.key"
+        >
+          <span>{{ pill.label }}</span>
+          <span class="kpi-count tabular-nums">{{ pill.count }}</span>
+        </button>
+      </div>
+
+      <div class="row1-actions">
+        <n-button size="small" type="primary" @click="$emit('create-device')">
+          <template #icon><Plus :size="14" /></template>
+          新增设备
+        </n-button>
+        <n-button size="small" secondary @click="$emit('batch-create')">
+          批量创建
+        </n-button>
+        <n-dropdown trigger="click" :options="ioMenuOptions" @select="handleIOCommand">
+          <n-button size="small" secondary :loading="exporting">
+            导入 / 导出
+            <ChevronDown :size="13" style="margin-left: 4px" />
+          </n-button>
+        </n-dropdown>
+        <n-button size="small" secondary @click="openMgmtIPModal(false)">
+          分配 IP
+        </n-button>
+      </div>
+    </div>
+
+    <!-- Toolbar Row 2: 40px Search/Filter Bar <-> In-Place Batch Action Bar -->
+    <div v-if="selectedRowKeys.length === 0" class="ledger-row2">
+      <div class="filter-controls">
+        <n-input
+          ref="searchInputRef"
+          v-model:value="filters.keyword"
+          size="small"
+          clearable
+          placeholder="搜索主机名 / IP / 型号 / 机柜 / SN (Ctrl+F)..."
+          style="width: 245px"
+        >
+          <template #prefix><Search :size="13" class="text-muted" /></template>
+        </n-input>
+        <n-select
+          v-model:value="filters.region"
+          :options="regionOptions"
+          size="small"
+          clearable
+          placeholder="区域"
+          style="width: 112px"
+        />
+        <n-select
+          v-model:value="filters.room"
+          :options="roomOptions"
+          size="small"
+          clearable
+          placeholder="机房"
+          style="width: 120px"
+        />
+        <n-select
+          v-model:value="filters.category"
+          :options="categoryOptions"
+          size="small"
+          clearable
+          placeholder="设备分类"
+          style="width: 112px"
+        />
+        <n-select
+          v-model:value="filters.form_factor"
+          :options="formFactorOptions"
+          size="small"
+          clearable
+          placeholder="硬件形态"
+          style="width: 108px"
+        />
+        <n-popover trigger="click" placement="bottom-end" :width="260">
+          <template #trigger>
+            <n-button size="small" secondary :type="hasMoreFilters ? 'primary' : 'default'">
+              更多筛选{{ hasMoreFilters ? ' ●' : '' }}
+            </n-button>
+          </template>
+          <div class="more-filter-pop">
+            <div class="mf-lbl">网络层级</div>
+            <n-select v-model:value="filters.tier" :options="tierOptions" size="small" clearable placeholder="全部层级" />
+            <div class="mf-lbl">机柜编号</div>
+            <n-select v-model:value="filters.cabinet" :options="cabinetOptions" size="small" clearable filterable placeholder="全部机柜" />
+            <div class="mf-lbl">设备状态</div>
+            <n-select v-model:value="filters.status" :options="statusOptions" size="small" clearable placeholder="全部状态" />
+          </div>
+        </n-popover>
+        <n-button v-if="hasAnyFilter" size="small" quaternary @click="resetFilters">重置</n-button>
+      </div>
+      <div class="row2-stat tabular-nums">
+        匹配 {{ filteredDevices.length }} / {{ store.devices.length }} 台
+      </div>
+    </div>
+
+    <!-- In-Place Batch Action Bar -->
+    <div v-else class="ledger-row2 batch-active">
+      <div class="batch-left">
+        <strong class="batch-count tabular-nums">已选 {{ selectedRowKeys.length }} 台</strong>
+        <n-button
+          v-if="selectedRowKeys.length < filteredDevices.length"
+          size="tiny"
+          quaternary
+          type="primary"
+          @click="selectedRowKeys = filteredDevices.map((d) => d.id)"
+        >
+          全选当前筛选 ({{ filteredDevices.length }})
+        </n-button>
+        <n-button size="tiny" quaternary @click="selectedRowKeys = []">取消选择</n-button>
+      </div>
+      <div class="batch-right">
+        <n-button size="tiny" secondary type="primary" @click="openBatchAttrModal">
+          批量修改属性
+        </n-button>
+        <n-dropdown trigger="click" :options="batchCanvasOptions" @select="handleBatchCanvasAction">
+          <n-button size="tiny" secondary>
+            放入/移出画布 <ChevronDown :size="12" style="margin-left: 2px" />
+          </n-button>
+        </n-dropdown>
+        <n-button size="tiny" secondary @click="openMgmtIPModal(true)">
+          分配管理 IP
+        </n-button>
+        <n-tooltip trigger="hover" :disabled="canBatchChassisCards">
+          <template #trigger>
+            <n-button
+              size="tiny"
+              secondary
+              :disabled="!canBatchChassisCards"
+              @click="openBatchChassisModal"
+            >
+              批量配板卡
+            </n-button>
+          </template>
+          请仅勾选同型号模板的框式设备后再使用批量配板卡
+        </n-tooltip>
+        <n-button size="tiny" secondary @click="openBatchCloneModal">
+          批量克隆
+        </n-button>
+        <n-button size="tiny" secondary type="error" :loading="batchDeleting" @click="confirmBatchDelete">
+          批量删除
+        </n-button>
+      </div>
+    </div>
+
+    <!-- Main Full-Viewport Data Table -->
+    <div class="ledger-table-wrap">
+      <n-data-table
+        v-model:checked-row-keys="selectedRowKeys"
+        :columns="columns"
+        :data="pagedDevices"
+        :row-key="(r: ProjectDevice) => r.id"
+        :row-props="rowProps"
+        size="small"
+        striped
+        :bordered="true"
+        :scroll-x="1480"
+        flex-height
+        style="height: 100%"
+      />
+    </div>
+
+    <!-- Compact 32px Footer -->
+    <div class="ledger-footer">
+      <span class="footer-note tabular-nums">
+        共 {{ store.devices.length }} 台设备，当前筛选命中 {{ filteredDevices.length }} 台 · 双击或点击行在右侧查看完整属性/板卡/端口
+      </span>
+      <n-pagination
+        v-model:page="page"
+        v-model:page-size="pageSize"
+        :item-count="filteredDevices.length"
+        :page-sizes="[50, 100, 200]"
+        show-size-picker
+        size="small"
+      />
+    </div>
+
+    <!-- 1. Extended Batch Update Modal -->
+    <n-modal
+      v-model:show="batchAttrVisible"
+      preset="card"
+      :title="`批量修改选中的 ${selectedRowKeys.length} 台设备属性`"
+      style="width: min(640px, 94vw)"
+      :mask-closable="false"
+    >
+      <n-form label-placement="top" size="small">
+        <div class="modal-sec-tip">仅勾选修改的字段才会更新；空机柜/下架选项可单独或随迁移动作生效。</div>
+        <n-grid :cols="2" :x-gap="12">
+          <n-form-item-gi label="区域">
+            <div class="chk-field">
+              <n-checkbox v-model:checked="batchAttr.applyRegion" />
+              <n-select v-model:value="batchAttr.region" :disabled="!batchAttr.applyRegion" :options="regionOptions" filterable tag clearable style="flex: 1" />
+            </div>
+          </n-form-item-gi>
+          <n-form-item-gi label="机房">
+            <div class="chk-field">
+              <n-checkbox v-model:checked="batchAttr.applyRoom" />
+              <n-select v-model:value="batchAttr.room" :disabled="!batchAttr.applyRoom" :options="roomOptions" filterable tag clearable style="flex: 1" />
+            </div>
+          </n-form-item-gi>
+          <n-form-item-gi label="机柜">
+            <div class="chk-field">
+              <n-checkbox v-model:checked="batchAttr.applyCabinet" :disabled="batchAttr.clearRack" />
+              <n-select v-model:value="batchAttr.cabinet" :disabled="!batchAttr.applyCabinet || batchAttr.clearRack" :options="cabinetOptions" filterable tag clearable style="flex: 1" />
+            </div>
+          </n-form-item-gi>
+          <n-form-item-gi label="网络层级">
+            <div class="chk-field">
+              <n-checkbox v-model:checked="batchAttr.applyTier" />
+              <n-select v-model:value="batchAttr.tier" :disabled="!batchAttr.applyTier" :options="tierOptions" filterable tag clearable style="flex: 1" />
+            </div>
+          </n-form-item-gi>
+          <n-form-item-gi label="设备角色">
+            <div class="chk-field">
+              <n-checkbox v-model:checked="batchAttr.applyRole" />
+              <n-input v-model:value="batchAttr.role" :disabled="!batchAttr.applyRole" placeholder="新角色" style="flex: 1" />
+            </div>
+          </n-form-item-gi>
+          <n-form-item-gi label="设备状态">
+            <div class="chk-field">
+              <n-checkbox v-model:checked="batchAttr.applyStatus" />
+              <n-select v-model:value="batchAttr.status" :disabled="!batchAttr.applyStatus" :options="statusOptions" style="flex: 1" />
+            </div>
+          </n-form-item-gi>
+          <n-form-item-gi label="占用 U 高">
+            <div class="chk-field">
+              <n-checkbox v-model:checked="batchAttr.applyUHeight" />
+              <n-input-number v-model:value="batchAttr.uHeight" :disabled="!batchAttr.applyUHeight" :min="1" :max="48" style="flex: 1" />
+            </div>
+          </n-form-item-gi>
+          <n-form-item-gi label="功耗 (W) / 重量 (kg)">
+            <div class="chk-field">
+              <n-checkbox v-model:checked="batchAttr.applyPower" />
+              <n-input-number v-model:value="batchAttr.powerW" :disabled="!batchAttr.applyPower" :min="0" placeholder="W" style="width: 92px" />
+              <n-checkbox v-model:checked="batchAttr.applyWeight" style="margin-left: 6px" />
+              <n-input-number v-model:value="batchAttr.weightKg" :disabled="!batchAttr.applyWeight" :min="0" :step="0.5" placeholder="kg" style="width: 92px" />
+            </div>
+          </n-form-item-gi>
+        </n-grid>
+
+        <n-form-item label="画布节点底色">
+          <div class="chk-field">
+            <n-checkbox v-model:checked="batchAttr.applyColor" />
+            <div class="color-dots-row" :class="{ disabled: !batchAttr.applyColor }">
+              <button
+                v-for="p in NODE_COLOR_PRESETS"
+                :key="p.label"
+                type="button"
+                class="c-dot"
+                :class="{ active: batchAttr.canvasColor === p.value }"
+                :style="{ background: p.preview }"
+                :disabled="!batchAttr.applyColor"
+                @click="batchAttr.canvasColor = p.value"
+              />
+            </div>
+          </div>
+        </n-form-item>
+
+        <div class="rack-flags-box">
+          <n-checkbox v-model:checked="batchAttr.clearRack">下架（清空所属机柜并清除起始 U 位）</n-checkbox>
+          <n-checkbox v-model:checked="batchAttr.clearUStart" :disabled="batchAttr.clearRack">仅清空起始 U 位（保留机柜编号）</n-checkbox>
+          <n-checkbox v-model:checked="batchAttr.clearUStartOnMove">跨机房/机柜迁移若原 U 位冲突，自动清空 U 位避免中断</n-checkbox>
+        </div>
+      </n-form>
+      <template #footer>
+        <div class="modal-footer-end">
+          <n-button size="small" @click="batchAttrVisible = false">取消</n-button>
+          <n-button size="small" type="primary" :loading="savingBatchAttr" @click="submitBatchAttr">确认批量修改</n-button>
+        </div>
+      </template>
+    </n-modal>
+
+    <!-- 2. Management IP Allocation Modal with Dry-Run Preview -->
+    <n-modal
+      v-model:show="ipModalVisible"
+      preset="card"
+      :title="ipForm.useSelection ? `为已选 ${selectedRowKeys.length} 台设备分配管理 IP` : '自动顺序分配设备管理 IP'"
+      style="width: min(740px, 95vw)"
+      :mask-closable="false"
+    >
+      <n-form label-placement="top" size="small">
+        <n-grid :cols="3" :x-gap="12">
+          <n-form-item-gi label="管理网段 CIDR" required>
+            <n-input v-model:value="ipForm.cidr" placeholder="如 10.10.0.0/24" />
+          </n-form-item-gi>
+          <n-form-item-gi label="起始可用 IP（选填）">
+            <n-input v-model:value="ipForm.startIp" placeholder="留空从首地址开始" />
+          </n-form-item-gi>
+          <n-form-item-gi label="覆盖策略">
+            <div style="display: flex; flex-direction: column; gap: 6px; padding-top: 4px">
+              <n-checkbox v-model:checked="ipForm.overwrite">覆盖已有管理 IP</n-checkbox>
+              <n-checkbox v-if="selectedRowKeys.length > 0" v-model:checked="ipForm.useSelection">仅针对勾选的 {{ selectedRowKeys.length }} 台设备</n-checkbox>
+            </div>
+          </n-form-item-gi>
+        </n-grid>
+      </n-form>
+
+      <div class="ip-preview-bar">
+        <n-button size="small" secondary type="primary" :loading="loadingIpPreview" @click="runIPDryRun">
+          生成分配预览 (Dry-Run)
+        </n-button>
+        <span v-if="ipPreviewResult" class="tabular-nums" style="font-size: 12px; color: #334155">
+          拟分配 <strong style="color: #16a34a">{{ ipPreviewResult.assigned_count }}</strong> 台，跳过 <strong>{{ ipPreviewResult.skipped_count }}</strong> 台
+        </span>
+      </div>
+
+      <n-data-table
+        v-if="ipPreviewResult"
+        :columns="ipPreviewColumns"
+        :data="ipPreviewResult.items || ipPreviewResult.assignments"
+        :row-key="(r: AllocateMgmtIPItem) => r.device_id"
+        size="small"
+        striped
+        :bordered="true"
+        :max-height="260"
+        style="margin-top: 8px"
+      />
+
+      <template #footer>
+        <div class="modal-footer-end">
+          <n-button size="small" @click="ipModalVisible = false">取消</n-button>
+          <n-button
+            size="small"
+            type="primary"
+            :loading="committingIP"
+            :disabled="!ipForm.cidr.trim()"
+            @click="commitIPAllocation"
+          >
+            {{ ipPreviewResult ? `确认写入 ${ipPreviewResult.assigned_count} 台 IP` : '确认顺序分配' }}
+          </n-button>
+        </div>
+      </template>
+    </n-modal>
+
+    <!-- 3. Batch Chassis Cards Modal -->
+    <n-modal
+      v-model:show="batchChassisVisible"
+      preset="card"
+      :title="`批量配置框式板卡（已选 ${selectedRowKeys.length} 台 · ${batchChassisSample?.model || ''}）`"
+      style="width: min(680px, 94vw)"
+      :mask-closable="false"
+    >
+      <div class="chassis-batch-head">
+        <n-select v-model:value="batchFillCardId" :options="linecardOptions" placeholder="选择板卡型号" size="small" style="flex: 1" />
+        <n-button size="small" type="primary" secondary :disabled="!batchFillCardId" @click="fillAllBatchSlots">
+          应用至全部槽位
+        </n-button>
+      </div>
+      <div class="chassis-slot-grid">
+        <div v-for="sr in batchSlotRows" :key="sr.slot_no" class="chassis-slot-cell">
+          <strong class="mono">Slot {{ sr.slot_no }}</strong>
+          <n-select
+            v-model:value="sr.card_template_id"
+            :options="linecardOptions"
+            clearable
+            size="small"
+            placeholder="-- 空槽位 --"
+            style="flex: 1"
+          />
+        </div>
+      </div>
+      <template #footer>
+        <div class="modal-footer-end">
+          <n-button size="small" @click="batchChassisVisible = false">取消</n-button>
+          <n-button size="small" type="primary" :loading="savingBatchChassis" @click="submitBatchChassis">
+            保存至所选 {{ selectedRowKeys.length }} 台设备
+          </n-button>
+        </div>
+      </template>
+    </n-modal>
+
+    <!-- 4. Batch Clone Modal -->
+    <n-modal
+      v-model:show="batchCloneVisible"
+      preset="card"
+      :title="`批量克隆选中的 ${selectedRowKeys.length} 台设备`"
+      style="width: min(440px, 92vw)"
+      :mask-closable="false"
+    >
+      <n-form label-placement="top" size="small">
+        <n-form-item label="每台克隆份数 (1~20，单次总量 ≤ 100 台)">
+          <n-input-number v-model:value="cloneForm.countPerDevice" :min="1" :max="20" style="width: 100%" />
+        </n-form-item>
+        <n-checkbox v-model:checked="cloneForm.placeOnCanvas">克隆后自动放入拓扑画布（已清空 SN、管理 IP 与 U 位）</n-checkbox>
+      </n-form>
+      <template #footer>
+        <div class="modal-footer-end">
+          <n-button size="small" @click="batchCloneVisible = false">取消</n-button>
+          <n-button size="small" type="primary" :loading="savingBatchClone" @click="submitBatchClone">
+            确认克隆 {{ selectedRowKeys.length * cloneForm.countPerDevice }} 台设备
+          </n-button>
+        </div>
+      </template>
+    </n-modal>
+  </div>
+</template>
+
+<script setup lang="ts">
+import { ref, reactive, computed, watch, onMounted, onBeforeUnmount, onActivated, h } from 'vue'
+import {
+  NButton,
+  NInput,
+  NInputNumber,
+  NSelect,
+  NDataTable,
+  NPagination,
+  NDropdown,
+  NPopover,
+  NModal,
+  NForm,
+  NFormItem,
+  NFormItemGi,
+  NGrid,
+  NCheckbox,
+  NTag,
+  NTooltip,
+  useMessage,
+  useDialog,
+  useNotification,
+  type DataTableColumns
+} from 'naive-ui'
+import { Plus, Search, ChevronDown } from 'lucide-vue-next'
+import { useWorkspaceStore } from '@/stores/workspace'
+import { api } from '@/api/client'
+import { NODE_COLOR_PRESETS } from '@/utils/canvas_theme'
+import type {
+  AllocateMgmtIPItem,
+  AllocateMgmtIPResult,
+  DeviceStatus,
+  ProjectDevice
+} from '@/types/models'
+
+const emit = defineEmits<{
+  (e: 'create-device'): void
+  (e: 'batch-create'): void
+  (e: 'import-excel'): void
+  (e: 'change-template', dev: ProjectDevice): void
+  (e: 'locate-canvas', dev: ProjectDevice): void
+  (e: 'locate-rack', dev: ProjectDevice): void
+}>()
+
+const store = useWorkspaceStore()
+const message = useMessage()
+const dialog = useDialog()
+const notification = useNotification()
+
+const searchInputRef = ref<any>(null)
+const selectedRowKeys = ref<string[]>([])
+const page = ref(1)
+const pageSize = ref(100)
+const exporting = ref(false)
+const batchDeleting = ref(false)
+
+type KPIKey = 'all' | 'new' | 'reused_relocated' | 'chassis_unready' | 'unracked' | 'u_conflict' | 'off_canvas'
+const kpiFilter = ref<KPIKey>('all')
+
+const filters = reactive({
+  keyword: '',
+  region: null as string | null,
+  room: null as string | null,
+  category: null as string | null,
+  form_factor: null as string | null,
+  tier: null as string | null,
+  cabinet: null as string | null,
+  status: null as DeviceStatus | null
+})
+
+const kpiPills = computed(() => {
+  const devs = store.devices
+  return [
+    { key: 'all' as KPIKey, label: '全部', count: devs.length, warn: false },
+    { key: 'new' as KPIKey, label: '新增', count: devs.filter((d) => d.status === 'new').length, warn: false },
+    {
+      key: 'reused_relocated' as KPIKey,
+      label: '利旧/搬迁',
+      count: devs.filter((d) => d.status === 'reused' || d.status === 'relocated').length,
+      warn: false
+    },
+    {
+      key: 'chassis_unready' as KPIKey,
+      label: '待配卡',
+      count: devs.filter((d) => d.form_factor === 'chassis' && !d.chassis_ready).length,
+      warn: true
+    },
+    {
+      key: 'unracked' as KPIKey,
+      label: '未落柜',
+      count: devs.filter((d) => !d.cabinet?.trim() || d.u_start == null || d.u_start <= 0).length,
+      warn: true
+    },
+    { key: 'u_conflict' as KPIKey, label: 'U冲突', count: devs.filter((d) => d.u_conflict).length, warn: true },
+    { key: 'off_canvas' as KPIKey, label: '未入图', count: devs.filter((d) => !d.on_canvas).length, warn: false }
+  ]
+})
+
+const categoryOptions = [
+  { label: 'Switch (交换机)', value: 'Switch' },
+  { label: 'Firewall (防火墙)', value: 'Firewall' },
+  { label: 'Router (路由器)', value: 'Router' },
+  { label: 'Server (服务器)', value: 'Server' },
+  { label: 'Storage (存储)', value: 'Storage' },
+  { label: 'Accessory (附件)', value: 'Accessory' },
+  { label: 'Other (其他)', value: 'Other' }
+]
+const formFactorOptions = [
+  { label: '盒式设备', value: 'fixed' },
+  { label: '框式机框', value: 'chassis' }
+]
+const statusOptions: { label: string; value: DeviceStatus }[] = [
+  { label: '新增 (新购)', value: 'new' },
+  { label: '利旧 (现有)', value: 'reused' },
+  { label: '搬迁', value: 'relocated' },
+  { label: '替换退网', value: 'retired' }
+]
+const tierOptions = [
+  { label: '出口', value: '出口' },
+  { label: '防火墙', value: '防火墙' },
+  { label: '路由器', value: '路由器' },
+  { label: '核心', value: '核心' },
+  { label: '汇聚', value: '汇聚' },
+  { label: '接入', value: '接入' },
+  { label: 'TOR', value: 'TOR' },
+  { label: '服务器', value: '服务器' },
+  { label: '存储', value: '存储' }
+]
+
+const regionOptions = computed(() => store.uniqueRegions.map((r) => ({ label: r, value: r })))
+const roomOptions = computed(() => store.uniqueRooms.map((r) => ({ label: r, value: r })))
+const cabinetOptions = computed(() => store.uniqueCabinets.map((c) => ({ label: c, value: c })))
+
+const hasMoreFilters = computed(() => Boolean(filters.tier || filters.cabinet || filters.status))
+const hasAnyFilter = computed(
+  () =>
+    kpiFilter.value !== 'all' ||
+    Boolean(
+      filters.keyword.trim() ||
+        filters.region ||
+        filters.room ||
+        filters.category ||
+        filters.form_factor ||
+        hasMoreFilters.value
+    )
+)
+
+function resetFilters() {
+  kpiFilter.value = 'all'
+  filters.keyword = ''
+  filters.region = null
+  filters.room = null
+  filters.category = null
+  filters.form_factor = null
+  filters.tier = null
+  filters.cabinet = null
+  filters.status = null
+  page.value = 1
+}
+
+const filteredDevices = computed(() => {
+  const kw = filters.keyword.trim().toLowerCase()
+  return store.devices.filter((d) => {
+    if (kpiFilter.value === 'new' && d.status !== 'new') return false
+    if (kpiFilter.value === 'reused_relocated' && d.status !== 'reused' && d.status !== 'relocated') return false
+    if (kpiFilter.value === 'chassis_unready' && !(d.form_factor === 'chassis' && !d.chassis_ready)) return false
+    if (kpiFilter.value === 'unracked' && Boolean(d.cabinet?.trim() && d.u_start != null && d.u_start > 0)) return false
+    if (kpiFilter.value === 'u_conflict' && !d.u_conflict) return false
+    if (kpiFilter.value === 'off_canvas' && d.on_canvas) return false
+
+    if (filters.region && (d.region.trim() || '默认区域') !== filters.region) return false
+    if (filters.room && d.room.trim() !== filters.room) return false
+    if (filters.category && d.category !== filters.category) return false
+    if (filters.form_factor && d.form_factor !== filters.form_factor) return false
+    if (filters.tier && d.tier !== filters.tier) return false
+    if (filters.cabinet && d.cabinet.trim() !== filters.cabinet) return false
+    if (filters.status && d.status !== filters.status) return false
+
+    if (!kw) return true
+    return (
+      d.hostname.toLowerCase().includes(kw) ||
+      d.model.toLowerCase().includes(kw) ||
+      d.mgmt_ip.toLowerCase().includes(kw) ||
+      d.serial_no.toLowerCase().includes(kw) ||
+      d.region.toLowerCase().includes(kw) ||
+      d.room.toLowerCase().includes(kw) ||
+      d.cabinet.toLowerCase().includes(kw) ||
+      d.role.toLowerCase().includes(kw) ||
+      (d.tier || '').toLowerCase().includes(kw)
+    )
+  })
+})
+
+watch(filteredDevices, () => {
+  const maxPage = Math.max(1, Math.ceil(filteredDevices.value.length / pageSize.value))
+  if (page.value > maxPage) page.value = maxPage
+})
+
+watch(
+  () => store.devices,
+  (list) => {
+    const valid = new Set(list.map((d) => d.id))
+    selectedRowKeys.value = selectedRowKeys.value.filter((id) => valid.has(id))
+  }
+)
+
+const pagedDevices = computed(() => {
+  const start = (page.value - 1) * pageSize.value
+  return filteredDevices.value.slice(start, start + pageSize.value)
+})
+
+function consumeIncomingIntent() {
+  if (store.activeView !== 'devices') return
+  const intent = store.consumeViewIntent()
+  if (!intent) return
+  if (intent.deviceFilterPreset) {
+    const p = intent.deviceFilterPreset
+    if (p.keyword !== undefined) filters.keyword = p.keyword
+    if (p.kpi !== undefined) kpiFilter.value = (p.kpi as KPIKey) || 'all'
+    if (p.room !== undefined) filters.room = p.room || null
+    if (p.cabinet !== undefined) filters.cabinet = p.cabinet || null
+  }
+  if (intent.openInspectorDeviceId) {
+    void store.openInspector(intent.openInspectorDeviceId, intent.inspectorTab || 'info')
+  }
+}
+
+watch(() => store.activeView, consumeIncomingIntent)
+onActivated(consumeIncomingIntent)
+
+function onCtrlF(ev: KeyboardEvent) {
+  if (store.activeView !== 'devices') return
+  if ((ev.ctrlKey || ev.metaKey) && ev.key.toLowerCase() === 'f') {
+    ev.preventDefault()
+    searchInputRef.value?.focus?.()
+  }
+}
+
+onMounted(() => {
+  consumeIncomingIntent()
+  window.addEventListener('keydown', onCtrlF)
+})
+onBeforeUnmount(() => {
+  window.removeEventListener('keydown', onCtrlF)
+})
+
+// --- Row Menu & Single Direct Delete ---
+function rowProps(row: ProjectDevice) {
+  return {
+    style: 'cursor: pointer',
+    onClick: (ev: MouseEvent) => {
+      const target = ev.target as HTMLElement | null
+      if (target?.closest('.n-checkbox, button, .n-button, .n-dropdown')) return
+      void store.openInspector(row.id, 'info')
+    }
+  }
+}
+
+async function placeSingleOrListToCanvas(devs: ProjectDevice[]) {
+  const pid = store.currentProject?.id
+  if (!pid || devs.length === 0) return
+  const ready = devs.filter((d) => d.form_factor !== 'chassis' || d.chassis_ready)
+  const skipped = devs.length - ready.length
+  if (ready.length === 0) {
+    message.warning('所选均为未配置板卡的框式设备，请先配板卡后再放入画布')
+    return
+  }
+  const existingOnCanvas = store.devices.filter((d) => d.on_canvas).length
+  const patches = ready.map((d, i) => {
+    const idx = existingOnCanvas + i
+    return {
+      id: d.id,
+      on_canvas: true,
+      canvas_x: d.canvas_x > 0 ? d.canvas_x : 120 + (idx % 6) * 210,
+      canvas_y: d.canvas_y > 0 ? d.canvas_y : 120 + Math.floor(idx / 6) * 145
+    }
+  })
+  try {
+    await api.patchPositions(pid, patches)
+    await store.reloadProjectAll()
+    message.success(
+      skipped > 0
+        ? `已将 ${ready.length} 台设备放入画布（自动跳过 ${skipped} 台未配板卡框式设备）`
+        : `已将 ${ready.length} 台设备放入画布`
+    )
+  } catch (e: any) {
+    message.error(e.message)
+  }
+}
+
+async function removeFromCanvasWithUndo(devs: ProjectDevice[]) {
+  const pid = store.currentProject?.id
+  const onCanvasDevs = devs.filter((d) => d.on_canvas)
+  if (!pid || onCanvasDevs.length === 0) {
+    message.info('所选设备当前均不在画布上')
+    return
+  }
+  const removePatches = onCanvasDevs.map((d) => ({ id: d.id, on_canvas: false, canvas_x: d.canvas_x, canvas_y: d.canvas_y }))
+  const undoPatches = onCanvasDevs.map((d) => ({ id: d.id, on_canvas: true, canvas_x: d.canvas_x, canvas_y: d.canvas_y }))
+  try {
+    await api.patchPositions(pid, removePatches)
+    await store.reloadProjectAll()
+  } catch (e: any) {
+    message.error(e.message)
+    return
+  }
+  const notif = notification.info({
+    title: '已移出画布（台账与连线保留）',
+    content: `已将 ${onCanvasDevs.length} 台设备移出画布。`,
+    duration: 6000,
+    keepAliveOnHover: true,
+    action: () =>
+      h(
+        NButton,
+        {
+          text: true,
+          type: 'primary',
+          onClick: async () => {
+            notif.destroy()
+            try {
+              await api.patchPositions(pid, undoPatches)
+              await store.reloadProjectAll()
+              message.success('已撤销移出画布')
+            } catch (e: any) {
+              message.error(e.message)
+            }
+          }
+        },
+        { default: () => '撤销移出' }
+      )
+  })
+}
+
+async function cloneSingleDevice(dev: ProjectDevice) {
+  if (!store.currentProject) return
+  try {
+    const cloned = await api.cloneDevice(store.currentProject.id, dev.id, 40, 40)
+    await store.reloadProjectAll()
+    message.success(`已克隆设备 [${cloned.hostname}]`)
+    void store.openInspector(cloned.id, 'info')
+  } catch (e: any) {
+    message.error(e.message)
+  }
+}
+
+async function deleteSingleDeviceDirect(dev: ProjectDevice) {
+  const pid = store.currentProject?.id
+  if (!pid) return
+  try {
+    const res = await api.deleteDevice(pid, dev.id)
+    selectedRowKeys.value = selectedRowKeys.value.filter((id) => id !== dev.id)
+    if (store.inspectorDeviceId === dev.id) void store.closeInspector(true)
+    await store.reloadProjectAll()
+    const notif = notification.success({
+      title: `已删除 ${res.hostname || dev.hostname}`,
+      content: res.deleted_link_count > 0 ? `同步清理 ${res.deleted_link_count} 条关联连线，移入回收站。` : '已移入回收站。',
+      duration: 6000,
+      keepAliveOnHover: true,
+      action: res.recycle_id
+        ? () =>
+            h(
+              NButton,
+              {
+                text: true,
+                type: 'primary',
+                onClick: async () => {
+                  notif.destroy()
+                  try {
+                    await api.restoreRecycleBinItem(pid, res.recycle_id)
+                    await store.reloadProjectAll()
+                    message.success(`已撤销删除并恢复 [${dev.hostname}]`)
+                  } catch (e: any) {
+                    message.error(e.message)
+                  }
+                }
+              },
+              { default: () => '立即撤销' }
+            )
+        : undefined
+    })
+  } catch (e: any) {
+    message.error(e.message)
+  }
+}
+
+function rowMoreOptions(row: ProjectDevice) {
+  const opts: { label: string; key: string; type?: string }[] = []
+  if (row.on_canvas) {
+    opts.push({ label: '在拓扑画布定位', key: 'locate_canvas' })
+    opts.push({ label: '移出画布 (保留台账)', key: 'remove_canvas' })
+  } else {
+    opts.push({ label: '智能放入拓扑画布', key: 'place_canvas' })
+  }
+  opts.push({ label: '定位至机柜立面', key: 'locate_rack' })
+  if (row.form_factor === 'chassis') {
+    opts.push({ label: '配置槽位板卡', key: 'config_chassis' })
+  }
+  opts.push({ label: '更换机型 (端口迁移)', key: 'change_template' })
+  opts.push({ label: '克隆此设备', key: 'clone' })
+  opts.push({ type: 'divider', key: 'd1', label: '' })
+  opts.push({ label: '删除设备 (入回收站)', key: 'delete_direct' })
+  return opts
+}
+
+function handleRowMoreSelect(row: ProjectDevice, key: string) {
+  if (key === 'locate_canvas') emit('locate-canvas', row)
+  else if (key === 'place_canvas') void placeSingleOrListToCanvas([row])
+  else if (key === 'remove_canvas') void removeFromCanvasWithUndo([row])
+  else if (key === 'locate_rack') emit('locate-rack', row)
+  else if (key === 'config_chassis') void store.openInspector(row.id, 'chassis')
+  else if (key === 'change_template') emit('change-template', row)
+  else if (key === 'clone') void cloneSingleDevice(row)
+  else if (key === 'delete_direct') void deleteSingleDeviceDirect(row)
+}
+
+const statusLabelMap: Record<DeviceStatus, { label: string; type: 'info' | 'default' | 'warning' | 'error' }> = {
+  new: { label: '新增', type: 'info' },
+  reused: { label: '利旧', type: 'default' },
+  relocated: { label: '搬迁', type: 'warning' },
+  retired: { label: '退网', type: 'error' }
+}
+
+const columns: DataTableColumns<ProjectDevice> = [
+  { type: 'selection', width: 40, fixed: 'left' },
+  {
+    title: '设备名称',
+    key: 'hostname',
+    width: 175,
+    fixed: 'left',
+    ellipsis: { tooltip: true },
+    render: (row) => h('strong', { class: 'mono' }, row.hostname)
+  },
+  {
+    title: '分类 / 形态',
+    key: 'category',
+    width: 108,
+    render: (row) => `${row.category}·${row.form_factor === 'chassis' ? '框式' : '盒式'}`
+  },
+  { title: '厂商', key: 'vendor', width: 78, ellipsis: { tooltip: true } },
+  { title: '设备型号', key: 'model', width: 145, ellipsis: { tooltip: true } },
+  { title: '层级 / 角色', key: 'tier', width: 120, ellipsis: { tooltip: true }, render: (r) => [r.tier, r.role].filter(Boolean).join(' · ') || '-' },
+  {
+    title: '状态',
+    key: 'status',
+    width: 68,
+    align: 'center',
+    render: (row) => {
+      const m = statusLabelMap[row.status] || statusLabelMap.new
+      return h(NTag, { size: 'tiny', type: m.type, bordered: false }, { default: () => m.label })
+    }
+  },
+  {
+    title: '机房 / 机柜 / U位',
+    key: 'location',
+    width: 195,
+    render: (row) => {
+      const loc = [row.room, row.cabinet].filter(Boolean).join(' / ') || '未设机房'
+      const u = row.u_range_text || '未填U'
+      return h('span', { class: row.u_conflict ? 'u-bad-text' : '' }, `${loc} · ${u}${row.u_conflict ? ' ⚠' : ''}`)
+    }
+  },
+  { title: 'U高', key: 'u_height', width: 52, align: 'center', render: (r) => `${r.u_height}U` },
+  { title: '管理 IP', key: 'mgmt_ip', width: 122, render: (r) => h('span', { class: 'mono' }, r.mgmt_ip || '-') },
+  {
+    title: '端口占用',
+    key: 'ports',
+    width: 82,
+    align: 'center',
+    render: (r) => `${r.used_ports}/${r.total_ports}`
+  },
+  {
+    title: '画布',
+    key: 'on_canvas',
+    width: 72,
+    align: 'center',
+    render: (r) =>
+      r.on_canvas
+        ? h(NTag, { size: 'tiny', type: 'success', bordered: false }, { default: () => '已入图' })
+        : r.form_factor === 'chassis' && !r.chassis_ready
+          ? h(NTag, { size: 'tiny', type: 'warning', bordered: false }, { default: () => '待配卡' })
+          : h('span', { style: 'color:#94a3b8;font-size:11.5px' }, '未入图')
+  },
+  {
+    title: '操作',
+    key: 'actions',
+    width: 145,
+    fixed: 'right',
+    align: 'center',
+    render: (row) => {
+      const needsCards = row.form_factor === 'chassis' && !row.chassis_ready
+      return h('div', { class: 'row-ops-cell', onClick: (e: MouseEvent) => e.stopPropagation() }, [
+        needsCards
+          ? h(NButton, { text: true, size: 'tiny', type: 'warning', onClick: () => void store.openInspector(row.id, 'chassis') }, { default: () => '配板卡' })
+          : h(NButton, { text: true, size: 'tiny', type: 'primary', onClick: () => void store.openInspector(row.id, 'info') }, { default: () => '编辑' }),
+        needsCards
+          ? h(NButton, { text: true, size: 'tiny', type: 'primary', onClick: () => void store.openInspector(row.id, 'info') }, { default: () => '编辑' })
+          : h(NButton, { text: true, size: 'tiny', type: 'info', onClick: () => void store.openInspector(row.id, 'ports') }, { default: () => '端口' }),
+        h(
+          NDropdown,
+          { trigger: 'click', options: rowMoreOptions(row), onSelect: (k: string) => handleRowMoreSelect(row, k) },
+          { default: () => h(NButton, { text: true, size: 'tiny' }, { default: () => '更多▾' }) }
+        )
+      ])
+    }
+  }
+]
+
+// --- I/O Menu (Template / Import / Filtered Export) ---
+const ioMenuOptions = [
+  { label: '下载设备 Excel 标准导入模板', key: 'template' },
+  { label: '上传 Excel 增量合并导入', key: 'import' },
+  { type: 'divider', key: 'd1', label: '' },
+  { label: '导出当前筛选结果 (.xlsx)', key: 'export_xlsx' }
+]
+
+async function handleIOCommand(key: string) {
+  if (!store.currentProject) return
+  if (key === 'template') {
+    await api.downloadExcelTemplate(store.currentProject.id)
+  } else if (key === 'import') {
+    emit('import-excel')
+  } else if (key === 'export_xlsx') {
+    exporting.value = true
+    try {
+      await api.exportTableXLSX(store.currentProject.id, 'devices', {
+        keyword: filters.keyword.trim() || undefined,
+        region: filters.region || undefined,
+        room: filters.room || undefined,
+        cabinet: filters.cabinet || undefined,
+        category: filters.category || undefined,
+        form_factor: filters.form_factor || undefined,
+        tier: filters.tier || undefined,
+        status: filters.status || undefined,
+        kpi_preset: kpiFilter.value !== 'all' ? kpiFilter.value : undefined
+      })
+      message.success('已按当前筛选条件导出设备台账 .xlsx')
+    } catch (e: any) {
+      message.error(e.message)
+    } finally {
+      exporting.value = false
+    }
+  }
+}
+
+// --- 6 Batch Loops ---
+const batchCanvasOptions = [
+  { label: '批量智能放入拓扑画布', key: 'place' },
+  { label: '批量移出拓扑画布 (保留台账)', key: 'remove' }
+]
+function handleBatchCanvasAction(key: string) {
+  const devs = store.devices.filter((d) => selectedRowKeys.value.includes(d.id))
+  if (key === 'place') void placeSingleOrListToCanvas(devs)
+  else if (key === 'remove') void removeFromCanvasWithUndo(devs)
+}
+
+// 1. Batch Delete with preview + 6s undo
+async function confirmBatchDelete() {
+  const pid = store.currentProject?.id
+  if (!pid || selectedRowKeys.value.length === 0) return
+  const ids = [...selectedRowKeys.value]
+  batchDeleting.value = true
+  try {
+    const prev = await api.previewBatchDeleteDevices(pid, ids)
+    dialog.warning({
+      title: `确认批量删除 ${prev.device_count} 台设备？`,
+      content: `其中 ${prev.devices_with_links} 台存在连线，共将清理 ${prev.affected_link_count} 条关联连线并一起移入同一回收站批次。`,
+      positiveText: `确认删除 (${prev.device_count} 台)`,
+      negativeText: '取消',
+      onPositiveClick: async () => {
+        try {
+          const res = await api.batchDeleteDevices(pid, ids)
+          selectedRowKeys.value = []
+          await store.reloadProjectAll()
+          const notif = notification.success({
+            title: '批量删除完成',
+            content: res.summary,
+            duration: 6000,
+            keepAliveOnHover: true,
+            action: () =>
+              h(
+                NButton,
+                {
+                  text: true,
+                  type: 'primary',
+                  onClick: async () => {
+                    notif.destroy()
+                    try {
+                      const rest = await api.restoreRecycleBatch(pid, res.batch_id)
+                      await store.reloadProjectAll()
+                      message.success(rest.message || '已撤销整批删除')
+                    } catch (e: any) {
+                      message.error(e.message)
+                    }
+                  }
+                },
+                { default: () => '立即撤销整批' }
+              )
+          })
+        } catch (err: any) {
+          message.error(err?.message || '批量删除设备失败')
+        }
+      }
+    })
+  } catch (e: any) {
+    message.error(e.message)
+  } finally {
+    batchDeleting.value = false
+  }
+}
+
+// 2. Batch Update Attributes
+const batchAttrVisible = ref(false)
+const savingBatchAttr = ref(false)
+const batchAttr = reactive({
+  applyRegion: false,
+  region: null as string | null,
+  applyRoom: false,
+  room: null as string | null,
+  applyCabinet: false,
+  cabinet: null as string | null,
+  applyTier: false,
+  tier: null as string | null,
+  applyRole: false,
+  role: '',
+  applyStatus: false,
+  status: 'new' as DeviceStatus,
+  applyUHeight: false,
+  uHeight: 1,
+  applyPower: false,
+  powerW: 0,
+  applyWeight: false,
+  weightKg: 0,
+  applyColor: false,
+  canvasColor: '',
+  clearRack: false,
+  clearUStart: false,
+  clearUStartOnMove: true
+})
+
+function openBatchAttrModal() {
+  batchAttr.applyRegion = false
+  batchAttr.applyRoom = false
+  batchAttr.applyCabinet = false
+  batchAttr.applyTier = false
+  batchAttr.applyRole = false
+  batchAttr.applyStatus = false
+  batchAttr.applyUHeight = false
+  batchAttr.applyPower = false
+  batchAttr.applyWeight = false
+  batchAttr.applyColor = false
+  batchAttr.clearRack = false
+  batchAttr.clearUStart = false
+  batchAttr.clearUStartOnMove = true
+  batchAttrVisible.value = true
+}
+
+async function submitBatchAttr() {
+  if (!store.currentProject) return
+  const payload: any = {
+    device_ids: selectedRowKeys.value,
+    clear_rack: batchAttr.clearRack,
+    clear_u_start: batchAttr.clearUStart,
+    clear_u_start_on_move: batchAttr.clearUStartOnMove
+  }
+  if (batchAttr.applyRegion) payload.region = batchAttr.region || ''
+  if (batchAttr.applyRoom) payload.room = batchAttr.room || ''
+  if (batchAttr.applyCabinet && !batchAttr.clearRack) payload.cabinet = batchAttr.cabinet || ''
+  if (batchAttr.applyTier) payload.tier = batchAttr.tier || ''
+  if (batchAttr.applyRole) payload.role = batchAttr.role || ''
+  if (batchAttr.applyStatus) payload.status = batchAttr.status
+  if (batchAttr.applyUHeight) payload.u_height = batchAttr.uHeight || 1
+  if (batchAttr.applyPower) payload.power_w = batchAttr.powerW || 0
+  if (batchAttr.applyWeight) payload.weight_kg = batchAttr.weightKg || 0
+  if (batchAttr.applyColor) payload.canvas_color = batchAttr.canvasColor || ''
+
+  savingBatchAttr.value = true
+  try {
+    const res = await api.batchUpdateDevices(store.currentProject.id, payload)
+    batchAttrVisible.value = false
+    await store.reloadProjectAll()
+    message.success(`已批量更新 ${res.updated_count} 台设备`)
+    if (res.media_warnings?.length) {
+      notification.warning({ title: '跨机房介质提示', content: res.media_warnings.join('；'), duration: 8000 })
+    }
+  } catch (e: any) {
+    message.error(e.message)
+  } finally {
+    savingBatchAttr.value = false
+  }
+}
+
+// 3. Allocate Mgmt IP with Dry-Run Preview
+const ipModalVisible = ref(false)
+const loadingIpPreview = ref(false)
+const committingIP = ref(false)
+const ipPreviewResult = ref<AllocateMgmtIPResult | null>(null)
+const ipForm = reactive({
+  cidr: '',
+  startIp: '',
+  overwrite: false,
+  useSelection: false
+})
+
+const ipPreviewColumns: DataTableColumns<AllocateMgmtIPItem> = [
+  { title: '设备名称', key: 'hostname', width: 170, render: (r) => h('strong', { class: 'mono' }, r.hostname) },
+  { title: '原管理 IP', key: 'old_mgmt_ip', width: 130, render: (r) => r.old_mgmt_ip || '-' },
+  {
+    title: '操作',
+    key: 'action',
+    width: 85,
+    render: (r) =>
+      r.action === 'skip'
+        ? h(NTag, { size: 'tiny', type: 'default', bordered: false }, { default: () => '跳过' })
+        : h(NTag, { size: 'tiny', type: 'success', bordered: false }, { default: () => '拟分配' })
+  },
+  {
+    title: '拟分配 IP / 跳过原因',
+    key: 'result',
+    render: (r) => (r.action === 'skip' ? h('span', { style: 'color:#64748b' }, r.reason || '跳过') : h('strong', { class: 'mono', style: 'color:#15803d' }, r.mgmt_ip))
+  }
+]
+
+function openMgmtIPModal(fromSelection: boolean) {
+  ipForm.cidr = store.projectSettings.mgmt_subnet_cidr || '10.10.0.0/24'
+  ipForm.startIp = ''
+  ipForm.overwrite = false
+  ipForm.useSelection = fromSelection && selectedRowKeys.value.length > 0
+  ipPreviewResult.value = null
+  ipModalVisible.value = true
+}
+
+async function runIPDryRun() {
+  if (!store.currentProject) return
+  loadingIpPreview.value = true
+  try {
+    ipPreviewResult.value = await api.allocateMgmtIP(store.currentProject.id, {
+      cidr: ipForm.cidr.trim(),
+      start_ip: ipForm.startIp.trim(),
+      device_ids: ipForm.useSelection ? selectedRowKeys.value : undefined,
+      overwrite: ipForm.overwrite,
+      dry_run: true
+    })
+  } catch (e: any) {
+    message.error(e.message)
+  } finally {
+    loadingIpPreview.value = false
+  }
+}
+
+async function commitIPAllocation() {
+  if (!store.currentProject) return
+  committingIP.value = true
+  try {
+    const res = await api.allocateMgmtIP(store.currentProject.id, {
+      cidr: ipForm.cidr.trim(),
+      start_ip: ipForm.startIp.trim(),
+      device_ids: ipForm.useSelection ? selectedRowKeys.value : undefined,
+      overwrite: ipForm.overwrite,
+      dry_run: false
+    })
+    ipModalVisible.value = false
+    await store.reloadProjectAll()
+    message.success(`已成功分配 ${res.assigned_count} 台管理 IP（跳过 ${res.skipped_count} 台）`)
+  } catch (e: any) {
+    message.error(e.message)
+  } finally {
+    committingIP.value = false
+  }
+}
+
+// 4. Batch Chassis Cards (same-template chassis devices)
+const selectedDevicesList = computed(() => store.devices.filter((d) => selectedRowKeys.value.includes(d.id)))
+const canBatchChassisCards = computed(() => {
+  const list = selectedDevicesList.value
+  if (list.length === 0) return false
+  const tpl0 = list[0].template_id
+  return list.every((d) => d.form_factor === 'chassis' && d.template_id === tpl0)
+})
+const batchChassisSample = computed(() => selectedDevicesList.value[0] || null)
+const batchChassisVisible = ref(false)
+const savingBatchChassis = ref(false)
+const batchFillCardId = ref<string | null>(null)
+const batchSlotRows = ref<{ slot_no: string; card_template_id: string | null }[]>([])
+const linecardOptions = computed(() =>
+  store.linecards.map((c) => ({ label: `${c.card_model} (${c.total_ports}口)`, value: c.id }))
+)
+
+function openBatchChassisModal() {
+  const sample = batchChassisSample.value
+  if (!sample) return
+  const slots = sample.lpu_slots?.length ? sample.lpu_slots : ['1', '2', '3', '4']
+  const existingMap: Record<string, string> = {}
+  for (const cc of sample.chassis_cards || []) existingMap[cc.slot_no] = cc.card_template_id
+  batchSlotRows.value = slots.map((s) => ({ slot_no: s, card_template_id: existingMap[s] || null }))
+  batchFillCardId.value = store.linecards[0]?.id || null
+  batchChassisVisible.value = true
+}
+
+function fillAllBatchSlots() {
+  if (!batchFillCardId.value) return
+  for (const r of batchSlotRows.value) r.card_template_id = batchFillCardId.value
+}
+
+async function submitBatchChassis() {
+  if (!store.currentProject) return
+  savingBatchChassis.value = true
+  try {
+    const slots = batchSlotRows.value
+      .filter((r) => Boolean(r.card_template_id))
+      .map((r) => ({ slot_no: r.slot_no, card_template_id: r.card_template_id! }))
+    const res = await api.batchConfigureChassisCards(store.currentProject.id, {
+      device_ids: selectedRowKeys.value,
+      slots
+    })
+    batchChassisVisible.value = false
+    await store.reloadProjectAll()
+    message.success(`已为 ${res.updated_count} 台框式设备统一配置板卡并展开端口`)
+  } catch (e: any) {
+    message.error(e.message)
+  } finally {
+    savingBatchChassis.value = false
+  }
+}
+
+// 5. Batch Clone
+const batchCloneVisible = ref(false)
+const savingBatchClone = ref(false)
+const cloneForm = reactive({ countPerDevice: 1, placeOnCanvas: false })
+function openBatchCloneModal() {
+  cloneForm.countPerDevice = 1
+  cloneForm.placeOnCanvas = false
+  batchCloneVisible.value = true
+}
+async function submitBatchClone() {
+  if (!store.currentProject) return
+  savingBatchClone.value = true
+  try {
+    const res = await api.batchCloneDevices(store.currentProject.id, {
+      device_ids: selectedRowKeys.value,
+      count_per_device: cloneForm.countPerDevice,
+      place_on_canvas: cloneForm.placeOnCanvas
+    })
+    batchCloneVisible.value = false
+    await store.reloadProjectAll()
+    message.success(`已批量克隆生成 ${res.cloned_count} 台设备`)
+  } catch (e: any) {
+    message.error(e.message)
+  } finally {
+    savingBatchClone.value = false
+  }
+}
+</script>
+
+<style scoped>
+.ledger-shell {
+  height: 100%;
+  width: 100%;
+  display: flex;
+  flex-direction: column;
+  background: #ffffff;
+  overflow: hidden;
+}
+.ledger-row1 {
+  height: 44px;
+  min-height: 44px;
+  padding: 0 12px;
+  border-bottom: 1px solid #e2e8f0;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.kpi-pills {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  overflow-x: auto;
+}
+.kpi-pill {
+  height: 28px;
+  padding: 0 9px;
+  border-radius: 6px;
+  border: 1px solid #cbd5e1;
+  background: #f8fafc;
+  color: #334155;
+  font-size: 12px;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  cursor: pointer;
+  white-space: nowrap;
+}
+.kpi-pill:hover {
+  background: #eff6ff;
+  border-color: #93c5fd;
+}
+.kpi-pill.active {
+  background: #2563eb;
+  border-color: #2563eb;
+  color: #ffffff;
+  font-weight: 600;
+}
+.kpi-pill.warn:not(.active) {
+  border-color: #fca5a5;
+  background: #fef2f2;
+  color: #b91c1c;
+}
+.kpi-count {
+  font-size: 11px;
+  opacity: 0.9;
+}
+.row1-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+.ledger-row2 {
+  height: 40px;
+  min-height: 40px;
+  padding: 0 12px;
+  border-bottom: 1px solid #e2e8f0;
+  background: #f8fafc;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.ledger-row2.batch-active {
+  background: #eff6ff;
+  border-bottom-color: #93c5fd;
+}
+.filter-controls,
+.batch-left,
+.batch-right {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.row2-stat {
+  font-size: 12px;
+  color: #64748b;
+  white-space: nowrap;
+}
+.batch-count {
+  font-size: 12.5px;
+  color: #1e3a8a;
+}
+.more-filter-pop {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.mf-lbl {
+  font-size: 11.5px;
+  font-weight: 600;
+  color: #475569;
+  margin-top: 2px;
+}
+.ledger-table-wrap {
+  flex: 1;
+  min-height: 0;
+  overflow: hidden;
+}
+.ledger-table-wrap :deep(.n-data-table-th) {
+  height: 36px;
+  padding: 6px 8px;
+  font-size: 12px;
+}
+.ledger-table-wrap :deep(.n-data-table-td) {
+  height: 36px;
+  padding: 4px 8px;
+  font-size: 12.5px;
+}
+.ledger-table-wrap :deep(.row-ops-cell) {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+}
+.ledger-table-wrap :deep(.u-bad-text) {
+  color: #dc2626;
+  font-weight: 600;
+}
+.ledger-footer {
+  height: 32px;
+  min-height: 32px;
+  padding: 0 12px;
+  border-top: 1px solid #e2e8f0;
+  background: #f8fafc;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+.footer-note {
+  font-size: 11.5px;
+  color: #64748b;
+}
+.modal-sec-tip {
+  font-size: 12px;
+  color: #64748b;
+  margin-bottom: 10px;
+}
+.chk-field {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+}
+.color-dots-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.color-dots-row.disabled {
+  opacity: 0.45;
+  pointer-events: none;
+}
+.c-dot {
+  width: 20px;
+  height: 20px;
+  border-radius: 50%;
+  border: 1.5px solid #cbd5e1;
+  cursor: pointer;
+}
+.c-dot.active {
+  border-color: #2563eb;
+  box-shadow: 0 0 0 2px rgba(37, 99, 235, 0.25);
+}
+.rack-flags-box {
+  background: #f8fafc;
+  border: 1px solid #e2e8f0;
+  border-radius: 6px;
+  padding: 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.ip-preview-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin-top: 4px;
+}
+.chassis-batch-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 12px;
+}
+.chassis-slot-grid {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  max-height: 340px;
+  overflow-y: auto;
+}
+.chassis-slot-cell {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 6px 10px;
+  border: 1px solid #e2e8f0;
+  border-radius: 6px;
+}
+.modal-footer-end {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+}
+</style>

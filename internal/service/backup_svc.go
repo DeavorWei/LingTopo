@@ -341,6 +341,12 @@ func SnapshotDeviceToRecycleBinTx(tx *sql.Tx, deviceID string) error {
 
 // SnapshotDeviceToRecycleBinWithBatchTx captures full device + cards + interfaces + attached links with an optional batch_id.
 func SnapshotDeviceToRecycleBinWithBatchTx(tx *sql.Tx, deviceID, batchID string) error {
+	_, _, _, err := SnapshotDeviceToRecycleBinDetailTx(tx, deviceID, batchID)
+	return err
+}
+
+// SnapshotDeviceToRecycleBinDetailTx captures full device + cards + interfaces + attached links and returns the recycle row metadata.
+func SnapshotDeviceToRecycleBinDetailTx(tx *sql.Tx, deviceID, batchID string) (string, string, int, error) {
 	var d recycleDeviceRow
 	var uStart sql.NullInt64
 	err := tx.QueryRow(`
@@ -354,10 +360,10 @@ func SnapshotDeviceToRecycleBinWithBatchTx(tx *sql.Tx, deviceID, batchID string)
 		&d.ChassisReady, &d.OnCanvas, &d.CanvasX, &d.CanvasY, &d.CanvasColor, &d.Remark, &d.CreatedAt, &d.UpdatedAt,
 	)
 	if err == sql.ErrNoRows {
-		return nil
+		return "", "", 0, nil
 	}
 	if err != nil {
-		return err
+		return "", "", 0, err
 	}
 	if uStart.Valid {
 		v := int(uStart.Int64)
@@ -368,13 +374,13 @@ func SnapshotDeviceToRecycleBinWithBatchTx(tx *sql.Tx, deviceID, batchID string)
 
 	cRows, err := tx.Query(`SELECT id, device_id, slot_no, card_template_id, card_model, port_groups_json FROM device_chassis_cards WHERE device_id = ?`, deviceID)
 	if err != nil {
-		return err
+		return "", "", 0, err
 	}
 	for cRows.Next() {
 		var c recycleChassisCardRow
 		if err := cRows.Scan(&c.ID, &c.DeviceID, &c.SlotNo, &c.CardTemplateID, &c.CardModel, &c.PortGroupsJSON); err != nil {
 			cRows.Close()
-			return err
+			return "", "", 0, err
 		}
 		snap.Cards = append(snap.Cards, c)
 	}
@@ -386,7 +392,7 @@ func SnapshotDeviceToRecycleBinWithBatchTx(tx *sql.Tx, deviceID, batchID string)
 		FROM device_interfaces WHERE device_id = ?
 	`, deviceID)
 	if err != nil {
-		return err
+		return "", "", 0, err
 	}
 	for iRows.Next() {
 		var it recycleInterfaceRow
@@ -395,7 +401,7 @@ func SnapshotDeviceToRecycleBinWithBatchTx(tx *sql.Tx, deviceID, batchID string)
 			&it.PortIndex, &it.Connector, &it.PortRate, &it.SupportedRatesJSON, &it.PortRole,
 		); err != nil {
 			iRows.Close()
-			return err
+			return "", "", 0, err
 		}
 		snap.Interfaces = append(snap.Interfaces, it)
 	}
@@ -415,7 +421,7 @@ func SnapshotDeviceToRecycleBinWithBatchTx(tx *sql.Tx, deviceID, batchID string)
 		WHERE l.src_device_id = ? OR l.dst_device_id = ?
 	`, deviceID, deviceID)
 	if err != nil {
-		return err
+		return "", "", 0, err
 	}
 	for lRows.Next() {
 		var lk recycleLinkSnapshot
@@ -428,7 +434,7 @@ func SnapshotDeviceToRecycleBinWithBatchTx(tx *sql.Tx, deviceID, batchID string)
 			&lk.SrcHostname, &lk.SrcPortName, &lk.DstHostname, &lk.DstPortName,
 		); err != nil {
 			lRows.Close()
-			return err
+			return "", "", 0, err
 		}
 		if cl.Valid {
 			v := cl.Float64
@@ -446,7 +452,10 @@ func SnapshotDeviceToRecycleBinWithBatchTx(tx *sql.Tx, deviceID, batchID string)
 		INSERT INTO recycle_bin_items (id, item_type, entity_id, batch_id, title, summary, payload_json, deleted_at)
 		VALUES (?, 'device', ?, ?, ?, ?, ?, ?)
 	`, recID, d.ID, strings.TrimSpace(batchID), d.Hostname, summary, string(payload), now)
-	return err
+	if err != nil {
+		return "", "", 0, err
+	}
+	return recID, d.Hostname, len(snap.Links), nil
 }
 
 // SnapshotLinkToRecycleBinTx captures a physical link snapshot before deletion.

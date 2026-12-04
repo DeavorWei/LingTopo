@@ -64,8 +64,9 @@
         <n-checkbox v-model:checked="cfg.on_canvas">创建后自动排布并放入拓扑画布</n-checkbox>
         <span class="preview-summary">
           共生成 <strong>{{ previewRows.length }}</strong> 台预览，
-          <span v-if="conflictCount > 0" class="warn-txt">存在 {{ conflictCount }} 项名称冲突或 U 越界提示</span>
-          <span v-else class="ok-txt">未检测到重名或越界</span>
+          <span v-if="previewLoading" style="color: #64748b">正在校验目标机柜 U 位...</span>
+          <span v-else-if="conflictCount > 0" class="warn-txt">存在 {{ conflictCount }} 项名称冲突或 U 越界提示</span>
+          <span v-else class="ok-txt">未检测到重名或冲突</span>
         </span>
       </div>
     </n-form>
@@ -87,7 +88,7 @@
         <n-button
           type="primary"
           :loading="saving"
-          :disabled="!cfg.prefix.trim() || previewRows.length === 0 || conflictCount > 0"
+          :disabled="!cfg.prefix.trim() || previewRows.length === 0 || conflictCount > 0 || previewLoading"
           @click="submitBatch"
         >
           确认批量创建 {{ previewRows.length }} 台设备
@@ -98,7 +99,7 @@
 </template>
 
 <script setup lang="ts">
-import { reactive, ref, computed, watch, h } from 'vue'
+import { reactive, ref, computed, watch, onBeforeUnmount, h } from 'vue'
 import {
   NModal,
   NForm,
@@ -116,7 +117,7 @@ import {
 } from 'naive-ui'
 import { api } from '@/api/client'
 import { useWorkspaceStore } from '@/stores/workspace'
-import type { BatchCreateDeviceItem, DeviceStatus } from '@/types/models'
+import type { BatchCreateDeviceItem, BatchCreateDevicesPreview, DeviceStatus } from '@/types/models'
 
 const props = defineProps<{ modelValue: boolean }>()
 const emit = defineEmits<{ (e: 'update:modelValue', v: boolean): void }>()
@@ -124,6 +125,10 @@ const emit = defineEmits<{ (e: 'update:modelValue', v: boolean): void }>()
 const store = useWorkspaceStore()
 const message = useMessage()
 const saving = ref(false)
+const previewLoading = ref(false)
+const serverPreview = ref<BatchCreateDevicesPreview | null>(null)
+let previewTimer: ReturnType<typeof setTimeout> | null = null
+let previewSeq = 0
 
 interface PreviewRow extends BatchCreateDeviceItem {
   idx: number
@@ -224,7 +229,7 @@ function incrementIPv4(baseIP: string, offset: number): string {
   return `${(total >>> 24) & 255}.${(total >>> 16) & 255}.${(total >>> 8) & 255}.${total & 255}`
 }
 
-const previewRows = computed<PreviewRow[]>(() => {
+const baseGeneratedRows = computed<PreviewRow[]>(() => {
   const tpl = store.templates.find((t) => t.id === cfg.template_id)
   const uH = tpl?.u_height || 1
   const existingHosts = new Set(store.devices.map((d) => d.hostname.toLowerCase()))
@@ -261,6 +266,64 @@ const previewRows = computed<PreviewRow[]>(() => {
     })
   }
   return rows
+})
+
+const previewRows = computed<PreviewRow[]>(() => {
+  const base = baseGeneratedRows.value
+  const srv = serverPreview.value
+  if (!srv || srv.rows.length !== base.length) return base
+  return base.map((row, idx) => ({
+    ...row,
+    issue: srv.rows[idx].issue || ''
+  }))
+})
+
+async function refreshServerPreview() {
+  if (!props.modelValue || !store.currentProject || !cfg.template_id || baseGeneratedRows.value.length === 0) {
+    serverPreview.value = null
+    return
+  }
+  const seq = ++previewSeq
+  previewLoading.value = true
+  try {
+    const res = await api.previewBatchCreateDevices(store.currentProject.id, {
+      template_id: cfg.template_id,
+      role: cfg.role || '',
+      tier: cfg.tier || '',
+      status: cfg.status,
+      on_canvas: cfg.on_canvas,
+      items: baseGeneratedRows.value.map(({ idx: _idx, issue: _issue, ...rest }) => rest)
+    })
+    if (seq === previewSeq) {
+      serverPreview.value = res
+    }
+  } catch {
+    if (seq === previewSeq) {
+      serverPreview.value = null
+    }
+  } finally {
+    if (seq === previewSeq) {
+      previewLoading.value = false
+    }
+  }
+}
+
+watch(
+  [() => props.modelValue, () => cfg.template_id, baseGeneratedRows],
+  ([open]) => {
+    if (previewTimer) clearTimeout(previewTimer)
+    if (!open) {
+      serverPreview.value = null
+      return
+    }
+    previewTimer = setTimeout(() => {
+      void refreshServerPreview()
+    }, 200)
+  }
+)
+
+onBeforeUnmount(() => {
+  if (previewTimer) clearTimeout(previewTimer)
 })
 
 const conflictCount = computed(() => previewRows.value.filter((r) => Boolean(r.issue)).length)

@@ -498,6 +498,13 @@ export interface RestoreRecycleResult {
   message: string
 }
 
+export interface DeleteDeviceResult {
+  deleted: boolean
+  recycle_id: string
+  hostname: string
+  deleted_link_count: number
+}
+
 export interface BatchDeleteDevicesPreview {
   device_count: number
   devices_with_links: number
@@ -692,6 +699,27 @@ export interface BatchCreateDevicesResult {
   devices: ProjectDevice[]
 }
 
+export interface BatchCreatePreviewRow {
+  idx: number
+  hostname: string
+  region: string
+  room: string
+  cabinet: string
+  u_start: number | null
+  u_height: number
+  cabinet_total_u: number
+  mgmt_ip: string
+  conflict: boolean
+  issue: string
+}
+
+export interface BatchCreateDevicesPreview {
+  can_create: boolean
+  total_count: number
+  conflict_count: number
+  rows: BatchCreatePreviewRow[]
+}
+
 export interface BatchUpdateDevicesRequest {
   device_ids: string[]
   region?: string
@@ -700,6 +728,39 @@ export interface BatchUpdateDevicesRequest {
   role?: string
   tier?: string
   status?: DeviceStatus
+  clear_rack?: boolean
+  clear_u_start?: boolean
+  clear_u_start_on_move?: boolean
+  u_height?: number
+  power_w?: number
+  weight_kg?: number
+  canvas_color?: string
+}
+
+export interface BatchCloneDevicesRequest {
+  device_ids: string[]
+  count_per_device: number
+  place_on_canvas: boolean
+}
+
+export interface BatchCloneDevicesResult {
+  cloned_count: number
+  devices: ProjectDevice[]
+}
+
+export interface SlotCardConfigInput {
+  slot_no: string
+  card_template_id: string
+}
+
+export interface BatchChassisCardsRequest {
+  device_ids: string[]
+  slots: SlotCardConfigInput[]
+}
+
+export interface BatchChassisCardsResult {
+  updated_count: number
+  devices: ProjectDevice[]
 }
 
 export interface BatchLinkUpdateRequest extends BatchLengthFilter {
@@ -780,12 +841,43 @@ export interface AllocateMgmtIPRequest {
   start_ip?: string
   device_ids?: string[]
   overwrite?: boolean
+  dry_run?: boolean
+}
+
+export interface AllocateMgmtIPItem {
+  device_id: string
+  hostname: string
+  mgmt_ip: string
+  old_mgmt_ip?: string
+  action?: 'assign' | 'skip'
+  reason?: string
 }
 
 export interface AllocateMgmtIPResult {
   assigned_count: number
   skipped_count: number
-  assignments: { device_id: string; hostname: string; mgmt_ip: string }[]
+  dry_run?: boolean
+  assignments: AllocateMgmtIPItem[]
+  items?: AllocateMgmtIPItem[]
+}
+
+export interface TableExportQuery {
+  keyword?: string
+  usage?: string
+  oob_only_missing?: boolean
+  region?: string
+  room?: string
+  cabinet?: string
+  category?: string
+  form_factor?: string
+  tier?: string
+  status?: string
+  on_canvas?: string
+  kpi_preset?: string
+  space_type?: string
+  fiber_type?: string
+  only_missing_length?: boolean
+  only_media_warning?: boolean
 }
 
 export interface ChangeTemplatePortMapping {

@@ -1490,11 +1490,24 @@ func (s *LLDExportService) buildSheet8HealthReport(f *excelize.File, sheet strin
 	freezeTopRow(f, sheet)
 }
 
-// TableExportFilter carries optional C8 table search/filter conditions for ExportTableXLSXFiltered.
+// TableExportFilter carries table search and multi-dimensional filter conditions for ExportTableXLSXFiltered.
 type TableExportFilter struct {
-	Keyword        string
-	UsageFilter    string
-	OOBOnlyMissing bool
+	Keyword           string
+	UsageFilter       string
+	OOBOnlyMissing    bool
+	Region            string
+	Room              string
+	Cabinet           string
+	Category          string
+	FormFactor        string
+	Tier              string
+	Status            string
+	OnCanvas          string
+	KPIPreset         string
+	SpaceType         string
+	FiberType         string
+	OnlyMissingLength bool
+	OnlyMediaWarning  bool
 }
 
 // ExportTableXLSX exports a single BottomTablesDrawer tab ("devices" | "links" | "optics" | "cables" | "oob") as a formatted .xlsx file (C5).
@@ -1525,16 +1538,38 @@ func (s *LLDExportService) ExportTableXLSXFiltered(projectID, tab string, flt Ta
 		if lErr != nil {
 			return nil, "", lErr
 		}
-		if kw != "" || (usageFlt != "" && usageFlt != "all") {
+		roomFlt := strings.TrimSpace(flt.Room)
+		spaceFlt := strings.ToLower(strings.TrimSpace(flt.SpaceType))
+		fiberFlt := strings.TrimSpace(flt.FiberType)
+		hasLinkFlt := kw != "" || (usageFlt != "" && usageFlt != "all") || roomFlt != "" ||
+			(spaceFlt != "" && spaceFlt != "all") || fiberFlt != "" ||
+			flt.OnlyMissingLength || flt.OnlyMediaWarning
+		if hasLinkFlt {
 			filtered := make([]model.ProjectLink, 0, len(links))
 			for _, l := range links {
 				if usageFlt != "" && usageFlt != "all" && strings.ToLower(l.LinkUsage) != usageFlt {
+					continue
+				}
+				if roomFlt != "" && strings.TrimSpace(l.SrcRoom) != roomFlt && strings.TrimSpace(l.DstRoom) != roomFlt {
+					continue
+				}
+				if spaceFlt != "" && spaceFlt != "all" && strings.ToLower(l.SpaceType) != spaceFlt {
+					continue
+				}
+				if fiberFlt != "" && strings.TrimSpace(l.FiberType) != fiberFlt {
+					continue
+				}
+				if flt.OnlyMissingLength && l.CableLength != nil {
+					continue
+				}
+				if flt.OnlyMediaWarning && strings.TrimSpace(l.MediaWarning) == "" {
 					continue
 				}
 				if kw != "" {
 					hay := strings.ToLower(strings.Join([]string{
 						l.SrcHostname, l.DstHostname, l.SrcPortName, l.DstPortName,
 						l.SrcOpticType, l.DstOpticType, l.FiberType, l.LinkGroup, l.Remark,
+						l.SrcRoom, l.DstRoom, l.SrcCabinet, l.DstCabinet,
 					}, " "))
 					if !strings.Contains(hay, kw) {
 						continue
@@ -1607,15 +1642,82 @@ func (s *LLDExportService) ExportTableXLSXFiltered(projectID, tab string, flt Ta
 		if dErr != nil {
 			return nil, "", dErr
 		}
-		if kw != "" {
+		regFlt := strings.TrimSpace(flt.Region)
+		rmFlt := strings.TrimSpace(flt.Room)
+		cabFlt := strings.TrimSpace(flt.Cabinet)
+		catFlt := strings.ToLower(strings.TrimSpace(flt.Category))
+		ffFlt := strings.ToLower(strings.TrimSpace(flt.FormFactor))
+		tierFlt := strings.ToLower(strings.TrimSpace(flt.Tier))
+		stFlt := strings.ToLower(strings.TrimSpace(flt.Status))
+		ocFlt := strings.ToLower(strings.TrimSpace(flt.OnCanvas))
+		kpiFlt := strings.ToLower(strings.TrimSpace(flt.KPIPreset))
+		hasDevFlt := kw != "" || regFlt != "" || rmFlt != "" || cabFlt != "" ||
+			catFlt != "" || ffFlt != "" || tierFlt != "" || stFlt != "" || ocFlt != "" || kpiFlt != ""
+		if hasDevFlt {
 			filteredDevs := make([]model.ProjectDevice, 0, len(devices))
 			for _, d := range devices {
-				hay := strings.ToLower(strings.Join([]string{
-					d.Hostname, d.Model, d.MgmtIP, d.Region, d.Room, d.Cabinet, d.Tier, d.Role, d.SerialNo, d.Remark,
-				}, " "))
-				if strings.Contains(hay, kw) {
-					filteredDevs = append(filteredDevs, d)
+				if regFlt != "" && emptyFallback(strings.TrimSpace(d.Region), "默认区域") != emptyFallback(regFlt, "默认区域") {
+					continue
 				}
+				if rmFlt != "" && strings.TrimSpace(d.Room) != rmFlt {
+					continue
+				}
+				if cabFlt != "" && strings.TrimSpace(d.Cabinet) != cabFlt {
+					continue
+				}
+				if catFlt != "" && strings.ToLower(strings.TrimSpace(d.Category)) != catFlt {
+					continue
+				}
+				if ffFlt != "" && strings.ToLower(strings.TrimSpace(d.FormFactor)) != ffFlt {
+					continue
+				}
+				if tierFlt != "" && strings.ToLower(strings.TrimSpace(d.Tier)) != tierFlt {
+					continue
+				}
+				if stFlt != "" && strings.ToLower(strings.TrimSpace(d.Status)) != stFlt {
+					continue
+				}
+				if ocFlt == "true" && !d.OnCanvas {
+					continue
+				}
+				if ocFlt == "false" && d.OnCanvas {
+					continue
+				}
+				switch kpiFlt {
+				case "new":
+					if d.Status != "new" {
+						continue
+					}
+				case "reused_relocated":
+					if d.Status != "reused" && d.Status != "relocated" {
+						continue
+					}
+				case "chassis_unready":
+					if !(d.FormFactor == "chassis" && !d.ChassisReady) {
+						continue
+					}
+				case "unracked":
+					if strings.TrimSpace(d.Cabinet) != "" && d.UStart != nil && *d.UStart > 0 {
+						continue
+					}
+				case "u_conflict":
+					if !d.UConflict {
+						continue
+					}
+				case "off_canvas":
+					if d.OnCanvas {
+						continue
+					}
+				}
+				if kw != "" {
+					hay := strings.ToLower(strings.Join([]string{
+						d.Hostname, d.Model, d.MgmtIP, d.Region, d.Room, d.Cabinet, d.Tier, d.Role, d.SerialNo, d.Remark,
+					}, " "))
+					if !strings.Contains(hay, kw) {
+						continue
+					}
+				}
+				filteredDevs = append(filteredDevs, d)
 			}
 			devices = filteredDevs
 		}

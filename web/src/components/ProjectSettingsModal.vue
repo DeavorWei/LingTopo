@@ -203,12 +203,9 @@
               v-model:value="mgmtSubnetCIDR"
               size="small"
               clearable
-              placeholder="例如：10.10.0.0/24"
+              placeholder="例如：10.10.0.0/24（如需执行 IP 批量分配请前往「设备管理」视图）"
               style="flex: 1"
             />
-            <n-button size="small" secondary type="primary" :loading="allocatingIP" @click="quickAllocateMgmtIP">
-              按此网段分配空缺管理 IP
-            </n-button>
           </div>
         </section>
 
@@ -375,7 +372,6 @@ const healthRuleCatalog = [
 const disabledHealthRules = ref<string[]>([])
 const hostnameRegex = ref('')
 const mgmtSubnetCIDR = ref('')
-const allocatingIP = ref(false)
 const autoRoundCableLength = ref(false)
 const stdLengthsText = reactive<Record<string, string>>({
   dac: '1,2,3,5,7',
@@ -391,29 +387,6 @@ function parseLengthNums(raw: string): number[] {
     .map((x) => Number(x.trim()))
     .filter((n) => !Number.isNaN(n) && n > 0)
     .sort((a, b) => a - b)
-}
-
-async function quickAllocateMgmtIP() {
-  if (!effectivePid.value) return
-  if (!mgmtSubnetCIDR.value.trim()) {
-    message.warning('请先填写默认管理网段 CIDR（例如 10.10.0.0/24）')
-    return
-  }
-  allocatingIP.value = true
-  try {
-    const res = await api.allocateMgmtIP(effectivePid.value, {
-      cidr: mgmtSubnetCIDR.value.trim(),
-      overwrite: false
-    })
-    if (store.currentProject?.id === effectivePid.value) {
-      await store.reloadProjectAll()
-    }
-    message.success(`管理 IP 分配完成：新增分配 ${res.assigned_count} 台，跳过已有/退网设备 ${res.skipped_count} 台`)
-  } catch (e: any) {
-    message.error(e.message)
-  } finally {
-    allocatingIP.value = false
-  }
 }
 
 function toggleHealthRule(ruleId: string, enabled: boolean) {

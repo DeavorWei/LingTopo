@@ -21,6 +21,24 @@ import type {
   SystemInfo
 } from '@/types/models'
 
+export type WorkspaceViewKey = 'topology' | 'devices' | 'links' | 'racks' | 'bom' | 'settings'
+export type InspectorTabKey = 'info' | 'chassis' | 'ports'
+
+export interface WorkspaceViewIntent {
+  focusDeviceId?: string
+  openInspectorDeviceId?: string
+  inspectorTab?: InspectorTabKey
+  deviceFilterPreset?: { keyword?: string; kpi?: string; room?: string; cabinet?: string }
+  linkSubTab?: 'links' | 'ports' | 'oob'
+  onlyMissingLength?: boolean
+  onlyMediaWarning?: boolean
+  openEditLinkId?: string
+  openBatchLinkModal?: boolean
+  rackRoom?: string
+  highlightCabinetId?: string
+  settingsTab?: 'meta' | 'space' | 'rules' | 'health'
+}
+
 export const useWorkspaceStore = defineStore('workspace', () => {
   const systemInfo = ref<SystemInfo | null>(null)
   const projects = ref<ProjectRegistry[]>([])
@@ -64,6 +82,13 @@ export const useWorkspaceStore = defineStore('workspace', () => {
   // UI selection & display toggles
   const selectedDeviceId = ref<string | null>(null)
   const selectedDeviceIds = ref<string[]>([])
+  const activeView = ref<WorkspaceViewKey>('topology')
+  const pendingIntent = ref<WorkspaceViewIntent | null>(null)
+  const inspectorVisible = ref<boolean>(false)
+  const inspectorDeviceId = ref<string | null>(null)
+  const inspectorTab = ref<InspectorTabKey>('info')
+  let inspectorLeaveGuard: (() => Promise<boolean>) | null = null
+
   const savedAggMode =
     typeof window !== 'undefined' ? window.localStorage.getItem('lingtopo_agg_links') === '1' : false
   const aggregateLinksMode = ref<boolean>(savedAggMode)
@@ -75,6 +100,73 @@ export const useWorkspaceStore = defineStore('workspace', () => {
   const selectedDevice = computed(() =>
     devices.value.find((d) => d.id === selectedDeviceId.value) || null
   )
+  const inspectorDevice = computed(() =>
+    devices.value.find((d) => d.id === inspectorDeviceId.value) || null
+  )
+
+  function registerInspectorLeaveGuard(fn: (() => Promise<boolean>) | null) {
+    inspectorLeaveGuard = fn
+  }
+
+  async function openInspector(deviceId: string, tab: InspectorTabKey = 'info'): Promise<boolean> {
+    if (
+      inspectorVisible.value &&
+      inspectorDeviceId.value &&
+      inspectorDeviceId.value !== deviceId &&
+      inspectorLeaveGuard
+    ) {
+      const ok = await inspectorLeaveGuard()
+      if (!ok) return false
+    }
+    inspectorDeviceId.value = deviceId
+    selectedDeviceId.value = deviceId
+    inspectorTab.value = tab
+    inspectorVisible.value = true
+    return true
+  }
+
+  async function closeInspector(force = false): Promise<boolean> {
+    if (!force && inspectorVisible.value && inspectorLeaveGuard) {
+      const ok = await inspectorLeaveGuard()
+      if (!ok) return false
+    }
+    inspectorVisible.value = false
+    inspectorDeviceId.value = null
+    return true
+  }
+
+  async function navigateToView(view: WorkspaceViewKey, intent?: WorkspaceViewIntent): Promise<boolean> {
+    const switchingView = view !== activeView.value
+    const targetOpenId = intent?.openInspectorDeviceId
+    const changingInspector =
+      inspectorVisible.value &&
+      inspectorDeviceId.value &&
+      (switchingView ? targetOpenId !== inspectorDeviceId.value : Boolean(targetOpenId && targetOpenId !== inspectorDeviceId.value))
+    if (changingInspector && inspectorLeaveGuard) {
+      const ok = await inspectorLeaveGuard()
+      if (!ok) return false
+    }
+
+    activeView.value = view
+    pendingIntent.value = intent ? { ...intent } : null
+
+    if (targetOpenId) {
+      inspectorDeviceId.value = targetOpenId
+      selectedDeviceId.value = targetOpenId
+      inspectorTab.value = intent?.inspectorTab || 'info'
+      inspectorVisible.value = true
+    } else if (switchingView) {
+      inspectorVisible.value = false
+      inspectorDeviceId.value = null
+    }
+    return true
+  }
+
+  function consumeViewIntent(): WorkspaceViewIntent | null {
+    const val = pendingIntent.value
+    pendingIntent.value = null
+    return val
+  }
 
   const uConflictCount = computed(() => devices.value.filter((d) => d.u_conflict).length)
 
@@ -209,6 +301,12 @@ export const useWorkspaceStore = defineStore('workspace', () => {
       const proj = await api.getProject(projectId, true)
       currentProject.value = proj
       selectedDeviceId.value = null
+      selectedDeviceIds.value = []
+      activeView.value = 'topology'
+      pendingIntent.value = null
+      inspectorVisible.value = false
+      inspectorDeviceId.value = null
+      inspectorTab.value = 'info'
       await reloadProjectAll(projectId)
       sendWSSubscribe(projectId)
       feLogger.info('workspace', `Entered project ${proj.name} (${proj.id})`)
@@ -221,6 +319,11 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     currentProject.value = null
     selectedDeviceId.value = null
     selectedDeviceIds.value = []
+    activeView.value = 'topology'
+    pendingIntent.value = null
+    inspectorVisible.value = false
+    inspectorDeviceId.value = null
+    inspectorTab.value = 'info'
     devices.value = []
     links.value = []
     racks.value = []
@@ -254,6 +357,10 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     const snap = await api.getProjectSnapshot(targetId)
     if (snap.project) currentProject.value = snap.project
     devices.value = snap.devices || []
+    if (inspectorVisible.value && inspectorDeviceId.value && !devices.value.some((d) => d.id === inspectorDeviceId.value)) {
+      inspectorVisible.value = false
+      inspectorDeviceId.value = null
+    }
     links.value = snap.links || []
     racks.value = snap.racks || []
     bom.value = snap.bom || null
@@ -290,6 +397,10 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     }
     if (onlyPositions) {
       devices.value = (await api.listDevices(pid)) || []
+      if (inspectorVisible.value && inspectorDeviceId.value && !devices.value.some((d) => d.id === inspectorDeviceId.value)) {
+        inspectorVisible.value = false
+        inspectorDeviceId.value = null
+      }
       return
     }
     if (onlyProject) {
@@ -396,6 +507,12 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     selectedDeviceId,
     selectedDeviceIds,
     selectedDevice,
+    activeView,
+    pendingIntent,
+    inspectorVisible,
+    inspectorDeviceId,
+    inspectorTab,
+    inspectorDevice,
     aggregateLinksMode,
     loadingProject,
     uConflictCount,
@@ -408,6 +525,11 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     openProject,
     closeCurrentProject,
     refreshCurrentProjectMeta,
-    reloadProjectAll
+    reloadProjectAll,
+    registerInspectorLeaveGuard,
+    openInspector,
+    closeInspector,
+    navigateToView,
+    consumeViewIntent
   }
 })

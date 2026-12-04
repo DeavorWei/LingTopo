@@ -4,11 +4,11 @@
       <div class="tab-pills">
         <button
           class="pill-btn"
-          :class="{ active: activeTab === 'devices' }"
-          @click="switchTab('devices')"
+          title="前往独立设备管理视图"
+          @click="$emit('goto-devices')"
         >
           <Server :size="13" />
-          <span>设备位置台账</span>
+          <span>设备管理 (Alt+2) →</span>
           <span class="pill-count tabular-nums">{{ store.devices.length }}</span>
           <span v-if="store.uConflictCount > 0" class="badge-err tabular-nums">U冲突 {{ store.uConflictCount }}</span>
         </button>
@@ -105,43 +105,9 @@
           </n-button>
         </template>
 
-        <template v-if="!collapsed && activeTab === 'devices'">
-          <n-button
-            v-if="selectedDeviceRowIds.length > 0"
-            size="small"
-            secondary
-            type="primary"
-            @click="openBatchDevUpdateModal"
-          >
-            批量修改设备 ({{ selectedDeviceRowIds.length }})
-          </n-button>
-          <n-button
-            v-if="selectedDeviceRowIds.length > 0"
-            size="small"
-            secondary
-            type="error"
-            :loading="batchDeletingDevices"
-            @click="confirmBatchDeleteDevices"
-          >
-            批量删除 ({{ selectedDeviceRowIds.length }})
-          </n-button>
-          <n-button size="small" secondary @click="openAllocateIPModal(false)">
-            自动分配管理 IP
-          </n-button>
-          <n-input
-            v-model:value="deviceSearch"
-            size="small"
-            clearable
-            placeholder="过滤设备/机房/机柜..."
-            style="width: 155px"
-          >
-            <template #prefix><Search :size="13" class="text-muted" /></template>
-          </n-input>
-        </template>
-
         <template v-if="!collapsed && activeTab === 'oob'">
-          <n-button size="small" secondary @click="openAllocateIPModal(false)">
-            自动分配管理 IP
+          <n-button size="small" secondary @click="$emit('goto-devices')">
+            前往设备管理分配 IP →
           </n-button>
           <n-checkbox v-model:checked="oobOnlyMissing" size="small">仅显示未接入带外</n-checkbox>
         </template>
@@ -179,24 +145,7 @@
     </div>
 
     <div v-show="!collapsed" class="drawer-content">
-      <!-- Tab 1: Devices Table -->
-      <n-data-table
-        v-if="activeTab === 'devices'"
-        v-model:checked-row-keys="selectedDeviceRowIds"
-        :columns="deviceColumns"
-        :data="filteredDevices"
-        :row-key="(r: ProjectDevice) => r.id"
-        size="small"
-        striped
-        :bordered="true"
-        :scroll-x="1440"
-        :max-height="tableBodyMaxHeight"
-        :row-props="deviceRowProps"
-        flex-height
-        style="height: 100%"
-      />
-
-      <!-- Tab 2: Physical Links Matrix -->
+      <!-- Tab 1: Physical Links Matrix -->
       <n-data-table
         v-if="activeTab === 'links'"
         v-model:checked-row-keys="selectedLinkIds"
@@ -285,7 +234,7 @@
         </div>
       </div>
 
-      <!-- Tab 5: C8 Out-of-Band Management Coverage -->
+      <!-- Tab 4: Out-of-Band Management Coverage -->
       <n-data-table
         v-if="activeTab === 'oob'"
         :columns="oobColumns"
@@ -299,72 +248,11 @@
         style="height: 100%"
       />
     </div>
-
-    <!-- Batch Edit Selected Devices Modal -->
-    <n-modal v-model:show="batchDevModalVisible" preset="card" :title="`批量修改选中的 ${selectedDeviceRowIds.length} 台设备`" style="width: min(560px, 94vw)">
-      <n-form label-placement="top" size="small">
-        <n-grid :cols="2" :x-gap="12">
-          <n-form-item-gi>
-            <template #label><n-checkbox v-model:checked="batchDevForm.applyRegion">修改区域</n-checkbox></template>
-            <n-select v-model:value="batchDevForm.region" :disabled="!batchDevForm.applyRegion" :options="regionOptions" filterable tag clearable />
-          </n-form-item-gi>
-          <n-form-item-gi>
-            <template #label><n-checkbox v-model:checked="batchDevForm.applyRoom">修改机房</n-checkbox></template>
-            <n-select v-model:value="batchDevForm.room" :disabled="!batchDevForm.applyRoom" :options="roomOptions" filterable tag clearable />
-          </n-form-item-gi>
-          <n-form-item-gi>
-            <template #label><n-checkbox v-model:checked="batchDevForm.applyCabinet">修改机柜</n-checkbox></template>
-            <n-input v-model:value="batchDevForm.cabinet" :disabled="!batchDevForm.applyCabinet" placeholder="如 A02" clearable />
-          </n-form-item-gi>
-          <n-form-item-gi>
-            <template #label><n-checkbox v-model:checked="batchDevForm.applyRole">修改角色</n-checkbox></template>
-            <n-input v-model:value="batchDevForm.role" :disabled="!batchDevForm.applyRole" placeholder="如 接入交换机" clearable />
-          </n-form-item-gi>
-          <n-form-item-gi>
-            <template #label><n-checkbox v-model:checked="batchDevForm.applyTier">修改网络层级</n-checkbox></template>
-            <n-select v-model:value="batchDevForm.tier" :disabled="!batchDevForm.applyTier" :options="tierOptions" clearable />
-          </n-form-item-gi>
-          <n-form-item-gi>
-            <template #label><n-checkbox v-model:checked="batchDevForm.applyStatus">修改状态</n-checkbox></template>
-            <n-select v-model:value="batchDevForm.status" :disabled="!batchDevForm.applyStatus" :options="statusOptions" />
-          </n-form-item-gi>
-        </n-grid>
-      </n-form>
-      <template #footer>
-        <div class="modal-footer-end">
-          <n-button @click="batchDevModalVisible = false">取消</n-button>
-          <n-button type="primary" :loading="savingBatchDev" @click="submitBatchDevUpdate">确认批量修改</n-button>
-        </div>
-      </template>
-    </n-modal>
-
-    <!-- Auto-allocate Mgmt IP Modal -->
-    <n-modal v-model:show="allocIPVisible" preset="card" title="自动顺序分配设备管理 IP" style="width: min(480px, 92vw)">
-      <n-form :model="allocIPForm" label-placement="top" @submit.prevent="submitAllocateMgmtIP">
-        <n-form-item label="目标管理网段 CIDR" required>
-          <n-input v-model:value="allocIPForm.cidr" placeholder="如 10.10.0.0/24" />
-        </n-form-item>
-        <n-form-item label="起始 IP (选填，默认从网段第一个可用主机开始)">
-          <n-input v-model:value="allocIPForm.start_ip" placeholder="如 10.10.0.10" clearable />
-        </n-form-item>
-        <n-form-item :show-feedback="false">
-          <n-checkbox v-model:checked="allocIPForm.overwrite">
-            覆盖已有管理 IP（默认跳过已配置 IP 的设备与退网设备）
-          </n-checkbox>
-        </n-form-item>
-      </n-form>
-      <template #footer>
-        <div class="modal-footer-end">
-          <n-button @click="allocIPVisible = false">取消</n-button>
-          <n-button type="primary" :loading="allocatingIP" @click="submitAllocateMgmtIP">立即分配</n-button>
-        </div>
-      </template>
-    </n-modal>
   </div>
 </template>
 
 <script setup lang="ts">
-import { ref, reactive, computed, h, watch } from 'vue'
+import { ref, computed, h, watch } from 'vue'
 import {
   NInput,
   NButton,
@@ -373,11 +261,6 @@ import {
   NTooltip,
   NSelect,
   NCheckbox,
-  NModal,
-  NForm,
-  NFormItem,
-  NFormItemGi,
-  NGrid,
   useMessage,
   useDialog,
   useNotification,
@@ -404,7 +287,6 @@ import type {
   CablePurchaseBOMItem,
   CrossCabinetRouteItem,
   CrossRoomRouteItem,
-  DeviceStatus,
   OpticsBOMItem,
   OpticsDeviceDetailItem,
   ProjectDevice,
@@ -412,15 +294,12 @@ import type {
 } from '@/types/models'
 
 const emit = defineEmits<{
-  (e: 'edit-device', dev: ProjectDevice): void
-  (e: 'change-template', dev: ProjectDevice): void
-  (e: 'config-chassis', dev: ProjectDevice): void
   (e: 'create-link'): void
   (e: 'create-mgmt-link', devId: string): void
   (e: 'edit-link', link: ProjectLink): void
   (e: 'batch-length-selected', ids: string[]): void
   (e: 'restore-topology'): void
-  (e: 'focus-device', deviceId: string): void
+  (e: 'goto-devices'): void
 }>()
 
 const store = useWorkspaceStore()
@@ -436,8 +315,7 @@ function loadDrawerPrefs() {
     if (!raw) return { tab: 'links' as const, collapsed: false, height: 270 }
     const p = JSON.parse(raw)
     return {
-      tab: (['devices', 'links', 'optics', 'cables', 'oob'].includes(p.tab) ? p.tab : 'links') as
-        | 'devices'
+      tab: (['links', 'optics', 'cables', 'oob'].includes(p.tab) ? p.tab : 'links') as
         | 'links'
         | 'optics'
         | 'cables'
@@ -451,17 +329,14 @@ function loadDrawerPrefs() {
 }
 const initDrawerPrefs = loadDrawerPrefs()
 
-const activeTab = ref<'devices' | 'links' | 'optics' | 'cables' | 'oob'>(initDrawerPrefs.tab)
+const activeTab = ref<'links' | 'optics' | 'cables' | 'oob'>(initDrawerPrefs.tab)
 const collapsed = ref(initDrawerPrefs.collapsed)
 const drawerHeight = ref(initDrawerPrefs.height)
-const deviceSearch = ref('')
 const linkSearch = ref('')
 const linkUsageFilter = ref<string | null>(null)
 const oobOnlyMissing = ref(false)
 const exportingTab = ref(false)
 const selectedLinkIds = ref<string[]>([])
-const selectedDeviceRowIds = ref<string[]>([])
-const batchDeletingDevices = ref(false)
 const batchDeletingLinks = ref(false)
 
 const linkUsageFilterOptions = [
@@ -486,14 +361,6 @@ watch([activeTab, collapsed, drawerHeight], ([t, c, hVal]) => {
 const tableBodyMaxHeight = computed(() => Math.max(140, drawerHeight.value - 90))
 
 watch(
-  () => store.devices,
-  (list) => {
-    const idSet = new Set(list.map((d) => d.id))
-    selectedDeviceRowIds.value = selectedDeviceRowIds.value.filter((id) => idSet.has(id))
-  }
-)
-
-watch(
   () => store.links,
   (list) => {
     const idSet = new Set(list.map((l) => l.id))
@@ -506,12 +373,6 @@ function switchTab(tab: typeof activeTab.value) {
   collapsed.value = false
 }
 
-function focusDevice(hostname: string) {
-  activeTab.value = 'devices'
-  collapsed.value = false
-  deviceSearch.value = hostname || ''
-}
-
 function focusLink(keyword: string) {
   activeTab.value = 'links'
   collapsed.value = false
@@ -522,24 +383,12 @@ function clearLinkSelection() {
   selectedLinkIds.value = []
 }
 
-defineExpose({ focusDevice, focusLink, clearLinkSelection })
+defineExpose({ switchTab, focusLink, clearLinkSelection })
 
 function toggleHeight() {
   collapsed.value = false
   drawerHeight.value = drawerHeight.value > 300 ? 270 : 440
 }
-
-const filteredDevices = computed(() => {
-  const kw = deviceSearch.value.trim().toLowerCase()
-  if (!kw) return store.devices
-  return store.devices.filter(
-    (d) =>
-      d.hostname.toLowerCase().includes(kw) ||
-      d.room.toLowerCase().includes(kw) ||
-      d.cabinet.toLowerCase().includes(kw) ||
-      d.model.toLowerCase().includes(kw)
-  )
-})
 
 const filteredLinks = computed(() => {
   const kw = linkSearch.value.trim().toLowerCase()
@@ -595,9 +444,7 @@ async function exportCurrentTabXLSX() {
   exportingTab.value = true
   try {
     const flt: { keyword?: string; usage?: string; oob_only_missing?: boolean } = {}
-    if (activeTab.value === 'devices') {
-      if (deviceSearch.value.trim()) flt.keyword = deviceSearch.value.trim()
-    } else if (activeTab.value === 'links') {
+    if (activeTab.value === 'links') {
       if (linkSearch.value.trim()) flt.keyword = linkSearch.value.trim()
       if (linkUsageFilter.value) flt.usage = linkUsageFilter.value
     } else if (activeTab.value === 'oob') {
@@ -612,300 +459,12 @@ async function exportCurrentTabXLSX() {
   }
 }
 
-const batchDevModalVisible = ref(false)
-const savingBatchDev = ref(false)
-const batchDevForm = reactive<{
-  applyRegion: boolean
-  region: string | null
-  applyRoom: boolean
-  room: string | null
-  applyCabinet: boolean
-  cabinet: string
-  applyRole: boolean
-  role: string
-  applyTier: boolean
-  tier: string | null
-  applyStatus: boolean
-  status: DeviceStatus
-}>({
-  applyRegion: false,
-  region: null,
-  applyRoom: false,
-  room: null,
-  applyCabinet: false,
-  cabinet: '',
-  applyRole: false,
-  role: '',
-  applyTier: false,
-  tier: null,
-  applyStatus: false,
-  status: 'new'
-})
-
-const regionOptions = computed(() => store.uniqueRegions.map((r) => ({ label: r, value: r })))
-const roomOptions = computed(() => store.uniqueRooms.map((r) => ({ label: r, value: r })))
-const tierOptions = [
-  { label: '出口', value: '出口' },
-  { label: '防火墙', value: '防火墙' },
-  { label: '路由器', value: '路由器' },
-  { label: '核心', value: '核心' },
-  { label: '汇聚', value: '汇聚' },
-  { label: '接入', value: '接入' },
-  { label: 'TOR', value: 'TOR' },
-  { label: '服务器', value: '服务器' },
-  { label: '存储', value: '存储' }
-]
-const statusOptions: { label: string; value: DeviceStatus }[] = [
-  { label: '新增 (新购)', value: 'new' },
-  { label: '利旧 (现有)', value: 'reused' },
-  { label: '搬迁', value: 'relocated' },
-  { label: '替换退网', value: 'retired' }
-]
-
-function openBatchDevUpdateModal() {
-  batchDevForm.applyRegion = false
-  batchDevForm.applyRoom = false
-  batchDevForm.applyCabinet = false
-  batchDevForm.applyRole = false
-  batchDevForm.applyTier = false
-  batchDevForm.applyStatus = false
-  batchDevModalVisible.value = true
-}
-
-async function submitBatchDevUpdate() {
-  if (!store.currentProject || selectedDeviceRowIds.value.length === 0) return
-  if (
-    !batchDevForm.applyRegion &&
-    !batchDevForm.applyRoom &&
-    !batchDevForm.applyCabinet &&
-    !batchDevForm.applyRole &&
-    !batchDevForm.applyTier &&
-    !batchDevForm.applyStatus
-  ) {
-    message.warning('请至少勾选一项要批量修改的字段')
-    return
-  }
-  savingBatchDev.value = true
-  try {
-    const res = await api.batchUpdateDevices(store.currentProject.id, {
-      device_ids: selectedDeviceRowIds.value,
-      region: batchDevForm.applyRegion ? batchDevForm.region || '' : undefined,
-      room: batchDevForm.applyRoom ? batchDevForm.room || '' : undefined,
-      cabinet: batchDevForm.applyCabinet ? batchDevForm.cabinet : undefined,
-      role: batchDevForm.applyRole ? batchDevForm.role : undefined,
-      tier: batchDevForm.applyTier ? batchDevForm.tier || '' : undefined,
-      status: batchDevForm.applyStatus ? batchDevForm.status : undefined
-    })
-    await store.reloadProjectAll()
-    batchDevModalVisible.value = false
-    selectedDeviceRowIds.value = []
-    message.success(`已批量更新 ${res.updated_count} 台设备`)
-    if (res.media_warnings?.length) {
-      notification.warning({
-        title: '跨机房介质核查提醒',
-        content: res.media_warnings.join('；'),
-        duration: 8000
-      })
-    }
-  } catch (e: any) {
-    message.error(e.message)
-  } finally {
-    savingBatchDev.value = false
-  }
-}
-
-function deviceRowProps(row: ProjectDevice) {
-  return {
-    style: 'cursor: pointer',
-    onClick: () => {
-      store.selectedDeviceId = row.id
-      if (row.on_canvas) {
-        emit('focus-device', row.id)
-      }
-    }
-  }
-}
-
 function usageTagType(u: string): 'error' | 'warning' | 'success' | 'default' {
   if (u === 'peer-link') return 'error'
   if (u === 'dad') return 'warning'
   if (u === 'stack-link') return 'success'
   return 'default'
 }
-
-const deviceColumns = computed<DataTableColumns<ProjectDevice>>(() => [
-  { type: 'selection', width: 42 },
-  {
-    title: '#',
-    key: 'seq',
-    width: 48,
-    align: 'center',
-    render: (_row, index) => index + 1
-  },
-  { title: '区域', key: 'region', width: 110, sorter: 'default', ellipsis: { tooltip: true } },
-  { title: '机房', key: 'room', width: 120, sorter: 'default', ellipsis: { tooltip: true } },
-  { title: '机柜', key: 'cabinet', width: 85, sorter: 'default', align: 'center' },
-  {
-    title: 'U位区间',
-    key: 'u_range_text',
-    width: 115,
-    align: 'center',
-    render: (row) => {
-      if (row.u_conflict) {
-        return h(
-          NTag,
-          { type: 'error', size: 'small', bordered: false, title: row.u_conflict_detail },
-          { default: () => `冲突 ${row.u_range_text || ''}` }
-        )
-      }
-      return h('span', { class: 'tabular-nums' }, `${row.u_range_text || '-'} (${row.u_height}U)`)
-    }
-  },
-  {
-    title: '设备名称',
-    key: 'hostname',
-    minWidth: 150,
-    sorter: 'default',
-    render: (row) => h('strong', { class: 'mono' }, row.hostname)
-  },
-  { title: '角色', key: 'role', width: 105, sorter: 'default', ellipsis: { tooltip: true } },
-  {
-    title: '层级',
-    key: 'tier',
-    width: 82,
-    sorter: 'default',
-    align: 'center',
-    render: (row) => (row.tier ? h(NTag, { size: 'small', bordered: false }, { default: () => row.tier }) : '-')
-  },
-  {
-    title: '状态',
-    key: 'status',
-    width: 86,
-    align: 'center',
-    render: (row) => {
-      const map: Record<string, { label: string; type: 'info' | 'success' | 'warning' | 'error' }> = {
-        new: { label: '新增', type: 'info' },
-        reused: { label: '利旧', type: 'success' },
-        relocated: { label: '搬迁', type: 'warning' },
-        retired: { label: '退网', type: 'error' }
-      }
-      const meta = map[row.status || 'new'] || map.new
-      return h(NTag, { type: meta.type, size: 'small', bordered: false }, { default: () => meta.label })
-    }
-  },
-  { title: '序列号', key: 'serial_no', width: 130, className: 'mono', ellipsis: { tooltip: true } },
-  { title: '设备型号', key: 'model', minWidth: 180, ellipsis: { tooltip: true } },
-  {
-    title: '端口占用',
-    key: 'used_ports',
-    width: 96,
-    align: 'center',
-    sorter: (a, b) => a.used_ports - b.used_ports,
-    render: (row) => h('span', { class: 'tabular-nums' }, `${row.used_ports} / ${row.total_ports}`)
-  },
-  { title: '管理IP', key: 'mgmt_ip', width: 125, className: 'mono' },
-  {
-    title: '画布/板卡状态',
-    key: 'canvas_status',
-    width: 125,
-    align: 'center',
-    render: (row) => {
-      if (row.form_factor === 'chassis' && !row.chassis_ready) {
-        return h(NTag, { type: 'warning', size: 'small', bordered: false }, { default: () => '待配板卡' })
-      }
-      if (row.on_canvas) {
-        return h(NTag, { type: 'success', size: 'small', bordered: false }, { default: () => '已在拓扑' })
-      }
-      return h(NTag, { size: 'small', bordered: false }, { default: () => '未入画布' })
-    }
-  },
-  {
-    title: '操作',
-    key: 'actions',
-    width: 245,
-    align: 'center',
-    fixed: 'right',
-    render: (row) => {
-      const btns = []
-      if (row.form_factor === 'chassis') {
-        btns.push(
-          h(
-            NButton,
-            {
-              text: true,
-              type: 'warning',
-              size: 'small',
-              onClick: (e: MouseEvent) => {
-                e.stopPropagation()
-                emit('config-chassis', row)
-              }
-            },
-            { default: () => '配板卡' }
-          )
-        )
-      }
-      if (!row.on_canvas && row.chassis_ready) {
-        btns.push(
-          h(
-            NButton,
-            {
-              text: true,
-              type: 'success',
-              size: 'small',
-              onClick: (e: MouseEvent) => {
-                e.stopPropagation()
-                putDeviceOnCanvas(row)
-              }
-            },
-            { default: () => '放入画布' }
-          )
-        )
-      }
-      btns.push(
-        h(
-          NButton,
-          {
-            text: true,
-            type: 'info',
-            size: 'small',
-            onClick: (e: MouseEvent) => {
-              e.stopPropagation()
-              emit('change-template', row)
-            }
-          },
-          { default: () => '换型' }
-        ),
-        h(
-          NButton,
-          {
-            text: true,
-            type: 'primary',
-            size: 'small',
-            onClick: (e: MouseEvent) => {
-              e.stopPropagation()
-              emit('edit-device', row)
-            }
-          },
-          { default: () => '编辑' }
-        ),
-        h(
-          NButton,
-          {
-            text: true,
-            type: 'error',
-            size: 'small',
-            onClick: (e: MouseEvent) => {
-              e.stopPropagation()
-              removeDevice(row)
-            }
-          },
-          { default: () => '删除' }
-        )
-      )
-      return h('div', { style: 'display: flex; gap: 10px; justify-content: center;' }, btns)
-    }
-  }
-])
 
 const linkColumns = computed<DataTableColumns<ProjectLink>>(() => [
   { type: 'selection', width: 42 },
@@ -1078,45 +637,6 @@ const oobColumns: DataTableColumns<OOBRow> = [
   }
 ]
 
-const allocIPVisible = ref(false)
-const allocatingIP = ref(false)
-const allocIPForm = reactive({
-  cidr: '10.0.0.0/24',
-  start_ip: '',
-  overwrite: false
-})
-
-function openAllocateIPModal(overwrite = false) {
-  allocIPForm.cidr = store.projectSettings.mgmt_subnet_cidr?.trim() || '10.0.0.0/24'
-  allocIPForm.start_ip = ''
-  allocIPForm.overwrite = overwrite
-  allocIPVisible.value = true
-}
-
-async function submitAllocateMgmtIP() {
-  if (!store.currentProject) return
-  if (!allocIPForm.cidr.trim()) {
-    message.warning('请输入管理网段 CIDR')
-    return
-  }
-  allocatingIP.value = true
-  try {
-    const res = await api.allocateMgmtIP(store.currentProject.id, {
-      cidr: allocIPForm.cidr.trim(),
-      start_ip: allocIPForm.start_ip.trim(),
-      device_ids: selectedDeviceRowIds.value.length > 0 ? selectedDeviceRowIds.value : undefined,
-      overwrite: allocIPForm.overwrite
-    })
-    await store.reloadProjectAll()
-    allocIPVisible.value = false
-    message.success(`管理 IP 分配完成：新增分配 ${res.assigned_count} 台，跳过 ${res.skipped_count} 台`)
-  } catch (e: any) {
-    message.error(e.message)
-  } finally {
-    allocatingIP.value = false
-  }
-}
-
 async function quickSaveLength(row: ProjectLink, rawVal: string) {
   if (!store.currentProject) return
   const trimmed = rawVal.trim()
@@ -1149,107 +669,6 @@ async function quickSaveLength(row: ProjectLink, rawVal: string) {
     message.success('线缆长度已更新并同步 BOM')
   } catch (e: any) {
     message.error(e.message)
-  }
-}
-
-async function putDeviceOnCanvas(dev: ProjectDevice) {
-  if (!store.currentProject) return
-  const placed = store.devices.filter((d) => d.on_canvas)
-  const maxRight = placed.length > 0 ? Math.max(...placed.map((d) => d.canvas_x + 190)) : 0
-  const x = dev.canvas_x > 0 ? dev.canvas_x : maxRight > 0 ? maxRight + 130 : 120
-  const y = dev.canvas_y > 0 ? dev.canvas_y : 120
-  try {
-    await api.patchPositions(store.currentProject.id, [
-      { id: dev.id, on_canvas: true, canvas_x: x, canvas_y: y }
-    ])
-    await store.reloadProjectAll()
-    message.success(`设备 [${dev.hostname}] 已放入拓扑画布`)
-  } catch (e: any) {
-    message.error(e.message)
-  }
-}
-
-function removeDevice(dev: ProjectDevice) {
-  if (!store.currentProject) return
-  dialog.warning({
-    title: '删除设备',
-    content: `确认删除设备 [${dev.hostname}] 及其关联的 ${dev.used_ports} 条连线吗？`,
-    positiveText: '确认删除',
-    negativeText: '取消',
-    onPositiveClick: async () => {
-      try {
-        await api.deleteDevice(store.currentProject!.id, dev.id)
-        await store.reloadProjectAll()
-        message.success('设备已删除')
-      } catch (e: any) {
-        message.error(e.message)
-      }
-    }
-  })
-}
-
-async function confirmBatchDeleteDevices() {
-  if (!store.currentProject || selectedDeviceRowIds.value.length === 0 || batchDeletingDevices.value) return
-  const pid = store.currentProject.id
-  const ids = [...selectedDeviceRowIds.value]
-  batchDeletingDevices.value = true
-  try {
-    const prev = await api.previewBatchDeleteDevices(pid, ids)
-    if (prev.device_count === 0) {
-      selectedDeviceRowIds.value = []
-      return
-    }
-    const sampleTxt = prev.device_hostnames_sample?.length
-      ? `（如 ${prev.device_hostnames_sample.join('、')}${prev.device_count > prev.device_hostnames_sample.length ? ' 等' : ''}）`
-      : ''
-    dialog.warning({
-      title: '批量删除设备确认',
-      content: `即将删除选中的 ${prev.device_count} 台设备${sampleTxt}，其中 ${prev.devices_with_links} 台存在已建连线，共将级联清理 ${prev.affected_link_count} 条物理连线。删除后将作为同一批次存入回收站，支持一键整批恢复。`,
-      positiveText: `确认删除 (${prev.device_count} 台)`,
-      negativeText: '取消',
-      onPositiveClick: async () => {
-        try {
-          const res = await api.batchDeleteDevices(pid, ids)
-          selectedDeviceRowIds.value = []
-          if (store.selectedDeviceId && ids.includes(store.selectedDeviceId)) {
-            store.selectedDeviceId = null
-          }
-          await store.reloadProjectAll()
-          const nRef = notification.info({
-            title: '设备批量删除完成',
-            content: `${res.summary}，已暂存至回收站。`,
-            duration: 6000,
-            keepAliveOnHover: true,
-            action: () =>
-              h(
-                NButton,
-                {
-                  text: true,
-                  type: 'primary',
-                  size: 'small',
-                  onClick: async () => {
-                    nRef.destroy()
-                    try {
-                      const restored = await api.restoreRecycleBatch(pid, res.batch_id)
-                      await store.reloadProjectAll()
-                      message.success(restored.message)
-                    } catch (err2: any) {
-                      message.error(err2?.message || '撤销恢复失败')
-                    }
-                  }
-                },
-                { default: () => '立即撤销整批' }
-              )
-          })
-        } catch (err: any) {
-          message.error(err?.message || '批量删除设备失败')
-        }
-      }
-    })
-  } catch (e: any) {
-    message.error(e?.message || '获取批量删除影响预览失败')
-  } finally {
-    batchDeletingDevices.value = false
   }
 }
 

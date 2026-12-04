@@ -9,7 +9,7 @@
     v-if="!store.currentProject"
     @open-device-center="deviceCenterVisible = true"
   />
-  <WorkspaceView
+  <WorkspaceShell
     v-else
     @open-device-center="deviceCenterVisible = true"
   />
@@ -21,7 +21,7 @@ import { ref, computed, onMounted } from 'vue'
 import { useMessage } from 'naive-ui'
 import { useWorkspaceStore } from '@/stores/workspace'
 import ProjectHubView from '@/views/ProjectHubView.vue'
-import WorkspaceView from '@/views/WorkspaceView.vue'
+import WorkspaceShell from '@/views/WorkspaceShell.vue'
 import DeviceCenterModal from '@/components/DeviceCenterModal.vue'
 
 const store = useWorkspaceStore()

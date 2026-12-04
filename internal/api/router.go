@@ -752,6 +752,20 @@ func NewRouter(deps *ServerDeps) *gin.Engine {
 				okResp(c, list)
 			})
 
+			proj.POST("/devices/batch/preview", func(c *gin.Context) {
+				var req model.BatchCreateDevicesRequest
+				if err := c.ShouldBindJSON(&req); err != nil {
+					errResp(c, http.StatusBadRequest, err)
+					return
+				}
+				prev, err := deps.DeviceSvc.PreviewBatchCreateDevices(c.Param("pid"), req)
+				if err != nil {
+					errResp(c, http.StatusBadRequest, err)
+					return
+				}
+				okResp(c, prev)
+			})
+
 			proj.POST("/devices/batch", func(c *gin.Context) {
 				var req model.BatchCreateDevicesRequest
 				if err := c.ShouldBindJSON(&req); err != nil {
@@ -784,7 +798,7 @@ func NewRouter(deps *ServerDeps) *gin.Engine {
 				okResp(c, res)
 			})
 
-			// B6: Sequential management IP auto-allocation
+			// Sequential management IP auto-allocation (supports dry_run preview)
 			proj.POST("/devices/allocate-mgmt-ip", func(c *gin.Context) {
 				var req model.AllocateMgmtIPRequest
 				if err := c.ShouldBindJSON(&req); err != nil {
@@ -797,7 +811,41 @@ func NewRouter(deps *ServerDeps) *gin.Engine {
 					errResp(c, http.StatusBadRequest, err)
 					return
 				}
-				deps.WSHub.BroadcastProjectUpdate(pid, c.GetHeader("X-Client-ID"), "mgmt_ip_allocated", "devices", "racks")
+				if !req.DryRun {
+					deps.WSHub.BroadcastProjectUpdate(pid, c.GetHeader("X-Client-ID"), "mgmt_ip_allocated", "devices", "racks")
+				}
+				okResp(c, res)
+			})
+
+			proj.POST("/devices/batch-clone", func(c *gin.Context) {
+				var req model.BatchCloneDevicesRequest
+				if err := c.ShouldBindJSON(&req); err != nil {
+					errResp(c, http.StatusBadRequest, err)
+					return
+				}
+				pid := c.Param("pid")
+				res, err := deps.DeviceSvc.BatchCloneDevices(pid, req)
+				if err != nil {
+					errResp(c, http.StatusBadRequest, err)
+					return
+				}
+				deps.WSHub.BroadcastProjectUpdate(pid, c.GetHeader("X-Client-ID"), "devices_batch_cloned", "devices", "racks")
+				okResp(c, res)
+			})
+
+			proj.POST("/devices/batch-chassis-cards", func(c *gin.Context) {
+				var req model.BatchChassisCardsRequest
+				if err := c.ShouldBindJSON(&req); err != nil {
+					errResp(c, http.StatusBadRequest, err)
+					return
+				}
+				pid := c.Param("pid")
+				res, err := deps.DeviceSvc.BatchConfigureChassisCards(pid, req)
+				if err != nil {
+					errResp(c, http.StatusBadRequest, err)
+					return
+				}
+				deps.WSHub.BroadcastProjectUpdate(pid, c.GetHeader("X-Client-ID"), "chassis_cards_batch_updated", "devices")
 				okResp(c, res)
 			})
 
@@ -835,12 +883,13 @@ func NewRouter(deps *ServerDeps) *gin.Engine {
 
 			proj.DELETE("/devices/:id", func(c *gin.Context) {
 				pid := c.Param("pid")
-				if err := deps.DeviceSvc.DeleteDevice(pid, c.Param("id")); err != nil {
+				res, err := deps.DeviceSvc.DeleteDeviceDetailed(pid, c.Param("id"))
+				if err != nil {
 					errResp(c, http.StatusBadRequest, err)
 					return
 				}
 				deps.WSHub.BroadcastProjectUpdate(pid, c.GetHeader("X-Client-ID"), "device_deleted", "devices", "links", "bom", "racks")
-				okResp(c, gin.H{"deleted": true})
+				okResp(c, res)
 			})
 
 			proj.POST("/devices/batch-delete/preview", func(c *gin.Context) {
@@ -1396,11 +1445,26 @@ func NewRouter(deps *ServerDeps) *gin.Engine {
 			})
 
 			proj.GET("/export/table", func(c *gin.Context) {
-				onlyMissing := strings.EqualFold(c.Query("oob_only_missing"), "1") || strings.EqualFold(c.Query("oob_only_missing"), "true")
+				isBoolTrue := func(v string) bool {
+					return strings.EqualFold(v, "1") || strings.EqualFold(v, "true")
+				}
 				b, dlName, err := deps.LLDExpSvc.ExportTableXLSXFiltered(c.Param("pid"), c.Query("tab"), service.TableExportFilter{
-					Keyword:        c.Query("keyword"),
-					UsageFilter:    c.Query("usage"),
-					OOBOnlyMissing: onlyMissing,
+					Keyword:           c.Query("keyword"),
+					UsageFilter:       c.Query("usage"),
+					OOBOnlyMissing:    isBoolTrue(c.Query("oob_only_missing")),
+					Region:            c.Query("region"),
+					Room:              c.Query("room"),
+					Cabinet:           c.Query("cabinet"),
+					Category:          c.Query("category"),
+					FormFactor:        c.Query("form_factor"),
+					Tier:              c.Query("tier"),
+					Status:            c.Query("status"),
+					OnCanvas:          c.Query("on_canvas"),
+					KPIPreset:         c.Query("kpi_preset"),
+					SpaceType:         c.Query("space_type"),
+					FiberType:         c.Query("fiber_type"),
+					OnlyMissingLength: isBoolTrue(c.Query("only_missing_length")),
+					OnlyMediaWarning:  isBoolTrue(c.Query("only_media_warning")),
 				})
 				if err != nil {
 					errResp(c, http.StatusBadRequest, err)

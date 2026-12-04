@@ -415,6 +415,20 @@ type RestoreRecycleResult struct {
 	Message         string   `json:"message"`
 }
 
+// SlotCardConfigInput defines a single slot's assigned linecard template.
+type SlotCardConfigInput struct {
+	SlotNo         string `json:"slot_no"`
+	CardTemplateID string `json:"card_template_id"`
+}
+
+// DeleteDeviceResult describes the soft-delete outcome of a single device.
+type DeleteDeviceResult struct {
+	Deleted          bool   `json:"deleted"`
+	RecycleID        string `json:"recycle_id"`
+	Hostname         string `json:"hostname"`
+	DeletedLinkCount int    `json:"deleted_link_count"`
+}
+
 // BatchDeleteDevicesRequest specifies a set of devices to soft-delete together into a single recycle batch.
 type BatchDeleteDevicesRequest struct {
 	DeviceIDs []string `json:"device_ids"`
@@ -570,15 +584,70 @@ type BatchCreateDevicesResult struct {
 	Devices         []ProjectDevice `json:"devices"`
 }
 
-// BatchUpdateDevicesRequest updates shared spatial/role/tier/status attributes across selected devices (C5).
+// BatchCreatePreviewRow summarizes validation status for one row in batch rule creation.
+type BatchCreatePreviewRow struct {
+	Idx           int    `json:"idx"`
+	Hostname      string `json:"hostname"`
+	Region        string `json:"region"`
+	Room          string `json:"room"`
+	Cabinet       string `json:"cabinet"`
+	UStart        *int   `json:"u_start"`
+	UHeight       int    `json:"u_height"`
+	CabinetTotalU int    `json:"cabinet_total_u"`
+	MgmtIP        string `json:"mgmt_ip"`
+	Conflict      bool   `json:"conflict"`
+	Issue         string `json:"issue"`
+}
+
+// BatchCreateDevicesPreview summarizes preflight validation across all rows before creating devices.
+type BatchCreateDevicesPreview struct {
+	CanCreate     bool                    `json:"can_create"`
+	TotalCount    int                     `json:"total_count"`
+	ConflictCount int                     `json:"conflict_count"`
+	Rows          []BatchCreatePreviewRow `json:"rows"`
+}
+
+// BatchUpdateDevicesRequest updates shared attributes across selected devices.
 type BatchUpdateDevicesRequest struct {
-	DeviceIDs []string `json:"device_ids"`
-	Region    *string  `json:"region"`
-	Room      *string  `json:"room"`
-	Cabinet   *string  `json:"cabinet"`
-	Role      *string  `json:"role"`
-	Tier      *string  `json:"tier"`
-	Status    *string  `json:"status"`
+	DeviceIDs         []string `json:"device_ids"`
+	Region            *string  `json:"region"`
+	Room              *string  `json:"room"`
+	Cabinet           *string  `json:"cabinet"`
+	Role              *string  `json:"role"`
+	Tier              *string  `json:"tier"`
+	Status            *string  `json:"status"`
+	ClearRack         bool     `json:"clear_rack"`
+	ClearUStart       bool     `json:"clear_u_start"`
+	ClearUStartOnMove bool     `json:"clear_u_start_on_move"`
+	UHeight           *int     `json:"u_height"`
+	PowerW            *float64 `json:"power_w"`
+	WeightKg          *float64 `json:"weight_kg"`
+	CanvasColor       *string  `json:"canvas_color"`
+}
+
+// BatchCloneDevicesRequest duplicates one or more selected devices.
+type BatchCloneDevicesRequest struct {
+	DeviceIDs      []string `json:"device_ids"`
+	CountPerDevice int      `json:"count_per_device"`
+	PlaceOnCanvas  bool     `json:"place_on_canvas"`
+}
+
+// BatchCloneDevicesResult summarizes batch device cloning.
+type BatchCloneDevicesResult struct {
+	ClonedCount int             `json:"cloned_count"`
+	Devices     []ProjectDevice `json:"devices"`
+}
+
+// BatchChassisCardsRequest configures identical slot linecards across multiple same-template chassis devices.
+type BatchChassisCardsRequest struct {
+	DeviceIDs []string              `json:"device_ids"`
+	Slots     []SlotCardConfigInput `json:"slots"`
+}
+
+// BatchChassisCardsResult summarizes batch chassis linecard configuration.
+type BatchChassisCardsResult struct {
+	UpdatedCount int             `json:"updated_count"`
+	Devices      []ProjectDevice `json:"devices"`
 }
 
 // BatchUpdateDevicesResult returns C5 batch update count and cross-room media warnings.
@@ -636,26 +705,32 @@ type SwitchInterfaceRateResult struct {
 	Warnings            []string `json:"warnings,omitempty"`
 }
 
-// AllocateMgmtIPRequest specifies B6 automatic sequential management IPv4 assignment parameters.
+// AllocateMgmtIPRequest specifies sequential management IPv4 assignment parameters.
 type AllocateMgmtIPRequest struct {
 	CIDR      string   `json:"cidr"`
 	StartIP   string   `json:"start_ip"`
 	DeviceIDs []string `json:"device_ids"`
 	Overwrite bool     `json:"overwrite"`
+	DryRun    bool     `json:"dry_run"`
 }
 
-// AllocateMgmtIPItem describes one assigned management IP.
+// AllocateMgmtIPItem describes one previewed or assigned management IP entry.
 type AllocateMgmtIPItem struct {
-	DeviceID string `json:"device_id"`
-	Hostname string `json:"hostname"`
-	MgmtIP   string `json:"mgmt_ip"`
+	DeviceID  string `json:"device_id"`
+	Hostname  string `json:"hostname"`
+	MgmtIP    string `json:"mgmt_ip"`
+	OldMgmtIP string `json:"old_mgmt_ip,omitempty"`
+	Action    string `json:"action,omitempty"` // assign | skip
+	Reason    string `json:"reason,omitempty"`
 }
 
-// AllocateMgmtIPResult summarizes B6 management IP allocation.
+// AllocateMgmtIPResult summarizes management IP allocation or dry-run preview.
 type AllocateMgmtIPResult struct {
 	AssignedCount int                  `json:"assigned_count"`
 	SkippedCount  int                  `json:"skipped_count"`
+	DryRun        bool                 `json:"dry_run,omitempty"`
 	Assignments   []AllocateMgmtIPItem `json:"assignments"`
+	Items         []AllocateMgmtIPItem `json:"items,omitempty"`
 }
 
 // ChangeTemplatePortMapping represents one occupied port mapping candidate when changing device template (B9).
