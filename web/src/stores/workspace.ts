@@ -8,6 +8,7 @@ import type {
   CanvasViewport,
   DeviceTemplate,
   FiberTypeDict,
+  HealthCheckIssue,
   HealthCheckSummary,
   InterfaceTypeDict,
   LinecardTemplate,
@@ -28,12 +29,15 @@ export interface WorkspaceViewIntent {
   focusDeviceId?: string
   openInspectorDeviceId?: string
   inspectorTab?: InspectorTabKey
+  fromHealthCursor?: boolean
   deviceFilterPreset?: { keyword?: string; kpi?: string; room?: string; cabinet?: string }
   linkSubTab?: 'links' | 'ports' | 'oob'
+  deviceFilterId?: string
   onlyMissingLength?: boolean
   onlyMediaWarning?: boolean
   openEditLinkId?: string
   openBatchLinkModal?: boolean
+  openBatchLengthModal?: boolean
   rackRoom?: string
   highlightCabinetId?: string
   settingsTab?: 'meta' | 'space' | 'rules' | 'health'
@@ -87,6 +91,10 @@ export const useWorkspaceStore = defineStore('workspace', () => {
   const inspectorVisible = ref<boolean>(false)
   const inspectorDeviceId = ref<string | null>(null)
   const inspectorTab = ref<InspectorTabKey>('info')
+  const healthPanelOpen = ref<boolean>(false)
+  const healthCursorIssues = ref<HealthCheckIssue[]>([])
+  const healthCursorIndex = ref<number>(0)
+  const healthCursorActive = ref<boolean>(false)
   let inspectorLeaveGuard: (() => Promise<boolean>) | null = null
 
   const savedAggMode =
@@ -103,12 +111,67 @@ export const useWorkspaceStore = defineStore('workspace', () => {
   const inspectorDevice = computed(() =>
     devices.value.find((d) => d.id === inspectorDeviceId.value) || null
   )
+  const currentHealthCursorIssue = computed<HealthCheckIssue | null>(() =>
+    healthCursorActive.value ? healthCursorIssues.value[healthCursorIndex.value] || null : null
+  )
 
   function registerInspectorLeaveGuard(fn: (() => Promise<boolean>) | null) {
     inspectorLeaveGuard = fn
   }
 
-  async function openInspector(deviceId: string, tab: InspectorTabKey = 'info'): Promise<boolean> {
+  async function openHealthPanel(): Promise<boolean> {
+    if (inspectorVisible.value && inspectorLeaveGuard) {
+      const ok = await inspectorLeaveGuard()
+      if (!ok) return false
+    }
+    inspectorVisible.value = false
+    inspectorDeviceId.value = null
+    healthCursorActive.value = false
+    healthPanelOpen.value = true
+    return true
+  }
+
+  function closeHealthPanel() {
+    healthPanelOpen.value = false
+  }
+
+  async function toggleHealthPanel(): Promise<boolean> {
+    if (healthPanelOpen.value) {
+      healthPanelOpen.value = false
+      return true
+    }
+    return await openHealthPanel()
+  }
+
+  function setHealthCursor(issues: HealthCheckIssue[], index: number) {
+    healthCursorIssues.value = [...issues]
+    healthCursorIndex.value = Math.max(0, Math.min(index, Math.max(0, issues.length - 1)))
+    healthCursorActive.value = issues.length > 0
+  }
+
+  function clearHealthCursor() {
+    healthCursorActive.value = false
+    healthCursorIssues.value = []
+    healthCursorIndex.value = 0
+  }
+
+  async function returnToHealthList(): Promise<boolean> {
+    if (inspectorVisible.value && inspectorLeaveGuard) {
+      const ok = await inspectorLeaveGuard()
+      if (!ok) return false
+    }
+    inspectorVisible.value = false
+    inspectorDeviceId.value = null
+    healthCursorActive.value = false
+    healthPanelOpen.value = true
+    return true
+  }
+
+  async function openInspector(
+    deviceId: string,
+    tab: InspectorTabKey = 'info',
+    opts?: { fromHealthCursor?: boolean }
+  ): Promise<boolean> {
     if (
       inspectorVisible.value &&
       inspectorDeviceId.value &&
@@ -117,6 +180,14 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     ) {
       const ok = await inspectorLeaveGuard()
       if (!ok) return false
+    }
+    healthPanelOpen.value = false
+    if (opts?.fromHealthCursor) {
+      healthCursorActive.value = true
+    } else {
+      healthCursorActive.value = false
+      healthCursorIssues.value = []
+      healthCursorIndex.value = 0
     }
     inspectorDeviceId.value = deviceId
     selectedDeviceId.value = deviceId
@@ -132,6 +203,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     }
     inspectorVisible.value = false
     inspectorDeviceId.value = null
+    healthCursorActive.value = false
     return true
   }
 
@@ -151,6 +223,14 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     pendingIntent.value = intent ? { ...intent } : null
 
     if (targetOpenId) {
+      healthPanelOpen.value = false
+      if (intent?.fromHealthCursor) {
+        healthCursorActive.value = true
+      } else {
+        healthCursorActive.value = false
+        healthCursorIssues.value = []
+        healthCursorIndex.value = 0
+      }
       inspectorDeviceId.value = targetOpenId
       selectedDeviceId.value = targetOpenId
       inspectorTab.value = intent?.inspectorTab || 'info'
@@ -158,6 +238,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     } else if (switchingView) {
       inspectorVisible.value = false
       inspectorDeviceId.value = null
+      healthCursorActive.value = false
     }
     return true
   }
@@ -513,6 +594,11 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     inspectorDeviceId,
     inspectorTab,
     inspectorDevice,
+    healthPanelOpen,
+    healthCursorIssues,
+    healthCursorIndex,
+    healthCursorActive,
+    currentHealthCursorIssue,
     aggregateLinksMode,
     loadingProject,
     uConflictCount,
@@ -527,6 +613,12 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     refreshCurrentProjectMeta,
     reloadProjectAll,
     registerInspectorLeaveGuard,
+    openHealthPanel,
+    closeHealthPanel,
+    toggleHealthPanel,
+    setHealthCursor,
+    clearHealthCursor,
+    returnToHealthList,
     openInspector,
     closeInspector,
     navigateToView,

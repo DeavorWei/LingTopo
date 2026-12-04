@@ -15,11 +15,11 @@
 
         <button
           class="pill-btn"
-          :class="{ active: activeTab === 'links' }"
-          @click="switchTab('links')"
+          title="前往独立连线与端口矩阵视图"
+          @click="$emit('goto-links')"
         >
           <Cable :size="13" />
-          <span>物理端口连线表</span>
+          <span>连线端口 (Alt+3) →</span>
           <span class="pill-count tabular-nums">{{ store.links.length }}</span>
           <span v-if="store.bom.missing_length_count > 0" class="badge-warn tabular-nums">
             待填长 {{ store.bom.missing_length_count }}
@@ -45,73 +45,9 @@
           <span>线缆与跨机房统计</span>
           <span class="pill-count tabular-nums">{{ store.bom.cable_purchase.length }}</span>
         </button>
-
-        <button
-          class="pill-btn"
-          :class="{ active: activeTab === 'oob' }"
-          @click="switchTab('oob')"
-        >
-          <ShieldAlert :size="13" />
-          <span>带外管理覆盖</span>
-          <span class="pill-count tabular-nums">{{ oobCoveredCount }}/{{ store.devices.length }}</span>
-        </button>
       </div>
 
       <div class="drawer-right-tools">
-        <template v-if="!collapsed && activeTab === 'links'">
-          <n-select
-            v-model:value="linkUsageFilter"
-            :options="linkUsageFilterOptions"
-            size="small"
-            clearable
-            placeholder="全部用途"
-            style="width: 120px"
-          />
-          <n-input
-            v-model:value="linkSearch"
-            size="small"
-            clearable
-            placeholder="过滤设备/机房/端口..."
-            style="width: 145px"
-          >
-            <template #prefix><Search :size="13" class="text-muted" /></template>
-          </n-input>
-          <n-button
-            v-if="selectedLinkIds.length > 0"
-            size="small"
-            secondary
-            type="primary"
-            @click="$emit('batch-length-selected', selectedLinkIds)"
-          >
-            批量改连线 ({{ selectedLinkIds.length }})
-          </n-button>
-          <n-button
-            v-if="selectedLinkIds.length > 0"
-            size="small"
-            secondary
-            type="error"
-            :loading="batchDeletingLinks"
-            @click="confirmBatchDeleteLinks"
-          >
-            批量删除 ({{ selectedLinkIds.length }})
-          </n-button>
-          <n-button size="small" secondary type="primary" @click="$emit('restore-topology')">
-            <template #icon><Network :size="14" /></template>
-            连线表还原拓扑
-          </n-button>
-          <n-button size="small" type="primary" @click="$emit('create-link')">
-            <template #icon><Plus :size="14" /></template>
-            新增连线
-          </n-button>
-        </template>
-
-        <template v-if="!collapsed && activeTab === 'oob'">
-          <n-button size="small" secondary @click="$emit('goto-devices')">
-            前往设备管理分配 IP →
-          </n-button>
-          <n-checkbox v-model:checked="oobOnlyMissing" size="small">仅显示未接入带外</n-checkbox>
-        </template>
-
         <n-tooltip v-if="!collapsed" trigger="hover">
           <template #trigger>
             <n-button size="small" secondary :loading="exportingTab" @click="exportCurrentTabXLSX">
@@ -145,23 +81,7 @@
     </div>
 
     <div v-show="!collapsed" class="drawer-content">
-      <!-- Tab 1: Physical Links Matrix -->
-      <n-data-table
-        v-if="activeTab === 'links'"
-        v-model:checked-row-keys="selectedLinkIds"
-        :columns="linkColumns"
-        :data="filteredLinks"
-        :row-key="(r: ProjectLink) => r.id"
-        size="small"
-        striped
-        :bordered="true"
-        :scroll-x="1780"
-        :max-height="tableBodyMaxHeight"
-        flex-height
-        style="height: 100%"
-      />
-
-      <!-- Tab 3: Optics BOM -->
+      <!-- Tab 1: Optics BOM -->
       <div v-if="activeTab === 'optics'" class="bom-split">
         <div class="bom-col">
           <div class="bom-sub-title">表 4-1：光模块/光电模块总需求汇总</div>
@@ -233,37 +153,17 @@
           />
         </div>
       </div>
-
-      <!-- Tab 4: Out-of-Band Management Coverage -->
-      <n-data-table
-        v-if="activeTab === 'oob'"
-        :columns="oobColumns"
-        :data="filteredOOBRows"
-        :row-key="(r: OOBRow) => r.device.id"
-        size="small"
-        striped
-        :bordered="true"
-        :max-height="tableBodyMaxHeight"
-        flex-height
-        style="height: 100%"
-      />
     </div>
   </div>
 </template>
 
 <script setup lang="ts">
-import { ref, computed, h, watch } from 'vue'
+import { ref, watch } from 'vue'
 import {
-  NInput,
   NButton,
   NDataTable,
-  NTag,
   NTooltip,
-  NSelect,
-  NCheckbox,
   useMessage,
-  useDialog,
-  useNotification,
   type DataTableColumns
 } from 'naive-ui'
 import {
@@ -271,15 +171,11 @@ import {
   Cable,
   Cpu,
   Route,
-  ShieldAlert,
   Download,
-  Search,
-  Plus,
   ChevronUp,
   ChevronDown,
   Maximize2,
-  Minimize2,
-  Network
+  Minimize2
 } from 'lucide-vue-next'
 import { useWorkspaceStore } from '@/stores/workspace'
 import { api } from '@/api/client'
@@ -288,65 +184,39 @@ import type {
   CrossCabinetRouteItem,
   CrossRoomRouteItem,
   OpticsBOMItem,
-  OpticsDeviceDetailItem,
-  ProjectDevice,
-  ProjectLink
+  OpticsDeviceDetailItem
 } from '@/types/models'
 
-const emit = defineEmits<{
-  (e: 'create-link'): void
-  (e: 'create-mgmt-link', devId: string): void
-  (e: 'edit-link', link: ProjectLink): void
-  (e: 'batch-length-selected', ids: string[]): void
-  (e: 'restore-topology'): void
+defineEmits<{
   (e: 'goto-devices'): void
+  (e: 'goto-links'): void
 }>()
 
 const store = useWorkspaceStore()
 const message = useMessage()
-const dialog = useDialog()
-const notification = useNotification()
 
-const DRAWER_PREFS_KEY = 'lingtopo_drawer_prefs_v1'
+const DRAWER_PREFS_KEY = 'lingtopo_drawer_prefs_v2'
 function loadDrawerPrefs() {
-  if (typeof window === 'undefined') return { tab: 'links' as const, collapsed: false, height: 270 }
+  if (typeof window === 'undefined') return { tab: 'optics' as const, collapsed: false, height: 270 }
   try {
     const raw = window.localStorage.getItem(DRAWER_PREFS_KEY)
-    if (!raw) return { tab: 'links' as const, collapsed: false, height: 270 }
+    if (!raw) return { tab: 'optics' as const, collapsed: false, height: 270 }
     const p = JSON.parse(raw)
     return {
-      tab: (['links', 'optics', 'cables', 'oob'].includes(p.tab) ? p.tab : 'links') as
-        | 'links'
-        | 'optics'
-        | 'cables'
-        | 'oob',
+      tab: (['optics', 'cables'].includes(p.tab) ? p.tab : 'optics') as 'optics' | 'cables',
       collapsed: !!p.collapsed,
       height: typeof p.height === 'number' && p.height >= 200 ? p.height : 270
     }
   } catch {
-    return { tab: 'links' as const, collapsed: false, height: 270 }
+    return { tab: 'optics' as const, collapsed: false, height: 270 }
   }
 }
 const initDrawerPrefs = loadDrawerPrefs()
 
-const activeTab = ref<'links' | 'optics' | 'cables' | 'oob'>(initDrawerPrefs.tab)
+const activeTab = ref<'optics' | 'cables'>(initDrawerPrefs.tab)
 const collapsed = ref(initDrawerPrefs.collapsed)
 const drawerHeight = ref(initDrawerPrefs.height)
-const linkSearch = ref('')
-const linkUsageFilter = ref<string | null>(null)
-const oobOnlyMissing = ref(false)
 const exportingTab = ref(false)
-const selectedLinkIds = ref<string[]>([])
-const batchDeletingLinks = ref(false)
-
-const linkUsageFilterOptions = [
-  { label: 'normal (业务)', value: 'normal' },
-  { label: 'mgmt (带外管理)', value: 'mgmt' },
-  { label: 'console (串口)', value: 'console' },
-  { label: 'peer-link', value: 'peer-link' },
-  { label: 'dad', value: 'dad' },
-  { label: 'stack-link', value: 'stack-link' }
-]
 
 watch([activeTab, collapsed, drawerHeight], ([t, c, hVal]) => {
   if (typeof window !== 'undefined') {
@@ -358,99 +228,23 @@ watch([activeTab, collapsed, drawerHeight], ([t, c, hVal]) => {
   }
 })
 
-const tableBodyMaxHeight = computed(() => Math.max(140, drawerHeight.value - 90))
-
-watch(
-  () => store.links,
-  (list) => {
-    const idSet = new Set(list.map((l) => l.id))
-    selectedLinkIds.value = selectedLinkIds.value.filter((id) => idSet.has(id))
-  }
-)
-
-function switchTab(tab: typeof activeTab.value) {
+function switchTab(tab: 'optics' | 'cables') {
   activeTab.value = tab
   collapsed.value = false
 }
 
-function focusLink(keyword: string) {
-  activeTab.value = 'links'
-  collapsed.value = false
-  linkSearch.value = keyword || ''
-}
-
-function clearLinkSelection() {
-  selectedLinkIds.value = []
-}
-
-defineExpose({ switchTab, focusLink, clearLinkSelection })
+defineExpose({ switchTab })
 
 function toggleHeight() {
   collapsed.value = false
   drawerHeight.value = drawerHeight.value > 300 ? 270 : 440
 }
 
-const filteredLinks = computed(() => {
-  const kw = linkSearch.value.trim().toLowerCase()
-  return store.links.filter((l) => {
-    if (linkUsageFilter.value && l.link_usage !== linkUsageFilter.value) return false
-    if (!kw) return true
-    return (
-      l.src_hostname.toLowerCase().includes(kw) ||
-      l.dst_hostname.toLowerCase().includes(kw) ||
-      l.src_room.toLowerCase().includes(kw) ||
-      l.dst_room.toLowerCase().includes(kw) ||
-      l.link_usage.toLowerCase().includes(kw) ||
-      l.link_group.toLowerCase().includes(kw)
-    )
-  })
-})
-
-interface OOBRow {
-  device: ProjectDevice
-  mgmtCount: number
-  peersSummary: string
-}
-
-const oobRows = computed<OOBRow[]>(() => {
-  const peerMap = new Map<string, string[]>()
-  for (const l of store.links) {
-    if (l.link_usage !== 'mgmt' && l.link_usage !== 'console') continue
-    const sList = peerMap.get(l.src_device_id) || []
-    sList.push(`[${l.link_usage}] ${l.src_port_name}→${l.dst_hostname}:${l.dst_port_name}`)
-    peerMap.set(l.src_device_id, sList)
-
-    const dList = peerMap.get(l.dst_device_id) || []
-    dList.push(`[${l.link_usage}] ${l.dst_port_name}→${l.src_hostname}:${l.src_port_name}`)
-    peerMap.set(l.dst_device_id, dList)
-  }
-  return store.devices.map((d) => {
-    const peers = peerMap.get(d.id) || []
-    return {
-      device: d,
-      mgmtCount: peers.length,
-      peersSummary: peers.join('；')
-    }
-  })
-})
-
-const oobCoveredCount = computed(() => oobRows.value.filter((r) => r.mgmtCount > 0).length)
-const filteredOOBRows = computed(() =>
-  oobOnlyMissing.value ? oobRows.value.filter((r) => r.mgmtCount === 0) : oobRows.value
-)
-
 async function exportCurrentTabXLSX() {
   if (!store.currentProject) return
   exportingTab.value = true
   try {
-    const flt: { keyword?: string; usage?: string; oob_only_missing?: boolean } = {}
-    if (activeTab.value === 'links') {
-      if (linkSearch.value.trim()) flt.keyword = linkSearch.value.trim()
-      if (linkUsageFilter.value) flt.usage = linkUsageFilter.value
-    } else if (activeTab.value === 'oob') {
-      if (oobOnlyMissing.value) flt.oob_only_missing = true
-    }
-    await api.exportTableXLSX(store.currentProject.id, activeTab.value, flt)
+    await api.exportTableXLSX(store.currentProject.id, activeTab.value, {})
     message.success('当前台账页签已导出为 .xlsx 文件')
   } catch (e: any) {
     message.error(e.message)
@@ -458,115 +252,6 @@ async function exportCurrentTabXLSX() {
     exportingTab.value = false
   }
 }
-
-function usageTagType(u: string): 'error' | 'warning' | 'success' | 'default' {
-  if (u === 'peer-link') return 'error'
-  if (u === 'dad') return 'warning'
-  if (u === 'stack-link') return 'success'
-  return 'default'
-}
-
-const linkColumns = computed<DataTableColumns<ProjectLink>>(() => [
-  { type: 'selection', width: 42 },
-  {
-    title: '#',
-    key: 'seq',
-    width: 46,
-    align: 'center',
-    render: (_row, index) => index + 1
-  },
-  {
-    title: '源机房/机柜/U位',
-    key: 'src_loc',
-    width: 145,
-    ellipsis: { tooltip: true },
-    render: (row) => `${row.src_room || '-'} / ${row.src_cabinet || '-'} ${row.src_u_text || ''}`
-  },
-  { title: '源设备', key: 'src_hostname', width: 135, sorter: 'default', ellipsis: { tooltip: true } },
-  { title: '源接口', key: 'src_port_name', width: 115, className: 'mono' },
-  {
-    title: '源模块',
-    key: 'src_optic_type',
-    width: 145,
-    ellipsis: { tooltip: true },
-    render: (row) => row.src_optic_type || '-'
-  },
-  {
-    title: '目机房/机柜/U位',
-    key: 'dst_loc',
-    width: 145,
-    ellipsis: { tooltip: true },
-    render: (row) => `${row.dst_room || '-'} / ${row.dst_cabinet || '-'} ${row.dst_u_text || ''}`
-  },
-  { title: '目的设备', key: 'dst_hostname', width: 135, sorter: 'default', ellipsis: { tooltip: true } },
-  { title: '目的接口', key: 'dst_port_name', width: 115, className: 'mono' },
-  {
-    title: '目模块',
-    key: 'dst_optic_type',
-    width: 145,
-    ellipsis: { tooltip: true },
-    render: (row) => row.dst_optic_type || '-'
-  },
-  { title: '逻辑组', key: 'link_group', width: 110, sorter: 'default', ellipsis: { tooltip: true } },
-  {
-    title: '链路用途',
-    key: 'link_usage',
-    width: 105,
-    align: 'center',
-    sorter: 'default',
-    render: (row) =>
-      h(NTag, { type: usageTagType(row.link_usage), size: 'small', bordered: false }, { default: () => row.link_usage })
-  },
-  { title: '光纤/线缆类型', key: 'fiber_type', minWidth: 155, sorter: 'default', ellipsis: { tooltip: true } },
-  {
-    title: '长度(m)',
-    key: 'cable_length',
-    width: 102,
-    align: 'center',
-    sorter: (a, b) => (a.cable_length ?? -1) - (b.cable_length ?? -1),
-    render: (row) =>
-      h('input', {
-        class: ['inline-len-input', { empty: row.cable_length === null }],
-        value: row.cable_length ?? '',
-        placeholder: '手填米数',
-        onChange: (e: Event) => quickSaveLength(row, (e.target as HTMLInputElement).value)
-      })
-  },
-  {
-    title: '跨机柜',
-    key: 'is_cross_cabinet',
-    width: 78,
-    align: 'center',
-    render: (row) => h('span', { class: { 'yes-cab': row.is_cross_cabinet === '是' } }, row.is_cross_cabinet)
-  },
-  {
-    title: '跨机房',
-    key: 'is_cross_room',
-    width: 74,
-    align: 'center',
-    render: (row) => h('span', { class: { 'yes-room': row.is_cross_room === '是' } }, row.is_cross_room)
-  },
-  {
-    title: '操作',
-    key: 'actions',
-    width: 105,
-    align: 'center',
-    fixed: 'right',
-    render: (row) =>
-      h('div', { style: 'display: flex; gap: 10px; justify-content: center;' }, [
-        h(
-          NButton,
-          { text: true, type: 'primary', size: 'small', onClick: () => emit('edit-link', row) },
-          { default: () => '编辑' }
-        ),
-        h(
-          NButton,
-          { text: true, type: 'error', size: 'small', onClick: () => removeLink(row) },
-          { default: () => '删除' }
-        )
-      ])
-  }
-])
 
 const opticsTotalColumns: DataTableColumns<OpticsBOMItem> = [
   { title: '#', key: 'seq', width: 48, align: 'center', render: (_r, i) => i + 1 },
@@ -607,140 +292,6 @@ const crossCabinetColumns: DataTableColumns<CrossCabinetRouteItem> = [
   { title: '长度', key: 'length_label', width: 82, align: 'center' },
   { title: '根数', key: 'count', width: 65, align: 'center', sorter: (a, b) => a.count - b.count, className: 'tabular-nums' }
 ]
-
-const oobColumns: DataTableColumns<OOBRow> = [
-  { title: '设备名称', key: 'hostname', minWidth: 150, render: (r) => h('strong', { class: 'mono' }, r.device.hostname) },
-  { title: '网络层级', key: 'tier', width: 95, align: 'center', render: (r) => r.device.tier || '-' },
-  { title: '管理 IP', key: 'mgmt_ip', width: 135, className: 'mono', render: (r) => r.device.mgmt_ip || '-' },
-  {
-    title: '带外覆盖状态',
-    key: 'covered',
-    width: 115,
-    align: 'center',
-    render: (r) =>
-      r.mgmtCount > 0
-        ? h(NTag, { type: 'success', size: 'small', bordered: false }, { default: () => `已覆盖 (${r.mgmtCount})` })
-        : h(NTag, { type: 'warning', size: 'small', bordered: false }, { default: () => '未接入带外' })
-  },
-  { title: '带外接入对端详情', key: 'peersSummary', minWidth: 240, ellipsis: { tooltip: true }, render: (r) => r.peersSummary || '-' },
-  {
-    title: '快捷操作',
-    key: 'action',
-    width: 115,
-    align: 'center',
-    render: (r) =>
-      h(
-        NButton,
-        { text: true, type: 'primary', size: 'small', onClick: () => emit('create-mgmt-link', r.device.id) },
-        { default: () => '建管理连线' }
-      )
-  }
-]
-
-async function quickSaveLength(row: ProjectLink, rawVal: string) {
-  if (!store.currentProject) return
-  const trimmed = rawVal.trim()
-  let lenVal: number | null = null
-  if (trimmed !== '') {
-    const n = Number(trimmed)
-    if (Number.isNaN(n) || n <= 0) {
-      message.warning('线缆长度须为大于 0 的数值')
-      await store.reloadProjectAll()
-      return
-    }
-    lenVal = n
-  }
-  try {
-    await api.updateLink(store.currentProject.id, row.id, {
-      src_device_id: row.src_device_id,
-      src_interface_id: row.src_interface_id,
-      dst_device_id: row.dst_device_id,
-      dst_interface_id: row.dst_interface_id,
-      part_category: row.part_category,
-      src_optic_type: row.src_optic_type,
-      dst_optic_type: row.dst_optic_type,
-      fiber_type: row.fiber_type,
-      cable_length: lenVal,
-      link_group: row.link_group,
-      link_usage: row.link_usage,
-      remark: row.remark
-    })
-    await store.reloadProjectAll()
-    message.success('线缆长度已更新并同步 BOM')
-  } catch (e: any) {
-    message.error(e.message)
-  }
-}
-
-async function confirmBatchDeleteLinks() {
-  if (!store.currentProject || selectedLinkIds.value.length === 0 || batchDeletingLinks.value) return
-  const pid = store.currentProject.id
-  const ids = [...selectedLinkIds.value]
-  batchDeletingLinks.value = true
-  try {
-    const prev = await api.previewBatchDeleteLinks(pid, ids)
-    if (prev.link_count === 0) {
-      selectedLinkIds.value = []
-      return
-    }
-    dialog.warning({
-      title: '批量删除物理连线确认',
-      content: `即将删除选中的 ${prev.link_count} 条物理连线，涉及 ${prev.affected_device_count} 台设备并释放 ${prev.freed_port_count} 个端口。删除后将作为同一批次存入回收站，支持一键整批恢复。`,
-      positiveText: `确认删除 (${prev.link_count} 条)`,
-      negativeText: '取消',
-      onPositiveClick: async () => {
-        try {
-          const res = await api.batchDeleteLinks(pid, ids)
-          selectedLinkIds.value = []
-          await store.reloadProjectAll()
-          const nRef = notification.info({
-            title: '连线批量删除完成',
-            content: `${res.summary}，已暂存至回收站。`,
-            duration: 6000,
-            keepAliveOnHover: true,
-            action: () =>
-              h(
-                NButton,
-                {
-                  text: true,
-                  type: 'primary',
-                  size: 'small',
-                  onClick: async () => {
-                    nRef.destroy()
-                    try {
-                      const restored = await api.restoreRecycleBatch(pid, res.batch_id)
-                      await store.reloadProjectAll()
-                      message.success(restored.message)
-                    } catch (err2: any) {
-                      message.error(err2?.message || '撤销恢复失败')
-                    }
-                  }
-                },
-                { default: () => '立即撤销整批' }
-              )
-          })
-        } catch (err: any) {
-          message.error(err?.message || '批量删除连线失败')
-        }
-      }
-    })
-  } catch (e: any) {
-    message.error(e?.message || '获取批量删除连线预览失败')
-  } finally {
-    batchDeletingLinks.value = false
-  }
-}
-
-async function removeLink(lnk: ProjectLink) {
-  if (!store.currentProject) return
-  try {
-    await api.deleteLink(store.currentProject.id, lnk.id)
-    await store.reloadProjectAll()
-    message.success('连线已删除，两端端口已释放')
-  } catch (e: any) {
-    message.error(e.message)
-  }
-}
 </script>
 
 <style scoped>

@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 
 	"github.com/gin-gonic/gin"
@@ -1037,6 +1038,28 @@ func NewRouter(deps *ServerDeps) *gin.Engine {
 				okResp(c, res)
 			})
 
+			proj.GET("/interfaces", func(c *gin.Context) {
+				page, _ := strconv.Atoi(c.Query("page"))
+				pageSize, _ := strconv.Atoi(c.Query("page_size"))
+				flt := model.ProjectInterfacesFilter{
+					Keyword:   c.Query("keyword"),
+					DeviceID:  c.Query("device_id"),
+					Room:      c.Query("room"),
+					Role:      c.Query("role"),
+					PortRate:  c.Query("port_rate"),
+					Connector: c.Query("connector"),
+					PortRole:  c.Query("port_role"),
+					Occupied:  c.Query("occupied"),
+					Page:      page,
+					PageSize:  pageSize,
+				}
+				res, err := deps.DeviceSvc.ListProjectInterfaces(c.Param("pid"), flt)
+				if err != nil {
+					errResp(c, http.StatusBadRequest, err)
+					return
+				}
+				okResp(c, res)
+			})
 			proj.GET("/devices/:id/interfaces", func(c *gin.Context) {
 				list, err := deps.DeviceSvc.ListDeviceInterfaces(c.Param("pid"), c.Param("id"))
 				if err != nil {
@@ -1144,12 +1167,13 @@ func NewRouter(deps *ServerDeps) *gin.Engine {
 
 			proj.DELETE("/links/:id", func(c *gin.Context) {
 				pid := c.Param("pid")
-				if err := deps.LinkSvc.DeleteLink(pid, c.Param("id")); err != nil {
+				res, err := deps.LinkSvc.DeleteLinkDetailed(pid, c.Param("id"))
+				if err != nil {
 					errResp(c, http.StatusBadRequest, err)
 					return
 				}
 				deps.WSHub.BroadcastProjectUpdate(pid, c.GetHeader("X-Client-ID"), "link_deleted", "devices", "links", "bom")
-				okResp(c, gin.H{"deleted": true})
+				okResp(c, res)
 			})
 
 			proj.POST("/links/batch-delete/preview", func(c *gin.Context) {

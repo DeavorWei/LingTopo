@@ -604,33 +604,51 @@ func (s *LinkService) UpdateLink(projectID, linkID string, in CreateLinkInput) (
 
 // DeleteLink snapshots a physical link to recycle_bin_items, deletes it, and frees both endpoints' interfaces.
 func (s *LinkService) DeleteLink(projectID, linkID string) error {
+	_, err := s.deleteLinkInternal(projectID, linkID, false)
+	return err
+}
+
+// DeleteLinkDetailed snapshots a physical link to recycle_bin_items, deletes it, and returns recycle metadata for undo toast.
+func (s *LinkService) DeleteLinkDetailed(projectID, linkID string) (*model.DeleteLinkResult, error) {
+	return s.deleteLinkInternal(projectID, linkID, true)
+}
+
+func (s *LinkService) deleteLinkInternal(projectID, linkID string, requireExists bool) (*model.DeleteLinkResult, error) {
 	pdb, err := s.projMgr.GetProjectDB(projectID)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	tx, err := pdb.Begin()
 	if err != nil {
-		return err
+		return nil, err
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	if err := SnapshotLinkToRecycleBinTx(tx, linkID); err != nil {
-		return fmt.Errorf("保存连线回收站快照失败: %w", err)
+	recID, summary, err := SnapshotLinkToRecycleBinDetailTx(tx, linkID, "")
+	if err != nil {
+		return nil, fmt.Errorf("保存连线回收站快照失败: %w", err)
+	}
+	if requireExists && recID == "" {
+		return nil, fmt.Errorf("连线不存在或已被删除")
 	}
 	if _, err := tx.Exec(`UPDATE device_interfaces SET occupied_link_id = NULL WHERE occupied_link_id = ?`, linkID); err != nil {
-		return err
+		return nil, err
 	}
 	if _, err := tx.Exec(`DELETE FROM project_links WHERE id = ?`, linkID); err != nil {
-		return err
+		return nil, err
 	}
 	if err := PruneRecycleBinTx(tx, ""); err != nil {
-		return err
+		return nil, err
 	}
 	if err := tx.Commit(); err != nil {
-		return err
+		return nil, err
 	}
-	logger.Info("link_svc", "Deleted link proj=%s id=%s", projectID, linkID)
-	return nil
+	logger.Info("link_svc", "Deleted link proj=%s id=%s recycle_id=%s", projectID, linkID, recID)
+	return &model.DeleteLinkResult{
+		Deleted:   true,
+		RecycleID: recID,
+		Summary:   summary,
+	}, nil
 }
 
 // PreviewBatchDeleteLinks summarizes how many links and ports will be released by a batch link deletion.

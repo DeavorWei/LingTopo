@@ -465,6 +465,12 @@ func SnapshotLinkToRecycleBinTx(tx *sql.Tx, linkID string) error {
 
 // SnapshotLinkToRecycleBinWithBatchTx captures a physical link snapshot with an optional batch_id before deletion.
 func SnapshotLinkToRecycleBinWithBatchTx(tx *sql.Tx, linkID, batchID string) error {
+	_, _, err := SnapshotLinkToRecycleBinDetailTx(tx, linkID, batchID)
+	return err
+}
+
+// SnapshotLinkToRecycleBinDetailTx captures a physical link snapshot and returns (recycle_id, summary, err).
+func SnapshotLinkToRecycleBinDetailTx(tx *sql.Tx, linkID, batchID string) (string, string, error) {
 	var lk recycleLinkSnapshot
 	var cl sql.NullFloat64
 	err := tx.QueryRow(`
@@ -487,10 +493,10 @@ func SnapshotLinkToRecycleBinWithBatchTx(tx *sql.Tx, linkID, batchID string) err
 		&lk.SrcHostname, &lk.SrcPortName, &lk.DstHostname, &lk.DstPortName,
 	)
 	if err == sql.ErrNoRows {
-		return nil
+		return "", "", nil
 	}
 	if err != nil {
-		return err
+		return "", "", err
 	}
 	if cl.Valid {
 		v := cl.Float64
@@ -506,7 +512,10 @@ func SnapshotLinkToRecycleBinWithBatchTx(tx *sql.Tx, linkID, batchID string) err
 		INSERT INTO recycle_bin_items (id, item_type, entity_id, batch_id, title, summary, payload_json, deleted_at)
 		VALUES (?, 'link', ?, ?, ?, ?, ?, ?)
 	`, recID, lk.ID, strings.TrimSpace(batchID), title, summary, string(payload), now)
-	return err
+	if err != nil {
+		return "", "", err
+	}
+	return recID, title, nil
 }
 
 // PruneRecycleBinTx trims expired (>30 days) and excess (>200 rows, batch-aligned, exempting latestBatchID) recycle bin records.

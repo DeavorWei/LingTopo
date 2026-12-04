@@ -887,3 +887,61 @@ type DesignDiffReport struct {
 	DeviceDiffs     []DeviceDiffItem `json:"device_diffs"`
 	LinkDiffs       []LinkDiffItem   `json:"link_diffs"`
 }
+
+// DeleteLinkResult describes the soft-delete outcome of a single physical link.
+type DeleteLinkResult struct {
+	Deleted   bool   `json:"deleted"`
+	RecycleID string `json:"recycle_id"`
+	Summary   string `json:"summary"`
+}
+
+// ProjectInterfaceRow represents a single physical port joined with device and link peer context.
+type ProjectInterfaceRow struct {
+	ID                string   `json:"id"`
+	DeviceID          string   `json:"device_id"`
+	Hostname          string   `json:"hostname"`
+	DeviceModel       string   `json:"device_model"`
+	DeviceRole        string   `json:"device_role"`
+	Region            string   `json:"region"`
+	Room              string   `json:"room"`
+	Cabinet           string   `json:"cabinet"`
+	SlotNo            string   `json:"slot_no"`
+	InterfaceSpecCode string   `json:"interface_spec_code"`
+	PortName          string   `json:"port_name"`
+	PortIndex         int      `json:"port_index"`
+	Connector         string   `json:"connector"`
+	PortRate          string   `json:"port_rate"`
+	SupportedRates    []string `json:"supported_rates"`
+	PortRole          string   `json:"port_role"`
+	OccupiedLinkID    *string  `json:"occupied_link_id"`
+	PeerSummary       string   `json:"peer_summary"`
+	PeerDeviceID      string   `json:"peer_device_id"`
+	LinkUsage         string   `json:"link_usage"`
+	FiberType         string   `json:"fiber_type"`
+	CableLength       *float64 `json:"cable_length"`
+}
+
+// ProjectInterfacesFilter defines server-side query and pagination parameters for project-wide port lookup.
+type ProjectInterfacesFilter struct {
+	Keyword   string `json:"keyword"`
+	DeviceID  string `json:"device_id"`
+	Room      string `json:"room"`
+	Role      string `json:"role"`
+	PortRate  string `json:"port_rate"`
+	Connector string `json:"connector"`
+	PortRole  string `json:"port_role"`
+	Occupied  string `json:"occupied"` // "" | "free" | "used"
+	Page      int    `json:"page"`
+	PageSize  int    `json:"page_size"`
+}
+
+// ProjectInterfacesPage returns a paginated slice of project interfaces and available filter facets.
+type ProjectInterfacesPage struct {
+	Items               []ProjectInterfaceRow `json:"items"`
+	Total               int                   `json:"total"`
+	FreeCount           int                   `json:"free_count"`
+	Page                int                   `json:"page"`
+	PageSize            int                   `json:"page_size"`
+	AvailableRates      []string              `json:"available_rates"`
+	AvailableConnectors []string              `json:"available_connectors"`
+}

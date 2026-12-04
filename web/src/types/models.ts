@@ -505,6 +505,60 @@ export interface DeleteDeviceResult {
   deleted_link_count: number
 }
 
+export interface DeleteLinkResult {
+  deleted: boolean
+  recycle_id: string
+  summary: string
+}
+
+export interface ProjectInterfaceRow {
+  id: string
+  device_id: string
+  hostname: string
+  device_model: string
+  device_role: string
+  region: string
+  room: string
+  cabinet: string
+  slot_no: string
+  interface_spec_code: string
+  port_name: string
+  port_index: number
+  connector: string
+  port_rate: string
+  supported_rates: string[]
+  port_role: string
+  occupied_link_id: string | null
+  peer_summary: string
+  peer_device_id: string
+  link_usage: string
+  fiber_type: string
+  cable_length: number | null
+}
+
+export interface ProjectInterfacesFilter {
+  keyword?: string
+  device_id?: string
+  room?: string
+  role?: string
+  port_rate?: string
+  connector?: string
+  port_role?: string
+  occupied?: '' | 'free' | 'used'
+  page?: number
+  page_size?: number
+}
+
+export interface ProjectInterfacesPage {
+  items: ProjectInterfaceRow[]
+  total: number
+  free_count: number
+  page: number
+  page_size: number
+  available_rates: string[]
+  available_connectors: string[]
+}
+
 export interface BatchDeleteDevicesPreview {
   device_count: number
   devices_with_links: number

@@ -274,6 +274,10 @@ export const api = {
     }),
   listDeviceInterfaces: (pid: string, deviceId: string) =>
     http.get<any, DeviceInterface[]>(`/projects/${pid}/devices/${deviceId}/interfaces`),
+  listProjectInterfaces: (pid: string, filter: import('@/types/models').ProjectInterfacesFilter) =>
+    http.get<any, import('@/types/models').ProjectInterfacesPage>(`/projects/${pid}/interfaces`, {
+      params: filter
+    }),
   switchInterfaceRate: (pid: string, interfaceId: string, portRate: string, confirmLinked = false) =>
     http.patch<any, import('@/types/models').SwitchInterfaceRateResult>(`/projects/${pid}/interfaces/${interfaceId}`, {
       port_rate: portRate,
@@ -319,7 +323,7 @@ export const api = {
   updateLink: (pid: string, linkId: string, payload: Record<string, any>) =>
     http.put<any, ProjectLink>(`/projects/${pid}/links/${linkId}`, payload),
   deleteLink: (pid: string, linkId: string) =>
-    http.delete<any, { deleted: boolean }>(`/projects/${pid}/links/${linkId}`),
+    http.delete<any, import('@/types/models').DeleteLinkResult>(`/projects/${pid}/links/${linkId}`),
   previewBatchDeleteLinks: (pid: string, linkIds: string[]) =>
     http.post<any, import('@/types/models').BatchDeleteLinksPreview>(`/projects/${pid}/links/batch-delete/preview`, {
       link_ids: linkIds

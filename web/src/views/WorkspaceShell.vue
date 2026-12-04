@@ -42,7 +42,13 @@
           :type="store.healthErrorCount > 0 ? 'error' : 'warning'"
           :offset="[-4, 2]"
         >
-          <n-button size="small" quaternary class="top-ghost-btn" @click="healthDrawerVisible = true">
+          <n-button
+            size="small"
+            quaternary
+            class="top-ghost-btn"
+            :class="{ 'is-active': store.healthPanelOpen }"
+            @click="void store.toggleHealthPanel()"
+          >
             <template #icon><ShieldCheck :size="14" /></template>
             自检 (Alt+H)
           </n-button>
@@ -131,6 +137,7 @@
             @batch-length-selected="openBatchLength"
             @restore-topology="topoRestoreVisible = true"
             @goto-devices="() => void store.navigateToView('devices')"
+            @goto-links="() => void store.navigateToView('links')"
           />
         </div>
 
@@ -145,16 +152,74 @@
           @locate-rack="() => (rackDrawerVisible = true)"
         />
 
-        <!-- Global Single Inspector Slot: docked in topology, non-blocking overlay on tables -->
+        <!-- Independent Full-Viewport Link & 15k Port Matrix View -->
+        <LinkMatrixView
+          v-if="store.activeView === 'links'"
+          @create-link="openCreateLinkModal('', '')"
+          @create-mgmt-link="(did: string) => openCreateLinkModal(did, '')"
+          @create-link-from-port="({ deviceId, interfaceId }) => openCreateLinkModal(deviceId, '', interfaceId, '')"
+          @edit-link="openEditLinkModal"
+          @batch-length-selected="openBatchLength"
+          @restore-topology="topoRestoreVisible = true"
+        />
+
+        <!-- Global Single Right Dock Slot: HealthIssueSidePanel vs DeviceInspectorPanel -->
+        <HealthIssueSidePanel
+          v-if="store.healthPanelOpen"
+          @locate-issue="onLocateHealthIssue"
+          @fix-issue="onFixHealthIssue"
+          @open-rules-settings="openHealthRulesSettings"
+        />
         <DeviceInspectorPanel
-          :mode="store.activeView === 'topology' ? 'docked' : 'overlay'"
+          ref="inspectorPanelRef"
+          :mode="store.activeView === 'topology' || store.healthCursorActive ? 'docked' : 'overlay'"
+          :width-override="store.healthCursorActive ? 400 : undefined"
           @change-template="openChangeTemplateModal"
           @place-canvas="placeExistingDeviceSmart"
           @remove-from-canvas="removeSingleFromCanvas"
           @connect-from-port="({ deviceId, interfaceId }) => openCreateLinkModal(deviceId, '', interfaceId, '')"
           @edit-link="openEditLinkModal"
           @focus-device="focusDeviceAcrossViews"
-        />
+        >
+          <template v-if="store.healthCursorActive && store.currentHealthCursorIssue" #top-banner>
+            <div class="health-cursor-banner">
+              <div class="hcb-left">
+                <span class="hcb-pos tabular-nums">
+                  问题 {{ store.healthCursorIndex + 1 }}/{{ store.healthCursorIssues.length }}
+                </span>
+                <span class="hcb-rule">{{ store.currentHealthCursorIssue.rule_id }}</span>
+              </div>
+              <div class="hcb-actions">
+                <n-button
+                  size="tiny"
+                  quaternary
+                  :disabled="store.healthCursorIndex <= 0"
+                  @click="void stepHealthCursor(-1)"
+                >
+                  上一条
+                </n-button>
+                <n-button
+                  size="tiny"
+                  type="primary"
+                  @click="void saveAndNextHealthCursor()"
+                >
+                  保存并下一条
+                </n-button>
+                <n-button
+                  size="tiny"
+                  quaternary
+                  :disabled="store.healthCursorIndex >= store.healthCursorIssues.length - 1"
+                  @click="void stepHealthCursor(1)"
+                >
+                  下一条
+                </n-button>
+                <n-button size="tiny" secondary @click="void store.returnToHealthList()">
+                  返回列表
+                </n-button>
+              </div>
+            </div>
+          </template>
+        </DeviceInspectorPanel>
       </main>
     </div>
 
@@ -318,12 +383,6 @@
       @request-import-devices="excelInputRef?.click()"
       @config-chassis="(d) => store.openInspector(d.id, 'chassis')"
     />
-    <HealthCheckDrawer
-      v-model="healthDrawerVisible"
-      @locate-issue="onLocateHealthIssue"
-      @fix-issue="onFixHealthIssue"
-      @open-rules-settings="openHealthRulesSettings"
-    />
     <BackupRecycleModal v-model="backupModalVisible" />
     <BatchCreateDevicesModal v-model="batchCreateVisible" />
     <ExcelImportPreviewModal
@@ -382,14 +441,15 @@ import { useWorkspaceStore, type WorkspaceViewKey } from '@/stores/workspace'
 import { api } from '@/api/client'
 import TopologyStudioView from '@/views/workspace/TopologyStudioView.vue'
 import DeviceLedgerView from '@/views/workspace/DeviceLedgerView.vue'
+import LinkMatrixView from '@/views/workspace/LinkMatrixView.vue'
 import DeviceInspectorPanel from '@/components/common/DeviceInspectorPanel.vue'
+import HealthIssueSidePanel from '@/components/common/HealthIssueSidePanel.vue'
 import GlobalCommandPalette from '@/components/common/GlobalCommandPalette.vue'
 import ProjectSettingsModal from '@/components/ProjectSettingsModal.vue'
 import LinkCreatorModal from '@/components/LinkCreatorModal.vue'
 import BatchLengthModal from '@/components/BatchLengthModal.vue'
 import RackViewDrawer from '@/components/RackViewDrawer.vue'
 import TopologyRestoreModal from '@/components/TopologyRestoreModal.vue'
-import HealthCheckDrawer from '@/components/HealthCheckDrawer.vue'
 import BackupRecycleModal from '@/components/BackupRecycleModal.vue'
 import BatchCreateDevicesModal from '@/components/BatchCreateDevicesModal.vue'
 import ExcelImportPreviewModal from '@/components/ExcelImportPreviewModal.vue'
@@ -413,15 +473,15 @@ const dialog = useDialog()
 const notification = useNotification()
 
 const topoStudioRef = ref<InstanceType<typeof TopologyStudioView> | null>(null)
+const inspectorPanelRef = ref<InstanceType<typeof DeviceInspectorPanel> | null>(null)
 const excelInputRef = ref<HTMLInputElement | null>(null)
 
 const cmdPaletteVisible = ref(false)
-const healthDrawerVisible = ref(false)
 const backupModalVisible = ref(false)
 const batchCreateVisible = ref(false)
 const exportCenterVisible = ref(false)
 const offscreenCaptureActive = ref(false)
-const activeBottomSubFocus = ref<'links' | 'optics' | null>(null)
+const activeBottomSubFocus = ref<'optics' | null>(null)
 
 const changeTemplateVisible = ref(false)
 const changeTemplateDevice = ref<ProjectDevice | null>(null)
@@ -454,7 +514,6 @@ const railItems = computed(() => [
 function isRailActive(key: WorkspaceViewKey): boolean {
   if (key === 'racks') return rackDrawerVisible.value
   if (key === 'settings') return projectSettingsVisible.value
-  if (key === 'links') return store.activeView === 'topology' && activeBottomSubFocus.value === 'links'
   if (key === 'bom') return store.activeView === 'topology' && activeBottomSubFocus.value === 'optics'
   if (key === 'topology') return store.activeView === 'topology' && !activeBottomSubFocus.value
   return store.activeView === key
@@ -472,12 +531,8 @@ async function handleRailNav(key: WorkspaceViewKey) {
     return
   }
   if (key === 'links') {
-    const ok = await store.navigateToView('topology')
-    if (ok) {
-      activeBottomSubFocus.value = 'links'
-      await nextTick()
-      topoStudioRef.value?.openBottomTab('links')
-    }
+    activeBottomSubFocus.value = null
+    await store.navigateToView('links')
     return
   }
   if (key === 'bom') {
@@ -508,15 +563,9 @@ async function onPaletteNavigate(view: WorkspaceViewKey, payload?: any) {
     }
     return
   }
-  if (view === 'links' && payload?.openEditLinkId) {
-    const ok = await store.navigateToView('topology')
-    if (ok) {
-      activeBottomSubFocus.value = 'links'
-      await nextTick()
-      topoStudioRef.value?.openBottomTab('links')
-      const lnk = store.links.find((l) => l.id === payload.openEditLinkId)
-      if (lnk) openEditLinkModal(lnk)
-    }
+  if (view === 'links') {
+    activeBottomSubFocus.value = null
+    await store.navigateToView('links', payload)
     return
   }
   await handleRailNav(view)
@@ -592,7 +641,7 @@ function onShellKeyDown(ev: KeyboardEvent) {
       void handleRailNav('settings')
     } else if (k === 'h') {
       ev.preventDefault()
-      healthDrawerVisible.value = !healthDrawerVisible.value
+      void store.toggleHealthPanel()
     }
   }
 }
@@ -934,7 +983,7 @@ function openProjectSettingsModal(initMode = false, initialTab: 'space' | 'meta'
   projectSettingsVisible.value = true
 }
 function openHealthRulesSettings() {
-  healthDrawerVisible.value = false
+  store.closeHealthPanel()
   openProjectSettingsModal(false, 'health')
 }
 
@@ -999,7 +1048,6 @@ function openBatchLength(ids: string[]) {
 
 function onBatchLinksApplied() {
   batchSelectedIds.value = []
-  topoStudioRef.value?.clearLinkSelection()
 }
 
 function onTopologyRestored() {
@@ -1079,50 +1127,156 @@ async function onLocateHealthIssue(issue: HealthCheckIssue) {
   } else if (issue.object_type === 'link') {
     const lnk = store.links.find((l) => l.id === issue.object_id)
     if (lnk) {
-      await handleRailNav('links')
-      topoStudioRef.value?.focusLinkInDrawer(lnk.src_hostname)
+      activeBottomSubFocus.value = null
+      await store.navigateToView('links', { linkSubTab: 'links', focusDeviceId: lnk.src_device_id })
     }
+  } else if (issue.object_type === 'rack') {
+    rackDrawerVisible.value = true
+  } else {
+    openProjectSettingsModal(false, 'space')
   }
 }
 
-async function onFixHealthIssue(issue: HealthCheckIssue) {
-  healthDrawerVisible.value = false
+async function dispatchHealthFix(issue: HealthCheckIssue, list: HealthCheckIssue[], index: number) {
   switch (issue.fix_action) {
     case 'open_racks':
+      store.closeHealthPanel()
       rackDrawerVisible.value = true
       break
     case 'config_chassis': {
       const dev = store.devices.find((d) => d.id === issue.object_id)
-      if (dev) await store.openInspector(dev.id, 'chassis')
+      if (dev) {
+        store.setHealthCursor(list, index)
+        await store.openInspector(dev.id, 'chassis', { fromHealthCursor: true })
+      }
       break
     }
     case 'edit_device': {
       const dev = store.devices.find((d) => d.id === issue.object_id)
-      if (dev) {
-        await store.openInspector(dev.id, 'info')
-      } else {
-        const lnk = store.links.find((l) => l.id === issue.object_id)
-        if (lnk) await store.openInspector(lnk.src_device_id, 'info')
+      const fallbackLink = dev ? null : store.links.find((l) => l.id === issue.object_id)
+      const targetDevId = dev?.id || fallbackLink?.src_device_id
+      if (targetDevId) {
+        store.setHealthCursor(list, index)
+        await store.openInspector(targetDevId, 'info', { fromHealthCursor: true })
+      }
+      break
+    }
+    case 'project_settings':
+      store.closeHealthPanel()
+      openProjectSettingsModal(false, 'space')
+      break
+    case 'place_canvas': {
+      const dev = store.devices.find((d) => d.id === issue.object_id)
+      store.closeHealthPanel()
+      activeBottomSubFocus.value = null
+      const ok = await store.navigateToView('topology')
+      if (ok && dev) {
+        if (!dev.on_canvas) {
+          await placeExistingDeviceSmart(dev)
+        }
+        await nextTick()
+        topoStudioRef.value?.focusDevice(dev.id)
       }
       break
     }
     case 'batch_length':
-      openBatchLength([])
+      store.closeHealthPanel()
+      activeBottomSubFocus.value = null
+      await store.navigateToView('links', {
+        linkSubTab: 'links',
+        onlyMissingLength: true,
+        openBatchLengthModal: true
+      })
       break
     case 'edit_link': {
-      const lnk = store.links.find((l) => l.id === issue.object_id)
-      if (lnk) openEditLinkModal(lnk)
+      if (issue.object_type === 'device') {
+        const dev = store.devices.find((d) => d.id === issue.object_id)
+        if (dev) {
+          store.setHealthCursor(list, index)
+          await store.openInspector(dev.id, 'ports', { fromHealthCursor: true })
+        }
+      } else {
+        store.closeHealthPanel()
+        activeBottomSubFocus.value = null
+        await store.navigateToView('links', {
+          linkSubTab: 'links',
+          openEditLinkId: issue.object_id
+        })
+      }
       break
     }
-    case 'place_canvas': {
-      const dev = store.devices.find((d) => d.id === issue.object_id)
-      if (dev) await placeExistingDeviceSmart(dev)
+    case 'manual':
+    default: {
+      if (issue.rule_id === 'R-20') {
+        store.closeHealthPanel()
+        activeBottomSubFocus.value = null
+        await store.navigateToView('links', {
+          linkSubTab: 'oob',
+          deviceFilterId: issue.object_id
+        })
+      } else if (issue.object_type === 'device') {
+        const dev = store.devices.find((d) => d.id === issue.object_id)
+        if (dev) {
+          store.setHealthCursor(list, index)
+          await store.openInspector(dev.id, 'info', { fromHealthCursor: true })
+          if (store.activeView === 'topology' && dev.on_canvas) {
+            topoStudioRef.value?.focusDevice(dev.id)
+          }
+        }
+      } else if (issue.object_type === 'link') {
+        store.closeHealthPanel()
+        activeBottomSubFocus.value = null
+        await store.navigateToView('links', {
+          linkSubTab: 'links',
+          openEditLinkId: issue.object_id
+        })
+      } else if (issue.object_type === 'rack') {
+        store.closeHealthPanel()
+        rackDrawerVisible.value = true
+      } else {
+        store.closeHealthPanel()
+        openProjectSettingsModal(false, 'space')
+      }
       break
     }
-    case 'project_settings':
-      openProjectSettingsModal(false, 'space')
-      break
   }
+}
+
+async function onFixHealthIssue(issue: HealthCheckIssue, list?: HealthCheckIssue[], index?: number) {
+  const activeList = list && list.length > 0 ? list : [issue]
+  const activeIndex = typeof index === 'number' ? index : 0
+  await dispatchHealthFix(issue, activeList, activeIndex)
+}
+
+async function stepHealthCursor(delta: number) {
+  const list = store.healthCursorIssues
+  if (list.length === 0) return
+  const nextIdx = Math.max(0, Math.min(store.healthCursorIndex + delta, list.length - 1))
+  if (nextIdx === store.healthCursorIndex) return
+  const nextIssue = list[nextIdx]
+  if (!nextIssue) return
+  await dispatchHealthFix(nextIssue, list, nextIdx)
+}
+
+async function saveAndNextHealthCursor() {
+  if (inspectorPanelRef.value && store.inspectorTab === 'info') {
+    const saved = await inspectorPanelRef.value.saveDeviceInfo()
+    if (!saved) return
+  }
+  const list = store.healthCursorIssues
+  if (store.healthCursorIndex + 1 < list.length) {
+    await stepHealthCursor(1)
+    return
+  }
+  if (store.currentProject) {
+    try {
+      store.healthReport = await api.runHealthCheck(store.currentProject.id)
+    } catch {
+      // ignore background refresh errors
+    }
+  }
+  message.success('已完成本轮自检队列全部问题处理')
+  await store.returnToHealthList()
 }
 
 function handleShutdown() {
@@ -1184,6 +1338,45 @@ function handleShutdown() {
 .top-ghost-btn:hover {
   background: rgba(255, 255, 255, 0.1) !important;
   color: #ffffff !important;
+}
+.top-ghost-btn.is-active {
+  background: rgba(37, 99, 235, 0.35) !important;
+  color: #ffffff !important;
+}
+.health-cursor-banner {
+  height: 32px;
+  min-height: 32px;
+  padding: 0 10px;
+  background: #eff6ff;
+  border-bottom: 1px solid #bfdbfe;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+.hcb-left {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+.hcb-pos {
+  font-size: 11.5px;
+  font-weight: 700;
+  color: #1d4ed8;
+}
+.hcb-rule {
+  font-size: 11px;
+  padding: 0 5px;
+  border-radius: 4px;
+  background: #dbeafe;
+  color: #1e40af;
+  font-weight: 600;
+}
+.hcb-actions {
+  display: flex;
+  align-items: center;
+  gap: 2px;
 }
 .top-ghost-btn.accent {
   color: #93c5fd !important;

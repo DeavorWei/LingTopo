@@ -165,12 +165,8 @@
 
       <BottomTablesDrawer
         ref="tablesDrawerRef"
-        @create-link="$emit('create-link')"
-        @create-mgmt-link="(did: string) => $emit('create-mgmt-link', did)"
-        @edit-link="(l) => $emit('edit-link', l)"
-        @batch-length-selected="(ids: string[]) => $emit('batch-length-selected', ids)"
-        @restore-topology="$emit('restore-topology')"
         @goto-devices="$emit('goto-devices')"
+        @goto-links="$emit('goto-links')"
       />
     </section>
   </div>
@@ -203,6 +199,7 @@ const emit = defineEmits<{
   (e: 'batch-length-selected', ids: string[]): void
   (e: 'restore-topology'): void
   (e: 'goto-devices'): void
+  (e: 'goto-links'): void
 }>()
 
 const store = useWorkspaceStore()
@@ -321,9 +318,7 @@ defineExpose({
   exportPNGDataURL: (scale = 2) => (canvasRef.value ? canvasRef.value.exportPNGDataURL(scale) : Promise.resolve('')),
   exportSVGString: () => (canvasRef.value ? canvasRef.value.exportSVGString() : Promise.resolve('')),
   prepareOffscreenCapture: (w = 1440, h = 900) => canvasRef.value?.prepareOffscreenCapture(w, h),
-  clearLinkSelection: () => tablesDrawerRef.value?.clearLinkSelection?.(),
-  openBottomTab: (tab: 'links' | 'optics' | 'cables' | 'oob') => tablesDrawerRef.value?.switchTab?.(tab),
-  focusLinkInDrawer: (kw: string) => tablesDrawerRef.value?.focusLink?.(kw)
+  openBottomTab: (tab: 'optics' | 'cables') => tablesDrawerRef.value?.switchTab?.(tab)
 })
 </script>
 

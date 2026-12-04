@@ -1097,6 +1097,197 @@ func (s *DeviceService) ListDeviceInterfaces(projectID, deviceID string) ([]mode
 	return list, rows.Err()
 }
 
+// ListProjectInterfaces returns server-side filtered & paginated project-wide physical interfaces with peer link context.
+func (s *DeviceService) ListProjectInterfaces(projectID string, filter model.ProjectInterfacesFilter) (*model.ProjectInterfacesPage, error) {
+	pdb, err := s.projMgr.GetProjectDB(projectID)
+	if err != nil {
+		return nil, err
+	}
+
+	page := filter.Page
+	if page < 1 {
+		page = 1
+	}
+	pageSize := filter.PageSize
+	if pageSize <= 0 {
+		pageSize = 50
+	}
+	if pageSize > 200 {
+		pageSize = 200
+	}
+	offset := (page - 1) * pageSize
+
+	whereParts := []string{"1=1"}
+	args := []any{}
+	kw := strings.ToLower(strings.TrimSpace(filter.Keyword))
+
+	if id := strings.TrimSpace(filter.DeviceID); id != "" {
+		whereParts = append(whereParts, "i.device_id = ?")
+		args = append(args, id)
+	}
+	if room := strings.TrimSpace(filter.Room); room != "" {
+		whereParts = append(whereParts, "TRIM(COALESCE(d.room, '')) = ?")
+		args = append(args, room)
+	}
+	if role := strings.TrimSpace(filter.Role); role != "" {
+		whereParts = append(whereParts, "d.role = ?")
+		args = append(args, role)
+	}
+	if rate := strings.TrimSpace(filter.PortRate); rate != "" {
+		whereParts = append(whereParts, "i.port_rate = ?")
+		args = append(args, rate)
+	}
+	if conn := strings.TrimSpace(filter.Connector); conn != "" {
+		whereParts = append(whereParts, "i.connector = ?")
+		args = append(args, conn)
+	}
+	if pRole := strings.TrimSpace(filter.PortRole); pRole != "" {
+		whereParts = append(whereParts, "i.port_role = ?")
+		args = append(args, pRole)
+	}
+
+	// Base filter before occupied predicate is used to compute FreeCount consistently within scope.
+	occVal := strings.TrimSpace(filter.Occupied)
+	if occVal == "free" {
+		whereParts = append(whereParts, "(i.occupied_link_id IS NULL OR i.occupied_link_id = '')")
+	} else if occVal == "used" {
+		whereParts = append(whereParts, "(i.occupied_link_id IS NOT NULL AND i.occupied_link_id != '')")
+	}
+
+	const linkJoinSQL = `
+		LEFT JOIN project_links l ON i.occupied_link_id = l.id
+		LEFT JOIN project_devices src_d ON l.src_device_id = src_d.id
+		LEFT JOIN device_interfaces src_i ON l.src_interface_id = src_i.id
+		LEFT JOIN project_devices dst_d ON l.dst_device_id = dst_d.id
+		LEFT JOIN device_interfaces dst_i ON l.dst_interface_id = dst_i.id`
+
+	countFromSQL := `FROM device_interfaces i JOIN project_devices d ON i.device_id = d.id`
+	if kw != "" {
+		countFromSQL += linkJoinSQL
+		pat := "%" + kw + "%"
+		whereParts = append(whereParts, `(
+			LOWER(d.hostname) LIKE ? OR LOWER(d.model) LIKE ? OR LOWER(d.room) LIKE ? OR
+			LOWER(i.port_name) LIKE ? OR LOWER(i.port_rate) LIKE ? OR LOWER(i.connector) LIKE ? OR
+			LOWER(COALESCE(src_d.hostname, '')) LIKE ? OR LOWER(COALESCE(dst_d.hostname, '')) LIKE ? OR
+			LOWER(COALESCE(src_i.port_name, '')) LIKE ? OR LOWER(COALESCE(dst_i.port_name, '')) LIKE ?
+		)`)
+		args = append(args, pat, pat, pat, pat, pat, pat, pat, pat, pat, pat)
+	}
+
+	whereSQL := strings.Join(whereParts, " AND ")
+
+	var total, freeCount int
+	countQuery := fmt.Sprintf(`
+		SELECT COUNT(*),
+		       COALESCE(SUM(CASE WHEN i.occupied_link_id IS NULL OR i.occupied_link_id = '' THEN 1 ELSE 0 END), 0)
+		%s
+		WHERE %s
+	`, countFromSQL, whereSQL)
+	if err := pdb.QueryRow(countQuery, args...).Scan(&total, &freeCount); err != nil {
+		return nil, err
+	}
+
+	pageArgs := make([]any, 0, len(args)+2)
+	pageArgs = append(pageArgs, args...)
+	pageArgs = append(pageArgs, pageSize, offset)
+
+	dataQuery := fmt.Sprintf(`
+		SELECT i.id, i.device_id, d.hostname, d.model, d.role,
+		       COALESCE(d.region, ''), COALESCE(d.room, ''), COALESCE(d.cabinet, ''),
+		       i.slot_no, i.interface_spec_code, i.port_name, i.port_index,
+		       i.connector, i.port_rate, i.supported_rates_json, i.port_role, i.occupied_link_id,
+		       CASE
+		           WHEN l.id IS NULL THEN ''
+		           WHEN l.src_interface_id = i.id THEN dst_d.hostname || ' (' || dst_i.port_name || ')'
+		           ELSE src_d.hostname || ' (' || src_i.port_name || ')'
+		       END AS peer_summary,
+		       CASE
+		           WHEN l.id IS NULL THEN ''
+		           WHEN l.src_interface_id = i.id THEN dst_d.id
+		           ELSE src_d.id
+		       END AS peer_device_id,
+		       COALESCE(l.link_usage, ''),
+		       COALESCE(l.fiber_type, ''),
+		       l.cable_length
+		FROM device_interfaces i
+		JOIN project_devices d ON i.device_id = d.id
+		%s
+		WHERE %s
+		ORDER BY d.hostname ASC,
+		         CASE WHEN i.slot_no = '' THEN 0 ELSE CAST(i.slot_no AS INTEGER) END ASC,
+		         i.slot_no ASC, i.port_index ASC, i.port_name ASC
+		LIMIT ? OFFSET ?
+	`, linkJoinSQL, whereSQL)
+
+	rows, err := pdb.Query(dataQuery, pageArgs...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	items := make([]model.ProjectInterfaceRow, 0, pageSize)
+	for rows.Next() {
+		var it model.ProjectInterfaceRow
+		var ratesJSON string
+		var occ sql.NullString
+		var cabLen sql.NullFloat64
+		if err := rows.Scan(
+			&it.ID, &it.DeviceID, &it.Hostname, &it.DeviceModel, &it.DeviceRole,
+			&it.Region, &it.Room, &it.Cabinet,
+			&it.SlotNo, &it.InterfaceSpecCode, &it.PortName, &it.PortIndex,
+			&it.Connector, &it.PortRate, &ratesJSON, &it.PortRole, &occ,
+			&it.PeerSummary, &it.PeerDeviceID, &it.LinkUsage, &it.FiberType, &cabLen,
+		); err != nil {
+			return nil, err
+		}
+		_ = json.Unmarshal([]byte(ratesJSON), &it.SupportedRates)
+		if occ.Valid && occ.String != "" {
+			v := occ.String
+			it.OccupiedLinkID = &v
+		}
+		if cabLen.Valid {
+			v := cabLen.Float64
+			it.CableLength = &v
+		}
+		items = append(items, it)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+
+	rates := make([]string, 0)
+	if rRows, rErr := pdb.Query(`SELECT DISTINCT port_rate FROM device_interfaces WHERE port_rate != '' ORDER BY port_rate ASC`); rErr == nil {
+		for rRows.Next() {
+			var r string
+			if rRows.Scan(&r) == nil && strings.TrimSpace(r) != "" {
+				rates = append(rates, r)
+			}
+		}
+		rRows.Close()
+	}
+
+	conns := make([]string, 0)
+	if cRows, cErr := pdb.Query(`SELECT DISTINCT connector FROM device_interfaces WHERE connector != '' ORDER BY connector ASC`); cErr == nil {
+		for cRows.Next() {
+			var c string
+			if cRows.Scan(&c) == nil && strings.TrimSpace(c) != "" {
+				conns = append(conns, c)
+			}
+		}
+		cRows.Close()
+	}
+
+	return &model.ProjectInterfacesPage{
+		Items:               items,
+		Total:               total,
+		FreeCount:           freeCount,
+		Page:                page,
+		PageSize:            pageSize,
+		AvailableRates:      rates,
+		AvailableConnectors: conns,
+	}, nil
+}
+
 // SwitchInterfaceRate updates active port_rate for free multi-rate ports (for linked ports, use SwitchInterfaceRateWithConfirm).
 func (s *DeviceService) SwitchInterfaceRate(projectID, interfaceID, newRate string) error {
 	_, err := s.SwitchInterfaceRateWithConfirm(projectID, interfaceID, newRate, false)

@@ -1026,6 +1026,11 @@ function jumpToPeerDevice() {
   emit('focus-device', peerId)
   void store.openInspector(peerId, 'info')
 }
+
+defineExpose({
+  saveDeviceInfo,
+  isDirty
+})
 </script>
 
 <style scoped>
@@ -1049,7 +1054,8 @@ function jumpToPeerDevice() {
 .insp-inner-shell {
   display: flex;
   flex-direction: column;
-  height: 100%;
+  flex: 1;
+  min-height: 0;
   background: #ffffff;
 }
 .insp-header {
