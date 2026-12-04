@@ -968,7 +968,7 @@ func builtinDeviceTemplates(now string) []model.DeviceTemplate {
 			PowerW:      0,
 			WeightKg:    1.2,
 			IconType:    "accessory",
-			Remark:      "E2 机柜占位附件：不占物理连线端口，计入机柜 U 位与附件采购清单",
+			Remark:      "机柜占位附件：不占物理连线端口，计入机柜 U 位与附件采购清单",
 			PortGroups:  []model.PortGroupDef{},
 		},
 		{
@@ -982,7 +982,7 @@ func builtinDeviceTemplates(now string) []model.DeviceTemplate {
 			PowerW:      0,
 			WeightKg:    2.5,
 			IconType:    "accessory",
-			Remark:      "E2 机柜占位附件：光纤配线架占位",
+			Remark:      "机柜占位附件：光纤配线架占位",
 			PortGroups:  []model.PortGroupDef{},
 		},
 		{
@@ -996,7 +996,7 @@ func builtinDeviceTemplates(now string) []model.DeviceTemplate {
 			PowerW:      0,
 			WeightKg:    2.0,
 			IconType:    "accessory",
-			Remark:      "E2 机柜占位附件：网线配线架占位",
+			Remark:      "机柜占位附件：网线配线架占位",
 			PortGroups:  []model.PortGroupDef{},
 		},
 		{
@@ -1010,7 +1010,7 @@ func builtinDeviceTemplates(now string) []model.DeviceTemplate {
 			PowerW:      0,
 			WeightKg:    3.0,
 			IconType:    "accessory",
-			Remark:      "E2 机柜占位附件：机柜横向安装 PDU",
+			Remark:      "机柜占位附件：机柜横向安装 PDU",
 			PortGroups:  []model.PortGroupDef{},
 		},
 		{
@@ -1024,7 +1024,7 @@ func builtinDeviceTemplates(now string) []model.DeviceTemplate {
 			PowerW:      0,
 			WeightKg:    0.8,
 			IconType:    "accessory",
-			Remark:      "E2 机柜占位附件：冷热通道封堵或预留空位",
+			Remark:      "机柜占位附件：冷热通道封堵或预留空位",
 			PortGroups:  []model.PortGroupDef{},
 		},
 	}
