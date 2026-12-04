@@ -1497,3 +1497,129 @@ func emptyFallback(s, fallback string) string {
 func roundMeters(v float64) float64 {
 	return math.Round(v*100) / 100
 }
+
+// BuildProcurementSummary computes equipment, chassis linecard, and rack accessory procurement
+// breakdowns split by lifecycle status, serving as the single source of truth for Sheet 7 and online BOM Center.
+func BuildProcurementSummary(devices []model.ProjectDevice) (
+	devList []model.DevicePurchaseBOMItem,
+	accList []model.DevicePurchaseBOMItem,
+	cardList []model.LinecardPurchaseBOMItem,
+	totalDevices int,
+	totalLinecards int,
+) {
+	type devAgg struct {
+		item  model.DevicePurchaseBOMItem
+		rooms map[string]bool
+	}
+	devMap := make(map[string]*devAgg)
+	accMap := make(map[string]*devAgg)
+
+	for _, d := range devices {
+		targetMap := devMap
+		if strings.EqualFold(strings.TrimSpace(d.Category), "Accessory") {
+			targetMap = accMap
+		}
+		key := strings.Join([]string{d.Vendor, d.Category, d.FormFactor, d.Model}, "||")
+		agg, ok := targetMap[key]
+		if !ok {
+			agg = &devAgg{
+				item: model.DevicePurchaseBOMItem{
+					Vendor:     d.Vendor,
+					Category:   d.Category,
+					FormFactor: d.FormFactor,
+					Model:      d.Model,
+					UHeight:    d.UHeight,
+				},
+				rooms: make(map[string]bool),
+			}
+			targetMap[key] = agg
+		}
+		agg.item.TotalCount++
+		switch strings.ToLower(strings.TrimSpace(d.Status)) {
+		case "reused":
+			agg.item.ReusedCount++
+		case "relocated":
+			agg.item.RelocatedCount++
+		case "retired":
+			agg.item.RetiredCount++
+		default:
+			agg.item.NewCount++
+		}
+		if rm := strings.TrimSpace(d.Room); rm != "" {
+			agg.rooms[rm] = true
+		}
+	}
+
+	finalizeMap := func(m map[string]*devAgg, byCategory bool) ([]model.DevicePurchaseBOMItem, int) {
+		out := make([]model.DevicePurchaseBOMItem, 0, len(m))
+		sum := 0
+		for _, agg := range m {
+			rms := make([]string, 0, len(agg.rooms))
+			for r := range agg.rooms {
+				rms = append(rms, r)
+			}
+			sort.Strings(rms)
+			agg.item.RoomsSummary = strings.Join(rms, "、")
+			sum += agg.item.TotalCount
+			out = append(out, agg.item)
+		}
+		sort.Slice(out, func(i, j int) bool {
+			if byCategory && out[i].Category != out[j].Category {
+				return out[i].Category < out[j].Category
+			}
+			return out[i].Model < out[j].Model
+		})
+		return out, sum
+	}
+
+	devList, totalDevices = finalizeMap(devMap, true)
+	accList, _ = finalizeMap(accMap, false)
+
+	type cardAgg struct {
+		item       model.LinecardPurchaseBOMItem
+		placements []string
+	}
+	cardMap := make(map[string]*cardAgg)
+	for _, d := range devices {
+		isOld := strings.EqualFold(d.Status, "reused") || strings.EqualFold(d.Status, "relocated")
+		for _, cc := range d.ChassisCards {
+			agg, ok := cardMap[cc.CardModel]
+			if !ok {
+				agg = &cardAgg{item: model.LinecardPurchaseBOMItem{CardModel: cc.CardModel}}
+				cardMap[cc.CardModel] = agg
+			}
+			agg.item.TotalCount++
+			if isOld {
+				agg.item.OldCount++
+			} else {
+				agg.item.NewCount++
+			}
+			agg.placements = append(agg.placements, fmt.Sprintf("%s(Slot%s)", d.Hostname, cc.SlotNo))
+		}
+	}
+
+	cardList = make([]model.LinecardPurchaseBOMItem, 0, len(cardMap))
+	for _, agg := range cardMap {
+		sort.Strings(agg.placements)
+		agg.item.PlacementsSummary = strings.Join(agg.placements, "、")
+		totalLinecards += agg.item.TotalCount
+		cardList = append(cardList, agg.item)
+	}
+	sort.Slice(cardList, func(i, j int) bool {
+		return cardList[i].CardModel < cardList[j].CardModel
+	})
+	return devList, accList, cardList, totalDevices, totalLinecards
+}
+
+// PopulateBOMProcurement fills BOMSummaryResponse procurement slices from live project devices.
+func PopulateBOMProcurement(bom *model.BOMSummaryResponse, devices []model.ProjectDevice) {
+	if bom == nil {
+		return
+	}
+	devList, accList, cardList, totDevs, totCards := BuildProcurementSummary(devices)
+	bom.DevicePurchase = devList
+	bom.AccessoryPurchase = accList
+	bom.LinecardPurchase = cardList
+	bom.TotalDevicesCount = totDevs
+	bom.TotalLinecardsCount = totCards
+}

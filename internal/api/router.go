@@ -647,6 +647,7 @@ func NewRouter(deps *ServerDeps) *gin.Engine {
 				}
 				canvasState, _ := deps.CanvasSvc.GetCanvasState(pid)
 				bom := service.BuildBOMSummaryFromLinksWithSettings(links, settings)
+				service.PopulateBOMProcurement(bom, devices)
 				var opticMap map[string]model.OpticModuleDict
 				var fiberMap map[string]model.FiberTypeDict
 				if deps.DevCenter != nil {
@@ -1276,24 +1277,48 @@ func NewRouter(deps *ServerDeps) *gin.Engine {
 				okResp(c, racks)
 			})
 
-			proj.PUT("/racks/:id", func(c *gin.Context) {
-				var req struct {
-					TotalU    int    `json:"total_u"`
-					SortOrder int    `json:"sort_order"`
-					Remark    string `json:"remark"`
-					Force     bool   `json:"force"`
-				}
+			proj.POST("/racks", func(c *gin.Context) {
+				var req model.CreateCabinetRequest
 				if err := c.ShouldBindJSON(&req); err != nil {
 					errResp(c, http.StatusBadRequest, err)
 					return
 				}
 				pid := c.Param("pid")
-				if err := deps.RackSvc.UpdateCabinet(pid, c.Param("id"), req.TotalU, req.SortOrder, req.Remark, req.Force); err != nil {
+				cab, err := deps.RackSvc.CreateCabinet(pid, req)
+				if err != nil {
 					errResp(c, http.StatusBadRequest, err)
 					return
 				}
-				deps.WSHub.BroadcastProjectUpdate(pid, c.GetHeader("X-Client-ID"), "rack_updated", "devices", "racks")
-				okResp(c, gin.H{"updated": true})
+				deps.WSHub.BroadcastProjectUpdate(pid, c.GetHeader("X-Client-ID"), "rack_created", "racks")
+				okResp(c, cab)
+			})
+
+			proj.PUT("/racks/:id", func(c *gin.Context) {
+				var req model.UpdateCabinetRequest
+				if err := c.ShouldBindJSON(&req); err != nil {
+					errResp(c, http.StatusBadRequest, err)
+					return
+				}
+				pid := c.Param("pid")
+				warnings, err := deps.RackSvc.UpdateCabinetDetailed(pid, c.Param("id"), req)
+				if err != nil {
+					errResp(c, http.StatusBadRequest, err)
+					return
+				}
+				deps.WSHub.BroadcastProjectUpdate(pid, c.GetHeader("X-Client-ID"), "rack_updated", "devices", "links", "bom", "racks")
+				okResp(c, gin.H{"updated": true, "media_warnings": warnings})
+			})
+
+			proj.DELETE("/racks/:id", func(c *gin.Context) {
+				evict := strings.EqualFold(c.Query("evict_devices"), "true") || c.Query("evict_devices") == "1"
+				pid := c.Param("pid")
+				res, err := deps.RackSvc.DeleteCabinet(pid, c.Param("id"), evict)
+				if err != nil {
+					errResp(c, http.StatusBadRequest, err)
+					return
+				}
+				deps.WSHub.BroadcastProjectUpdate(pid, c.GetHeader("X-Client-ID"), "rack_deleted", "devices", "links", "bom", "racks")
+				okResp(c, res)
 			})
 
 			proj.PATCH("/racks/:id/capacities", func(c *gin.Context) {
@@ -1334,10 +1359,14 @@ func NewRouter(deps *ServerDeps) *gin.Engine {
 			})
 
 			proj.GET("/stats/bom", func(c *gin.Context) {
-				bom, err := deps.LinkSvc.GetBOMSummary(c.Param("pid"))
+				pid := c.Param("pid")
+				bom, err := deps.LinkSvc.GetBOMSummary(pid)
 				if err != nil {
 					errResp(c, http.StatusBadRequest, err)
 					return
+				}
+				if devs, dErr := deps.DeviceSvc.ListDevices(pid); dErr == nil {
+					service.PopulateBOMProcurement(bom, devs)
 				}
 				okResp(c, bom)
 			})

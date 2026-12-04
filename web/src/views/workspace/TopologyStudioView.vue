@@ -148,7 +148,7 @@
       </div>
     </aside>
 
-    <!-- Center Canvas + Transitional Bottom Drawer -->
+    <!-- Center Canvas (100% full height, bottom drawer retired) -->
     <section class="center-workarea">
       <TopologyCanvas
         ref="canvasRef"
@@ -162,12 +162,6 @@
         @config-chassis="(d) => store.openInspector(d.id, 'chassis')"
         @change-template="(d) => $emit('change-template', d)"
       />
-
-      <BottomTablesDrawer
-        ref="tablesDrawerRef"
-        @goto-devices="$emit('goto-devices')"
-        @goto-links="$emit('goto-links')"
-      />
     </section>
   </div>
 </template>
@@ -179,7 +173,6 @@ import { Search, Plus } from 'lucide-vue-next'
 import { useWorkspaceStore } from '@/stores/workspace'
 import { api } from '@/api/client'
 import TopologyCanvas from '@/components/TopologyCanvas.vue'
-import BottomTablesDrawer from '@/components/BottomTablesDrawer.vue'
 import type { DeviceTemplate, ProjectDevice, ProjectLink } from '@/types/models'
 
 const props = defineProps<{ active: boolean }>()
@@ -194,19 +187,12 @@ const emit = defineEmits<{
   (e: 'connect-devices', payload: { srcDeviceId: string; srcInterfaceId?: string; dstDeviceId: string; dstInterfaceId?: string }): void
   (e: 'edit-link', link: ProjectLink): void
   (e: 'change-template', dev: ProjectDevice): void
-  (e: 'create-link'): void
-  (e: 'create-mgmt-link', deviceId: string): void
-  (e: 'batch-length-selected', ids: string[]): void
-  (e: 'restore-topology'): void
-  (e: 'goto-devices'): void
-  (e: 'goto-links'): void
 }>()
 
 const store = useWorkspaceStore()
 const message = useMessage()
 
 const canvasRef = ref<InstanceType<typeof TopologyCanvas> | null>(null)
-const tablesDrawerRef = ref<InstanceType<typeof BottomTablesDrawer> | null>(null)
 
 const leftTab = ref<'templates' | 'pending'>('templates')
 const paletteSearch = ref('')
@@ -317,8 +303,7 @@ defineExpose({
   fitView: () => canvasRef.value?.fitView(),
   exportPNGDataURL: (scale = 2) => (canvasRef.value ? canvasRef.value.exportPNGDataURL(scale) : Promise.resolve('')),
   exportSVGString: () => (canvasRef.value ? canvasRef.value.exportSVGString() : Promise.resolve('')),
-  prepareOffscreenCapture: (w = 1440, h = 900) => canvasRef.value?.prepareOffscreenCapture(w, h),
-  openBottomTab: (tab: 'optics' | 'cables') => tablesDrawerRef.value?.switchTab?.(tab)
+  prepareOffscreenCapture: (w = 1440, h = 900) => canvasRef.value?.prepareOffscreenCapture(w, h)
 })
 </script>
 

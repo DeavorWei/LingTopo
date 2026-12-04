@@ -132,12 +132,6 @@
             @connect-devices="onCanvasRequestConnect"
             @edit-link="openEditLinkModal"
             @change-template="openChangeTemplateModal"
-            @create-link="openCreateLinkModal('', '')"
-            @create-mgmt-link="(did: string) => openCreateLinkModal(did, '')"
-            @batch-length-selected="openBatchLength"
-            @restore-topology="topoRestoreVisible = true"
-            @goto-devices="() => void store.navigateToView('devices')"
-            @goto-links="() => void store.navigateToView('links')"
           />
         </div>
 
@@ -149,7 +143,7 @@
           @import-excel="excelInputRef?.click()"
           @change-template="openChangeTemplateModal"
           @locate-canvas="locateDeviceOnCanvas"
-          @locate-rack="() => (rackDrawerVisible = true)"
+          @locate-rack="locateDeviceInRack"
         />
 
         <!-- Independent Full-Viewport Link & 15k Port Matrix View -->
@@ -161,6 +155,15 @@
           @edit-link="openEditLinkModal"
           @batch-length-selected="openBatchLength"
           @restore-topology="topoRestoreVisible = true"
+        />
+
+        <!-- Independent Full-Viewport Rack Elevation Studio View -->
+        <RackStudioView v-if="store.activeView === 'racks'" />
+
+        <!-- Independent Full-Viewport BOM Procurement Center View -->
+        <BomCenterView
+          v-if="store.activeView === 'bom'"
+          @open-export-center="exportCenterVisible = true"
         />
 
         <!-- Global Single Right Dock Slot: HealthIssueSidePanel vs DeviceInspectorPanel -->
@@ -376,7 +379,6 @@
       :preselected-ids="batchSelectedIds"
       @applied="onBatchLinksApplied"
     />
-    <RackViewDrawer v-model="rackDrawerVisible" />
     <TopologyRestoreModal
       v-model="topoRestoreVisible"
       @restored="onTopologyRestored"
@@ -442,13 +444,14 @@ import { api } from '@/api/client'
 import TopologyStudioView from '@/views/workspace/TopologyStudioView.vue'
 import DeviceLedgerView from '@/views/workspace/DeviceLedgerView.vue'
 import LinkMatrixView from '@/views/workspace/LinkMatrixView.vue'
+import RackStudioView from '@/views/workspace/RackStudioView.vue'
+import BomCenterView from '@/views/workspace/BomCenterView.vue'
 import DeviceInspectorPanel from '@/components/common/DeviceInspectorPanel.vue'
 import HealthIssueSidePanel from '@/components/common/HealthIssueSidePanel.vue'
 import GlobalCommandPalette from '@/components/common/GlobalCommandPalette.vue'
 import ProjectSettingsModal from '@/components/ProjectSettingsModal.vue'
 import LinkCreatorModal from '@/components/LinkCreatorModal.vue'
 import BatchLengthModal from '@/components/BatchLengthModal.vue'
-import RackViewDrawer from '@/components/RackViewDrawer.vue'
 import TopologyRestoreModal from '@/components/TopologyRestoreModal.vue'
 import BackupRecycleModal from '@/components/BackupRecycleModal.vue'
 import BatchCreateDevicesModal from '@/components/BatchCreateDevicesModal.vue'
@@ -481,7 +484,6 @@ const backupModalVisible = ref(false)
 const batchCreateVisible = ref(false)
 const exportCenterVisible = ref(false)
 const offscreenCaptureActive = ref(false)
-const activeBottomSubFocus = ref<'optics' | null>(null)
 
 const changeTemplateVisible = ref(false)
 const changeTemplateDevice = ref<ProjectDevice | null>(null)
@@ -512,40 +514,13 @@ const railItems = computed(() => [
 ])
 
 function isRailActive(key: WorkspaceViewKey): boolean {
-  if (key === 'racks') return rackDrawerVisible.value
   if (key === 'settings') return projectSettingsVisible.value
-  if (key === 'bom') return store.activeView === 'topology' && activeBottomSubFocus.value === 'optics'
-  if (key === 'topology') return store.activeView === 'topology' && !activeBottomSubFocus.value
   return store.activeView === key
 }
 
 async function handleRailNav(key: WorkspaceViewKey) {
-  if (key === 'topology') {
-    activeBottomSubFocus.value = null
-    await store.navigateToView('topology')
-    return
-  }
-  if (key === 'devices') {
-    activeBottomSubFocus.value = null
-    await store.navigateToView('devices')
-    return
-  }
-  if (key === 'links') {
-    activeBottomSubFocus.value = null
-    await store.navigateToView('links')
-    return
-  }
-  if (key === 'bom') {
-    const ok = await store.navigateToView('topology')
-    if (ok) {
-      activeBottomSubFocus.value = 'optics'
-      await nextTick()
-      topoStudioRef.value?.openBottomTab('optics')
-    }
-    return
-  }
-  if (key === 'racks') {
-    rackDrawerVisible.value = true
+  if (key === 'topology' || key === 'devices' || key === 'links' || key === 'racks' || key === 'bom') {
+    await store.navigateToView(key)
     return
   }
   if (key === 'settings') {
@@ -557,15 +532,13 @@ async function onPaletteNavigate(view: WorkspaceViewKey, payload?: any) {
   if (view === 'topology' && payload?.focusDeviceId) {
     const ok = await store.navigateToView('topology')
     if (ok) {
-      activeBottomSubFocus.value = null
       await nextTick()
       topoStudioRef.value?.focusDevice(payload.focusDeviceId)
     }
     return
   }
-  if (view === 'links') {
-    activeBottomSubFocus.value = null
-    await store.navigateToView('links', payload)
+  if (view === 'links' || view === 'racks' || view === 'bom') {
+    await store.navigateToView(view, payload)
     return
   }
   await handleRailNav(view)
@@ -961,10 +934,20 @@ async function locateDeviceOnCanvas(dev: ProjectDevice) {
     focusDeviceId: dev.id
   })
   if (ok) {
-    activeBottomSubFocus.value = null
     await nextTick()
     topoStudioRef.value?.focusDevice(dev.id)
   }
+}
+
+async function locateDeviceInRack(dev: ProjectDevice) {
+  const devReg = (dev.region || '').trim() || '默认区域'
+  const cab = store.racks.find(
+    (r) => ((r.region || '').trim() || '默认区域') === devReg && r.room === dev.room && r.cabinet === dev.cabinet
+  )
+  await store.navigateToView('racks', {
+    rackRoom: dev.room || '',
+    highlightCabinetId: cab?.id
+  })
 }
 
 async function focusDeviceAcrossViews(deviceId: string) {
@@ -1038,7 +1021,6 @@ function openEditLinkModal(lnk: ProjectLink) {
 
 const batchLengthVisible = ref(false)
 const batchSelectedIds = ref<string[]>([])
-const rackDrawerVisible = ref(false)
 const topoRestoreVisible = ref(false)
 
 function openBatchLength(ids: string[]) {
@@ -1127,11 +1109,10 @@ async function onLocateHealthIssue(issue: HealthCheckIssue) {
   } else if (issue.object_type === 'link') {
     const lnk = store.links.find((l) => l.id === issue.object_id)
     if (lnk) {
-      activeBottomSubFocus.value = null
       await store.navigateToView('links', { linkSubTab: 'links', focusDeviceId: lnk.src_device_id })
     }
   } else if (issue.object_type === 'rack') {
-    rackDrawerVisible.value = true
+    await store.navigateToView('racks', { highlightCabinetId: issue.object_id })
   } else {
     openProjectSettingsModal(false, 'space')
   }
@@ -1141,7 +1122,9 @@ async function dispatchHealthFix(issue: HealthCheckIssue, list: HealthCheckIssue
   switch (issue.fix_action) {
     case 'open_racks':
       store.closeHealthPanel()
-      rackDrawerVisible.value = true
+      await store.navigateToView('racks', {
+        highlightCabinetId: issue.object_type === 'rack' ? issue.object_id : undefined
+      })
       break
     case 'config_chassis': {
       const dev = store.devices.find((d) => d.id === issue.object_id)
@@ -1168,7 +1151,6 @@ async function dispatchHealthFix(issue: HealthCheckIssue, list: HealthCheckIssue
     case 'place_canvas': {
       const dev = store.devices.find((d) => d.id === issue.object_id)
       store.closeHealthPanel()
-      activeBottomSubFocus.value = null
       const ok = await store.navigateToView('topology')
       if (ok && dev) {
         if (!dev.on_canvas) {
@@ -1181,7 +1163,6 @@ async function dispatchHealthFix(issue: HealthCheckIssue, list: HealthCheckIssue
     }
     case 'batch_length':
       store.closeHealthPanel()
-      activeBottomSubFocus.value = null
       await store.navigateToView('links', {
         linkSubTab: 'links',
         onlyMissingLength: true,
@@ -1197,7 +1178,6 @@ async function dispatchHealthFix(issue: HealthCheckIssue, list: HealthCheckIssue
         }
       } else {
         store.closeHealthPanel()
-        activeBottomSubFocus.value = null
         await store.navigateToView('links', {
           linkSubTab: 'links',
           openEditLinkId: issue.object_id
@@ -1209,7 +1189,6 @@ async function dispatchHealthFix(issue: HealthCheckIssue, list: HealthCheckIssue
     default: {
       if (issue.rule_id === 'R-20') {
         store.closeHealthPanel()
-        activeBottomSubFocus.value = null
         await store.navigateToView('links', {
           linkSubTab: 'oob',
           deviceFilterId: issue.object_id
@@ -1225,14 +1204,13 @@ async function dispatchHealthFix(issue: HealthCheckIssue, list: HealthCheckIssue
         }
       } else if (issue.object_type === 'link') {
         store.closeHealthPanel()
-        activeBottomSubFocus.value = null
         await store.navigateToView('links', {
           linkSubTab: 'links',
           openEditLinkId: issue.object_id
         })
       } else if (issue.object_type === 'rack') {
         store.closeHealthPanel()
-        rackDrawerVisible.value = true
+        await store.navigateToView('racks', { highlightCabinetId: issue.object_id })
       } else {
         store.closeHealthPanel()
         openProjectSettingsModal(false, 'space')

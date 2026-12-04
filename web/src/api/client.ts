@@ -343,8 +343,14 @@ export const api = {
 
   // Racks & BOM
   listRacks: (pid: string) => http.get<any, ProjectCabinet[]>(`/projects/${pid}/racks`),
-  updateRack: (pid: string, rackId: string, payload: { total_u: number; sort_order: number; remark: string; force?: boolean }) =>
-    http.put<any, { updated: boolean }>(`/projects/${pid}/racks/${rackId}`, payload),
+  createRack: (pid: string, payload: import('@/types/models').CreateCabinetRequest) =>
+    http.post<any, ProjectCabinet>(`/projects/${pid}/racks`, payload),
+  updateRack: (pid: string, rackId: string, payload: import('@/types/models').UpdateCabinetRequest) =>
+    http.put<any, { updated: boolean; media_warnings?: string[] }>(`/projects/${pid}/racks/${rackId}`, payload),
+  deleteRack: (pid: string, rackId: string, evictDevices = false) =>
+    http.delete<any, import('@/types/models').DeleteCabinetResult>(`/projects/${pid}/racks/${rackId}`, {
+      params: { evict_devices: evictDevices }
+    }),
   batchUpdateRackU: (pid: string, totalU: number, onlyDefault = false) =>
     http.patch<any, { affected_count: number; total_u: number }>(`/projects/${pid}/racks/batch-u`, {
       total_u: totalU,

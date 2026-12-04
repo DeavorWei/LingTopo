@@ -22,6 +22,38 @@ type ProjectCabinet struct {
 	Devices       []RackDeviceSlot `json:"devices"`
 }
 
+// CreateCabinetRequest explicitly registers an empty physical cabinet under a normalized (region, room, cabinet) triplet.
+type CreateCabinetRequest struct {
+	Region      string  `json:"region"`
+	Room        string  `json:"room"`
+	Cabinet     string  `json:"cabinet"`
+	TotalU      int     `json:"total_u"`
+	SortOrder   int     `json:"sort_order"`
+	Remark      string  `json:"remark"`
+	MaxPowerW   float64 `json:"max_power_w"`
+	MaxWeightKg float64 `json:"max_weight_kg"`
+}
+
+// UpdateCabinetRequest updates cabinet triplet, U-height, capacity thresholds, or remark with shrink protection & cascading relocation.
+type UpdateCabinetRequest struct {
+	Region      string   `json:"region"`
+	Room        string   `json:"room"`
+	Cabinet     string   `json:"cabinet"`
+	TotalU      int      `json:"total_u"`
+	SortOrder   int      `json:"sort_order"`
+	Remark      string   `json:"remark"`
+	Force       bool     `json:"force"`
+	MaxPowerW   *float64 `json:"max_power_w,omitempty"`
+	MaxWeightKg *float64 `json:"max_weight_kg,omitempty"`
+}
+
+// DeleteCabinetResult reports the outcome of removing a cabinet (with optional device eviction).
+type DeleteCabinetResult struct {
+	Deleted        bool   `json:"deleted"`
+	EvictedDevices int    `json:"evicted_devices"`
+	CabinetLabel   string `json:"cabinet_label"`
+}
+
 // RackDeviceSlot represents a placed device in a rack elevation diagram.
 type RackDeviceSlot struct {
 	DeviceID    string  `json:"device_id"`
@@ -238,17 +270,46 @@ type CrossCabinetRouteItem struct {
 	TotalMeters float64 `json:"total_meters"`
 }
 
-// BOMSummaryResponse bundles all real-time BOM statistics for the bottom drawer & LLD export.
+// DevicePurchaseBOMItem aggregates non-accessory or accessory equipment counts split by deployment status (matches Sheet 7).
+type DevicePurchaseBOMItem struct {
+	Vendor         string `json:"vendor"`
+	Category       string `json:"category"`
+	FormFactor     string `json:"form_factor"`
+	Model          string `json:"model"`
+	UHeight        int    `json:"u_height"`
+	TotalCount     int    `json:"total_count"`
+	NewCount       int    `json:"new_count"`
+	ReusedCount    int    `json:"reused_count"`
+	RelocatedCount int    `json:"relocated_count"`
+	RetiredCount   int    `json:"retired_count"`
+	RoomsSummary   string `json:"rooms_summary"`
+}
+
+// LinecardPurchaseBOMItem aggregates modular chassis linecard requirements split by host chassis lifecycle status (matches Sheet 7-2).
+type LinecardPurchaseBOMItem struct {
+	CardModel         string `json:"card_model"`
+	TotalCount        int    `json:"total_count"`
+	NewCount          int    `json:"new_count"`
+	OldCount          int    `json:"old_count"`
+	PlacementsSummary string `json:"placements_summary"`
+}
+
+// BOMSummaryResponse bundles all real-time BOM statistics for online BOM Center & LLD export.
 type BOMSummaryResponse struct {
-	OpticsTotals       []OpticsBOMItem          `json:"optics_totals"`
-	OpticsByDevice     []OpticsDeviceDetailItem `json:"optics_by_device"`
-	CablePurchase      []CablePurchaseBOMItem   `json:"cable_purchase"`
-	CrossRoomRoutes    []CrossRoomRouteItem     `json:"cross_room_routes"`
-	CrossCabinetRoutes []CrossCabinetRouteItem  `json:"cross_cabinet_routes"`
-	TotalOpticsCount   int                      `json:"total_optics_count"`
-	TotalCablesCount   int                      `json:"total_cables_count"`
-	MissingLengthCount int                      `json:"missing_length_count"`
-	MediaWarningCount  int                      `json:"media_warning_count"`
+	OpticsTotals        []OpticsBOMItem           `json:"optics_totals"`
+	OpticsByDevice      []OpticsDeviceDetailItem  `json:"optics_by_device"`
+	CablePurchase       []CablePurchaseBOMItem    `json:"cable_purchase"`
+	CrossRoomRoutes     []CrossRoomRouteItem      `json:"cross_room_routes"`
+	CrossCabinetRoutes  []CrossCabinetRouteItem   `json:"cross_cabinet_routes"`
+	DevicePurchase      []DevicePurchaseBOMItem   `json:"device_purchase"`
+	AccessoryPurchase   []DevicePurchaseBOMItem   `json:"accessory_purchase"`
+	LinecardPurchase    []LinecardPurchaseBOMItem `json:"linecard_purchase"`
+	TotalDevicesCount   int                       `json:"total_devices_count"`
+	TotalLinecardsCount int                       `json:"total_linecards_count"`
+	TotalOpticsCount    int                       `json:"total_optics_count"`
+	TotalCablesCount    int                       `json:"total_cables_count"`
+	MissingLengthCount  int                       `json:"missing_length_count"`
+	MediaWarningCount   int                       `json:"media_warning_count"`
 }
 
 // ProjectRoomItem represents a configured server room within a project, optionally bound to a region.

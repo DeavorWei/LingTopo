@@ -8,7 +8,6 @@ import (
 	_ "image/jpeg"
 	_ "image/png"
 	"math"
-	"sort"
 	"strings"
 	"time"
 
@@ -1177,81 +1176,25 @@ func (s *LLDExportService) buildSheet7Procurement(f *excelize.File, sheet string
 		_ = f.SetCellStyle(sheet, col+"2", col+"2", st.thNavy)
 	}
 
-	type devAgg struct {
-		vendor, category, formFactor, model string
-		uHeight                             int
-		total, newCnt, reused, reloc, ret   int
-		rooms                               map[string]bool
-	}
-	devMap := make(map[string]*devAgg)
-	accMap := make(map[string]*devAgg)
-	for _, d := range devices {
-		targetMap := devMap
-		if strings.EqualFold(strings.TrimSpace(d.Category), "Accessory") {
-			targetMap = accMap
-		}
-		key := strings.Join([]string{d.Vendor, d.Category, d.FormFactor, d.Model}, "||")
-		agg, ok := targetMap[key]
-		if !ok {
-			agg = &devAgg{
-				vendor:     d.Vendor,
-				category:   d.Category,
-				formFactor: d.FormFactor,
-				model:      d.Model,
-				uHeight:    d.UHeight,
-				rooms:      make(map[string]bool),
-			}
-			targetMap[key] = agg
-		}
-		agg.total++
-		switch strings.ToLower(strings.TrimSpace(d.Status)) {
-		case "reused":
-			agg.reused++
-		case "relocated":
-			agg.reloc++
-		case "retired":
-			agg.ret++
-		default:
-			agg.newCnt++
-		}
-		if strings.TrimSpace(d.Room) != "" {
-			agg.rooms[strings.TrimSpace(d.Room)] = true
-		}
-	}
-
-	var devList []*devAgg
-	for _, agg := range devMap {
-		devList = append(devList, agg)
-	}
-	sort.Slice(devList, func(i, j int) bool {
-		if devList[i].category != devList[j].category {
-			return devList[i].category < devList[j].category
-		}
-		return devList[i].model < devList[j].model
-	})
+	devList, accList, cardList, _, _ := BuildProcurementSummary(devices)
 
 	row := 3
 	totAll, totNew, totReused, totReloc, totRet := 0, 0, 0, 0, 0
-	for idx, agg := range devList {
+	for idx, item := range devList {
 		_ = f.SetRowHeight(sheet, row, 22)
 		ffLabel := "盒式"
-		if agg.formFactor == "chassis" {
+		if item.FormFactor == "chassis" {
 			ffLabel = "框式机框"
 		}
-		var rms []string
-		for r := range agg.rooms {
-			rms = append(rms, r)
-		}
-		sort.Strings(rms)
-		totAll += agg.total
-		totNew += agg.newCnt
-		totReused += agg.reused
-		totReloc += agg.reloc
-		totRet += agg.ret
+		totAll += item.TotalCount
+		totNew += item.NewCount
+		totReused += item.ReusedCount
+		totReloc += item.RelocatedCount
+		totRet += item.RetiredCount
 
 		vals := []any{
-			idx + 1, agg.vendor, agg.category, ffLabel, agg.uHeight, agg.model,
-			agg.total, agg.newCnt, agg.reused, agg.reloc, agg.ret, strings.Join(rms, "、"),
+			idx + 1, item.Vendor, item.Category, ffLabel, item.UHeight, item.Model,
+			item.TotalCount, item.NewCount, item.ReusedCount, item.RelocatedCount, item.RetiredCount, item.RoomsSummary,
 		}
 		for cIdx, v := range vals {
 			col, _ := excelize.ColumnNumberToName(cIdx + 1)
@@ -1294,38 +1237,6 @@ func (s *LLDExportService) buildSheet7Procurement(f *excelize.File, sheet string
 	}
 	row++
 
-	type cardAgg struct {
-		cardModel          string
-		total, newC, oldC  int
-		placements         []string
-	}
-	cardMap := make(map[string]*cardAgg)
-	for _, d := range devices {
-		isReused := strings.EqualFold(d.Status, "reused") || strings.EqualFold(d.Status, "relocated")
-		for _, cc := range d.ChassisCards {
-			agg, ok := cardMap[cc.CardModel]
-			if !ok {
-				agg = &cardAgg{cardModel: cc.CardModel}
-				cardMap[cc.CardModel] = agg
-			}
-			agg.total++
-			if isReused {
-				agg.oldC++
-			} else {
-				agg.newC++
-			}
-			agg.placements = append(agg.placements, fmt.Sprintf("%s(Slot%s)", d.Hostname, cc.SlotNo))
-		}
-	}
-
-	var cardList []*cardAgg
-	for _, agg := range cardMap {
-		cardList = append(cardList, agg)
-	}
-	sort.Slice(cardList, func(i, j int) bool {
-		return cardList[i].cardModel < cardList[j].cardModel
-	})
-
 	if len(cardList) == 0 {
 		_ = f.MergeCell(sheet, fmt.Sprintf("A%d", row), fmt.Sprintf("F%d", row))
 		_ = f.SetCellValue(sheet, fmt.Sprintf("A%d", row), "当前工程暂无框式业务板卡配置记录")
@@ -1333,13 +1244,12 @@ func (s *LLDExportService) buildSheet7Procurement(f *excelize.File, sheet string
 		row++
 	} else {
 		totCards, totNewCards, totOldCards := 0, 0, 0
-		for idx, agg := range cardList {
+		for idx, item := range cardList {
 			_ = f.SetRowHeight(sheet, row, 22)
-			sort.Strings(agg.placements)
-			totCards += agg.total
-			totNewCards += agg.newC
-			totOldCards += agg.oldC
-			vals := []any{idx + 1, agg.cardModel, agg.total, agg.newC, agg.oldC, strings.Join(agg.placements, "、")}
+			totCards += item.TotalCount
+			totNewCards += item.NewCount
+			totOldCards += item.OldCount
+			vals := []any{idx + 1, item.CardModel, item.TotalCount, item.NewCount, item.OldCount, item.PlacementsSummary}
 			for cIdx, v := range vals {
 				col, _ := excelize.ColumnNumberToName(cIdx + 1)
 				cell := fmt.Sprintf("%s%d", col, row)
@@ -1363,7 +1273,7 @@ func (s *LLDExportService) buildSheet7Procurement(f *excelize.File, sheet string
 	}
 
 	// Table 7-3: Rack Accessories Summary (E2)
-	if len(accMap) > 0 {
+	if len(accList) > 0 {
 		row++
 		_ = f.MergeCell(sheet, fmt.Sprintf("A%d", row), fmt.Sprintf("L%d", row))
 		_ = f.SetRowHeight(sheet, row, 28)
@@ -1381,28 +1291,15 @@ func (s *LLDExportService) buildSheet7Procurement(f *excelize.File, sheet string
 		}
 		row++
 
-		var accList []*devAgg
-		for _, agg := range accMap {
-			accList = append(accList, agg)
-		}
-		sort.Slice(accList, func(i, j int) bool {
-			return accList[i].model < accList[j].model
-		})
-
 		accTot, accNew, accOld, accReloc, accRet := 0, 0, 0, 0, 0
-		for idx, agg := range accList {
+		for idx, item := range accList {
 			_ = f.SetRowHeight(sheet, row, 22)
-			var rms []string
-			for r := range agg.rooms {
-				rms = append(rms, r)
-			}
-			sort.Strings(rms)
-			accTot += agg.total
-			accNew += agg.newCnt
-			accOld += agg.reused
-			accReloc += agg.reloc
-			accRet += agg.ret
-			vals := []any{idx + 1, agg.vendor, "机柜附件", "无源/配套", agg.uHeight, agg.model, agg.total, agg.newCnt, agg.reused, agg.reloc, agg.ret, strings.Join(rms, "、")}
+			accTot += item.TotalCount
+			accNew += item.NewCount
+			accOld += item.ReusedCount
+			accReloc += item.RelocatedCount
+			accRet += item.RetiredCount
+			vals := []any{idx + 1, item.Vendor, "机柜附件", "无源/配套", item.UHeight, item.Model, item.TotalCount, item.NewCount, item.ReusedCount, item.RelocatedCount, item.RetiredCount, item.RoomsSummary}
 			for cIdx, v := range vals {
 				col, _ := excelize.ColumnNumberToName(cIdx + 1)
 				cell := fmt.Sprintf("%s%d", col, row)
@@ -1580,6 +1477,15 @@ func (s *LLDExportService) ExportTableXLSXFiltered(projectID, tab string, flt Ta
 			links = filtered
 		}
 		s.buildSheet3CableMatrix(f, sheetName, st, links)
+	case "procurement":
+		sheetName = "设备与板卡采购汇总"
+		tabLabel = "设备板卡与附件采购汇总"
+		f.SetSheetName("Sheet1", sheetName)
+		devices, dErr := s.devSvc.ListDevices(projectID)
+		if dErr != nil {
+			return nil, "", dErr
+		}
+		s.buildSheet7Procurement(f, sheetName, st, devices)
 	case "optics":
 		sheetName = "光模块BOM"
 		tabLabel = "光模块BOM汇总"

@@ -242,6 +242,35 @@ export interface ProjectCabinet {
   devices: RackDeviceSlot[]
 }
 
+export interface CreateCabinetRequest {
+  region?: string
+  room: string
+  cabinet: string
+  total_u?: number
+  sort_order?: number
+  remark?: string
+  max_power_w?: number
+  max_weight_kg?: number
+}
+
+export interface UpdateCabinetRequest {
+  region?: string
+  room?: string
+  cabinet?: string
+  total_u: number
+  sort_order: number
+  remark: string
+  force?: boolean
+  max_power_w?: number
+  max_weight_kg?: number
+}
+
+export interface DeleteCabinetResult {
+  deleted: boolean
+  evicted_devices: number
+  cabinet_label: string
+}
+
 export interface BatchLengthFilter {
   dimension: 'region_pair' | 'room_pair' | 'cabinet_pair' | 'space_type' | 'link_ids'
   endpoint_a: string
@@ -303,12 +332,39 @@ export interface CrossCabinetRouteItem {
   total_meters: number
 }
 
+export interface DevicePurchaseBOMItem {
+  vendor: string
+  category: string
+  form_factor: string
+  model: string
+  u_height: number
+  total_count: number
+  new_count: number
+  reused_count: number
+  relocated_count: number
+  retired_count: number
+  rooms_summary: string
+}
+
+export interface LinecardPurchaseBOMItem {
+  card_model: string
+  total_count: number
+  new_count: number
+  old_count: number
+  placements_summary: string
+}
+
 export interface BOMSummaryResponse {
   optics_totals: OpticsBOMItem[]
   optics_by_device: OpticsDeviceDetailItem[]
   cable_purchase: CablePurchaseBOMItem[]
   cross_room_routes: CrossRoomRouteItem[]
   cross_cabinet_routes: CrossCabinetRouteItem[]
+  device_purchase?: DevicePurchaseBOMItem[]
+  accessory_purchase?: DevicePurchaseBOMItem[]
+  linecard_purchase?: LinecardPurchaseBOMItem[]
+  total_devices_count?: number
+  total_linecards_count?: number
   total_optics_count: number
   total_cables_count: number
   missing_length_count: number

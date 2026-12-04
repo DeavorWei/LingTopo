@@ -673,7 +673,7 @@ func (s *ProjectService) UpdateProjectSettings(projectID string, req model.Updat
 		}
 	}
 
-	renamed := false
+	var mediaWarnings []string
 	now := time.Now().Format("2006-01-02 15:04:05")
 
 	for oldName, newName := range req.RegionRenames {
@@ -682,15 +682,14 @@ func (s *ProjectService) UpdateProjectSettings(projectID string, req model.Updat
 		if oldClean == "" || newClean == "" || oldClean == newClean {
 			continue
 		}
-		renamed = true
-		if _, err := tx.Exec(`UPDATE project_devices SET region = ?, updated_at = ? WHERE TRIM(region) = ?`, newClean, now, oldClean); err != nil {
-			return nil, err
-		}
-		if _, err := tx.Exec(`UPDATE OR IGNORE project_cabinets SET region = ? WHERE TRIM(region) = ?`, newClean, oldClean); err != nil {
-			return nil, err
-		}
-		if _, err := tx.Exec(`DELETE FROM project_cabinets WHERE TRIM(region) = ?`, oldClean); err != nil {
-			return nil, err
+		if _, warns, cErr := CascadeSpaceRelocateTx(tx, SpaceRelocateOp{
+			Kind:      "region",
+			OldRegion: oldClean,
+			NewRegion: newClean,
+		}, now); cErr != nil {
+			return nil, cErr
+		} else if len(warns) > 0 {
+			mediaWarnings = warns
 		}
 	}
 
@@ -700,24 +699,14 @@ func (s *ProjectService) UpdateProjectSettings(projectID string, req model.Updat
 		if oldClean == "" || newClean == "" || oldClean == newClean {
 			continue
 		}
-		renamed = true
-		if _, err := tx.Exec(`UPDATE project_devices SET room = ?, updated_at = ? WHERE TRIM(room) = ?`, newClean, now, oldClean); err != nil {
-			return nil, err
-		}
-		if _, err := tx.Exec(`UPDATE OR IGNORE project_cabinets SET room = ? WHERE TRIM(room) = ?`, newClean, oldClean); err != nil {
-			return nil, err
-		}
-		if _, err := tx.Exec(`DELETE FROM project_cabinets WHERE TRIM(room) = ?`, oldClean); err != nil {
-			return nil, err
-		}
-	}
-
-	var mediaWarnings []string
-	if renamed {
-		var wErr error
-		mediaWarnings, wErr = RecalculateAllLinksSpaceTx(tx, now)
-		if wErr != nil {
-			return nil, wErr
+		if _, warns, cErr := CascadeSpaceRelocateTx(tx, SpaceRelocateOp{
+			Kind:    "room",
+			OldRoom: oldClean,
+			NewRoom: newClean,
+		}, now); cErr != nil {
+			return nil, cErr
+		} else if len(warns) > 0 {
+			mediaWarnings = warns
 		}
 	}
 

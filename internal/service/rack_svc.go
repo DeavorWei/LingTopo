@@ -7,6 +7,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/google/uuid"
 	"lingtopo/internal/database"
@@ -382,36 +383,274 @@ func (s *RackService) ListRacks(projectID string) ([]model.ProjectCabinet, error
 
 // UpdateCabinet modifies cabinet total_u (4~60), sort_order, or remark with B8 shrink-overflow guard unless force is true.
 func (s *RackService) UpdateCabinet(projectID, cabinetID string, totalU, sortOrder int, remark string, force ...bool) error {
-	if err := ValidateRackU(totalU); err != nil {
-		return err
+	forceShrink := len(force) > 0 && force[0]
+	_, err := s.UpdateCabinetDetailed(projectID, cabinetID, model.UpdateCabinetRequest{
+		TotalU:    totalU,
+		SortOrder: sortOrder,
+		Remark:    remark,
+		Force:     forceShrink,
+	})
+	return err
+}
+
+// SpaceRelocateOp defines a unified normalized spatial rename/migration operation.
+type SpaceRelocateOp struct {
+	Kind       string // region | room | cabinet
+	CabinetID  string
+	OldRegion  string
+	OldRoom    string
+	OldCabinet string
+	NewRegion  string
+	NewRoom    string
+	NewCabinet string
+}
+
+// NormalizeRegion normalizes blank region strings to "默认区域" to match project_cabinets natural keys.
+func NormalizeRegion(region string) string {
+	r := strings.TrimSpace(region)
+	if r == "" {
+		return "默认区域"
 	}
+	return r
+}
+
+// CascadeSpaceRelocateTx atomically cascades region, room, or cabinet triplet renames/relocations across
+// project_cabinets and project_devices using unified normalized predicates, then recalculates all link spaces.
+func CascadeSpaceRelocateTx(tx *sql.Tx, op SpaceRelocateOp, now string) (int64, []string, error) {
+	if strings.TrimSpace(now) == "" {
+		now = time.Now().Format("2006-01-02 15:04:05")
+	}
+	var affected int64
+	changed := false
+
+	switch op.Kind {
+	case "region":
+		oldNorm := NormalizeRegion(op.OldRegion)
+		newNorm := NormalizeRegion(op.NewRegion)
+		if oldNorm == newNorm {
+			return 0, nil, nil
+		}
+		changed = true
+		res, err := tx.Exec(`
+			UPDATE project_devices
+			SET region = ?, updated_at = ?
+			WHERE COALESCE(NULLIF(TRIM(region), ''), '默认区域') = ?
+		`, newNorm, now, oldNorm)
+		if err != nil {
+			return 0, nil, err
+		}
+		affected, _ = res.RowsAffected()
+		if _, err := tx.Exec(`
+			UPDATE OR IGNORE project_cabinets
+			SET region = ?
+			WHERE COALESCE(NULLIF(TRIM(region), ''), '默认区域') = ?
+		`, newNorm, oldNorm); err != nil {
+			return 0, nil, err
+		}
+		if _, err := tx.Exec(`
+			DELETE FROM project_cabinets
+			WHERE COALESCE(NULLIF(TRIM(region), ''), '默认区域') = ?
+		`, oldNorm); err != nil {
+			return 0, nil, err
+		}
+
+	case "room":
+		oldClean := strings.TrimSpace(op.OldRoom)
+		newClean := strings.TrimSpace(op.NewRoom)
+		if oldClean == "" || newClean == "" || oldClean == newClean {
+			return 0, nil, nil
+		}
+		changed = true
+		res, err := tx.Exec(`
+			UPDATE project_devices
+			SET room = ?, updated_at = ?
+			WHERE TRIM(room) = ?
+		`, newClean, now, oldClean)
+		if err != nil {
+			return 0, nil, err
+		}
+		affected, _ = res.RowsAffected()
+		if _, err := tx.Exec(`
+			UPDATE OR IGNORE project_cabinets
+			SET room = ?
+			WHERE TRIM(room) = ?
+		`, newClean, oldClean); err != nil {
+			return 0, nil, err
+		}
+		if _, err := tx.Exec(`
+			DELETE FROM project_cabinets
+			WHERE TRIM(room) = ?
+		`, oldClean); err != nil {
+			return 0, nil, err
+		}
+
+	case "cabinet":
+		oldReg := NormalizeRegion(op.OldRegion)
+		oldRm := strings.TrimSpace(op.OldRoom)
+		oldCab := strings.TrimSpace(op.OldCabinet)
+		newReg := NormalizeRegion(op.NewRegion)
+		newRm := strings.TrimSpace(op.NewRoom)
+		newCab := strings.TrimSpace(op.NewCabinet)
+		if newRm == "" || newCab == "" {
+			return 0, nil, fmt.Errorf("机房名称与机柜编号不能为空")
+		}
+		if oldReg == newReg && oldRm == newRm && oldCab == newCab {
+			return 0, nil, nil
+		}
+		var dup int
+		if err := tx.QueryRow(`
+			SELECT COUNT(*) FROM project_cabinets
+			WHERE COALESCE(NULLIF(TRIM(region), ''), '默认区域') = ?
+			  AND TRIM(room) = ?
+			  AND TRIM(cabinet) = ?
+			  AND id != ?
+		`, newReg, newRm, newCab, op.CabinetID).Scan(&dup); err != nil {
+			return 0, nil, err
+		}
+		if dup > 0 {
+			return 0, nil, fmt.Errorf("目标空间 [%s / %s / %s] 已存在同名机柜", newReg, newRm, newCab)
+		}
+		changed = true
+		if _, err := tx.Exec(`
+			UPDATE project_cabinets SET region = ?, room = ?, cabinet = ? WHERE id = ?
+		`, newReg, newRm, newCab, op.CabinetID); err != nil {
+			return 0, nil, err
+		}
+		res, err := tx.Exec(`
+			UPDATE project_devices
+			SET region = ?, room = ?, cabinet = ?, updated_at = ?
+			WHERE COALESCE(NULLIF(TRIM(region), ''), '默认区域') = ?
+			  AND TRIM(room) = ?
+			  AND TRIM(cabinet) = ?
+		`, newReg, newRm, newCab, now, oldReg, oldRm, oldCab)
+		if err != nil {
+			return 0, nil, err
+		}
+		affected, _ = res.RowsAffected()
+	}
+
+	if !changed {
+		return 0, nil, nil
+	}
+	warnings, err := RecalculateAllLinksSpaceTx(tx, now)
+	if err != nil {
+		return affected, nil, err
+	}
+	return affected, warnings, nil
+}
+
+// CreateCabinet explicitly creates a standalone cabinet row under a normalized (region, room, cabinet) triplet.
+func (s *RackService) CreateCabinet(projectID string, req model.CreateCabinetRequest) (*model.ProjectCabinet, error) {
+	room := strings.TrimSpace(req.Room)
+	cabinet := strings.TrimSpace(req.Cabinet)
+	if room == "" || cabinet == "" {
+		return nil, fmt.Errorf("所属机房与机柜编号不能为空")
+	}
+	region := NormalizeRegion(req.Region)
 	pdb, err := s.projMgr.GetProjectDB(projectID)
 	if err != nil {
-		return err
+		return nil, err
+	}
+	totalU := req.TotalU
+	if totalU <= 0 {
+		totalU = GetProjectDefaultRackU(pdb)
+	}
+	if err := ValidateRackU(totalU); err != nil {
+		return nil, err
+	}
+	maxPowerW := req.MaxPowerW
+	if maxPowerW <= 0 {
+		maxPowerW = 5000
+	}
+	maxWeightKg := req.MaxWeightKg
+	if maxWeightKg <= 0 {
+		maxWeightKg = 800
 	}
 
-	var cabRegion, cabRoom, cabName string
-	err = pdb.QueryRow(`SELECT region, room, cabinet FROM project_cabinets WHERE id = ?`, cabinetID).
-		Scan(&cabRegion, &cabRoom, &cabName)
+	var exists int
+	if err := pdb.QueryRow(`
+		SELECT COUNT(*) FROM project_cabinets
+		WHERE COALESCE(NULLIF(TRIM(region), ''), '默认区域') = ?
+		  AND TRIM(room) = ?
+		  AND TRIM(cabinet) = ?
+	`, region, room, cabinet).Scan(&exists); err != nil {
+		return nil, err
+	}
+	if exists > 0 {
+		return nil, fmt.Errorf("机柜 [%s / %s / %s] 已存在", region, room, cabinet)
+	}
+
+	cabID := "cab_" + strings.ReplaceAll(uuid.NewString()[:12], "-", "")
+	if _, err := pdb.Exec(`
+		INSERT INTO project_cabinets (id, region, room, cabinet, total_u, sort_order, remark, max_power_w, max_weight_kg)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+	`, cabID, region, room, cabinet, totalU, req.SortOrder, strings.TrimSpace(req.Remark), maxPowerW, maxWeightKg); err != nil {
+		return nil, err
+	}
+
+	return &model.ProjectCabinet{
+		ID:          cabID,
+		Region:      region,
+		Room:        room,
+		Cabinet:     cabinet,
+		TotalU:      totalU,
+		SortOrder:   req.SortOrder,
+		Remark:      strings.TrimSpace(req.Remark),
+		MaxPowerW:   maxPowerW,
+		MaxWeightKg: maxWeightKg,
+		Conflicts:   []string{},
+		Devices:     []model.RackDeviceSlot{},
+	}, nil
+}
+
+// UpdateCabinetDetailed updates cabinet triplet (via CascadeSpaceRelocateTx), U height (with shrink guard), capacities, and remark.
+func (s *RackService) UpdateCabinetDetailed(projectID, cabinetID string, req model.UpdateCabinetRequest) ([]string, error) {
+	pdb, err := s.projMgr.GetProjectDB(projectID)
+	if err != nil {
+		return nil, err
+	}
+	tx, err := pdb.Begin()
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	var oldRegion, oldRoom, oldCab, oldRemark string
+	var oldTotalU, oldSort int
+	var oldPower, oldWeight float64
+	err = tx.QueryRow(`
+		SELECT region, room, cabinet, total_u, sort_order, remark, max_power_w, max_weight_kg
+		FROM project_cabinets WHERE id = ?
+	`, cabinetID).Scan(&oldRegion, &oldRoom, &oldCab, &oldTotalU, &oldSort, &oldRemark, &oldPower, &oldWeight)
 	if err == sql.ErrNoRows {
-		return fmt.Errorf("未找到指定机柜记录")
+		return nil, fmt.Errorf("未找到指定机柜记录")
 	}
 	if err != nil {
-		return err
+		return nil, err
 	}
 
-	forceShrink := len(force) > 0 && force[0]
-	if !forceShrink {
-		dRows, err := pdb.Query(`
+	targetTotalU := oldTotalU
+	if req.TotalU > 0 {
+		if err := ValidateRackU(req.TotalU); err != nil {
+			return nil, err
+		}
+		targetTotalU = req.TotalU
+	} else if targetTotalU <= 0 {
+		targetTotalU = DefaultRackU
+	}
+
+	oldRegNorm := NormalizeRegion(oldRegion)
+	if !req.Force {
+		dRows, err := tx.Query(`
 			SELECT hostname, u_start, u_height FROM project_devices
 			WHERE COALESCE(NULLIF(TRIM(region), ''), '默认区域') = ?
 			  AND TRIM(room) = ?
 			  AND TRIM(cabinet) = ?
 			  AND u_start IS NOT NULL
 			ORDER BY u_start DESC
-		`, cabRegion, cabRoom, cabName)
+		`, oldRegNorm, strings.TrimSpace(oldRoom), strings.TrimSpace(oldCab))
 		if err != nil {
-			return err
+			return nil, err
 		}
 		var overflows []string
 		highestU := 0
@@ -423,7 +662,7 @@ func (s *RackService) UpdateCabinet(projectID, cabinetID string, totalU, sortOrd
 					uh = 1
 				}
 				uEnd := us + uh - 1
-				if uEnd > totalU {
+				if uEnd > targetTotalU {
 					if uEnd > highestU {
 						highestU = uEnd
 					}
@@ -433,21 +672,141 @@ func (s *RackService) UpdateCabinet(projectID, cabinetID string, totalU, sortOrd
 		}
 		dRows.Close()
 		if len(overflows) > 0 {
-			return fmt.Errorf("缩容保护：机柜 [%s-%s] 当前最高已占至 U%d（超出目标 %dU），涉及设备：%s。请先调整设备 U 位或开启强制缩小",
-				cabRoom, cabName, highestU, totalU, strings.Join(overflows, "、"))
+			return nil, fmt.Errorf("缩容保护：机柜 [%s-%s] 当前最高已占至 U%d（超出目标 %dU），涉及设备：%s。请先调整设备 U 位或开启强制缩小",
+				oldRoom, oldCab, highestU, targetTotalU, strings.Join(overflows, "、"))
 		}
 	}
 
-	res, err := pdb.Exec(`UPDATE project_cabinets SET total_u=?, sort_order=?, remark=? WHERE id=?`,
-		totalU, sortOrder, remark, cabinetID)
+	now := time.Now().Format("2006-01-02 15:04:05")
+	newRegion := oldRegNorm
+	if strings.TrimSpace(req.Region) != "" {
+		newRegion = NormalizeRegion(req.Region)
+	}
+	newRoom := strings.TrimSpace(oldRoom)
+	if strings.TrimSpace(req.Room) != "" {
+		newRoom = strings.TrimSpace(req.Room)
+	}
+	newCab := strings.TrimSpace(oldCab)
+	if strings.TrimSpace(req.Cabinet) != "" {
+		newCab = strings.TrimSpace(req.Cabinet)
+	}
+
+	var warnings []string
+	if newRegion != oldRegNorm || newRoom != strings.TrimSpace(oldRoom) || newCab != strings.TrimSpace(oldCab) {
+		var cErr error
+		_, warnings, cErr = CascadeSpaceRelocateTx(tx, SpaceRelocateOp{
+			Kind:       "cabinet",
+			CabinetID:  cabinetID,
+			OldRegion:  oldRegNorm,
+			OldRoom:    oldRoom,
+			OldCabinet: oldCab,
+			NewRegion:  newRegion,
+			NewRoom:    newRoom,
+			NewCabinet: newCab,
+		}, now)
+		if cErr != nil {
+			return nil, cErr
+		}
+	}
+
+	targetPower := oldPower
+	if req.MaxPowerW != nil && *req.MaxPowerW > 0 {
+		targetPower = *req.MaxPowerW
+	} else if targetPower <= 0 {
+		targetPower = 5000
+	}
+	targetWeight := oldWeight
+	if req.MaxWeightKg != nil && *req.MaxWeightKg > 0 {
+		targetWeight = *req.MaxWeightKg
+	} else if targetWeight <= 0 {
+		targetWeight = 800
+	}
+
+	if _, err := tx.Exec(`
+		UPDATE project_cabinets
+		SET total_u = ?, sort_order = ?, remark = ?, max_power_w = ?, max_weight_kg = ?
+		WHERE id = ?
+	`, targetTotalU, req.SortOrder, strings.TrimSpace(req.Remark), targetPower, targetWeight, cabinetID); err != nil {
+		return nil, err
+	}
+
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+	return warnings, nil
+}
+
+// DeleteCabinet removes a cabinet record, optionally evicting placed devices back to the unmounted pool (keeping room/region).
+func (s *RackService) DeleteCabinet(projectID, cabinetID string, evictDevices bool) (*model.DeleteCabinetResult, error) {
+	pdb, err := s.projMgr.GetProjectDB(projectID)
 	if err != nil {
-		return err
+		return nil, err
 	}
-	aff, _ := res.RowsAffected()
-	if aff == 0 {
-		return fmt.Errorf("未找到指定机柜记录")
+	tx, err := pdb.Begin()
+	if err != nil {
+		return nil, err
 	}
-	return nil
+	defer func() { _ = tx.Rollback() }()
+
+	var cabReg, cabRoom, cabName string
+	err = tx.QueryRow(`SELECT region, room, cabinet FROM project_cabinets WHERE id = ?`, cabinetID).
+		Scan(&cabReg, &cabRoom, &cabName)
+	if err == sql.ErrNoRows {
+		return nil, fmt.Errorf("未找到指定机柜记录")
+	}
+	if err != nil {
+		return nil, err
+	}
+	regNorm := NormalizeRegion(cabReg)
+	rmTrim := strings.TrimSpace(cabRoom)
+	cabTrim := strings.TrimSpace(cabName)
+
+	var devCount int
+	if err := tx.QueryRow(`
+		SELECT COUNT(*) FROM project_devices
+		WHERE COALESCE(NULLIF(TRIM(region), ''), '默认区域') = ?
+		  AND TRIM(room) = ?
+		  AND TRIM(cabinet) = ?
+	`, regNorm, rmTrim, cabTrim).Scan(&devCount); err != nil {
+		return nil, err
+	}
+
+	if devCount > 0 && !evictDevices {
+		return nil, fmt.Errorf("机柜 [%s - %s] 内仍有 %d 台设备，请先移出设备或选择清出设备并删柜", rmTrim, cabTrim, devCount)
+	}
+
+	evicted := 0
+	now := time.Now().Format("2006-01-02 15:04:05")
+	if devCount > 0 {
+		res, err := tx.Exec(`
+			UPDATE project_devices
+			SET cabinet = '', u_start = NULL, updated_at = ?
+			WHERE COALESCE(NULLIF(TRIM(region), ''), '默认区域') = ?
+			  AND TRIM(room) = ?
+			  AND TRIM(cabinet) = ?
+		`, now, regNorm, rmTrim, cabTrim)
+		if err != nil {
+			return nil, err
+		}
+		if aff, _ := res.RowsAffected(); aff > 0 {
+			evicted = int(aff)
+		}
+		if _, err := RecalculateAllLinksSpaceTx(tx, now); err != nil {
+			return nil, err
+		}
+	}
+
+	if _, err := tx.Exec(`DELETE FROM project_cabinets WHERE id = ?`, cabinetID); err != nil {
+		return nil, err
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+	return &model.DeleteCabinetResult{
+		Deleted:        true,
+		EvictedDevices: evicted,
+		CabinetLabel:   fmt.Sprintf("%s / %s", rmTrim, cabTrim),
+	}, nil
 }
 
 // UpdateCabinetCapacities updates E3 max_power_w and max_weight_kg thresholds on a cabinet.
