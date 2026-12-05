@@ -24,9 +24,10 @@ LingTopo 将「拓扑画布、设备台账、端口连线、机柜 U 位、光�
 
 | 层次 | 技术 |
 | :--- | :--- |
-| 后端 | Go 1.24、Gin 1.10、gorilla/websocket 1.5、glebarez/go-sqlite（纯 Go，CGO_ENABLED=0） |
-| 前端 | Vue 3.5、TypeScript 5.6、Vite 6、Pinia 2.3、Naive UI 2.45、AntV X6 2.18、axios |
-| 文件处理 | xuri/excelize/v2（Excel）、本机 Edge/Chrome `--headless --print-to-pdf`（PDF） |
+| 后端 | Go 1.27.4、Gin 1.12.0、gorilla/websocket 1.5.3、glebarez/go-sqlite 1.23（纯 Go，CGO_ENABLED=0）、google/uuid 1.6 |
+| 前端 | Vue 3.5.13、TypeScript 5.6.3、Vite 6、Pinia 2.3、Naive UI 2.45、AntV X6 2.18、axios 1.7、lucide-vue-next |
+| 文件处理 | xuri/excelize/v2 2.11（Excel）、本机 Edge/Chrome `--headless --print-to-pdf`（PDF，A4~A0） |
+| 测试 | Go `testing`（20 个 `_test.go`）、Vitest + happy-dom（6 个 spec）；构建期 `go vet ./...` + `vue-tsc -b` |
 | 交付形态 | `lingtopo.exe` 单文件，`//go:embed all:web/dist` 内嵌前端，SPA fallback |
 
 ---
@@ -62,6 +63,8 @@ npm run dev
 
 打开 `http://localhost:5173`。生产构建前请先执行 `npm run build` 生成 `web/dist`，Go 端再编译才能内嵌前端。
 
+一键构建脚本有 `build.ps1`（PowerShell）与 `build.bat`（CMD）两份，流程等价：`npm run build` → `go vet ./...` → `CGO_ENABLED=0 go build -o lingtopo.exe ./cmd/lingtopo`。脚本不会自动执行 `npm install`，首次开发需手动安装前端依赖（建议 Node 20+ / npm 10+）。`web/dist/.gitkeep` 不可删除，否则全新克隆后 `go:embed all:web/dist` 会因目录不存在而编译失败。
+
 ### 命令行参数
 
 | 参数 | 默认值 | 说明 |
@@ -94,10 +97,11 @@ npm run dev
 
 ```text
 lingTopoData/
-├── db/global.db                  # 全局库：项目注册、接口字典、设备/线卡模板
-├── projects/prj_*.ltopo          # 每工程独立 SQLite 库（设备、端口、连线、机柜、快照）
+├── db/global.db                  # 全局库（schema v4）：项目注册、接口/设备/线卡/光模块/光纤/别名字典、全局图签
+├── projects/prj_*.ltopo          # 每工程独立 SQLite 库（schema v6）：设备、端口、连线、机柜、回收站、画布标注/布局
+├── backups/                      # 工程快照备份、迁移前备份（_migrations/）、回收站数据来源
 ├── logs/log.log                  # 当前日志（启动时强制归档为 log_YYYYMMDD_HHMMSS.log）
-└── exports/                      # 导入临时文件与导出中间产物
+└── exports/                      # 导入临时文件、导出历史文件与交付包
 ```
 
 工程文件就是标准 SQLite3 数据库，导入时会校验文件头 `SQLite format 3\x00`，并可自动同步其中包含但本机缺失的自定义设备模板。
@@ -107,27 +111,40 @@ lingTopoData/
 ## 源码结构
 
 ```text
-cmd/lingtopo/main.go              启动入口与依赖装配
-internal/config|logger            命令行参数、数据目录、单写者日志轮转
-internal/database|model           SQLite 双层库、内置种子数据、领域模型
-internal/service                  设备/链路/机柜/工程/导入/还原/导出等业务规则
-internal/api                      HTTP 路由（50 条）、WebSocket Hub、端到端测试
-web/src                           Vue 3 SPA（视图、X6 画布、Pinia store、API 封装）
-docs                              详细规划与架构设计文档
-build.ps1                         一键构建脚本
+cmd/lingtopo/                     入口 main.go、端口回退 port.go
+embed.go                          //go:embed all:web/dist，内嵌 SPA
+go.mod / go.sum                   Go 1.27.4 与依赖锁文件
+internal/config/                  命令行参数、数据目录、版本常量（AppVersion v2.0.0）
+internal/logger/                  单写者日志器（启动归档 + 大小轮转）
+internal/database/                双层 SQLite、版本迁移、内置种子数据、工程库连接管理
+internal/model/                   全局域与工程域 DTO
+internal/service/                 15 个业务服务：设备中心/备份/工程/设备/机柜/链路/Excel 导入/
+                                  拓扑还原/健康自检/画布/LLD/PDF/导出中心/启动模板/设计对比
+                                  + media_validator.go 介质协商与兼容性校验
+internal/api/                     router.go（122 条 API + SPA fallback）、ws_hub.go、端到端测试
+web/src/
+  views/                          ProjectHubView、WorkspaceShell 与 workspace/ 下 6 个业务视图
+  components/                     TopologyCanvas.vue（X6）、设备中心/连线/批量操作等弹窗
+  stores/workspace.ts             唯一 Pinia store：状态、WS 订阅、按 scope 刷新
+  api/client.ts                   axios 封装、响应解包、Blob 下载
+  types/models.ts                 后端 JSON DTO 的 TS 定义
+  __tests__/                      6 个 Vitest spec
+docs/                             详细规划与架构设计文档
+build.ps1 / build.bat             Windows 一键构建脚本
 ```
 
 ---
 
 ## API 概览
 
-所有接口前缀为 `/api/v1`，统一响应包络 `{code, message, data}`（`code=0` 为成功）。
+所有接口前缀为 `/api/v1`，统一响应包络 `{code, message, data}`（`code=0` 为成功）；当前共注册 **122 条方法路由 + 1 条 SPA 兜底**。
 
-- **全局**：`POST /logs`、`GET /system/info`、`POST /system/shutdown`、`GET /ws`、`GET/POST /projects`、`POST /projects/import-file`，以及 `/device-center/{interface-types,templates,cards,preview-ports}` 的 CRUD 与排序。
-- **工程域**（`/projects/:pid/...`）：工程详情/设置/克隆/删除/导出、设备与配卡、接口速率、连线与批量改线长、机柜与 BOM、Excel 导入、拓扑还原模板/预检/还原、LLD/PDF 导出。
-- **WebSocket**：`GET /api/v1/ws?projectId=...&clientId=...`；客户端发送 `{"action":"subscribe","project_id":"..."}` 切换订阅，服务端推送 `EVENT_PROJECT_UPDATED`（含 `scope`、`reason`、`source_client_id`）。
+- **系统/全局**：`POST /logs`、`GET /system/info`、`POST /system/shutdown`、`GET|PUT /system/title-block`、`GET /starter-templates`、`POST /projects/from-starter`、`GET /ws`、`GET|POST /projects`、`POST /projects/import-file`。
+- **设备中心**：`interface-types`（含排序）、`templates`（含克隆）、`cards`、`optic-modules`、`fiber-types`、`port-aliases` 的 CRUD，以及 `preview-ports`、`parse-spec-text`、`export-pack`、`import-pack`。
+- **工程域**（`/projects/:pid/...`）：工程快照/设置/克隆/删除/导出；设备批量创建/更新/克隆/删除/改色/换型/配卡/管理 IP 分配/拖拽 U 位；接口速率切换（占用端口返回 409 待确认）；连线与批量删链/改长/更新；机柜与 BOM；Excel 导入与拓扑还原；LLD/PDF/SVG/交付 ZIP 导出与导出历史；健康自检；备份/恢复/差异对比；回收站；画布状态、视口、偏好、标注与布局。
+- **WebSocket**：`GET /api/v1/ws?projectId=...&clientId=...`；客户端发送 `{"action":"subscribe","project_id":"..."}` 切换订阅，服务端推送 `EVENT_PROJECT_UPDATED`（含 `scope`、`reason`、`source_client_id`），仅做变更通知，不含协同编辑/锁。
 
-完整路由清单见设计文档第九章。
+完整路由清单以 `internal/api/router.go` 为准，分组索引见设计文档第九章。
 
 ---
 
@@ -136,9 +153,12 @@ build.ps1                         一键构建脚本
 ```powershell
 go test ./...
 go vet ./...
+cd web
+npm ci
+npm test        # Vitest run
 ```
 
-已有测试覆盖：日志轮转与端到端多工程拓扑（含空间互斥、U 冲突、LLD 往返）、项目设置级联与接口类型重排、连线表还原与阻塞预检、机柜批量 U 高、内置模板数量/端口一致性、Excel U 位解析与 Upsert。
+测试资产：20 个 Go 测试文件（5 个端到端审计、phase3~6/API 回归、m1~m4 批量/联动/机柜 BOM/规模压测、备份回收站、健康自检、画布、介质校验、迁移与种子数据、代码卫生）与 6 个 Vitest spec（拓扑画布生命周期、设备检查面板、机柜 BOM、设置与导出、项目中心加载、单槽健康规则）。仓库未配置 CI 或 ESLint/Prettier，静态检查以 `go vet` 与 `vue-tsc -b` 为主。
 
 ---
 
@@ -147,4 +167,5 @@ go vet ./...
 - 面向本机或可信内网工作站使用：未实现用户登录鉴权；WebSocket `CheckOrigin` 仅放行同 Host 或本机回环地址连接，仍不建议直接暴露至公网。
 - 前端状态以内存为主，画布偏好设置（图标模式、外部标签字段、画布底色主题等）存储于浏览器 `localStorage`，工程数据刷新后由后端 SQLite 重建。
 - PDF 导出依赖本机 Edge/Chrome；缺失时前端自动禁用 PDF 按钮，可改用矢量 SVG 或高清 PNG 导出。
-- 工程数据库通过 `PRAGMA user_version` 进行渐进式版本迁移（v1→v5）；打开旧版工程文件时会自动备份并升级至 v5，不支持将新版生成的库降级回更早版本可执行文件运行（例如 `v1.4.0` / `v2.0.0` 生成的工程文件不可用 `v1.3.0` 打开）。
+- 数据库通过 `PRAGMA user_version` 渐进迁移：全局库当前 **v4**、工程库当前 **v6**（见 `internal/config/version.go`）；升级前自动在 `backups/_migrations/` 留快照，高版本库会被旧版程序拒绝打开，且不支持降级（例如 v2.0.0 生成的文件不能用 v1.3.0 打开）。
+- 当前无 SNMP/Telemetry 主动采集后端，“导入”指 Excel/`.ltopo` 文件导入与人工录入；WebSocket 仅广播 `EVENT_PROJECT_UPDATED`，不提供多用户协同编辑、OT/CRDT 或编辑锁。

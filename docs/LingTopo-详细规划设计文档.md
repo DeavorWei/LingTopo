@@ -1,11 +1,11 @@
 # LingTopo 网络拓扑与 LLD 自动化设计系统 —— 详细规划与架构设计文档
 
-> **文档版本**：v1.3.0（实现校订版，2026-11-28；基于全量源码遍历核对 v1.1.0 规划）  
+> **文档版本**：v2.0.0（实现校订版，2026-12-05；与 `internal/config/version.go` 的 `AppVersion` 对齐，基于 `cmd/`、`internal/`、`web/src/` 与构建脚本全量遍历核对）  
 > **系统名称**：LingTopo 网络拓扑与 LLD 自动化设计系统（简称 **LingTopo**）  
-> **程序产物**：`lingtopo.exe`（纯离线免安装单二进制，内嵌 Web 前端）  
-> **数据根目录**：`./lingTopoData/`（程序运行目录下统一收纳日志、全局设备中心库与各项目独立实例库）  
+> **程序产物**：`lingtopo.exe`（纯离线免安装单二进制，`//go:embed all:web/dist` 内嵌 Web 前端）  
+> **数据根目录**：`./lingTopoData/`（统一收纳日志、全局库、项目库、备份、导出文件）  
 > **核心定位**：面向 ICT 网络规划与工程交付场景的项目级离线物理拓扑设计、高自由度设备中心建模、机柜 U 位排布与多 Sheet 台账型 LLD（7 个基础 Sheet + 3 个可选 Sheet）一键生成工具。  
-> **校订说明**：第一至十章保留原始规划设计脉络；凡与当前代码不一致之处，均在正文就地标注“实现校订”，完整落地状态、验证方式与已知边界见第十一章。
+> **校订说明**：第一至十章保留原始规划设计脉络；v2.0.0 新增的备份/回收站/差异对比、健康自检、导出中心、启动模板、画布偏好与布局、介质校验等模块均在正文与第十一章就地标注。实现细节以源码为唯一事实源，API 以 `internal/api/router.go` 为准。
 
 ---
 
@@ -20,7 +20,7 @@
 - [七、 前端交互工作台、项目管理与拓扑画布设计](#七-前端交互工作台项目管理与拓扑画布设计)
 - [八、 一键导出引擎详细设计（多 Sheet Excel LLD 与高清拓扑图）](#八-一键导出引擎详细设计多-sheet-excel-lld-与高清拓扑图)
 - [九、 RESTful API 与 WebSocket 接口规划](#九-restful-api-与-websocket-接口规划)
-- [十、 源码工程目录结构与三阶段迭代路线图](#十-源码工程目录结构与三阶段迭代路线图)
+- [十、 源码工程目录结构与迭代路线图](#十-源码工程目录结构与迭代路线图)
 - [十一、 实现校订、验证现状与已知边界](#十一-实现校订验证现状与已知边界)
 
 ---
@@ -45,7 +45,7 @@
 | **设备内置与自定义** | **【实现校订】内置约 329 款机型**：11 款通用样板（含 `S6730-H48X6C-TV2` 标杆款、`port1~9` 服务器）+ 275 款华为 S 系列（V600R025C00）+ 43 款华为 CE 系列（V300R026C00），另预置 21 种接口规格与 25 款线卡；提供 **【设备中心】** 由用户自主配置接口类型、封装、数量与可用部件；框式交换机先配板卡再入拓扑 | 不引入繁重的离线文档解析器；内置机型为按原厂硬件文档整理的静态种子数据，其余型号由灵活的【设备中心】接口构建器承接 |
 | **日志落盘机制** | **后端唯一写入者模式**：前端所有异常与操作日志统一通过 HTTP 调用后端日志接口（`POST /api/v1/logs`），由后端唯一日志器串行写入 `./lingTopoData/logs/log.log`，支持启动强归档与按大小自动轮转 | **严禁前后端或多进程同时直接写同一个日志文件**，彻底杜绝文件锁竞争与日志交错损坏 |
 | **连线、空间与长度** | 端口级直连；画布多线聚合折叠显示（标注 `×N / Eth-Trunk`）；预置 `peer-link`、`dad`、`stack-link` 模式；**互斥三级分类**（柜内 / 同机房跨柜 / 跨机房）；**线缆长度纯用户手填（零默认）+ 支持按区域对/机房对批量修改** | 程序绝不自作主张默认填入线缆米数；不引入复杂的 ODF 配线架中间跳接层 |
-| **机柜与交付导出** | 结构化存储起始 U 位与 U 高，实时检测同机柜 U 位重叠冲突；一键生成 **多 Sheet Excel 台账型 LLD（7 个基础 Sheet 含 Sheet 6 机柜立面排布图、Sheet 7 设备与板卡采购汇总，另可选 Sheet 8 设计自检报告 / Sheet 9 全量端口分配表 / Sheet 10 跳线标签打印表）**、高清 PNG/SVG，并**已实现**自动探测本机 Edge/Chrome 无头打印 A3/A4 PDF；另支持 Excel 连线表预检与拓扑一键还原 | 不做机房供电/制冷仿真与设备 CLI 配置自动下发 |
+| **机柜、安全与交付导出** | 结构化存储起始 U 位与 U 高，实时检测同机柜 U 位重叠冲突；一键生成 **多 Sheet Excel 台账型 LLD（7 个基础 Sheet 含 Sheet 6 机柜立面排布图、Sheet 7 设备与板卡采购汇总，另可选 Sheet 8 设计自检报告 / Sheet 9 全量端口分配表 / Sheet 10 跳线标签打印表）**、高清 PNG/SVG，并**已实现**自动探测本机 Edge/Chrome 无头打印 A4~A0 PDF；另支持 Excel 连线表预检与拓扑一键还原、交付 ZIP、导出历史、备份/回收站与设计差异对比 | 不做机房供电/制冷仿真与设备 CLI 配置自动下发；不做 SNMP/Telemetry 主动采集与多用户鉴权协同 |
 
 ---
 
@@ -67,22 +67,27 @@ flowchart TB
         EmbedUI["embed.FS 内嵌前端静态资源"]
         Router["RESTful API 路由层 (Gin) & WebSocket 状态广播中心"]
         
-        subgraph Services["核心业务服务层 (SSoT)"]
-            ProjMgr["多项目连接池管理器 (按 projectId 路由独立 SQLite 实例)"]
-            CatalogSvc["全局设备中心服务 (内置样板 + 自定义设备/板卡 CRUD)"]
-            TopoSvc["拓扑、框式配卡展开、端口兼容校验与 U 位冲突引擎"]
-            LinkSvc["互斥三级空间推导 & 区域/机房对批量调长引擎"]
-            ExportSvc["交付导出引擎 (excelize 多 Sheet LLD + Rack图 / 本机 Edge-Chrome 无头 PDF 已实现)"]
+        subgraph Services["核心业务服务层 (SSoT，v2.0 共 15 个 Service)"]
+            ProjMgr["ProjectDBManager (按 projectId 路由独立 SQLite 实例)"]
+            CatalogSvc["DeviceCenterService (模板/线卡/介质/别名/规格文本/设备中心包)"]
+            DeviceSvc["DeviceService (框式配卡、端口展开、批量操作、换型、速率切换)"]
+            LinkSvc["LinkService (互斥三级空间、批量改长/更新、BOM)"]
+            RackSvc["RackService (U 高校验、冲突检测、空间迁移)"]
+            TopoSvc["TopologyPlanService / ExcelImportService (连线表还原与台账 Upsert)"]
+            GuardSvc["HealthService / MediaValidator / DesignDiffService / BackupService"]
+            CanvasSvc["CanvasService (视口/偏好/标注/布局)"]
+            ExportSvc["ExportCenterService / LLDExportService / PDFExportService / StarterTemplateService"]
         end
 
-        SingleLogger["单写者日志轮转器 (sync.Mutex 独占句柄: 启动归档 + 按大小切割)"]
+        SingleLogger["RotateLogger 单写者日志轮转器 (sync.Mutex 独占句柄: 启动归档 + 按大小切割)"]
     end
 
     subgraph DataRoot["程序运行目录 ./lingTopoData/ (统一离线数据目录)"]
-        GlobalDB[("db/global.db (全局共享库)\n1. 多项目注册索引表\n2. 内置标准样板设备\n3. 用户自定义设备中心库 (跨项目调用)")]
-        ProjDBs[("projects/*.ltopo (每项目独立实例库)\nproject_A.ltopo | project_B.ltopo\n物理隔离：机柜/设备快照/板卡/端口/连线")]
+        GlobalDB[("db/global.db (schema v4，8 张表)\n1. 多项目注册索引表\n2. 接口/设备/线卡模板与介质字典\n3. 全局图签元数据")]
+        ProjDBs[("projects/*.ltopo (schema v6，9 张表)\n物理隔离：机柜/设备快照/板卡/端口/连线/\n回收站/画布标注/画布布局")]
+        BackupDir["backups/\n工程快照 + _migrations 预迁移备份"]
         LogDir["logs/\nlog.log (当前活动)\nlog_YYYYMMDD_HHMMSS.log (历史归档)"]
-        ExportDir["exports/\n临时/归档导出文件"]
+        ExportDir["exports/\n导入临时文件 + 导出历史文件"]
     end
 
     ProjHub & DevCenter & Canvas & BottomUI <-->|"HTTP RESTful API (/api/v1/...)"| Router
@@ -93,7 +98,8 @@ flowchart TB
     Services --> SingleLogger
     SingleLogger -->|"唯一进程独占顺序写入"| LogDir
     CatalogSvc & ProjMgr <--> GlobalDB
-    ProjMgr & TopoSvc & LinkSvc & ExportSvc <--> ProjDBs
+    ProjMgr & DeviceSvc & LinkSvc & RackSvc & TopoSvc & CanvasSvc & ExportSvc <--> ProjDBs
+    GuardSvc <--> BackupDir
     ExportSvc --> ExportDir
 ```
 
@@ -112,9 +118,11 @@ flowchart TB
     ├── db/                                 # 全局共享数据库目录
     │   └── global.db                       # 全局库：项目注册索引 + 内置标准设备模板 + 用户自定义设备中心模板
     ├── projects/                           # 项目工程实例库目录（每项目独立一个 SQLite 文件！）
-    │   ├── prj_<uuid12>a1b2c3d4e5f6.ltopo  # 项目 A 独立实例库（设备、槽位板卡、端口池、连线、机柜U位）
+    │   ├── prj_<uuid12>a1b2c3d4e5f6.ltopo  # 项目 A 独立实例库（schema v6：设备/板卡/端口/连线/机柜/回收站/标注/布局）
     │   └── prj_<uuid12>b2c3d4e5f6a1.ltopo  # 项目 B 独立实例库（与项目 A 完全物理隔离）
-    └── exports/                            # 导出缓存与备份目录（存放生成的 LLD Excel / PDF 临时件）
+    ├── backups/                            # 备份/回收站数据源：每工程最多 20 份 .ltopo 快照
+    │   └── _migrations/                    # 每次数据库模式升级前的自动快照
+    └── exports/                            # 导入临时文件与导出历史文件（LLD Excel / PDF / ZIP）
 ```
 
 ### 2.3 核心技术栈选型明细
@@ -124,9 +132,10 @@ flowchart TB
 | **运行与窗口呈现** | **Go 本地 HTTP Server (`127.0.0.1:31943`) + 自动拉起默认浏览器** | **绝对不做 Wails**。`CGO_ENABLED=0` 纯静态编译为单文件 `lingtopo.exe`，零环境依赖；默认绑定 `127.0.0.1:31943`（冲突自动 +1，最多 5 次冲突，超过则启动失败；可用 `--port` 覆盖，`0` 仍为随机空闲端口）并打开系统默认浏览器；已集成调用本机 Edge/Chrome `--headless` 生成矢量 PDF。 |
 | **前端核心与画布** | **Vue 3.5 + TypeScript 5.6 + Pinia 2.3 + Vite 6 + AntV X6 2.18** | AntV X6 负责区域/机房框嵌套、多连线折叠聚合边渲染、端口磁点与高清 PNG/SVG 导出；无 vue-router，视图由 Pinia 状态驱动。 |
 | **前端 UI 与表格** | **【实现校订】Naive UI 2.45 + lucide-vue-next 图标** | 由 `NConfigProvider`/`NModal`/`NForm`/`NDataTable` 等构建一致界面；底部台账为 Naive UI 表格而非 Vxe-Table，项目未引入 Element Plus。 |
-| **后端框架** | **Go 1.24 + Gin 1.10 + Gorilla WebSocket 1.5** | RESTful API 承载全部状态变更与前端日志上报；WebSocket 以 `scope` 通知驱动多视图按需刷新，`source_client_id` 让发起端跳过自身广播。 |
-| **数据库引擎** | **SQLite (`github.com/glebarez/go-sqlite` 纯 Go 无 CGO)** | 采用 **`global.db`（1个全局库） + `projects/*.ltopo`（N个独立项目库）** 的双层架构，兼顾跨项目设备复用与单项目彻底隔离；单连接 + WAL。 |
-| **Excel/PDF 导出引擎** | **Go `github.com/xuri/excelize/v2` + 本机无头浏览器** | 生成带嵌入式拓扑 PNG、多维 BOM 汇总表及合并单元格机柜立面图的多 Sheet `.xlsx`（7 基础 Sheet + 可选自检/端口分配/跳线标签表）；PDF 由 Edge/Chrome 无头打印生成。 |
+| **后端框架** | **Go 1.27.4 + Gin 1.12.0 + Gorilla WebSocket 1.5.3 + google/uuid 1.6** | RESTful API 共 122 条方法路由，承载全部状态变更与前端日志上报；WebSocket 以 `scope` 通知驱动多视图按需刷新，`source_client_id` 让发起端跳过自身广播。 |
+| **数据库引擎** | **SQLite (`github.com/glebarez/go-sqlite` 1.23，纯 Go 无 CGO)** | 采用 **`global.db`（schema v4，8 表） + `projects/*.ltopo`（schema v6，9 表）** 的双层架构，兼顾跨项目设备复用与单项目彻底隔离；单连接 + WAL + 迁移前快照。 |
+| **Excel/PDF 导出引擎** | **Go `github.com/xuri/excelize/v2` 2.11 + 本机无头浏览器** | 生成带嵌入式拓扑 PNG、多维 BOM 汇总表及合并单元格机柜立面图的多 Sheet `.xlsx`（7 基础 Sheet + 可选自检/端口分配/跳线标签表）；PDF 由 Edge/Chrome 无头打印生成 A4~A0 横版工程图。 |
+| **验证手段** | **Go `testing`（20 个测试文件）+ Vitest 5 / happy-dom（6 个 spec）** | `go test ./...`、`go vet ./...`、`cd web && npm test`；构建脚本用 `vue-tsc -b` 做前端类型检查，仓库无 CI/ESLint/Prettier 配置。 |
 
 ---
 
@@ -189,7 +198,7 @@ flowchart LR
 
 ### 4.1 全局共享数据库（`./lingTopoData/db/global.db`）
 
-`global.db` 负责存储跨项目共享的元数据，包含以下 4 张表。**【实现校订】**首次启动由 `SeedBuiltinData` 在单事务中幂等写入 **21 种接口规格、约 329 个设备模板、25 个线卡模板**；DDL 全部为 `CREATE TABLE IF NOT EXISTS`，PRAGMA 为 `journal_mode=WAL`、`synchronous=NORMAL`、`foreign_keys=ON`、`busy_timeout=5000`：
+`global.db` 负责存储跨项目共享的元数据，当前模式版本 **v4**，共 **8 张表**：`projects_registry`、`interface_type_dict`、`device_templates`、`linecard_templates`、v2 新增的 `optic_module_dict`（光模块字典）、`fiber_type_dict`（光纤字典）、`port_alias_dict`（端口别名字典）与 `global_meta`（全局图签等键值配置）。**【实现校订】**首次启动由 `SeedBuiltinData` 在单事务中幂等写入 **21 种接口规格、约 329 个设备模板、25 个线卡模板**及介质/别名字典；DDL 全部为 `CREATE TABLE IF NOT EXISTS`，PRAGMA 为 `journal_mode=WAL`、`synchronous=NORMAL`、`foreign_keys=ON`、`busy_timeout=5000`。下列 DDL 为基础 4 表，其余 4 表由 `internal/database/global_db.go` 与 `migrations.go` 定义：
 
 ```sql
 -- 1. 多项目注册索引表（管理所有创建的项目列表）
@@ -252,7 +261,7 @@ CREATE TABLE linecard_templates (
 
 ### 4.2 每项目独立工程实例库（`./lingTopoData/projects/{project_id}.ltopo`）
 
-每个项目的 `.ltopo` 文件内独立包含以下 6 张表（另有 4 个索引：`idx_devices_location`、`idx_links_src_dev`、`idx_links_dst_dev`、`idx_links_space`），与其他项目完全隔离。**【实现校订】**`project_devices.hostname`、`device_interfaces(device_id, port_name)`、`project_links(src_interface_id)` 与 `(dst_interface_id)`、`project_cabinets(region, room, cabinet)`、`device_chassis_cards(device_id, slot_no)` 均为唯一约束；下载或克隆前会执行 `PRAGMA wal_checkpoint(TRUNCATE)` 保证单文件一致性：
+每个项目的 `.ltopo` 文件当前模式版本 **v6**，独立包含 **9 张表**：下列 6 张基础表（另有 4 个索引：`idx_devices_location`、`idx_links_src_dev`、`idx_links_dst_dev`、`idx_links_space`），以及 v2 增补的 `recycle_bin_items`（设备/链路回收站）、`canvas_annotations`（画布标注/外部节点）、`canvas_layouts`（布局快照），与其他项目完全隔离。**【实现校订】**`project_devices.hostname`、`device_interfaces(device_id, port_name)`、`project_links(src_interface_id)` 与 `(dst_interface_id)`、`project_cabinets(region, room, cabinet)`、`device_chassis_cards(device_id, slot_no)` 均为唯一约束；下载或克隆前会执行 `PRAGMA wal_checkpoint(TRUNCATE)` 保证单文件一致性：
 
 ```sql
 -- 1. 项目内部元信息快照表（使单个 .ltopo 文件具备自包含可移植性）
@@ -348,6 +357,13 @@ CREATE TABLE project_links (
     updated_at      DATETIME DEFAULT CURRENT_TIMESTAMP
 );
 ```
+
+**【v2.0 补充表】**（定义见 `internal/database/project_manager.go`）：
+
+- `recycle_bin_items`：批量编号、实体类型（device/link）、原始 JSON 快照、删除时间、是否已还原；与 `backups/` 中的 `.ltopo` 快照共同支撑设备/连线级回收站。
+- `canvas_annotations`：文字标注、云/外部示意节点、分组框、颜色与坐标，供 `CanvasService` 读写。
+- `canvas_layouts`：命名布局快照（节点坐标 JSON、创建/更新时间），支持一键应用与撤销。
+- 数据库升级由 `internal/database/migrations.go` 按 `PRAGMA user_version` 逐级执行；全局库上限 v4、工程库上限 v6，升级前自动写入 `backups/_migrations/`，高版本库不被旧程序打开。
 
 ---
 
@@ -486,7 +502,7 @@ CREATE TABLE project_links (
    - **右侧属性面板**：当前选中设备的快捷属性编辑、端口占用进度条、U 位冲突告警、端口速率切换（如将 `S6730` 的 `QSFP28` 口在 `40G` 与 `100G` 间切换）、配板卡/放入画布/删除操作。
    - **底部 Naive UI DataTable 实时数据抽屉**：`[设备规划表]`、`[物理端口连线表]`、`[光模块统计 BOM]`、`[线缆与跨机房统计 BOM]` 四大实时联动表格。
 
-**【实现校订】前端实际架构**：无 `vue-router`，`AppShell.vue` 仅按 `store.currentProject` 在 `ProjectHubView` / `WorkspaceView` 间切换并常驻挂载 `DeviceCenterModal`；顶部栏、左设备面板、中央画布、右属性面板均内嵌在 `WorkspaceView.vue`。X6 Graph 已启用 `Export`、`Snapline`、**`History`（撤销/重做，Ctrl+Z/Ctrl+Y，仅追踪节点坐标变更）与 `Selection`（多选 + 交互式框选）** 插件，并实现完整**右键上下文菜单**（设备连线/编辑/换色/克隆/删除、标注编辑/删除）；设备落位支持拖拽与双击，连线采用“画布点选端口 → 浮层端口选择器 → `LinkCreatorModal`”的流程，支持先选目标设备再补选源端口；`Esc` 用于取消连线，双击边进入编辑，机房排版按钮以 250ms 定时区分单击（区域+机房）与双击（仅机房）。画布节点拖动坐标 300ms 防抖 `PATCH /devices/positions`，自动排版则全量重载；导出通过 `graph.toPNG/toSVG` 实现。
+**【实现校订】前端实际架构**：无 `vue-router`，`AppShell.vue` 按 `store.currentProject` 在 `ProjectHubView` / `WorkspaceShell.vue` 间切换并常驻挂载 `DeviceCenterModal`；工作台由 `WorkspaceShell.vue` 按 `store.activeView` 渲染 6 个视图（拓扑 `Alt+1` / 设备 `Alt+2` / 连线 `Alt+3` / 机柜 `Alt+4` / BOM `Alt+5` / 设置 `Alt+6`），设备/连线/机柜/BOM 不再是底部抽屉。X6 Graph 已启用 `Export`、`Snapline`、**`History`（撤销/重做，Ctrl+Z/Ctrl+Y，仅追踪节点坐标变更）与 `Selection`（多选 + 交互式框选）** 插件，并实现完整**右键上下文菜单**（设备连线/编辑/换色/克隆/删除、标注编辑/删除）；设备落位支持拖拽与双击，连线采用“画布点选端口 → 浮层端口选择器 → `LinkCreatorModal`”的流程，支持先选目标设备再补选源端口；`Esc` 用于取消连线，双击边进入编辑，机房排版按钮以 250ms 定时区分单击（区域+机房）与双击（仅机房）。画布节点拖动坐标 300ms 防抖 `PATCH /devices/positions`，自动排版则全量重载；导出通过 `graph.toPNG/toSVG` 实现。`Ctrl+K` 全局命令面板可搜索设备/IP/型号并跳转视图，画布偏好与聚合线设置存 `localStorage`。
 
 ---
 
@@ -502,8 +518,10 @@ CREATE TABLE project_links (
 | **Sheet 4: 光模块数量统计表 (Optics BOM)** | 精准汇总所有连线两端的独立光模块与光电模块（自动排除内置电口及一体式 DAC/AOC/堆叠线缆）：<br>- **子表 4-1 光模块/光电模块采购汇总表**：`序号`、`模块型号/规格`、`模块类别(光模块/光电模块)`、`速率`、`封装类型`、`总需求数量(个)`。<br>- **子表 4-2 按机房与设备领料明细表**：`机房`、`设备名称`、`设备型号`、`模块型号`、`数量(个)`。 |
 | **Sheet 5: 线缆与跨机房布线统计表 (Cables BOM)** | 完整输出三张布线与采购统计子表：<br>- **子表 5-1 线缆采购总表 (按线缆类型+长度规格汇总)**：`序号`、`线缆类型(光纤/网线/DAC/AOC/专用堆叠线/Console线)`、`长度规格(m)` *(未填归入“待确认长度”)*、`适用空间场景`、`总需求根数`、`累计总米数(m)`。<br>- **子表 5-2 跨区域/跨机房主干布线路由统计表**：按无向路径对 `(本端区域-机房 <-> 对端区域-机房) + 线缆类型 + 长度(m)` 汇总根数。<br>- **子表 5-3 同机房跨机柜布线统计表**：按 `所属机房 + (源机柜 <-> 目的机柜) + 线缆类型 + 长度(m)` 汇总根数。 |
 | **Sheet 6: 机柜立面排布图 (Rack 图)** | 按 **机房** 分区块、横向并排绘制每台机柜从顶部 **`42U`（或自定义总U数）至底部 `1U`** 的可视化机柜立面图：<br>- 每台设备按 `[u_start, u_end]` 自动纵向合并单元格，填入 `设备名称 + [型号]` 并按设备类型赋予专业工程底色，空闲 U 位保留刻度，底部汇总已用/空闲 U 数及冲突告警。 |
+| **Sheet 7: 设备与板卡采购汇总表** | 按 `A2 新增 / A3 利旧/搬迁` 状态拆分汇总整机设备与框式线卡：型号、厂商、分类、数量、U 高、单价/总价（如填写）及备注，是交付采购清单的基础 Sheet。 |
+| **Sheet 8~10（可选）** | 由导出选项开关：`8.设计自检报告`（`EvaluateHealthCheck` 逐条问题/级别/设备/链路）、`9.全量端口分配表`（全设备端口占用矩阵，A5 纸张）、`10.跳线标签打印表`（A/B 端标签，A12 纸张）。 |
 
-**【实现校订】导出实现要点**：`LLDExportService.GenerateLLDWorkbook` 聚合项目/设备/链路/机柜四个服务一次性生成上述 6 个 Sheet；Sheet 1 内嵌的拓扑 PNG 由前端 `TopologyCanvas.exportPNGDataURL(2)` 先生成再随请求提交，Sheet 3 空线长标浅黄、媒体告警写入备注，Sheet 6 每排 5 柜、`renderedU` map 防止重叠设备破坏合并单元格，U 冲突深红标注。PDF 导出由 `PDFExportService` 自动探测本机 Edge/Chrome（标准安装路径 + `LOCALAPPDATA` + `PATH`），生成临时 HTML 后以 `--headless --disable-gpu --no-sandbox --no-pdf-header-footer --print-to-pdf=` 打印 A3/A4 横版，含 5 格工程图签栏，25 秒超时；未探测到浏览器时接口报错并建议改用高清 PNG/SVG。`GET /api/v1/system/info` 会返回 `headless_pdf` / `headless_browser` 供前端决定是否显示 PDF 菜单项。
+**【实现校订】导出实现要点**：`LLDExportService.GenerateLLDWorkbook` 聚合项目/设备/链路/机柜四个服务一次性生成上述 **7 个基础 Sheet**（`buildSheet1Overview` ~ `buildSheet7Procurement`），再按 `IncludeHealthSheet` / `IncludePortAllocSheet` / `IncludeCableLabelsSheet` 追加 Sheet 8~10；Sheet 1 内嵌的拓扑 PNG 由前端 `TopologyCanvas.exportPNGDataURL(2)` 先生成再随请求提交，Sheet 3 空线长标浅黄、媒体告警写入备注，Sheet 6 每排 5 柜、`renderedU` map 防止重叠设备破坏合并单元格，U 冲突深红标注。PDF 导出由 `PDFExportService` 自动探测本机 Edge/Chrome（标准安装路径 + `LOCALAPPDATA` + `PATH`），生成临时 HTML 后以 `--headless --disable-gpu --no-sandbox --no-pdf-header-footer --print-to-pdf=` 打印 **A4/A3/A2/A1/A0** 横版，含 5 格工程图签栏，25 秒超时；未探测到浏览器时接口报错并建议改用高清 PNG/SVG。`GET /api/v1/system/info` 会返回 `headless_pdf` / `headless_browser` 供前端决定是否显示 PDF 菜单项。另有独立 `ExportCenterService` 负责一键交付 ZIP 与导出历史持久化。
 
 ---
 
@@ -513,14 +531,17 @@ CREATE TABLE project_links (
 
 ### 9.1 全局级 API（项目管理、全局设备中心、前端日志上报）
 
-> **【实现校订】**当前 `router.go` 共注册 **50 条 HTTP 路由 + 1 条 SPA 兜底**；统一响应包络为 `{code:0,message:"ok",data:...}` / `{code:-1,message:...}`。下表按真实代码列出。
+> **【实现校订】**v2.0.0 的 `internal/api/router.go` 实际注册 **122 条方法路由 + 1 条 SPA 兜底**（GET 37 / POST 47 / PUT 13 / PATCH 9 / DELETE 16）；统一响应包络为 `{code:0,message:"ok",data:...}` / `{code:-1,message:...}`。下表与 9.3 索引按真实代码整理，完整路径与参数以 `router.go` 为唯一事实源。
 
 | 模块 | 方法与路径 | 说明 |
 | :--- | :--- | :--- |
 | **日志统一落盘** | **`POST /api/v1/logs`** | **前端唯一日志上报入口**（兼容单条、数组、`{logs:[]}`，512KB 限流），由后端单写者 `RotateLogger` 串行写入 `./lingTopoData/logs/log.log` |
 | **系统控制** | `GET /api/v1/system/info` | 获取版本号、数据目录/日志目录、本机无头浏览器探测结果 |
-| | `POST /api/v1/system/shutdown` | 异步触发优雅退出（关闭项目库连接、刷盘日志） |
-| **WebSocket** | `GET /api/v1/ws?projectId=:pid&clientId=:cid` | 客户端发 `{"action":"subscribe","project_id":"..."}` 切换订阅；服务端推 `EVENT_PROJECT_UPDATED`（含 `scope` / `reason` / `source_client_id`） |
+| | `POST /api/v1/system/shutdown` | 异步触发优雅退出（关闭项目库连接、备份所有打开工程、刷盘日志） |
+| | `GET/PUT /api/v1/system/title-block` | 读取/保存全局图签配置（存 `global_meta`） |
+| | `GET /api/v1/starter-templates` | 列出园区/Spine-Leaf/中小分支等启动模板 |
+| | `POST /api/v1/projects/from-starter` | 从启动模板一键生成完整示例工程 |
+| **WebSocket** | `GET /api/v1/ws?projectId=:pid&clientId=:cid` | 客户端发 `{"action":"subscribe","project_id":"..."}` 切换订阅；服务端推 `EVENT_PROJECT_UPDATED`（含 `scope` / `reason` / `source_client_id`），`CheckOrigin` 仅放行同 Host 或本机回环 |
 | **多项目管理** | `GET /api/v1/projects` | 查询 `global.db` 中所有项目列表（按最近打开排序） |
 | | `POST /api/v1/projects` | 创建新项目（在 `./lingTopoData/projects/` 生成 `prj_<uuid12>.ltopo` 并注册） |
 | | `POST /api/v1/projects/import-file` | 导入外部 `.ltopo` 工程包（`sync_custom` 默认 `true`，自动收藏未知自定义模板） |
@@ -535,6 +556,12 @@ CREATE TABLE project_links (
 | | `GET /api/v1/device-center/cards` | 线卡模板列表 |
 | | `POST /api/v1/device-center/cards` | 新建线卡模板 |
 | | `DELETE /api/v1/device-center/cards/:cid` | 删除线卡模板 |
+| | `GET/POST/DELETE /api/v1/device-center/optic-modules` | 光模块字典列表/保存/按 `model` 删除 |
+| | `GET/POST/DELETE /api/v1/device-center/fiber-types` | 光纤字典列表/保存/按 `name` 删除 |
+| | `GET/POST/DELETE /api/v1/device-center/port-aliases` | 端口别名字典列表/保存/按 `alias` 删除 |
+| | `GET /api/v1/device-center/export-pack` | 导出设备中心 JSON 包 |
+| | `POST /api/v1/device-center/import-pack` | 导入设备中心 JSON 包（`overwrite=1` 覆盖） |
+| | `POST /api/v1/device-center/parse-spec-text` | 规格文本解析为端口组定义 |
 
 > 项目级 `GET/PUT/DELETE /api/v1/projects/:pid` 等接口在全局路由组注册，一并列入 9.2。
 
@@ -575,9 +602,30 @@ CREATE TABLE project_links (
 | | `POST /api/v1/projects/:pid/export/lld` | 导出多 Sheet Excel LLD（含拓扑 PNG 与可选 8/9/10 Sheet） |
 | | `POST /api/v1/projects/:pid/export/pdf` | 本机无头浏览器渲染横版 PDF |
 
+### 9.3 v2.0 路由分组索引（共 122 条，均省略 `/api/v1` 前缀）
+
+**全局级（34 条）**
+
+- 系统与日志：`POST /logs`、`GET /system/info`、`POST /system/shutdown`、`GET|PUT /system/title-block`、`GET /starter-templates`、`POST /projects/from-starter`、`GET /ws`
+- 工程入口：`GET|POST /projects`、`POST /projects/import-file`
+- 设备中心：`GET /device-center/interface-types`、`PUT /device-center/interface-types/reorder`、`GET|POST /device-center/templates`、`PUT|DELETE /device-center/templates/:tid`、`POST /device-center/templates/:tid/clone`、`POST /device-center/preview-ports`、`GET|POST /device-center/cards`、`DELETE /device-center/cards/:cid`、`GET|POST|DELETE /device-center/optic-modules`、`GET|POST|DELETE /device-center/fiber-types`、`GET|POST|DELETE /device-center/port-aliases`、`GET /device-center/export-pack`、`POST /device-center/import-pack`、`POST /device-center/parse-spec-text`
+
+**项目作用域（88 条，前缀 `/api/v1/projects/:pid`）**
+
+- 工程（8）：`GET ""`、`GET /snapshot`、`PUT ""`、`GET|PUT /settings`、`POST /clone`、`DELETE ""`、`GET /export-file`
+- 设备与接口（22）：`GET|POST /devices`、`POST /devices/batch/preview`、`POST /devices/batch`、`PATCH /devices/batch-update`、`POST /devices/allocate-mgmt-ip`、`POST /devices/batch-clone`、`POST /devices/batch-chassis-cards`、`PUT|DELETE /devices/:id`、`POST /devices/batch-delete/preview`、`POST /devices/batch-delete`、`PUT /devices/:id/chassis-cards`、`PATCH /devices/positions`、`PATCH /devices/colors`、`POST /devices/:id/clone`、`PATCH /devices/:id/rack-slot`、`POST /devices/:id/change-template/preview`、`POST /devices/:id/change-template`、`GET /interfaces`、`GET /devices/:id/interfaces`、`PATCH /interfaces/:iid`
+- 链路（10）：`GET|POST /links`、`PUT|DELETE /links/:id`、`POST /links/batch-delete/preview`、`POST /links/batch-delete`、`POST /links/batch-length/preview`、`PATCH /links/batch-length`、`POST /links/batch-update/preview`、`PATCH /links/batch-update`
+- 机柜与 BOM（7）：`GET|POST /racks`、`PUT|DELETE /racks/:id`、`PATCH /racks/:id/capacities`、`PATCH /racks/batch-u`、`GET /stats/bom`
+- Excel 与拓扑还原（6）：`GET /excel/template`、`POST /excel/preview`、`POST /excel/import`、`GET /topology-plan/template`、`POST /topology-plan/preview`、`POST /topology-plan/restore`
+- 导出中心（11）：`POST /export/lld`、`GET /export/table`、`GET /export/port-allocation`、`GET /export/cable-labels`、`GET /export/racks/svg`、`POST /export/racks/pdf`、`POST /export/pdf`、`POST /export/delivery-package`、`GET /exports/history`、`GET /exports/history/:hid/download`、`DELETE /exports/history/:hid`
+- 健康/备份/回收站（13）：`GET /health-check`、`GET|POST /backups`、`POST /backups/:bid/restore`、`DELETE /backups/:bid`、`GET /backups/diff`、`GET /backups/diff/export`、`GET /recycle-bin`、`POST /recycle-bin/batches/:bid/restore`、`DELETE /recycle-bin/batches/:bid`、`POST /recycle-bin/:rid/restore`、`DELETE /recycle-bin/:rid`、`DELETE /recycle-bin`
+- 画布（11）：`GET /canvas/state`、`PUT /canvas/viewport`、`POST /canvas/annotations`、`PUT|DELETE /canvas/annotations/:aid`、`PUT /canvas/prefs`、`GET|POST /canvas/layouts`、`PUT|DELETE /canvas/layouts/:lid`、`POST /canvas/layouts/:lid/apply`
+
+> 静态资源由 `http.FileServer(http.FS(deps.WebDistFS))` 托管，`r.NoRoute` 对 `/api/` 未知路径返回 JSON 404，其余路径回退到 `index.html`（SPA fallback）。
+
 ---
 
-## 十、 源码工程目录结构与三阶段迭代路线图
+## 十、 源码工程目录结构与迭代路线图
 
 ### 10.1 源码工程目录结构
 
@@ -585,87 +633,95 @@ CREATE TABLE project_links (
 
 ```text
 LingTopo/
-├── cmd/lingtopo/main.go                # 入口：flag 解析、日志器/全局库/服务/WSHub 装配、HTTP 服务、开浏览器、优雅退出
+├── cmd/lingtopo/
+│   ├── main.go                         # 入口：flag/日志/全局库/15 个 Service/WSHub 装配、HTTP、优雅退出
+│   └── port.go                         # 默认 31943、冲突 +1 最多 5 次、--port 0 随机端口
 ├── embed.go                            # //go:embed all:web/dist，GetWebDistFS() 供给 SPA 静态托管
-├── build.ps1                           # 前端 npm run build → go vet → CGO_ENABLED=0 go build -o lingtopo.exe
-├── go.mod / go.sum                     # Go 1.24；gin / go-sqlite / uuid / websocket / excelize
+├── build.ps1 / build.bat               # npm run build → go vet → CGO_ENABLED=0 go build -o lingtopo.exe
+├── go.mod / go.sum                     # Go 1.27.4；gin 1.12 / go-sqlite 1.23 / uuid / websocket 1.5.3 / excelize 2.11
 ├── internal/
-│   ├── config/datadir.go               # --host/--port/--no-browser/--log-max-mb/--data-dir，lingTopoData 四目录初始化
-│   ├── logger/rotate_logger.go         # 单写者日志器：启动强制归档 + 按大小轮转 + FE/BE 统一格式
+│   ├── config/datadir.go / version.go  # 命令行参数、五目录初始化、AppVersion v2.0.0、库版本 v4/v6
+│   ├── logger/rotate_logger.go         # 单写者日志器：启动强归档 + 按大小轮转 + FE/BE 统一格式
 │   ├── database/
-│   │   ├── global_db.go                # global.db 连接、DDL、PRAGMA、幂等播种入口
-│   │   ├── project_manager.go          # 每工程独立 .ltopo 的连接缓存/WAL checkpoint/关闭
-│   │   ├── seed_builtin.go             # 21 接口规格 + 11 通用样板 + 25 线卡（聚合华为 S/CE 数据）
+│   │   ├── global_db.go                # global.db 8 表 DDL、PRAGMA、幂等播种入口
+│   │   ├── project_manager.go          # 每工程 .ltopo 9 表、连接缓存/WAL checkpoint/关闭
+│   │   ├── migrations.go               # user_version 渐进迁移与迁移前备份
+│   │   ├── seed_builtin.go / seed_builtin_aliases.go / seed_builtin_media.go
 │   │   ├── builtin_huawei_switches.go  # 华为 S 系列 275 款（V600R025C00）
-│   │   ├── builtin_huawei_ce_switches.go # 华为 CE 系列 43 款（V300R026C00）
-│   │   └── seed_builtin_test.go        # 内置数据数量/引用/端口展开/典型型号断言
-│   ├── model/
-│   │   ├── global_models.go            # ProjectRegistry / InterfaceTypeDict / DeviceTemplate / LinecardTemplate
-│   │   └── project_models.go           # ProjectCabinet / ProjectDevice / DeviceChassisCard / DeviceInterface / ProjectLink
-│   ├── service/
-│   │   ├── device_center_svc.go        # 全局设备中心字典/模板/线卡 CRUD、ExpandPortGroups、内置模板保护
-│   │   ├── device_svc.go               # 项目设备快照、框式配卡展开与拔卡保护、多速率切换、位置级联重算
-│   │   ├── link_svc.go                 # 连线 CRUD、空间分类/媒体告警、BOM 汇总、批量改线长
-│   │   ├── rack_svc.go                 # U 位校验、机柜物化、冲突检测、批量 U 高
-│   │   ├── project_svc.go              # 工程 CRUD/克隆/导入导出、设置级联重命名、自定义模板反向收藏
-│   │   ├── excel_import_svc.go         # 设备导入模板与 hostname Upsert（含 excel_import_svc_test.go）
+│   │   └── builtin_huawei_ce_switches.go # 华为 CE 系列 43 款（V300R026C00）
+│   ├── model/global_models.go / project_models.go  # 全局域与工程域 DTO（含备份/健康/画布/BOM 结构）
+│   ├── service/                        # 15 个业务服务 + media_validator.go
+│   │   ├── device_center_svc.go        # 模板/线卡/介质/别名/规格文本/设备中心导入导出
+│   │   ├── backup_svc.go               # 快照备份、恢复、软删除回收站
+│   │   ├── project_svc.go              # 工程 CRUD/克隆/导入导出、设置级联、图签
+│   │   ├── device_svc.go               # 设备快照、框式配卡、批量操作、换型、速率切换、U 位拖拽
+│   │   ├── rack_svc.go                 # U 高校验、冲突检测、空间迁移、容量阈值
+│   │   ├── link_svc.go                 # 连线 CRUD、空间分类、BOM、批量改长/更新
+│   │   ├── excel_import_svc.go         # 设备导入模板与 hostname Upsert
 │   │   ├── topology_plan_svc.go        # 连线表模板/预检/还原、端口别名、速率协商、自动布局
-│   │   ├── lld_export_svc.go           # excelize 多 Sheet LLD（含机柜立面图）
-│   │   └── pdf_export_svc.go           # Edge/Chrome 无头 PDF 渲染
+│   │   ├── health_svc.go               # 交付前健康自检（HA/LAG、管理 IP、介质等）
+│   │   ├── canvas_svc.go               # viewport、偏好、标注、布局快照
+│   │   ├── lld_export_svc.go           # 7 基础 + 3 可选 Sheet 的 LLD Excel
+│   │   ├── pdf_export_svc.go           # Edge/Chrome 无头 PDF（A4~A0）与 SVG
+│   │   ├── export_center_svc.go        # 交付 ZIP、导出历史持久化
+│   │   ├── starter_templates_svc.go    # 启动模板示例工程
+│   │   ├── diff_svc.go                 # 快照/当前设计对比与差异 Excel
+│   │   └── media_validator.go          # 速率协商、接头/模块/光纤兼容性校验
 │   └── api/
-│       ├── router.go                   # 50 条路由内联 handler + 统一响应 + panic 恢复 + embed SPA fallback
-│       ├── ws_hub.go                   # WS 客户端注册/订阅/scope 广播/心跳/重连
-│       └── e2e_audit_test.go           # 5 个端到端审计测试（日志/多工程/设置/还原/U 高）
+│       ├── router.go                   # 122 条路由内联 handler + 统一响应 + panic 恢复 + SPA fallback
+│       ├── ws_hub.go                   # WS 订阅/scope 广播/心跳/同源与回环 CheckOrigin
+│       └── e2e_audit_test.go / phase6_api_test.go
 ├── web/
-│   ├── package.json / vite.config.ts / index.html
-│   ├── dist/                           # 构建产物（index.html + assets/），由 embed.go 内嵌
+│   ├── package.json / tsconfig.json / vite.config.ts / vitest.config.ts / index.html
+│   ├── dist/.gitkeep                   # 构建产物目录（必须保留，供 go:embed 使用）
 │   └── src/
 │       ├── main.ts / App.vue / theme.ts / style.css
+│       ├── components/AppShell.vue     # 项目中心/工作台切换 + 设备中心挂载
+│       ├── views/ProjectHubView.vue    # 工程卡片首页（新建/模板/克隆/删除/导入导出/退出）
+│       ├── views/WorkspaceShell.vue    # 顶栏、6 视图导航、全局弹窗、快捷键
+│       ├── views/workspace/            # TopologyStudioView / DeviceLedgerView / LinkMatrixView /
+│       │                               # RackStudioView / BomCenterView / ProjectSettingsView
+│       ├── components/TopologyCanvas.vue   # X6 画布（节点/边/聚合/框选/小地图/主题/PNG/SVG）
+│       ├── components/common/          # DeviceInspectorPanel / GlobalCommandPalette / HealthIssueSidePanel
+│       ├── components/*Modal.vue       # 批量创建/连线/导出中心/备份回收/换型/拓扑还原等弹窗
+│       ├── stores/workspace.ts         # 唯一 Pinia store：状态、WS 订阅、按 scope 刷新
 │       ├── api/client.ts               # axios 封装、X-Client-ID、响应解包、Blob 下载
-│       ├── stores/workspace.ts         # Pinia 单 store：全局+工程状态、WS 订阅与全量 reload
 │       ├── types/models.ts             # 与后端 JSON 对应的 TS 类型
-│       ├── views/ProjectHubView.vue    # 工程卡片首页（新建/克隆/删除/导入导出/设置/退出）
-│       ├── views/WorkspaceView.vue     # 顶栏 + 左设备面板 + 中央画布 + 右属性面板 + 底部抽屉
-│       ├── components/TopologyCanvas.vue        # X6 画布：节点/边/框、端口选择、聚合、自动排版、PNG/SVG 导出
-│       ├── components/DeviceCenterModal.vue     # 全局设备中心模板管理（4 个页签）
-│       ├── components/LinkCreatorModal.vue      # 端口多选/部件联动/线长/用途建链
-│       ├── components/ChassisConfigModal.vue    # 框式槽位配板卡
-│       ├── components/BatchLengthModal.vue      # 五维批量改线长
-│       ├── components/BottomTablesDrawer.vue    # 设备/连线/BOM/线缆四页签台账
-│       ├── components/RackViewDrawer.vue        # 机柜立面图与批量 U 高
-│       ├── components/RackUHeightPicker.vue     # 4~60U 高度选择器
-│       ├── components/TopologyRestoreModal.vue  # 连线表预检与还原
-│       ├── components/ProjectSettingsModal.vue  # 区域/机房/默认 U/新项目向导
-│       ├── components/AppShell.vue              # 视图切换器 + 设备中心挂载点
-│       └── utils/fe_logger.ts          # 日志队列、500ms/20 条微批、sendBeacon 兜底
+│       ├── utils/canvas_theme.ts / fe_logger.ts
+│       └── __tests__/                  # 6 个 Vitest spec
 ├── docs/
-│   └── LingTopo-详细规划设计文档.md     # 本文档（v1.2.0 实现校订版）
+│   └── LingTopo-详细规划设计文档.md     # 本文档（v2.0.0 实现校订版）
 ├── README.md                           # 项目快速上手说明
 ```
 
-### 10.2 三阶段研发落地路线图（Sprint Plan，【实现校订】均已落地）
+### 10.2 迭代路线图（Sprint Plan，【实现校订】Sprint 1~4 均已落地）
 
-#### 阶段一：运行目录底座、单写者日志、多项目隔离与全局【设备中心】（Sprint 1）
-1. **底座与日志闭环**：落地 `./lingTopoData/{logs,db,projects,exports}` 自动初始化、`127.0.0.1:31943` 默认端口（冲突自动 +1）唤起浏览器、后端独占 `RotateLogger`（启动归档 + 按大小切割）及前端 `POST /api/v1/logs` 统一日志上报链路。
+#### 阶段一：运行目录底座、单写者日志、多项目隔离与全局【设备中心】（Sprint 1，已落地）
+1. **底座与日志闭环**：落地 `./lingTopoData/{logs,db,projects,exports,backups}` 自动初始化、`127.0.0.1:31943` 默认端口（冲突自动 +1）唤起浏览器、后端独占 `RotateLogger`（启动归档 + 按大小切割）及前端 `POST /api/v1/logs` 统一日志上报链路。
 2. **多项目隔离与全局【设备中心】**：完成 `global.db` 与每项目独立 `projects/*.ltopo` 双层数据库引擎；内置参考华为 `S6730-H48X6C-TV2` 接口规范的**标准接口类型字典**与精选 24/48 口电光交换机、框式样板、防火墙、路由器、服务器（`port1~9`）；上线 **【设备中心】** 支持用户可视化自定义设备接口类型与数量并跨项目直接调用。
 3. **项目内设备管理、框式配卡与 Excel 导入**：实现项目内设备实例化、框式交换机槽位配板卡展开端口、结构化 U 位冲突检测及 Excel 设备清单增量合并导入（Upsert）。
 
-#### 阶段二：AntV X6 拓扑画布、多线聚合、特殊链路与批量调长（Sprint 2）
+#### 阶段二：AntV X6 拓扑画布、多线聚合、特殊链路与批量调长（Sprint 2，已落地）
 1. **拓扑画布与分组容器**：实现设备拖入画布、框式配卡准入控制、按区域/机房嵌套分组框渲染及节点坐标 300ms 防抖保存。
 2. **智能端口连线与多线聚合**：实现基于接口封装类型的可用部件匹配（光模块/光电模块/DAC/AOC/专用堆叠线/网线）、同设备对多连线画布折叠/展开渲染，以及 `peer-link`、`dad`、`stack-link` 专属视觉标识。
-3. **空间自动推导、批量改长度与底部联动表**：落地互斥三级分类自动计算、设备搬迁跨机房介质提醒、**按区域对/机房对/机柜对批量修改线缆长度**，以及底部 Naive UI DataTable 四大实时联动抽屉。
+3. **空间自动推导、批量改长度与联动台账**：落地互斥三级分类自动计算、设备搬迁跨机房介质提醒、**按区域对/机房对/机柜对批量修改线缆长度**，以及设备/连线/机柜/BOM/设置多视图实时联动。
 
-#### 阶段三：多 Sheet Excel LLD（含机柜立面图）、高清图导出与工程分享（Sprint 3）
-1. **多 Sheet Excel LLD 导出引擎**：完整落地 Sheet 1（总览+内嵌拓扑图）至 **Sheet 7（设备与板卡采购汇总表）** 导出，并支持可选的 **Sheet 8 设计自检报告 / Sheet 9 全量端口分配表 / Sheet 10 跳线标签打印表**，上线前端机柜立面预览抽屉。
-2. **图像导出与单文件工程包流转**：实现 2x/4x 高清 PNG 与矢量 SVG 导出，**无头浏览器 PDF 已实现并可用**，完善 `.ltopo` 独立项目包导入导出及未知自定义设备一键收藏至本机设备中心功能。
+#### 阶段三：多 Sheet Excel LLD（含机柜立面图）、高清图导出与工程分享（Sprint 3，已落地）
+1. **多 Sheet Excel LLD 导出引擎**：完整落地 Sheet 1（总览+内嵌拓扑图）至 **Sheet 7（设备与板卡采购汇总表）** 导出，并支持可选的 **Sheet 8 设计自检报告 / Sheet 9 全量端口分配表 / Sheet 10 跳线标签打印表**，上线机柜 U 位立面视图。
+2. **图像导出与单文件工程包流转**：实现 2x/4x 高清 PNG 与矢量 SVG 导出，**无头浏览器 PDF 已实现并可用（A4~A0）**，完善 `.ltopo` 独立项目包导入导出及未知自定义设备一键收藏至本机设备中心功能。
 
-> **【实现校订】落地状态汇总**：Sprint 1～3 的功能点均可在当前代码中找到对应实现；额外增补了 Excel 连线表预检/拓扑还原、工程设置向导、区域/机房重命名级联、WebSocket `scope` 增量通知与 5 个端到端审计测试。尚未实现或与原规划有偏差的细项（`config.json`、Vxe-Table/Element Plus、缩略小地图与撤销/重做及框选、右键菜单已补齐实现）统一列于第十一章。
+#### 阶段四：v2.0 交付增强与工程化（Sprint 4，已落地）
+1. **设计安全网**：`BackupService` 快照备份/恢复/每工程最多 20 份，`DesignDiffService` 设计差异对比与 Excel 报告，设备/链路级软删除回收站，`HealthService` 交付前健康自检，`MediaValidator` 速率协商与介质兼容校验。
+2. **工作台深化**：6 视图工作台与 `Ctrl+K` 全局命令面板、画布主题/标注/外部节点/布局快照、X6 撤销重做与框选、WebSocket `scope` 刷新；全局图签配置与启动模板示例工程。
+3. **交付与工程化**：`ExportCenterService` 一键交付 ZIP + 导出历史、A4~A0 工程图框 PDF、设备中心字典扩展（光模块/光纤/别名/规格文本/JSON 包）、全局/工程库版本化迁移；测试扩充至 20 个 Go 测试文件 + 6 个 Vitest spec。
+
+> **【实现校订】落地状态汇总**：Sprint 1～4 的功能点均可在当前代码中找到对应实现；额外增补了 Excel 连线表预检/拓扑还原、工程设置向导、区域/机房重命名级联、WebSocket `scope` 通知与端到端审计测试。与原规划有明显偏差或尚未实现的项目（`config.json`、Vxe-Table/Element Plus、SNMP/Telemetry 主动采集、鉴权与协同编辑）统一列于第十一章。
 
 ---
 
 ## 十一、 实现校订、验证现状与已知边界
 
-本章为 v1.2.0 新增，基于对 `cmd/`、`internal/`、`web/src/` 全部源码及构建脚本的遍历核对，给出可操作的运行/验证方式与规划—实现差异。
+本章为 v1.2.0 新增、v2.0.0 重写，基于对 `cmd/`、`internal/`、`web/src/` 全部源码、测试与构建脚本的遍历核对，给出可操作的运行/验证方式、规划—实现差异与当前边界。
 
 ### 11.1 启动参数与运行方式
 
@@ -673,17 +729,17 @@ LingTopo/
 
 | 参数 | 默认值 | 说明 |
 | :--- | :--- | :--- |
-| `--host` | `127.0.0.1` | 监听地址（本地单机使用，无鉴权） |
+| `--host` | `127.0.0.1` | 监听地址（本地单机使用，无鉴权）；绑定非回环地址时打印安全警告 |
 | `--port` | `31943` | 监听端口，冲突自动 +1，最多允许 5 次冲突，超过则启动失败；`0` 表示由系统分配随机空闲端口，实际端口打印在控制台 |
 | `--no-browser` | `false` | 启动后不自动打开系统默认浏览器 |
 | `--log-max-mb` | `10` | 活动日志 `log.log` 的轮转阈值（MB） |
 | `--data-dir` | 空 | 自定义数据根目录；为空时取当前工作目录下的 `lingTopoData/` |
 
-启动顺序：`ParseFlags` → `logger.InitGlobal` → `OpenGlobalDB` + 幂等播种 → `NewProjectDBManager` → 依次构造 9 个 Service 与 `WSHub` → `GetWebDistFS()` 读内嵌前端 → 注册 `SIGINT/SIGTERM` → `NewRouter` → `listenWithPortFallback`（冲突 +1，最多 5 次）→ `srv.Serve` → 延迟 250ms 打开浏览器。退出由信号或网页「安全退出」（`POST /api/v1/system/shutdown`）触发，5 秒超时内 `srv.Shutdown` 并 `CloseAll` 全部工程库连接。
+启动顺序：`ParseFlags` → `logger.InitGlobal` → `OpenGlobalDB` + 幂等播种 → `NewProjectDBManager` → 依次构造 **15 个 Service**（`DeviceCenter`、`Backup`、`Project`、`Device`、`Rack`、`Link`、`ExcelImport`、`TopologyPlan`、`Health`、`Canvas`、`LLDExport`、`PDFExport`、`ExportCenter`、`StarterTemplate`、`DesignDiff`）与 `WSHub` → `GetWebDistFS()` 读内嵌前端 → 注册 `SIGINT/SIGTERM` → `NewRouter`（122 条路由）→ `listenWithPortFallback` → `srv.Serve`（`ReadHeaderTimeout=10s`）→ 异步打开浏览器。退出由信号或网页「安全退出」触发，`srv.Shutdown` 前会 `BackupAllOpenProjects("shutdown")` 并关闭全部工程库连接。
 
 ```powershell
 # 生产：一键构建（前端 vue-tsc + vite build → go vet → 单文件编译）
-powershell -File build.ps1
+powershell -File build.ps1     # 或 build.bat（CMD）
 .\lingtopo.exe --port 18080 --data-dir D:\lingtopo-data
 
 # 开发：后端固定 18080，前端 5173 代理 /api 与 /ws 到 18080
@@ -693,57 +749,69 @@ cd web && npm install && npm run dev
 # 验证
 go test ./...
 go vet ./...
+cd web && npm test
 ```
 
-> **注意**：`--headless-browser` 并不是命令行参数，PDF 能力由 `pdf_export_svc.go:DetectHeadlessBrowser()` 自动探测（Edge/Chrome 标准路径 → `LOCALAPPDATA` → `PATH`）；探测结果通过 `GET /api/v1/system/info` 暴露。
+> **注意**：`--headless-browser` 并不是命令行参数，PDF 能力由 `pdf_export_svc.go:DetectHeadlessBrowser()` 自动探测（Edge/Chrome 标准路径 → `LOCALAPPDATA` → `PATH`）；探测结果通过 `GET /api/v1/system/info` 暴露。首次构建前需手动 `npm install`，`web/dist/.gitkeep` 不可删除。
 
 ### 11.2 模块落地状态对照
 
 | 模块 | 关键文件 | 状态与职责 |
 | :--- | :--- | :--- |
-| 入口与装配 | `cmd/lingtopo/main.go`、`embed.go` | 已落地；flag、依赖装配、embed SPA、优雅退出 |
-| 配置与日志 | `internal/config/datadir.go`、`internal/logger/rotate_logger.go` | 已落地；四目录初始化、启动强归档 + 大小轮转、FE/BE 单写者 |
-| 双层数据库 | `internal/database/*`、`internal/model/*` | 已落地；`global.db` + 每工程 `.ltopo`、WAL、连接缓存与 checkpoint |
-| 全局设备中心 | `internal/service/device_center_svc.go` | 已落地；21 接口规格 / 329 机型 / 25 线卡、内置保护与克隆 |
-| 设备与框式配卡 | `internal/service/device_svc.go` | 已落地；端口展开、速率白名单、板卡占位保护、位置级联重算 |
-| 链路与 BOM | `internal/service/link_svc.go` | 已落地；空间分类、媒体告警、批量改线长、BOM 三维汇总 |
-| 机柜 U 位 | `internal/service/rack_svc.go` | 已落地；4~60U 校验、区间重叠检测、批量同步默认 U |
-| 工程生命周期 | `internal/service/project_svc.go` | 已落地；克隆/导入导出、设置级联重命名、自定义模板反向收藏 |
-| Excel / 连线表还原 | `internal/service/excel_import_svc.go`、`topology_plan_svc.go` | 已落地；hostname Upsert、行级错误、预检阻塞、端口别名与速率协商 |
-| LLD / PDF | `internal/service/lld_export_svc.go`、`pdf_export_svc.go` | 已落地；6 Sheet Excel、无头 Edge/Chrome PDF |
-| API 与 WS | `internal/api/router.go`、`ws_hub.go` | 已落地；50 条路由、统一响应、scope 广播、心跳与断线重连 |
-| 前端工作台 | `web/src/views/*`、`web/src/components/*`、`web/src/stores/workspace.ts` | 已落地；无路由 SPA、Pinia SSoT、X6 画布、Naive UI 台账 |
+| 入口与装配 | `cmd/lingtopo/main.go`、`port.go`、`embed.go` | 已落地；flag、15 Service + WSHub 装配、端口回退、embed SPA、优雅退出 |
+| 配置与日志 | `internal/config/datadir.go`、`version.go`、`internal/logger/rotate_logger.go` | 已落地；五目录初始化、AppVersion v2.0.0、启动强归档 + 大小轮转、FE/BE 单写者 |
+| 双层数据库 | `internal/database/*`、`internal/model/*` | 已落地；`global.db` v4（8 表）+ 每工程 `.ltopo` v6（9 表）、WAL、`migrations.go` 迁移前快照 |
+| 全局设备中心 | `internal/service/device_center_svc.go` | 已落地；21 接口规格 / 329 机型 / 25 线卡 + 光模块/光纤/别名/规格文本/JSON 包 |
+| 设备与框式配卡 | `internal/service/device_svc.go` | 已落地；端口展开、批量创建/更新/克隆/删除、换型、速率切换、板卡占位保护、U 位拖拽 |
+| 链路与 BOM | `internal/service/link_svc.go`、`media_validator.go` | 已落地；空间分类、速率协商与介质兼容、批量改线长/更新、BOM 三维汇总 |
+| 机柜 U 位 | `internal/service/rack_svc.go` | 已落地；U 高校验、区间重叠检测、空间迁移、功耗/承重阈值 |
+| 工程生命周期 | `internal/service/project_svc.go` | 已落地；克隆/导入导出、设置级联重命名、图签、自定义模板反向收藏 |
+| Excel / 连线表还原 | `internal/service/excel_import_svc.go`、`topology_plan_svc.go` | 已落地；hostname Upsert、行级错误、预检阻塞、端口别名与速率协商、自动布局 |
+| 备份与回收站 | `internal/service/backup_svc.go` | 已落地；自动/手动快照、每工程最多 20 份、恢复、软删除回收站、迁移前备份 |
+| 设计对比 | `internal/service/diff_svc.go` | 已落地；快照/当前设计对比与差异 Excel 导出 |
+| 健康自检 | `internal/service/health_svc.go` | 已落地；设备/链路/机柜/介质/HA/LAG/管理 IP 交付前检查 |
+| 画布 | `internal/service/canvas_svc.go` | 已落地；viewport、偏好、文字/云/框标注、外部节点、布局快照与应用 |
+| LLD / PDF / 导出中心 | `internal/service/lld_export_svc.go`、`pdf_export_svc.go`、`export_center_svc.go` | 已落地；7 基础 + 3 可选 Sheet、A4~A0 PDF/SVG、交付 ZIP 与导出历史 |
+| 启动模板 | `internal/service/starter_templates_svc.go` | 已落地；园区、Spine-Leaf、中小分支等示例工程一键生成 |
+| API 与 WS | `internal/api/router.go`、`ws_hub.go` | 已落地；122 条路由、统一响应、panic 恢复、scope 广播、同源/回环 CheckOrigin |
+| 前端工作台 | `web/src/views/*`、`web/src/components/*`、`web/src/stores/workspace.ts` | 已落地；无路由 SPA、Pinia SSoT、X6 画布、6 视图、Naive UI、Ctrl+K 命令面板 |
 
 ### 11.3 测试覆盖现状
 
-| 测试文件 | 数量 | 覆盖内容 |
+| 测试范围 | 主要文件 | 覆盖内容 |
 | :--- | :--- | :--- |
-| `internal/api/e2e_audit_test.go` | 5 个 `Test*` | ①日志轮转与统一数据目录；②双工程隔离 + 全局模板跨工程实例化 + U 槽冲突 + 框式准入 + 40G→100G 切换 + 空间互斥 + DAC 媒体告警 + 批量改长 + BOM + LLD 往返；③设置向导/跳过 + 区域机房重命名级联 + 克隆 + 接口类型重排；④连线表模板、阻塞预检、CLI 别名还原、智能分层布局与 LLD 往返幂等；⑤默认 42U、越界拒绝、批量 U 同步与冲突标记 |
-| `internal/database/seed_builtin_test.go` | 1 个 | 内置模板 ≥328、线卡 ≥25、引用一致性、端口展开一致性、典型华为型号精确规格 |
-| `internal/service/excel_import_svc_test.go` | 3 个 | U 文本/U 高解析 20+ 用例；Upsert 部分成功与坐标/连线保留 |
+| 端到端审计（5 个 `Test*`） | `internal/api/e2e_audit_test.go` | 日志轮转与数据目录、双工程隔离与跨工程模板实例化、U 槽冲突/框式准入/40G→100G/空间互斥/DAC 告警/批量改长/BOM/LLD 往返、设置向导与重命名级联、连线表阻塞预检/别名还原/自动布局、默认 42U 与批量 U |
+| API 回归 | `internal/api/phase6_api_test.go` | v2.0 阶段 API 回归 |
+| 数据库 | `internal/database/migrations_test.go`、`seed_builtin_test.go` | 版本迁移与高版本拒绝、迁移前备份、内置模板 ≥328 / 线卡 ≥25 与典型型号规格 |
+| 服务（15 个文件） | `internal/service/backup_recycle_test.go`、`audit_fixes_test.go`、`canvas_svc_test.go`、`health_svc_test.go`、`media_validator_test.go`、`excel_import_svc_test.go`、`m1~m4_*_test.go`、`phase3~6_svc_test.go`、`code_hygiene_test.go` | 备份回收、审计修复、画布状态/布局、健康规则、介质兼容、U 文本与 Upsert、批量设备、链路端口、机柜 BOM、规模压测、代码卫生 |
+| 配置 | `internal/config/datadir_test.go` | 数据目录初始化、回环地址判断 |
+| 前端（6 个 spec） | `web/src/__tests__/*.spec.ts` | 拓扑画布生命周期（Mock X6）、设备检查面板脏字段、机柜与 BOM、设置与导出、项目中心加载、单槽健康规则 |
 
-> 覆盖薄弱区：空间分类、机柜冲突、连线表还原、LLD/PDF 生成为服务内隐含逻辑，目前主要通过 `e2e_audit_test.go` 间接覆盖，尚无独立单元测试。
+> 合计 **20 个 Go 测试文件 + 6 个 Vitest spec**。`link_svc` 空间分类、`topology_plan_svc` 预检/还原、`lld_export_svc` Sheet 结构除端到端外已有 `m2_*`、`phase4/5`、`media_validator` 等服务级测试覆盖；仍未覆盖的主要是 PDF 实际渲染（依赖本机浏览器）与真实设备采集。
 
-### 11.4 规划与实现差异清单
+### 11.4 规划与实现差异清单（v1.1 规划 → v2.0.0 实现）
 
-| 原规划（v1.1.0） | 当前实现（v1.3.0 校订） |
+| 原规划或 v1.3 状态 | 当前实现（v2.0.0） |
 | :--- | :--- |
 | Element Plus + Vxe-Table 4.x | Naive UI 2.45 + lucide-vue-next；无 Vxe-Table / Element Plus 依赖 |
-| 内置“精简样板”若干款 | 约 329 款机型（11 通用 + 275 华为 S + 43 华为 CE）、21 接口规格、25 线卡 |
-| `config.json` 保存端口/日志阈值 | 不生成配置文件，全部通过命令行 flag |
-| 无头 PDF 为“预留接口” | 已实现自动探测 + `--print-to-pdf` 渲染 A3/A4 横版 |
-| 顶部/侧栏等布局由 `AppShell` 承担 | `AppShell` 仅做视图切换；布局在 `WorkspaceView.vue` |
-| 缩略小地图 | 已实现可交互 SVG 小地图（D6，拖拽平移 + 视口框联动） |
-| 撤销/重做、框选、右键菜单 | 已实现：X6 `History`（Ctrl+Z/Ctrl+Y 坐标级撤销重做）+ `Selection`（多选 + 框选）+ 完整右键菜单 |
-| `handler_*.go`、`bom_svc.go` 等文件 | 未拆分；handler 内联于 `router.go`，BOM 汇总在 `link_svc.go` |
-| 项目级 API 仅列部分端点 | 实际 50 条，含拓扑还原 3 端点、PDF、工程设置/克隆、线卡 CRUD 等（见 9.1/9.2） |
-| Go 1.22+ / `glebarez/sqlite` | Go 1.24 / `glebarez/go-sqlite`（纯 Go modernc 栈） |
+| 内置“精简样板”若干款 | 约 329 款机型（11 通用 + 275 华为 S + 43 华为 CE）、21 接口规格、25 线卡 + 介质/别名字典 |
+| `config.json` 保存端口/日志阈值 | 不生成配置文件，全部通过命令行 flag；`AppVersion` 由 `version.go` 统一为 v2.0.0 |
+| 无头 PDF 为“预留接口”/仅 A3/A4 | 已实现自动探测 + `--print-to-pdf`，支持 A4/A3/A2/A1/A0 横版工程图 |
+| 视图在 `WorkspaceView.vue`、底部抽屉 | 现为 `WorkspaceShell.vue` + `views/workspace/` 六视图；`WorkspaceView.vue`、`BottomTablesDrawer.vue`、`RackViewDrawer.vue`、`ChassisConfigModal.vue` 均不存在 |
+| 缩略小地图、撤销/重做、框选、右键菜单 | 已实现：X6 `History`（Ctrl+Z/Ctrl+Y）+ `Selection`（多选/框选）+ SVG 小地图 + 右键菜单 |
+| `handler_*.go`、`bom_svc.go` 等文件 | 未拆分；handler 内联 `router.go`，BOM 汇总在 `link_svc.go` |
+| v1.3 文档称 50 条 API | 实际 **122 条方法路由**（见 9.3），新增备份/回收站/Diff/健康/导出中心/启动模板/画布等端点 |
+| v1.3 文档称 9 个 Service / 库 6 表 | 实际 **15 个 Service**；`global.db` v4（8 表）、`.ltopo` v6（9 表），新增 `backups/` 目录 |
+| v1.3 文档称 WS `CheckOrigin` 恒 true、无 localStorage | 均不成立：WS 校验同 Host/本机回环；画布偏好、聚合线与连线弹窗使用 `localStorage` |
+| Go 1.24 / Gin 1.10 | Go 1.27.4 / Gin 1.12.0 / go-sqlite 1.23 / excelize 2.11 |
+| 仅 3 个测试文件 | 20 个 Go 测试文件 + 6 个 Vitest spec |
 
 ### 11.5 已知边界与后续建议
 
-1. **安全边界**：服务仅面向 `127.0.0.1`，未实现鉴权与 CORS 中间件，WS `CheckOrigin` 恒为 `true`；适合单机离线使用，不建议直接暴露到局域网或公网。
-2. **前端状态**：Pinia 状态全部在内存，无 localStorage / 持久化插件；刷新页面后由 `initGlobalData()` + `openProject()` 从后端 SQLite 重建。
-3. **实时同步粒度**：WS 只推送 `EVENT_PROJECT_UPDATED` + `scope`，前端收到后执行 `reloadProjectAll()` 全量重拉；工程规模很大时可考虑按 scope 增量更新。
-4. **PDF 依赖本机浏览器**：未安装 Edge/Chrome 时 PDF 导出报错，需回退到 PNG/SVG；服务端部署在容器或无 GUI 环境时需自行安装浏览器。
-5. **数据库演进**：工程库与全局库均已采用 `PRAGMA user_version` 版本化迁移表（`internal/database/migrations.go`），升级前自动在 `backups/_migrations/` 落盘预迁移快照；旧版无版本号工程文件首次打开时自动完成迁移。
-6. **测试建议**：为 `link_svc` 空间分类、`topology_plan_svc` 预检/还原、`lld_export_svc` Sheet 结构补充独立单测，降低对端到端测试的单一依赖。
+1. **安全边界**：默认仅监听 `127.0.0.1`，未实现用户登录鉴权与独立 CORS 中间件；WS `CheckOrigin` 已实现同源/本机回环校验（`ws_hub.go`），而非恒为 `true`。仍不建议直接暴露到局域网或公网，`--host` 绑定非回环地址时会打印警告。
+2. **前端状态**：业务状态以 Pinia 内存为主，刷新后由 `initGlobalData()` + `openProject()` 从后端 SQLite 重建；但画布主题/图标模式（`lingtopo_canvas_prefs_v1`）、聚合线偏好与连线弹窗上次物料选择会写入浏览器 `localStorage`，不随工程文件流转。
+3. **实时同步粒度**：WS 只推送 `EVENT_PROJECT_UPDATED` + `scope`，前端据此局部或全量刷新；不提供多用户协同编辑、OT/CRDT 或编辑锁，`source_client_id` 用于发起端跳过自身广播。
+4. **PDF 依赖本机浏览器**：未安装 Edge/Chrome 时 PDF 导出报错并提示改用 PNG/SVG；服务端部署在容器或无 GUI 环境时需自行安装浏览器。`GET /api/v1/system/info` 的 `headless_pdf` 字段用于前端按钮禁用。
+5. **数据采集合规**：无 SNMP/Telemetry/SSH 主动采集后端；设备与链路数据来源于人工录入、Excel 导入与 `.ltopo` 工程包导入，不做设备配置下发。
+6. **数据库演进**：`global.db` 当前 v4、`.ltopo` 当前 v6（`internal/config/version.go`），通过 `PRAGMA user_version` 渐进迁移，升级前在 `backups/_migrations/` 留快照；高版本库拒绝被旧程序打开，且不支持降级。
+7. **后续建议**：如需多人协作/集中部署，应补充鉴权、HTTPS、按 `scope` 增量刷新与服务端 PDF 渲染；可考虑为 PDF 实际排版、导出中心 ZIP 内容与 `lld_export_svc` Sheet 结构补充更细粒度的自动化断言。
