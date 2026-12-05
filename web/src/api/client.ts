@@ -123,6 +123,7 @@ http.interceptors.response.use(
     return resp.config.responseType === 'blob' ? resp : resp.data
   },
   async (err) => {
+    if (axios.isCancel(err)) throw err
     const body = await responseBody(err?.response?.data, '', true)
     const msg = body?.message || err?.message || '网络请求异常'
     const isAuthRequest = /^\/auth\//.test(String(err?.config?.url || ''))
@@ -342,9 +343,13 @@ export const api = {
     }),
   listDeviceInterfaces: (pid: string, deviceId: string) =>
     http.get<any, DeviceInterface[]>(`/projects/${pid}/devices/${deviceId}/interfaces`),
-  listProjectInterfaces: (pid: string, filter: import('@/types/models').ProjectInterfacesFilter) =>
+  filterMatches: (pid: string, scope: import('@/types/models').FilterMatchScope, keyword: string, keywordMode: import('@/types/models').KeywordMode = 'text', signal?: AbortSignal) =>
+    http.get<any, import('@/types/models').FilterMatchesResult>(`/projects/${pid}/filter-matches`, {
+      params: { scope, keyword, keyword_mode: keywordMode }, signal
+    }),
+  listProjectInterfaces: (pid: string, filter: import('@/types/models').ProjectInterfacesFilter, signal?: AbortSignal) =>
     http.get<any, import('@/types/models').ProjectInterfacesPage>(`/projects/${pid}/interfaces`, {
-      params: { ...filter, ...(filter.tags ? { tags: JSON.stringify(filter.tags) } : {}) }
+      params: { ...filter, ...(filter.tags ? { tags: JSON.stringify(filter.tags) } : {}) }, signal
     }),
   switchInterfaceRate: (pid: string, interfaceId: string, portRate: string, confirmLinked = false) =>
     http.patch<any, import('@/types/models').SwitchInterfaceRateResult>(`/projects/${pid}/interfaces/${interfaceId}`, {

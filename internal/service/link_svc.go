@@ -1,6 +1,7 @@
 package service
 
 import (
+	"context"
 	"crypto/sha256"
 	"database/sql"
 	"encoding/hex"
@@ -220,11 +221,15 @@ func RecalculateAllLinksSpaceTx(tx *sql.Tx, now string) ([]string, error) {
 
 // ListLinks returns all physical links enriched with live source/destination device location & interface info.
 func (s *LinkService) ListLinks(projectID string) ([]model.ProjectLink, error) {
+	return s.ListLinksContext(context.Background(), projectID)
+}
+
+func (s *LinkService) ListLinksContext(ctx context.Context, projectID string) ([]model.ProjectLink, error) {
 	pdb, err := s.projMgr.GetProjectDB(projectID)
 	if err != nil {
 		return nil, err
 	}
-	return queryEnrichedLinks(pdb, "", nil)
+	return queryEnrichedLinks(contextQueryer{ctx, pdb}, "", nil)
 }
 
 func queryEnrichedLinks(pdb interface {

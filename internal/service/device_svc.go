@@ -1,6 +1,7 @@
 package service
 
 import (
+	"context"
 	"database/sql"
 	"encoding/binary"
 	"encoding/json"
@@ -14,6 +15,7 @@ import (
 
 	"github.com/google/uuid"
 	"lingtopo/internal/database"
+	"lingtopo/internal/filter"
 	"lingtopo/internal/logger"
 	"lingtopo/internal/model"
 )
@@ -210,17 +212,24 @@ type SlotCardConfigInput = model.SlotCardConfigInput
 
 // ListDevices returns all devices in the project enriched with port counts, chassis cards, and U-conflict status.
 func (s *DeviceService) ListDevices(projectID string) ([]model.ProjectDevice, error) {
+	return s.ListDevicesContext(context.Background(), projectID)
+}
+
+func (s *DeviceService) ListDevicesContext(ctx context.Context, projectID string) ([]model.ProjectDevice, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	pdb, err := s.projMgr.GetProjectDB(projectID)
 	if err != nil {
 		return nil, err
 	}
 
-	conflictMap, err := ComputeDeviceUConflicts(pdb)
+	conflictMap, err := computeDeviceUConflicts(ctx, contextQueryer{ctx, pdb})
 	if err != nil {
 		return nil, err
 	}
 
-	rows, err := pdb.Query(`
+	rows, err := pdb.QueryContext(ctx, `
 		SELECT d.id, d.hostname, d.template_id, d.template_snapshot_json, d.vendor, d.category,
 		       d.form_factor, d.model, d.role, d.tier, d.status, d.serial_no, d.region, d.room, d.cabinet, d.u_start, d.u_height,
 		       d.power_w, d.weight_kg, d.mgmt_ip, d.chassis_ready, d.on_canvas, d.canvas_x, d.canvas_y, d.canvas_color, d.remark,
@@ -238,6 +247,9 @@ func (s *DeviceService) ListDevices(projectID string) ([]model.ProjectDevice, er
 	var devices []model.ProjectDevice
 	idxByID := make(map[string]int)
 	for rows.Next() {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		var d model.ProjectDevice
 		var uStart sql.NullInt64
 		var tagsJSON string
@@ -279,7 +291,7 @@ func (s *DeviceService) ListDevices(projectID string) ([]model.ProjectDevice, er
 	}
 
 	// Attach chassis cards
-	cRows, err := pdb.Query(`
+	cRows, err := pdb.QueryContext(ctx, `
 		SELECT id, device_id, slot_no, card_template_id, card_model, port_groups_json
 		FROM device_chassis_cards
 		ORDER BY CAST(slot_no AS INTEGER) ASC, slot_no ASC
@@ -298,6 +310,9 @@ func (s *DeviceService) ListDevices(projectID string) ([]model.ProjectDevice, er
 		}
 	}
 
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	for i := range devices {
 		if len(devices[i].ChassisCards) > 0 {
 			var parts []string
@@ -309,7 +324,7 @@ func (s *DeviceService) ListDevices(projectID string) ([]model.ProjectDevice, er
 		// Omit bulky snapshot JSON in list view
 		devices[i].TemplateSnapshotJSON = ""
 	}
-	return devices, nil
+	return devices, ctx.Err()
 }
 
 // GetDevice returns a single enriched ProjectDevice.
@@ -1352,7 +1367,26 @@ func (s *DeviceService) ListDeviceInterfaces(projectID, deviceID string) ([]mode
 }
 
 // ListProjectInterfaces returns server-side filtered & paginated project-wide physical interfaces with peer link context.
-func (s *DeviceService) ListProjectInterfaces(projectID string, filter model.ProjectInterfacesFilter) (*model.ProjectInterfacesPage, error) {
+func (s *DeviceService) ListProjectInterfaces(projectID string, flt model.ProjectInterfacesFilter) (*model.ProjectInterfacesPage, error) {
+	return s.ListProjectInterfacesContext(context.Background(), projectID, flt)
+}
+
+// ListProjectInterfacesContext preserves SQL text lookup and uses a single candidate scan for regex.
+func (s *DeviceService) ListProjectInterfacesContext(ctx context.Context, projectID string, flt model.ProjectInterfacesFilter) (*model.ProjectInterfacesPage, error) {
+	matcher, err := filter.CompileKeyword(filter.KeywordMode(flt.KeywordMode), flt.Keyword)
+	if err != nil {
+		return nil, err
+	}
+	if flt.KeywordMode == string(filter.KeywordModeRegex) {
+		return s.listProjectInterfacesRegex(ctx, projectID, flt, matcher)
+	}
+	return s.listProjectInterfacesText(ctx, projectID, flt)
+}
+
+func (s *DeviceService) listProjectInterfacesText(ctx context.Context, projectID string, filter model.ProjectInterfacesFilter) (*model.ProjectInterfacesPage, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	pdb, err := s.projMgr.GetProjectDB(projectID)
 	if err != nil {
 		return nil, err
@@ -1445,7 +1479,7 @@ func (s *DeviceService) ListProjectInterfaces(projectID string, filter model.Pro
 		%s
 		WHERE %s
 	`, countFromSQL, whereSQL)
-	if err := pdb.QueryRow(countQuery, args...).Scan(&total, &freeCount); err != nil {
+	if err := pdb.QueryRowContext(ctx, countQuery, args...).Scan(&total, &freeCount); err != nil {
 		return nil, err
 	}
 
@@ -1481,7 +1515,7 @@ func (s *DeviceService) ListProjectInterfaces(projectID string, filter model.Pro
 		LIMIT ? OFFSET ?
 	`, linkJoinSQL, whereSQL)
 
-	rows, err := pdb.Query(dataQuery, pageArgs...)
+	rows, err := pdb.QueryContext(ctx, dataQuery, pageArgs...)
 	if err != nil {
 		return nil, err
 	}
@@ -1489,6 +1523,9 @@ func (s *DeviceService) ListProjectInterfaces(projectID string, filter model.Pro
 
 	items := make([]model.ProjectInterfaceRow, 0, pageSize)
 	for rows.Next() {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		var it model.ProjectInterfaceRow
 		var ratesJSON string
 		var occ sql.NullString
@@ -1524,7 +1561,7 @@ func (s *DeviceService) ListProjectInterfaces(projectID string, filter model.Pro
 	}
 
 	rates := make([]string, 0)
-	if rRows, rErr := pdb.Query(`SELECT DISTINCT port_rate FROM device_interfaces WHERE port_rate != '' ORDER BY port_rate ASC`); rErr == nil {
+	if rRows, rErr := pdb.QueryContext(ctx, `SELECT DISTINCT port_rate FROM device_interfaces WHERE port_rate != '' ORDER BY port_rate ASC`); rErr == nil {
 		for rRows.Next() {
 			var r string
 			if rRows.Scan(&r) == nil && strings.TrimSpace(r) != "" {
@@ -1535,7 +1572,7 @@ func (s *DeviceService) ListProjectInterfaces(projectID string, filter model.Pro
 	}
 
 	conns := make([]string, 0)
-	if cRows, cErr := pdb.Query(`SELECT DISTINCT connector FROM device_interfaces WHERE connector != '' ORDER BY connector ASC`); cErr == nil {
+	if cRows, cErr := pdb.QueryContext(ctx, `SELECT DISTINCT connector FROM device_interfaces WHERE connector != '' ORDER BY connector ASC`); cErr == nil {
 		for cRows.Next() {
 			var c string
 			if cRows.Scan(&c) == nil && strings.TrimSpace(c) != "" {
@@ -1545,6 +1582,9 @@ func (s *DeviceService) ListProjectInterfaces(projectID string, filter model.Pro
 		cRows.Close()
 	}
 
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	return &model.ProjectInterfacesPage{
 		Items:               items,
 		Total:               total,

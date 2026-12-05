@@ -266,7 +266,8 @@ describe('M2 Right Single Dock Slot & Health Cursor Flow', () => {
 
     expect(api.listProjectInterfaces).toHaveBeenCalledWith(
       'proj_1',
-      expect.objectContaining({ device_id: 'dev_1', page: 1, page_size: 50 })
+      expect.objectContaining({ device_id: 'dev_1', page: 1, page_size: 50 }),
+      expect.any(AbortSignal)
     )
     expect(wrapper.text()).toContain('15000')
     expect(wrapper.text()).toContain('25GE1/0/1')

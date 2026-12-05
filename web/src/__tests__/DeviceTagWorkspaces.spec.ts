@@ -450,7 +450,8 @@ describe('link, OOB and server-paged port matrices', () => {
         tag_mode: 'any',
         page: 1,
         page_size: 50
-      })
+      }),
+      expect.any(AbortSignal)
     )
     state.portFilters.page = 3
     state.portFilters.tagMode = 'exclude'
@@ -464,7 +465,7 @@ describe('link, OOB and server-paged port matrices', () => {
       connector: 'LC',
       occupied: 'free'
     })
-    await nextTick()
+    await flushPromises()
     await state.exportCurrentTabXLSX()
     expect(mocks.exportTableXLSX).toHaveBeenLastCalledWith('A', 'ports', {
       keyword: 'Ethernet',
@@ -488,11 +489,14 @@ describe('link, OOB and server-paged port matrices', () => {
 
   it('ignores old filtered port responses within a project and after a project switch', async () => {
     const { state, store } = open(LinkMatrixView)
+    state.activeSubTab = 'ports'
+    await flushPromises()
     const first = deferred<ReturnType<typeof portPage>>()
     mocks.listProjectInterfaces
       .mockReturnValueOnce(first.promise)
       .mockResolvedValueOnce(portPage(2))
     const oldLoad = state.fetchProjectPorts()
+    state.portFilters.room = 'DC-B'
     await state.fetchProjectPorts()
     first.resolve(portPage(99))
     await oldLoad

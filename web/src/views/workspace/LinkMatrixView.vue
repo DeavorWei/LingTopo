@@ -42,7 +42,7 @@
           <template #icon><Plus :size="14" /></template>
           新增连线
         </n-button>
-        <n-button size="small" secondary @click="$emit('batch-length-selected', selectedLinkIds)">
+        <n-button size="small" secondary :disabled="linkQueryBlocked" @click="editSelectedLinks">
           批量改连线
         </n-button>
         <n-button size="small" secondary @click="$emit('restore-topology')">
@@ -53,6 +53,7 @@
           size="small"
           secondary
           :loading="exportingTab"
+          :disabled="currentQueryBlocked"
           @click="exportCurrentTabXLSX"
         >
           <template #icon><Download :size="13" /></template>
@@ -70,7 +71,7 @@
           size="tiny"
           quaternary
           type="primary"
-          @click="selectedLinkIds = filteredLinks.map((l) => l.id)"
+          :disabled="linkQueryBlocked" @click="selectAllFilteredLinks"
         >
           全选当前筛选 ({{ filteredLinks.length }})
         </n-button>
@@ -81,7 +82,7 @@
           size="tiny"
           secondary
           type="primary"
-          @click="$emit('batch-length-selected', selectedLinkIds)"
+          :disabled="linkQueryBlocked" @click="editSelectedLinks"
         >
           批量改连线 / 线长
         </n-button>
@@ -90,6 +91,7 @@
           secondary
           type="error"
           :loading="batchDeletingLinks"
+          :disabled="linkQueryBlocked"
           @click="confirmBatchDeleteLinks"
         >
           批量删除
@@ -100,15 +102,22 @@
     <!-- Links Filters -->
     <div v-else-if="activeSubTab === 'links'" class="lm-row2">
       <div class="filter-controls">
-        <n-input
-          v-model:value="linkFilters.keyword"
-          size="small"
-          clearable
-          placeholder="搜索设备 / 端口 / 机房 / 光模块 / 逻辑组..."
-          style="width: 245px"
-        >
-          <template #prefix><Search :size="13" class="text-muted" /></template>
-        </n-input>
+        <div class="keyword-filter">
+          <n-input
+            v-model:value="linkFilters.keyword"
+            size="small"
+            clearable
+            :placeholder="linkRegexEnabled ? '输入正则表达式，如 ^SW- 或 业务网|管理网' : '搜索设备 / 端口 / 机房 / 光模块 / 逻辑组...'"
+            :status="linkQueryStatus === 'invalid' ? 'error' : undefined"
+            style="width: 245px"
+            @compositionstart="onLinkCompositionStart"
+            @compositionend="onLinkCompositionEnd"
+            @keydown.enter="onLinkEnter"
+          >
+            <template #prefix><Search :size="13" class="text-muted" /></template>
+          </n-input>
+          <RegexFilterButton v-model:enabled="linkRegexEnabled" />
+        </div>
         <n-select
           v-model:value="linkFilters.usage"
           :options="linkUsageFilterOptions"
@@ -132,22 +141,30 @@
         <n-button v-if="hasLinkFilters" size="small" quaternary @click="resetLinkFilters">重置</n-button>
       </div>
       <div class="row2-stat tabular-nums">
-        匹配 {{ filteredLinks.length }} / {{ store.links.length }} 条
+        <template v-if="!linkQueryBlocked">匹配 {{ filteredLinks.length }} / {{ store.links.length }} 条</template>
+        <template v-else>当前结果尚未更新</template>
       </div>
     </div>
 
     <!-- Ports Filters (Server-side Paginated 15k Matrix) -->
     <div v-else-if="activeSubTab === 'ports'" class="lm-row2">
       <div class="filter-controls">
-        <n-input
-          v-model:value="portKeywordInput"
-          size="small"
-          clearable
-          placeholder="服务端检索：主机 / 端口 / 型号 / 速率 / 对端..."
-          style="width: 245px"
-        >
-          <template #prefix><Search :size="13" class="text-muted" /></template>
-        </n-input>
+        <div class="keyword-filter">
+          <n-input
+            v-model:value="portKeywordInput"
+            size="small"
+            clearable
+            :placeholder="portRegexEnabled ? '输入正则表达式，如 ^SW- 或 业务网|管理网' : '服务端检索：主机 / 端口 / 型号 / 速率 / 对端...'"
+            :status="portQueryStatus === 'invalid' ? 'error' : undefined"
+            style="width: 245px"
+            @compositionstart="onPortCompositionStart"
+            @compositionend="onPortCompositionEnd"
+            @keydown.enter="onPortEnter"
+          >
+            <template #prefix><Search :size="13" class="text-muted" /></template>
+          </n-input>
+          <RegexFilterButton v-model:enabled="portRegexEnabled" />
+        </div>
         <n-select
           v-model:value="portFilters.device_id"
           :options="deviceSelectOptions"
@@ -190,33 +207,47 @@
           style="width: 100px"
         />
         <DeviceTagFilter v-model="portFilters.tags" v-model:mode="portFilters.tagMode" :options="tagOptions" style="width: 200px" />
-        <n-button v-if="hasPortFilters" size="small" quaternary @click="resetPortFilters">重置</n-button>
+        <n-button v-if="hasPortFilters" size="small" quaternary @click="resetPortFilters()">重置</n-button>
       </div>
       <div class="row2-stat tabular-nums">
-        匹配 {{ portPage.total }} · 空闲 {{ portPage.free_count }}
+        <template v-if="!portQueryBlocked">匹配 {{ portPage.total }} · 空闲 {{ portPage.free_count }}</template>
+        <template v-else>当前结果尚未更新</template>
       </div>
     </div>
 
     <!-- OOB Filters -->
     <div v-else class="lm-row2">
       <div class="filter-controls">
-        <n-input
-          v-model:value="oobKeyword"
-          size="small"
-          clearable
-          placeholder="搜索设备主机名 / 管理 IP / 机房..."
-          style="width: 250px"
-        >
-          <template #prefix><Search :size="13" class="text-muted" /></template>
-        </n-input>
+        <div class="keyword-filter">
+          <n-input
+            v-model:value="oobKeyword"
+            size="small"
+            clearable
+            :placeholder="oobRegexEnabled ? '输入正则表达式，如 ^SW- 或 业务网|管理网' : '搜索设备主机名 / 管理 IP / 机房...'"
+            :status="oobQueryStatus === 'invalid' ? 'error' : undefined"
+            style="width: 250px"
+            @compositionstart="onOOBCompositionStart"
+            @compositionend="onOOBCompositionEnd"
+            @keydown.enter="onOOBEnter"
+          >
+            <template #prefix><Search :size="13" class="text-muted" /></template>
+          </n-input>
+          <RegexFilterButton v-model:enabled="oobRegexEnabled" />
+        </div>
         <DeviceTagFilter v-model="oobTags" v-model:mode="oobTagMode" :options="tagOptions" style="width: 200px" />
         <n-checkbox v-model:checked="oobOnlyMissing" size="small">仅显示未接入带外</n-checkbox>
         <n-checkbox v-model:checked="oobOnlyMissingIP" size="small">仅缺管理 IP</n-checkbox>
         <n-button v-if="hasOOBFilters" size="small" quaternary @click="resetOOBFilters">重置</n-button>
       </div>
       <div class="row2-stat tabular-nums">
-        匹配 {{ filteredOOBRows.length }} / {{ store.devices.length }} 台 · 已覆盖 {{ oobCoveredCount }} 台
+        <template v-if="!oobQueryBlocked">匹配 {{ filteredOOBRows.length }} / {{ store.devices.length }} 台 · 已覆盖 {{ oobCoveredCount }} 台</template>
+        <template v-else>当前结果尚未更新</template>
       </div>
+    </div>
+
+    <div v-if="currentQueryNotice" class="query-notice" :class="{ 'query-error': currentQueryError }" role="status" aria-live="polite">
+      {{ currentQueryNotice }}
+      <n-button v-if="currentQueryError" size="tiny" quaternary @click="retryCurrentQuery">重试</n-button>
     </div>
 
     <!-- Main Full-Viewport Data Table -->
@@ -226,6 +257,7 @@
         v-model:checked-row-keys="selectedLinkIds"
         :columns="linkColumns"
         :data="pagedLinks"
+        :loading="linkQueryPending"
         :row-key="(r: ProjectLink) => r.id"
         size="small"
         striped
@@ -233,7 +265,11 @@
         :scroll-x="1840"
         flex-height
         class="lm-table"
-      />
+      >
+        <template #empty>
+          {{ currentQueryBlocked ? (currentQueryError ? '本次筛选未生效，请修正条件或重试' : '筛选中，当前结果尚未更新') : '没有匹配结果' }}
+        </template>
+      </n-data-table>
 
       <n-data-table
         v-else-if="activeSubTab === 'ports'"
@@ -247,12 +283,17 @@
         :scroll-x="1320"
         flex-height
         class="lm-table"
-      />
+      >
+        <template #empty>
+          {{ currentQueryBlocked ? (currentQueryError ? '本次筛选未生效，请修正条件或重试' : '筛选中，当前结果尚未更新') : '没有匹配结果' }}
+        </template>
+      </n-data-table>
 
       <n-data-table
         v-else
         :columns="oobColumns"
         :data="pagedOOBRows"
+        :loading="oobQueryPending"
         :row-key="(r: OOBRow) => r.device.id"
         size="small"
         striped
@@ -260,14 +301,19 @@
         :scroll-x="980"
         flex-height
         class="lm-table"
-      />
+      >
+        <template #empty>
+          {{ currentQueryBlocked ? (currentQueryError ? '本次筛选未生效，请修正条件或重试' : '筛选中，当前结果尚未更新') : '没有匹配结果' }}
+        </template>
+      </n-data-table>
     </div>
 
     <!-- Compact 32px Pagination Footer -->
     <div class="lm-footer">
       <template v-if="activeSubTab === 'links'">
         <div class="footer-info tabular-nums">
-          显示 {{ pagedLinks.length }} 条 · 缺线长 {{ store.bom.missing_length_count }} 条 · 媒体告警 {{ store.bom.media_warning_count }} 条
+          <template v-if="!linkQueryBlocked">显示 {{ pagedLinks.length }} 条 · 缺线长 {{ store.bom.missing_length_count }} 条 · 媒体告警 {{ store.bom.media_warning_count }} 条</template>
+          <template v-else>当前显示上次有效结果，尚未更新</template>
         </div>
         <n-pagination
           v-model:page="linkPagination.page"
@@ -281,10 +327,12 @@
 
       <template v-else-if="activeSubTab === 'ports'">
         <div class="footer-info tabular-nums">
-          全工程服务端分页 · 当前第 {{ portPage.page }} 页（共 {{ portPage.total }} 个端口，空闲 {{ portPage.free_count }} 个）
+          <template v-if="!portQueryBlocked">全工程服务端分页 · 当前第 {{ portPage.page }} 页（共 {{ portPage.total }} 个端口，空闲 {{ portPage.free_count }} 个）</template>
+          <template v-else>端口筛选结果尚未更新</template>
         </div>
         <n-pagination
           :page="portFilters.page"
+          :disabled="portQueryBlocked"
           :page-size="portFilters.page_size"
           :item-count="portPage.total"
           :page-sizes="[50, 100, 200]"
@@ -297,7 +345,8 @@
 
       <template v-else>
         <div class="footer-info tabular-nums">
-          显示 {{ pagedOOBRows.length }} / {{ filteredOOBRows.length }} 台设备
+          <template v-if="!oobQueryBlocked">显示 {{ pagedOOBRows.length }} / {{ filteredOOBRows.length }} 台设备</template>
+          <template v-else>当前显示上次有效结果，尚未更新</template>
         </div>
         <n-pagination
           v-model:page="oobPagination.page"
@@ -333,10 +382,13 @@ import { useWorkspaceStore } from '@/stores/workspace'
 import { api } from '@/api/client'
 import { matchesDeviceTags, projectTagOptions } from '@/utils/device_tags'
 import DeviceTagFilter from '@/components/common/DeviceTagFilter.vue'
+import RegexFilterButton from '@/components/common/RegexFilterButton.vue'
+import { keywordQueryError, useRegexMatches, type KeywordQueryStatus } from '@/composables/useRegexMatches'
 import type {
   ProjectDevice,
   ProjectInterfaceRow,
   ProjectInterfacesPage,
+  ProjectInterfacesFilter,
   TagFilterMode,
   TableExportQuery,
   ProjectLink
@@ -388,6 +440,36 @@ const linkFilters = reactive<{
   tagScope: 'either'
 })
 const linkPagination = reactive({ page: 1, pageSize: 50 })
+const linkRegexEnabled = ref(false)
+let linkFilterGeneration = 0
+const linkKeyword = computed({ get: () => linkFilters.keyword, set: (value: string) => { linkFilters.keyword = value } })
+const {
+  matchedIds: linkMatchedIds,
+  appliedQuery: linkAppliedQuery,
+  status: linkQueryStatus,
+  error: linkQueryError,
+  blocked: linkQueryBlocked,
+  pending: linkQueryPending,
+  submit: submitLinkQuery,
+  reset: resetLinkQuery,
+  onCompositionStart: onLinkCompositionStart,
+  onCompositionEnd: onLinkCompositionEnd,
+  onEnter: onLinkEnter
+} = useRegexMatches({
+  scope: 'links',
+  keyword: linkKeyword,
+  enabled: linkRegexEnabled,
+  active: () => activeSubTab.value === 'links' && !store.loadingProject,
+  projectId: () => store.currentProject?.id,
+  projectEpoch: () => store.projectEpoch,
+  resources: () => [store.devices, store.links, store.loadingProject],
+  onInvalidate: () => {
+    ++linkFilterGeneration
+    selectedLinkIds.value = []
+    linkPagination.page = 1
+  },
+  onCommit: () => { linkPagination.page = 1 }
+})
 
 const linkUsageFilterOptions = [
   { label: 'normal (业务)', value: 'normal' },
@@ -406,7 +488,7 @@ const spaceTypeOptions = [
 const hasLinkFilters = computed(
   () =>
     Boolean(
-      linkFilters.keyword.trim() ||
+      linkRegexEnabled.value || linkFilters.keyword.trim() ||
         linkFilters.usage ||
         linkFilters.spaceType ||
         linkFilters.onlyMissingLength ||
@@ -417,7 +499,8 @@ const hasLinkFilters = computed(
 )
 
 function resetLinkFilters() {
-  linkFilters.keyword = ''
+  resetLinkQuery()
+  linkPagination.page = 1
   linkFilters.usage = null
   linkFilters.spaceType = null
   linkFilters.onlyMissingLength = false
@@ -428,7 +511,8 @@ function resetLinkFilters() {
 }
 
 const filteredLinks = computed(() => {
-  const kw = linkFilters.keyword.trim().toLowerCase()
+  const query = linkAppliedQuery.value
+  const kw = query.keywordMode === 'text' ? query.keyword.trim().toLowerCase() : ''
   return store.links.filter((l) => {
     if (linkFilters.usage && l.link_usage !== linkFilters.usage) return false
     if (linkFilters.spaceType && l.space_type !== linkFilters.spaceType) return false
@@ -439,6 +523,7 @@ const filteredLinks = computed(() => {
       const dstMatches = matchesDeviceTags(devicesById.value.get(l.dst_device_id)?.tags, linkFilters.tags, linkFilters.tagMode)
       if (linkFilters.tagScope === 'both' ? !(srcMatches && dstMatches) : !(srcMatches || dstMatches)) return false
     }
+    if (query.keywordMode === 'regex' && query.keyword !== '') return linkMatchedIds.value?.has(l.id) ?? false
     if (!kw) return true
     return (
       l.src_hostname.toLowerCase().includes(kw) ||
@@ -484,7 +569,7 @@ function usageTagType(u: string): 'error' | 'warning' | 'success' | 'default' {
 }
 
 const linkColumns = computed<DataTableColumns<ProjectLink>>(() => [
-  { type: 'selection', width: 40 },
+  { type: 'selection', width: 40, disabled: () => linkQueryBlocked.value },
   {
     title: '#',
     key: 'seq',
@@ -695,13 +780,26 @@ async function softDeleteSingleLink(linkID: string) {
   }
 }
 
+function editSelectedLinks() {
+  if (linkQueryBlocked.value) return
+  emit('batch-length-selected', [...selectedLinkIds.value])
+}
+
+function selectAllFilteredLinks() {
+  if (!linkQueryBlocked.value) selectedLinkIds.value = filteredLinks.value.map((link) => link.id)
+}
+
 async function confirmBatchDeleteLinks() {
-  if (!store.currentProject || selectedLinkIds.value.length === 0 || batchDeletingLinks.value) return
-  const pid = store.currentProject.id
+  const context = store.captureProjectContext()
+  if (!context || linkQueryBlocked.value || selectedLinkIds.value.length === 0 || batchDeletingLinks.value) return
+  const generation = linkFilterGeneration
+  const isCurrent = () => generation === linkFilterGeneration && !linkQueryBlocked.value && store.isProjectContextCurrent(context)
+  const pid = context.projectId
   const ids = [...selectedLinkIds.value]
   batchDeletingLinks.value = true
   try {
     const prev = await api.previewBatchDeleteLinks(pid, ids)
+    if (!isCurrent()) return
     if (prev.link_count === 0) {
       selectedLinkIds.value = []
       return
@@ -712,6 +810,7 @@ async function confirmBatchDeleteLinks() {
       positiveText: `确认删除 (${prev.link_count} 条)`,
       negativeText: '取消',
       onPositiveClick: async () => {
+        if (!isCurrent()) return
         try {
           const res = await api.batchDeleteLinks(pid, ids)
           selectedLinkIds.value = []
@@ -756,6 +855,19 @@ async function confirmBatchDeleteLinks() {
 
 // ===================== Subview 2: Server-Side 15k Port Matrix =====================
 const portKeywordInput = ref('')
+const portRegexEnabled = ref(false)
+const portComposing = ref(false)
+const portQueryStatus = ref<KeywordQueryStatus>('idle')
+const portQueryError = ref('')
+const appliedPortQuery = ref<ProjectInterfacesFilter | null>(null)
+let portSearchTimer: ReturnType<typeof setTimeout> | null = null
+let portController: AbortController | null = null
+let portRequest = 0
+let portResourceGeneration = 0
+let portInFlightKey = ''
+let resettingPortFilters = false
+let committingPortKeyword = false
+let portsDisposed = false
 const portFilters = reactive<{
   keyword: string
   device_id: string | null
@@ -813,7 +925,7 @@ const occupiedOptions = [
 const hasPortFilters = computed(
   () =>
     Boolean(
-      portFilters.keyword.trim() ||
+      portRegexEnabled.value || portKeywordInput.value.trim() ||
         portFilters.device_id ||
         portFilters.room ||
         portFilters.port_rate ||
@@ -823,8 +935,55 @@ const hasPortFilters = computed(
     )
 )
 
-function resetPortFilters() {
+function currentPortQuery(): ProjectInterfacesFilter {
+  const keyword = portRegexEnabled.value ? portKeywordInput.value : portKeywordInput.value.trim()
+  return {
+    keyword: keyword || undefined,
+    keyword_mode: portRegexEnabled.value ? 'regex' : undefined,
+    device_id: portFilters.device_id || undefined,
+    room: portFilters.room || undefined,
+    port_rate: portFilters.port_rate || undefined,
+    connector: portFilters.connector || undefined,
+    occupied: portFilters.occupied || undefined,
+    tags: portFilters.tags.length ? [...portFilters.tags] : undefined,
+    tag_mode: portFilters.tags.length ? portFilters.tagMode : undefined,
+    page: portFilters.page,
+    page_size: portFilters.page_size
+  }
+}
+
+const portQueryPending = computed(() => portQueryStatus.value === 'debouncing' || portQueryStatus.value === 'loading')
+const portQueryBlocked = computed(() => portComposing.value || portQueryPending.value
+  || portQueryStatus.value === 'invalid' || portQueryStatus.value === 'error'
+  || !appliedPortQuery.value || store.loadingProject
+  || JSON.stringify(currentPortQuery()) !== JSON.stringify(appliedPortQuery.value))
+
+// Invalidating is synchronous: neither export nor an old response can use the debounce window.
+function invalidatePortQuery() {
+  ++portRequest
+  if (portSearchTimer) clearTimeout(portSearchTimer)
+  portSearchTimer = null
+  portController?.abort()
+  portController = null
+  portInFlightKey = ''
+  loadingPorts.value = false
+  portQueryError.value = ''
+  portQueryStatus.value = 'debouncing'
+}
+
+function queuePortQuery() {
+  const request = portRequest
+  void Promise.resolve().then(() => {
+    if (request === portRequest && !portsDisposed && activeSubTab.value === 'ports' && !store.loadingProject) submitPortQuery()
+  })
+}
+
+function resetPortFilters(reload = true) {
+  invalidatePortQuery()
+  resettingPortFilters = true
   portKeywordInput.value = ''
+  portRegexEnabled.value = false
+  portComposing.value = false
   portFilters.keyword = ''
   portFilters.device_id = null
   portFilters.room = null
@@ -834,88 +993,141 @@ function resetPortFilters() {
   portFilters.tags = []
   portFilters.tagMode = 'any'
   portFilters.page = 1
+  resettingPortFilters = false
+  if (reload) queuePortQuery()
 }
 
-let portSearchTimer: ReturnType<typeof setTimeout> | null = null
-watch(portKeywordInput, (val) => {
-  if (portSearchTimer) clearTimeout(portSearchTimer)
-  portSearchTimer = setTimeout(() => {
-    portFilters.keyword = val.trim()
-    portFilters.page = 1
-    if (activeSubTab.value === 'ports') void fetchProjectPorts()
-  }, 200)
-})
+function schedulePortKeyword() {
+  if (resettingPortFilters) return
+  invalidatePortQuery()
+  portFilters.page = 1
+  if (portComposing.value || activeSubTab.value !== 'ports' || store.loadingProject) return
+  const keyword = portRegexEnabled.value ? portKeywordInput.value : portKeywordInput.value.trim()
+  if (keyword === '') submitPortQuery()
+  else portSearchTimer = setTimeout(() => { portSearchTimer = null; submitPortQuery() }, 200)
+}
+watch(portKeywordInput, schedulePortKeyword, { flush: 'sync' })
+watch(portRegexEnabled, () => {
+  if (resettingPortFilters) return
+  invalidatePortQuery()
+  portFilters.page = 1
+  if (activeSubTab.value === 'ports' && !store.loadingProject) submitPortQuery()
+}, { flush: 'sync' })
+
+// Preserve the existing applied-keyword field for callers that set filters programmatically.
+watch(() => portFilters.keyword, (keyword) => {
+  if (committingPortKeyword || resettingPortFilters) return
+  portKeywordInput.value = keyword
+  if (activeSubTab.value === 'ports' && !store.loadingProject) submitPortQuery()
+}, { flush: 'sync' })
 
 watch(
-  () => [
-    portFilters.device_id,
-    portFilters.room,
-    portFilters.port_rate,
-    portFilters.connector,
-    portFilters.occupied,
-    portFilters.tags.slice(),
-    portFilters.tagMode
-  ],
+  () => [portFilters.device_id, portFilters.room, portFilters.port_rate, portFilters.connector,
+    portFilters.occupied, portFilters.tags.slice(), portFilters.tagMode],
   () => {
+    if (resettingPortFilters) return
+    invalidatePortQuery()
     portFilters.page = 1
-    if (activeSubTab.value === 'ports') void fetchProjectPorts()
-  }
+    queuePortQuery()
+  },
+  { deep: true, flush: 'sync' }
 )
 
-watch(
-  () => activeSubTab.value,
-  (tab) => {
-    if (tab === 'ports') void fetchProjectPorts()
-  }
-)
+watch(activeSubTab, (tab, previous) => {
+  if (tab !== 'ports' && previous !== 'ports') return
+  invalidatePortQuery()
+  appliedPortQuery.value = null
+  if (tab === 'ports') queuePortQuery()
+}, { flush: 'sync' })
 
-watch(
-  () => [store.devices, store.links, store.loadingProject],
-  () => {
-    if (activeSubTab.value === 'ports') void fetchProjectPorts()
-  }
-)
+watch(() => [store.devices, store.links, store.loadingProject], () => {
+  ++portResourceGeneration
+  invalidatePortQuery()
+  if (!store.loadingProject) queuePortQuery()
+}, { deep: true, flush: 'sync' })
 
-let portRequest = 0
 onBeforeUnmount(() => {
-  ++portRequest
-  if (portSearchTimer) clearTimeout(portSearchTimer)
+  portsDisposed = true
+  invalidatePortQuery()
 })
 
-async function fetchProjectPorts() {
-  const context = store.captureProjectContext()
-  if (!context) return
-  const request = ++portRequest
-  loadingPorts.value = true
-  try {
-    const result = await api.listProjectInterfaces(context.projectId, {
-      keyword: portFilters.keyword || undefined,
-      device_id: portFilters.device_id || undefined,
-      room: portFilters.room || undefined,
-      port_rate: portFilters.port_rate || undefined,
-      connector: portFilters.connector || undefined,
-      occupied: (portFilters.occupied || undefined) as '' | 'free' | 'used' | undefined,
-      tags: portFilters.tags.length ? [...portFilters.tags] : undefined,
-      tag_mode: portFilters.tags.length ? portFilters.tagMode : undefined,
-      page: portFilters.page,
-      page_size: portFilters.page_size
-    })
-    if (request !== portRequest || !store.isProjectContextCurrent(context)) return
-    portPage.value = result
-  } catch (e: any) {
-    if (request === portRequest && store.isProjectContextCurrent(context)) message.error(e?.message || '加载端口矩阵失败')
-  } finally {
-    if (request === portRequest) loadingPorts.value = false
-  }
+function onPortCompositionStart() {
+  portComposing.value = true
+  invalidatePortQuery()
 }
-
-function onPortPageChange(p: number) {
-  portFilters.page = p
+function onPortCompositionEnd() {
+  portComposing.value = false
+  schedulePortKeyword()
+}
+function onPortEnter(event?: KeyboardEvent) {
+  if (portComposing.value || event?.isComposing || event?.keyCode === 229) return
+  submitPortQuery()
+}
+function submitPortQuery() {
+  if (portComposing.value || portsDisposed) return
+  if (portSearchTimer) clearTimeout(portSearchTimer)
+  portSearchTimer = null
+  committingPortKeyword = true
+  portFilters.keyword = portRegexEnabled.value ? portKeywordInput.value : portKeywordInput.value.trim()
+  committingPortKeyword = false
+  const query = currentPortQuery()
+  if (!portQueryBlocked.value && JSON.stringify(query) === JSON.stringify(appliedPortQuery.value)) return
   void fetchProjectPorts()
 }
 
-function onPortPageSizeChange(ps: number) {
-  portFilters.page_size = ps
+async function fetchProjectPorts() {
+  const context = store.captureProjectContext()
+  if (!context || portsDisposed || portComposing.value || activeSubTab.value !== 'ports') return
+  const query = currentPortQuery()
+  const queryKey = JSON.stringify(query)
+  const resourceGeneration = portResourceGeneration
+  const key = JSON.stringify([context, resourceGeneration, query])
+  if (portController && portInFlightKey === key) return
+  invalidatePortQuery()
+  const request = portRequest
+  if (query.keyword_mode === 'regex' && new TextEncoder().encode(query.keyword || '').length > 512) {
+    portQueryStatus.value = 'invalid'
+    portQueryError.value = '正则表达式最多为 512 个 UTF-8 字节'
+    return
+  }
+  const controller = new AbortController()
+  portController = controller
+  portInFlightKey = key
+  loadingPorts.value = true
+  portQueryStatus.value = 'loading'
+  const isCurrent = () => !portsDisposed && request === portRequest && !controller.signal.aborted
+    && activeSubTab.value === 'ports' && resourceGeneration === portResourceGeneration
+    && store.isProjectContextCurrent(context) && queryKey === JSON.stringify(currentPortQuery())
+  try {
+    const result = await api.listProjectInterfaces(context.projectId, query, controller.signal)
+    if (!isCurrent()) return
+    portPage.value = result
+    appliedPortQuery.value = query
+    portQueryStatus.value = query.keyword ? 'ready' : 'idle'
+    portQueryError.value = ''
+  } catch (failure) {
+    if (!isCurrent()) return
+    const detail = keywordQueryError(failure)
+    portQueryStatus.value = detail.invalid ? 'invalid' : 'error'
+    portQueryError.value = detail.message
+  } finally {
+    if (request === portRequest) {
+      loadingPorts.value = false
+      portController = null
+      portInFlightKey = ''
+    }
+  }
+}
+
+function onPortPageChange(page: number) {
+  if (portQueryBlocked.value) return
+  portFilters.page = page
+  void fetchProjectPorts()
+}
+
+function onPortPageSizeChange(pageSize: number) {
+  if (portQueryBlocked.value) return
+  portFilters.page_size = pageSize
   portFilters.page = 1
   void fetchProjectPorts()
 }
@@ -1097,14 +1309,38 @@ interface OOBRow {
   peersSummary: string
 }
 const oobKeyword = ref('')
+const oobRegexEnabled = ref(false)
 const oobTags = ref<string[]>([])
 const oobTagMode = ref<TagFilterMode>('any')
 const oobOnlyMissing = ref(false)
 const oobOnlyMissingIP = ref(false)
 const oobPagination = reactive({ page: 1, pageSize: 50 })
-const hasOOBFilters = computed(() => Boolean(oobKeyword.value.trim() || oobOnlyMissing.value || oobOnlyMissingIP.value || oobTags.value.length))
+const {
+  matchedIds: oobMatchedIds,
+  appliedQuery: oobAppliedQuery,
+  status: oobQueryStatus,
+  error: oobQueryError,
+  blocked: oobQueryBlocked,
+  pending: oobQueryPending,
+  submit: submitOOBQuery,
+  reset: resetOOBQuery,
+  onCompositionStart: onOOBCompositionStart,
+  onCompositionEnd: onOOBCompositionEnd,
+  onEnter: onOOBEnter
+} = useRegexMatches({
+  scope: 'oob',
+  keyword: oobKeyword,
+  enabled: oobRegexEnabled,
+  active: () => activeSubTab.value === 'oob' && !store.loadingProject,
+  projectId: () => store.currentProject?.id,
+  projectEpoch: () => store.projectEpoch,
+  resources: () => [store.devices, store.links, store.loadingProject],
+  onInvalidate: () => { oobPagination.page = 1 },
+  onCommit: () => { oobPagination.page = 1 }
+})
+const hasOOBFilters = computed(() => Boolean(oobRegexEnabled.value || oobKeyword.value.trim() || oobOnlyMissing.value || oobOnlyMissingIP.value || oobTags.value.length))
 function resetOOBFilters() {
-  oobKeyword.value = ''
+  resetOOBQuery()
   oobOnlyMissing.value = false
   oobOnlyMissingIP.value = false
   oobTags.value = []
@@ -1136,11 +1372,13 @@ const oobRows = computed<OOBRow[]>(() => {
 
 const oobCoveredCount = computed(() => oobRows.value.filter((r) => r.mgmtCount > 0).length)
 const filteredOOBRows = computed(() => {
-  const kw = oobKeyword.value.trim().toLowerCase()
+  const query = oobAppliedQuery.value
+  const kw = query.keywordMode === 'text' ? query.keyword.trim().toLowerCase() : ''
   return oobRows.value.filter((r) => {
     if (oobOnlyMissing.value && r.mgmtCount > 0) return false
     if (oobOnlyMissingIP.value && r.device.mgmt_ip.trim() !== '') return false
     if (!matchesDeviceTags(r.device.tags, oobTags.value, oobTagMode.value)) return false
+    if (query.keywordMode === 'regex' && query.keyword !== '') return oobMatchedIds.value?.has(r.device.id) ?? false
     if (!kw) return true
     return (
       r.device.hostname.toLowerCase().includes(kw) ||
@@ -1161,13 +1399,12 @@ watch(() => [filteredOOBRows.value.length, oobPagination.pageSize], () => {
 })
 
 watch([() => store.currentProject?.id, () => store.projectEpoch], () => {
-  ++portRequest
-  if (portSearchTimer) clearTimeout(portSearchTimer)
+  resetPortFilters(false)
+  appliedPortQuery.value = null
   linkFilters.tags = []
   linkFilters.tagMode = 'any'
   linkFilters.tagScope = 'either'
   selectedLinkIds.value = []
-  resetPortFilters()
   oobTags.value = []
   oobTagMode.value = 'any'
   loadingPorts.value = false
@@ -1180,6 +1417,7 @@ watch([() => store.currentProject?.id, () => store.projectEpoch], () => {
     available_rates: [],
     available_connectors: []
   }
+  queuePortQuery()
 }, { flush: 'sync' })
 
 const oobColumns: DataTableColumns<OOBRow> = [
@@ -1230,14 +1468,38 @@ const oobColumns: DataTableColumns<OOBRow> = [
   }
 ]
 
+const currentQueryBlocked = computed(() => activeSubTab.value === 'links' ? linkQueryBlocked.value
+  : activeSubTab.value === 'ports' ? portQueryBlocked.value : oobQueryBlocked.value)
+const currentQueryError = computed(() => activeSubTab.value === 'links' ? linkQueryError.value
+  : activeSubTab.value === 'ports' ? portQueryError.value : oobQueryError.value)
+const currentQueryPending = computed(() => activeSubTab.value === 'links' ? linkQueryPending.value
+  : activeSubTab.value === 'ports' ? portQueryPending.value : oobQueryPending.value)
+const currentQueryNotice = computed(() => {
+  if (currentQueryPending.value) return '筛选中，当前结果尚未更新'
+  if (currentQueryError.value) return currentQueryError.value + '；本次筛选未生效，当前结果尚未更新'
+  return ''
+})
+function retryCurrentQuery() {
+  if (activeSubTab.value === 'links') submitLinkQuery()
+  else if (activeSubTab.value === 'ports') submitPortQuery()
+  else submitOOBQuery()
+}
+function appendKeywordFilter(filter: TableExportQuery, query: { keyword: string; keywordMode: 'text' | 'regex' }) {
+  const keyword = query.keywordMode === 'regex' ? query.keyword : query.keyword.trim()
+  if (keyword !== '') filter.keyword = keyword
+  if (query.keywordMode === 'regex') filter.keyword_mode = 'regex'
+}
+
 // ===================== Export & Intent Consumption =====================
 async function exportCurrentTabXLSX() {
-  if (!store.currentProject) return
+  const projectId = store.currentProject?.id
+  const tab = activeSubTab.value
+  if (!projectId || exportingTab.value || currentQueryBlocked.value) return
   exportingTab.value = true
   try {
     const flt: TableExportQuery = {}
-    if (activeSubTab.value === 'links') {
-      if (linkFilters.keyword.trim()) flt.keyword = linkFilters.keyword.trim()
+    if (tab === 'links') {
+      appendKeywordFilter(flt, linkAppliedQuery.value)
       if (linkFilters.usage) flt.usage = linkFilters.usage
       if (linkFilters.spaceType) flt.space_type = linkFilters.spaceType
       if (linkFilters.onlyMissingLength) flt.only_missing_length = true
@@ -1247,27 +1509,28 @@ async function exportCurrentTabXLSX() {
         flt.tag_mode = linkFilters.tagMode
         flt.link_tag_scope = linkFilters.tagScope
       }
-    } else if (activeSubTab.value === 'ports') {
-      if (portFilters.keyword.trim()) flt.keyword = portFilters.keyword.trim()
-      if (portFilters.device_id) flt.device_id = portFilters.device_id
-      if (portFilters.room) flt.room = portFilters.room
-      if (portFilters.port_rate) flt.port_rate = portFilters.port_rate
-      if (portFilters.connector) flt.connector = portFilters.connector
-      if (portFilters.occupied) flt.occupied = portFilters.occupied
-      if (portFilters.tags.length) {
-        flt.tags = [...portFilters.tags]
-        flt.tag_mode = portFilters.tagMode
+    } else if (tab === 'ports') {
+      const query = appliedPortQuery.value!
+      appendKeywordFilter(flt, { keyword: query.keyword || '', keywordMode: query.keyword_mode || 'text' })
+      if (query.device_id) flt.device_id = query.device_id
+      if (query.room) flt.room = query.room
+      if (query.port_rate) flt.port_rate = query.port_rate
+      if (query.connector) flt.connector = query.connector
+      if (query.occupied) flt.occupied = query.occupied
+      if (query.tags?.length) {
+        flt.tags = [...query.tags]
+        flt.tag_mode = query.tag_mode
       }
-    } else if (activeSubTab.value === 'oob') {
+    } else if (tab === 'oob') {
       if (oobOnlyMissing.value) flt.oob_only_missing = true
       if (oobOnlyMissingIP.value) flt.oob_only_missing_ip = true
       if (oobTags.value.length) {
         flt.tags = [...oobTags.value]
         flt.tag_mode = oobTagMode.value
       }
-      if (oobKeyword.value.trim()) flt.keyword = oobKeyword.value.trim()
+      appendKeywordFilter(flt, oobAppliedQuery.value)
     }
-    await api.exportTableXLSX(store.currentProject.id, activeSubTab.value, flt)
+    await api.exportTableXLSX(projectId, tab, flt)
     message.success('当前台账页签已导出为 .xlsx 文件')
   } catch (e: any) {
     message.error(e.message)
@@ -1299,18 +1562,24 @@ function applyIntentNow() {
       void fetchProjectPorts()
     } else if (activeSubTab.value === 'oob') {
       const dev = store.devices.find((d) => d.id === intent.deviceFilterId)
-      if (dev) oobKeyword.value = dev.hostname
+      if (dev) {
+        oobRegexEnabled.value = false
+        oobKeyword.value = dev.hostname
+      }
     }
   }
   if (intent.focusDeviceId) {
     const dev = store.devices.find((d) => d.id === intent.focusDeviceId)
     if (dev) {
-      if (activeSubTab.value === 'oob') oobKeyword.value = dev.hostname
-      else if (activeSubTab.value === 'ports') {
+      if (activeSubTab.value === 'oob') {
+        oobRegexEnabled.value = false
+        oobKeyword.value = dev.hostname
+      } else if (activeSubTab.value === 'ports') {
         portFilters.device_id = dev.id
         portFilters.page = 1
         void fetchProjectPorts()
       } else {
+        linkRegexEnabled.value = false
         linkFilters.keyword = dev.hostname
       }
     }
@@ -1319,7 +1588,7 @@ function applyIntentNow() {
     const lnk = store.links.find((l) => l.id === intent.openEditLinkId)
     if (lnk) emit('edit-link', lnk)
   }
-  if (intent.openBatchLengthModal) {
+  if (intent.openBatchLengthModal && !linkQueryBlocked.value) {
     const targetIds = intent.onlyMissingLength
       ? store.links.filter((l) => l.cable_length === null).map((l) => l.id)
       : [...selectedLinkIds.value]
@@ -1443,6 +1712,22 @@ onMounted(() => {
 }
 .filter-controls {
   flex-wrap: wrap;
+}
+.keyword-filter {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+.query-notice {
+  padding: 4px 12px;
+  color: #64748b;
+  font-size: 12px;
+  background: #f8fafc;
+}
+.query-notice.query-error {
+  color: #b91c1c;
+  background: #fef2f2;
 }
 .batch-count {
   color: #1d4ed8;

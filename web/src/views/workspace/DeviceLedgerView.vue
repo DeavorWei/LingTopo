@@ -39,16 +39,22 @@
     <!-- Toolbar Row 2: 40px Search/Filter Bar <-> In-Place Batch Action Bar -->
     <div v-if="selectedRowKeys.length === 0" class="ledger-row2">
       <div class="filter-controls">
-        <n-input
-          ref="searchInputRef"
-          v-model:value="filters.keyword"
-          size="small"
-          clearable
-          placeholder="搜索主机名 / IP / 型号 / 标签 / SN (Ctrl+F)..."
-          style="width: 245px"
-        >
-          <template #prefix><Search :size="13" class="text-muted" /></template>
-        </n-input>
+        <div class="keyword-filter-group">
+          <n-input
+            ref="searchInputRef"
+            v-model:value="filters.keyword"
+            size="small" clearable
+            :placeholder="regexEnabled ? '输入正则表达式，如 ^SW- 或 业务网|管理网' : '搜索主机名 / IP / 型号 / 标签 / SN (Ctrl+F)...'"
+            :status="keywordError ? 'error' : undefined"
+            :aria-invalid="!!keywordError" aria-describedby="device-keyword-status"
+            style="width: 245px"
+            @compositionstart="onCompositionStart" @compositionend="onCompositionEnd"
+            @keydown.enter="onEnter"
+          >
+            <template #prefix><Search :size="13" class="text-muted" /></template>
+          </n-input>
+          <RegexFilterButton v-model:enabled="regexEnabled" />
+        </div>
         <n-select
           v-model:value="filters.region"
           :options="regionOptions"
@@ -104,8 +110,13 @@
       </div>
     </div>
 
+    <div v-if="keywordBlocked" id="device-keyword-status" class="keyword-status" :class="{ error: keywordError }" role="status" aria-live="polite">
+      {{ keywordError ? keywordError + '；表达式未生效，当前显示上次有效结果' : '筛选中，当前结果尚未更新' }}
+      <n-button v-if="keywordError" size="tiny" text type="primary" @click="submitKeyword">重试</n-button>
+    </div>
+
     <!-- In-Place Batch Action Bar -->
-    <div v-else class="ledger-row2 batch-active">
+    <div v-if="selectedRowKeys.length > 0" class="ledger-row2 batch-active">
       <div class="batch-left">
         <strong class="batch-count tabular-nums">已选 {{ selectedRowKeys.length }} 台</strong>
         <n-button
@@ -156,7 +167,8 @@
     <!-- Main Full-Viewport Data Table -->
     <div class="ledger-table-wrap">
       <n-data-table
-        v-model:checked-row-keys="selectedRowKeys"
+        :checked-row-keys="selectedRowKeys"
+        @update:checked-row-keys="updateSelection"
         :columns="columns"
         :data="pagedDevices"
         :row-key="(r: ProjectDevice) => r.id"
@@ -310,7 +322,7 @@
           <n-form-item-gi label="覆盖策略">
             <div style="display: flex; flex-direction: column; gap: 6px; padding-top: 4px">
               <n-checkbox v-model:checked="ipForm.overwrite">覆盖已有管理 IP</n-checkbox>
-              <n-checkbox v-if="selectedRowKeys.length > 0" v-model:checked="ipForm.useSelection">仅针对勾选的 {{ selectedRowKeys.length }} 台设备</n-checkbox>
+              <n-checkbox v-if="selectedRowKeys.length > 0" v-model:checked="ipForm.useSelection" :disabled="committingIP">仅针对勾选的 {{ selectedRowKeys.length }} 台设备</n-checkbox>
             </div>
           </n-form-item-gi>
         </n-grid>
@@ -418,7 +430,7 @@
 </template>
 
 <script setup lang="ts">
-import { ref, reactive, computed, watch, onMounted, onBeforeUnmount, onActivated, h } from 'vue'
+import { ref, reactive, computed, watch, onMounted, onBeforeUnmount, onActivated, h, toRef } from 'vue'
 import {
   NButton,
   NInput,
@@ -442,7 +454,7 @@ import {
   type DataTableColumns
 } from 'naive-ui'
 import { Plus, Search, ChevronDown } from 'lucide-vue-next'
-import { useWorkspaceStore } from '@/stores/workspace'
+import { useWorkspaceStore, type WorkspaceProjectContext } from '@/stores/workspace'
 import { api } from '@/api/client'
 import { NODE_COLOR_PRESETS } from '@/utils/canvas_theme'
 import { matchesDeviceTags, projectTagOptions } from '@/utils/device_tags'
@@ -450,6 +462,8 @@ import DeviceTagBadges from '@/components/common/DeviceTagBadges.vue'
 import DeviceTagInput from '@/components/common/DeviceTagInput.vue'
 import DeviceTagFilter from '@/components/common/DeviceTagFilter.vue'
 import ProjectTagManager from '@/components/common/ProjectTagManager.vue'
+import RegexFilterButton from '@/components/common/RegexFilterButton.vue'
+import { useRegexMatches } from '@/composables/useRegexMatches'
 import type {
   AllocateMgmtIPItem,
   AllocateMgmtIPResult,
@@ -475,6 +489,25 @@ const notification = useNotification()
 
 const searchInputRef = ref<any>(null)
 const selectedRowKeys = ref<string[]>([])
+let batchSelectionGeneration = 0
+let batchDisposed = false
+interface BatchSelectionContext {
+  project: WorkspaceProjectContext
+  generation: number
+  ids: string[]
+}
+function captureBatchSelection(): BatchSelectionContext | null {
+  const project = store.captureProjectContext()
+  if (!project || keywordBlocked.value || !selectedRowKeys.value.length) return null
+  return { project, generation: batchSelectionGeneration, ids: [...selectedRowKeys.value] }
+}
+function isBatchProjectCurrent(context: BatchSelectionContext): boolean {
+  return !batchDisposed && store.isProjectContextCurrent(context.project)
+}
+function isBatchSelectionCurrent(context: BatchSelectionContext | null): context is BatchSelectionContext {
+  return !!context && isBatchProjectCurrent(context) && !keywordBlocked.value
+    && context.generation === batchSelectionGeneration
+}
 const page = ref(1)
 const pageSize = ref(100)
 const exporting = ref(false)
@@ -497,6 +530,23 @@ const filters = reactive({
   tags: [] as string[],
   tagMode: 'any' as TagFilterMode
 })
+
+const regexEnabled = ref(false)
+const {
+  matchedIds, appliedQuery, blocked: keywordBlocked, error: keywordError,
+  submit: submitKeyword, reset: resetKeyword, onCompositionStart, onCompositionEnd, onEnter
+} = useRegexMatches({
+  scope: 'devices', keyword: toRef(filters, 'keyword'), enabled: regexEnabled,
+  active: () => store.activeView === 'devices',
+  projectId: () => store.currentProject?.id, projectEpoch: () => store.projectEpoch,
+  resources: () => store.devices.map((d) => [d.id, d.hostname, d.model, d.mgmt_ip, d.serial_no,
+    d.region, d.room, d.cabinet, d.role, d.tier, d.tags]),
+  onInvalidate: () => { selectedRowKeys.value = []; page.value = 1 },
+  onCommit: () => { page.value = 1 }
+})
+function updateSelection(keys: Array<string | number>) {
+  if (!keywordBlocked.value) selectedRowKeys.value = keys.map(String)
+}
 
 const kpiPills = computed(() => {
   const devs = store.devices
@@ -564,7 +614,7 @@ const cabinetOptions = computed(() => store.uniqueCabinets.map((c) => ({ label: 
 const hasMoreFilters = computed(() => Boolean(filters.tier || filters.cabinet || filters.status))
 const hasAnyFilter = computed(
   () =>
-    kpiFilter.value !== 'all' ||
+    regexEnabled.value || kpiFilter.value !== 'all' ||
     Boolean(
       filters.keyword.trim() ||
         filters.region ||
@@ -577,6 +627,7 @@ const hasAnyFilter = computed(
 )
 
 function resetFilters() {
+  resetKeyword()
   kpiFilter.value = 'all'
   filters.keyword = ''
   filters.region = null
@@ -592,7 +643,8 @@ function resetFilters() {
 }
 
 const filteredDevices = computed(() => {
-  const kw = filters.keyword.trim().toLowerCase()
+  const query = appliedQuery.value
+  const kw = query.keyword.trim().toLowerCase()
   return store.devices.filter((d) => {
     if (kpiFilter.value === 'new' && d.status !== 'new') return false
     if (kpiFilter.value === 'reused_relocated' && d.status !== 'reused' && d.status !== 'relocated') return false
@@ -610,6 +662,7 @@ const filteredDevices = computed(() => {
     if (filters.status && d.status !== filters.status) return false
     if (!matchesDeviceTags(d.tags, filters.tags, filters.tagMode)) return false
 
+    if (query.keywordMode === 'regex' && query.keyword !== '') return matchedIds.value?.has(d.id) ?? false
     if (!kw) return true
     return (
       d.hostname.toLowerCase().includes(kw) ||
@@ -650,7 +703,10 @@ function consumeIncomingIntent() {
   if (!intent) return
   if (intent.deviceFilterPreset) {
     const p = intent.deviceFilterPreset
-    if (p.keyword !== undefined) filters.keyword = p.keyword
+    if (p.keyword !== undefined) {
+      regexEnabled.value = false
+      filters.keyword = p.keyword
+    }
     if (p.kpi !== undefined) kpiFilter.value = (p.kpi as KPIKey) || 'all'
     if (p.room !== undefined) filters.room = p.room || null
     if (p.cabinet !== undefined) filters.cabinet = p.cabinet || null
@@ -856,7 +912,7 @@ const statusLabelMap: Record<DeviceStatus, { label: string; type: 'info' | 'defa
 }
 
 const columns: DataTableColumns<ProjectDevice> = [
-  { type: 'selection', width: 40, fixed: 'left' },
+  { type: 'selection', width: 40, fixed: 'left', disabled: () => keywordBlocked.value },
   {
     title: '设备名称',
     key: 'hostname',
@@ -942,12 +998,12 @@ const columns: DataTableColumns<ProjectDevice> = [
 ]
 
 // --- I/O Menu (Template / Import / Filtered Export) ---
-const ioMenuOptions = [
+const ioMenuOptions = computed(() => [
   { label: '下载设备 Excel 标准导入模板', key: 'template' },
   { label: '上传 Excel 增量合并导入', key: 'import' },
-  { type: 'divider', key: 'd1', label: '' },
-  { label: '导出当前筛选结果 (.xlsx)', key: 'export_xlsx' }
-]
+  { type: 'divider' as const, key: 'd1', label: '' },
+  { label: '导出当前筛选结果 (.xlsx)', key: 'export_xlsx', disabled: keywordBlocked.value }
+])
 
 async function handleIOCommand(key: string) {
   if (!store.currentProject) return
@@ -956,10 +1012,12 @@ async function handleIOCommand(key: string) {
   } else if (key === 'import') {
     emit('import-excel')
   } else if (key === 'export_xlsx') {
+    if (keywordBlocked.value) return
     exporting.value = true
     try {
       await api.exportTableXLSX(store.currentProject.id, 'devices', {
-        keyword: filters.keyword.trim() || undefined,
+        keyword: (regexEnabled.value ? filters.keyword : filters.keyword.trim()) || undefined,
+        keyword_mode: regexEnabled.value ? 'regex' : undefined,
         region: filters.region || undefined,
         room: filters.room || undefined,
         cabinet: filters.cabinet || undefined,
@@ -986,63 +1044,68 @@ const batchCanvasOptions = [
   { label: '批量移出拓扑画布 (保留台账)', key: 'remove' }
 ]
 function handleBatchCanvasAction(key: string) {
+  if (keywordBlocked.value || !selectedRowKeys.value.length) return
   const devs = store.devices.filter((d) => selectedRowKeys.value.includes(d.id))
   if (key === 'place') void placeSingleOrListToCanvas(devs)
   else if (key === 'remove') void removeFromCanvasWithUndo(devs)
 }
 
 // 1. Batch Delete with preview + 6s undo
+let batchDeleteRequest = 0
+let batchDeleteDialog: ReturnType<typeof dialog.warning> | null = null
 async function confirmBatchDelete() {
-  const pid = store.currentProject?.id
-  if (!pid || selectedRowKeys.value.length === 0) return
-  const ids = [...selectedRowKeys.value]
+  const context = captureBatchSelection()
+  if (!context || batchDeleting.value) return
+  const pid = context.project.projectId
+  const ids = context.ids
+  const request = ++batchDeleteRequest
+  batchDeleteDialog?.destroy()
+  batchDeleteDialog = null
+  const isCurrent = () => request === batchDeleteRequest && isBatchSelectionCurrent(context)
   batchDeleting.value = true
   try {
     const prev = await api.previewBatchDeleteDevices(pid, ids)
-    dialog.warning({
+    if (!isCurrent()) return
+    batchDeleteDialog = dialog.warning({
       title: `确认批量删除 ${prev.device_count} 台设备？`,
       content: `其中 ${prev.devices_with_links} 台存在连线，共将清理 ${prev.affected_link_count} 条关联连线并一起移入同一回收站批次。`,
       positiveText: `确认删除 (${prev.device_count} 台)`,
       negativeText: '取消',
       onPositiveClick: async () => {
+        if (!isCurrent() || batchDeleting.value) return false
+        batchDeleting.value = true
         try {
           const res = await api.batchDeleteDevices(pid, ids)
-          selectedRowKeys.value = []
-          await store.reloadProjectAll()
+          if (!isBatchProjectCurrent(context)) return
+          if (isCurrent()) selectedRowKeys.value = []
+          await store.reloadProjectAll(pid)
+          if (!isBatchProjectCurrent(context)) return
           const notif = notification.success({
-            title: '批量删除完成',
-            content: res.summary,
-            duration: 6000,
-            keepAliveOnHover: true,
-            action: () =>
-              h(
-                NButton,
-                {
-                  text: true,
-                  type: 'primary',
-                  onClick: async () => {
-                    notif.destroy()
-                    try {
-                      const rest = await api.restoreRecycleBatch(pid, res.batch_id)
-                      await store.reloadProjectAll()
-                      message.success(rest.message || '已撤销整批删除')
-                    } catch (e: any) {
-                      message.error(e.message)
-                    }
-                  }
-                },
-                { default: () => '立即撤销整批' }
-              )
+            title: '批量删除完成', content: res.summary, duration: 6000, keepAliveOnHover: true,
+            action: () => h(NButton, { text: true, type: 'primary', onClick: async () => {
+              if (!isBatchProjectCurrent(context)) return
+              notif.destroy()
+              try {
+                const rest = await api.restoreRecycleBatch(pid, res.batch_id)
+                if (!isBatchProjectCurrent(context)) return
+                await store.reloadProjectAll(pid)
+                if (isBatchProjectCurrent(context)) message.success(rest.message || '已撤销整批删除')
+              } catch (e: any) {
+                if (isBatchProjectCurrent(context)) message.error(e.message)
+              }
+            } }, { default: () => '立即撤销整批' })
           })
         } catch (err: any) {
-          message.error(err?.message || '批量删除设备失败')
+          if (isCurrent()) message.error(err?.message || '批量删除设备失败')
+        } finally {
+          if (request === batchDeleteRequest) batchDeleting.value = false
         }
       }
     })
   } catch (e: any) {
-    message.error(e.message)
+    if (isCurrent()) message.error(e.message)
   } finally {
-    batchDeleting.value = false
+    if (request === batchDeleteRequest) batchDeleting.value = false
   }
 }
 
@@ -1051,12 +1114,14 @@ const batchAttrVisible = ref(false)
 const savingBatchAttr = ref(false)
 let batchAttrRequest = 0
 let batchAttrSession = 0
+let batchAttrContext: BatchSelectionContext | null = null
 watch(
   batchAttrVisible,
   () => {
     ++batchAttrSession
     ++batchAttrRequest
     savingBatchAttr.value = false
+    if (!batchAttrVisible.value) batchAttrContext = null
   },
   { flush: 'sync' }
 )
@@ -1099,6 +1164,9 @@ const batchAttr = reactive({
 })
 
 function openBatchAttrModal() {
+  const context = captureBatchSelection()
+  if (!context) return
+  batchAttrContext = context
   batchAttr.applyTags = false
   batchAttr.tags = []
   batchAttr.tagOp = 'append'
@@ -1119,7 +1187,9 @@ function openBatchAttrModal() {
 }
 
 async function submitBatchAttr() {
-  const context = store.captureProjectContext()
+  const selection = batchAttrContext
+  if (!isBatchSelectionCurrent(selection)) return
+  const context = selection.project
   if (
     !context ||
     !batchAttrVisible.value ||
@@ -1136,9 +1206,9 @@ async function submitBatchAttr() {
     request === batchAttrRequest &&
     session === batchAttrSession &&
     batchAttrVisible.value &&
-    store.isProjectContextCurrent(context)
+    isBatchSelectionCurrent(selection)
   const payload: BatchUpdateDevicesRequest = {
-    device_ids: [...selectedRowKeys.value],
+    device_ids: selection.ids,
     clear_rack: batchAttr.clearRack,
     clear_u_start: batchAttr.clearUStart,
     clear_u_start_on_move: batchAttr.clearUStartOnMove
@@ -1197,6 +1267,30 @@ const ipForm = reactive({
   overwrite: false,
   useSelection: false
 })
+let ipProjectContext: WorkspaceProjectContext | null = null
+let ipSelectionContext: BatchSelectionContext | null = null
+let ipModalSession = 0
+let ipPreviewRequest = 0
+watch(ipModalVisible, () => {
+  ++ipModalSession
+  ++ipPreviewRequest
+  loadingIpPreview.value = false
+  committingIP.value = false
+  if (!ipModalVisible.value) { ipProjectContext = null; ipSelectionContext = null; ipPreviewResult.value = null }
+}, { flush: 'sync' })
+watch(() => ipForm.useSelection, (useSelection) => {
+  ++ipModalSession
+  ++ipPreviewRequest
+  ipPreviewResult.value = null
+  loadingIpPreview.value = false
+  ipSelectionContext = useSelection ? captureBatchSelection() : null
+  if (useSelection && !ipSelectionContext) ipModalVisible.value = false
+}, { flush: 'sync' })
+function isIPSessionCurrent(project: WorkspaceProjectContext, session: number, selection: BatchSelectionContext | null) {
+  return !batchDisposed && ipModalVisible.value && session === ipModalSession
+    && store.isProjectContextCurrent(project) && ipForm.useSelection === !!selection
+    && (!selection || isBatchSelectionCurrent(selection))
+}
 
 const ipPreviewColumns: DataTableColumns<AllocateMgmtIPItem> = [
   { title: '设备名称', key: 'hostname', width: 170, render: (r) => h('strong', { class: 'mono' }, r.hostname) },
@@ -1218,50 +1312,62 @@ const ipPreviewColumns: DataTableColumns<AllocateMgmtIPItem> = [
 ]
 
 function openMgmtIPModal(fromSelection: boolean) {
+  const project = store.captureProjectContext()
+  const selection = fromSelection ? captureBatchSelection() : null
+  if (!project || (fromSelection && !selection)) return
+  ipProjectContext = project
+  ipSelectionContext = selection
   ipForm.cidr = store.projectSettings.mgmt_subnet_cidr || '10.10.0.0/24'
   ipForm.startIp = ''
   ipForm.overwrite = false
-  ipForm.useSelection = fromSelection && selectedRowKeys.value.length > 0
+  ipForm.useSelection = fromSelection
   ipPreviewResult.value = null
   ipModalVisible.value = true
 }
 
 async function runIPDryRun() {
-  if (!store.currentProject) return
+  const project = ipProjectContext
+  const selection = ipForm.useSelection ? ipSelectionContext : null
+  const session = ipModalSession
+  if (!project || !isIPSessionCurrent(project, session, selection) || loadingIpPreview.value || committingIP.value) return
+  const request = ++ipPreviewRequest
+  const isCurrent = () => request === ipPreviewRequest && isIPSessionCurrent(project, session, selection)
   loadingIpPreview.value = true
   try {
-    ipPreviewResult.value = await api.allocateMgmtIP(store.currentProject.id, {
-      cidr: ipForm.cidr.trim(),
-      start_ip: ipForm.startIp.trim(),
-      device_ids: ipForm.useSelection ? selectedRowKeys.value : undefined,
-      overwrite: ipForm.overwrite,
-      dry_run: true
+    const result = await api.allocateMgmtIP(project.projectId, {
+      cidr: ipForm.cidr.trim(), start_ip: ipForm.startIp.trim(),
+      device_ids: selection?.ids, overwrite: ipForm.overwrite, dry_run: true
     })
+    if (isCurrent()) ipPreviewResult.value = result
   } catch (e: any) {
-    message.error(e.message)
+    if (isCurrent()) message.error(e.message)
   } finally {
-    loadingIpPreview.value = false
+    if (isCurrent()) loadingIpPreview.value = false
   }
 }
 
 async function commitIPAllocation() {
-  if (!store.currentProject) return
+  const project = ipProjectContext
+  const selection = ipForm.useSelection ? ipSelectionContext : null
+  const session = ipModalSession
+  if (!project || !isIPSessionCurrent(project, session, selection) || committingIP.value) return
   committingIP.value = true
   try {
-    const res = await api.allocateMgmtIP(store.currentProject.id, {
-      cidr: ipForm.cidr.trim(),
-      start_ip: ipForm.startIp.trim(),
-      device_ids: ipForm.useSelection ? selectedRowKeys.value : undefined,
-      overwrite: ipForm.overwrite,
-      dry_run: false
+    const res = await api.allocateMgmtIP(project.projectId, {
+      cidr: ipForm.cidr.trim(), start_ip: ipForm.startIp.trim(),
+      device_ids: selection?.ids, overwrite: ipForm.overwrite, dry_run: false
     })
+    if (!isIPSessionCurrent(project, session, selection)) return
     ipModalVisible.value = false
-    await store.reloadProjectAll()
-    message.success(`已成功分配 ${res.assigned_count} 台管理 IP（跳过 ${res.skipped_count} 台）`)
+    const completedSession = ipModalSession
+    await store.reloadProjectAll(project.projectId)
+    if (!batchDisposed && completedSession === ipModalSession && store.isProjectContextCurrent(project)) {
+      message.success(`已成功分配 ${res.assigned_count} 台管理 IP（跳过 ${res.skipped_count} 台）`)
+    }
   } catch (e: any) {
-    message.error(e.message)
+    if (isIPSessionCurrent(project, session, selection)) message.error(e.message)
   } finally {
-    committingIP.value = false
+    if (isIPSessionCurrent(project, session, selection)) committingIP.value = false
   }
 }
 
@@ -1276,6 +1382,13 @@ const canBatchChassisCards = computed(() => {
 const batchChassisSample = computed(() => selectedDevicesList.value[0] || null)
 const batchChassisVisible = ref(false)
 const savingBatchChassis = ref(false)
+let batchChassisContext: BatchSelectionContext | null = null
+let batchChassisSession = 0
+watch(batchChassisVisible, () => {
+  ++batchChassisSession
+  savingBatchChassis.value = false
+  if (!batchChassisVisible.value) batchChassisContext = null
+}, { flush: 'sync' })
 const batchFillCardId = ref<string | null>(null)
 const batchSlotRows = ref<{ slot_no: string; card_template_id: string | null }[]>([])
 const linecardOptions = computed(() =>
@@ -1283,6 +1396,8 @@ const linecardOptions = computed(() =>
 )
 
 function openBatchChassisModal() {
+  const context = captureBatchSelection()
+  if (!context) return
   const sample = batchChassisSample.value
   if (!sample) return
   const slots = sample.lpu_slots?.length ? sample.lpu_slots : ['1', '2', '3', '4']
@@ -1290,6 +1405,7 @@ function openBatchChassisModal() {
   for (const cc of sample.chassis_cards || []) existingMap[cc.slot_no] = cc.card_template_id
   batchSlotRows.value = slots.map((s) => ({ slot_no: s, card_template_id: existingMap[s] || null }))
   batchFillCardId.value = store.linecards[0]?.id || null
+  batchChassisContext = context
   batchChassisVisible.value = true
 }
 
@@ -1299,53 +1415,97 @@ function fillAllBatchSlots() {
 }
 
 async function submitBatchChassis() {
-  if (!store.currentProject) return
+  const context = batchChassisContext
+  const session = batchChassisSession
+  if (!batchChassisVisible.value || !isBatchSelectionCurrent(context) || savingBatchChassis.value) return
+  const isCurrent = () => session === batchChassisSession && batchChassisVisible.value && isBatchSelectionCurrent(context)
   savingBatchChassis.value = true
   try {
-    const slots = batchSlotRows.value
-      .filter((r) => Boolean(r.card_template_id))
+    const slots = batchSlotRows.value.filter((r) => Boolean(r.card_template_id))
       .map((r) => ({ slot_no: r.slot_no, card_template_id: r.card_template_id! }))
-    const res = await api.batchConfigureChassisCards(store.currentProject.id, {
-      device_ids: selectedRowKeys.value,
-      slots
-    })
+    const res = await api.batchConfigureChassisCards(context.project.projectId, { device_ids: context.ids, slots })
+    if (!isCurrent()) return
     batchChassisVisible.value = false
-    await store.reloadProjectAll()
-    message.success(`已为 ${res.updated_count} 台框式设备统一配置板卡并展开端口`)
+    const completedSession = batchChassisSession
+    await store.reloadProjectAll(context.project.projectId)
+    if (completedSession === batchChassisSession && isBatchProjectCurrent(context)) {
+      message.success(`已为 ${res.updated_count} 台框式设备统一配置板卡并展开端口`)
+    }
   } catch (e: any) {
-    message.error(e.message)
+    if (isCurrent()) message.error(e.message)
   } finally {
-    savingBatchChassis.value = false
+    if (isCurrent()) savingBatchChassis.value = false
   }
 }
+
 
 // 5. Batch Clone
 const batchCloneVisible = ref(false)
 const savingBatchClone = ref(false)
+let batchCloneContext: BatchSelectionContext | null = null
+let batchCloneSession = 0
+watch(batchCloneVisible, () => {
+  ++batchCloneSession
+  savingBatchClone.value = false
+  if (!batchCloneVisible.value) batchCloneContext = null
+}, { flush: 'sync' })
 const cloneForm = reactive({ countPerDevice: 1, placeOnCanvas: false })
 function openBatchCloneModal() {
+  const context = captureBatchSelection()
+  if (!context) return
+  batchCloneContext = context
   cloneForm.countPerDevice = 1
   cloneForm.placeOnCanvas = false
   batchCloneVisible.value = true
 }
 async function submitBatchClone() {
-  if (!store.currentProject) return
+  const context = batchCloneContext
+  const session = batchCloneSession
+  if (!batchCloneVisible.value || !isBatchSelectionCurrent(context) || savingBatchClone.value) return
+  const isCurrent = () => session === batchCloneSession && batchCloneVisible.value && isBatchSelectionCurrent(context)
   savingBatchClone.value = true
   try {
-    const res = await api.batchCloneDevices(store.currentProject.id, {
-      device_ids: selectedRowKeys.value,
-      count_per_device: cloneForm.countPerDevice,
-      place_on_canvas: cloneForm.placeOnCanvas
+    const res = await api.batchCloneDevices(context.project.projectId, {
+      device_ids: context.ids, count_per_device: cloneForm.countPerDevice, place_on_canvas: cloneForm.placeOnCanvas
     })
+    if (!isCurrent()) return
     batchCloneVisible.value = false
-    await store.reloadProjectAll()
-    message.success(`已批量克隆生成 ${res.cloned_count} 台设备`)
+    const completedSession = batchCloneSession
+    await store.reloadProjectAll(context.project.projectId)
+    if (completedSession === batchCloneSession && isBatchProjectCurrent(context)) {
+      message.success(`已批量克隆生成 ${res.cloned_count} 台设备`)
+    }
   } catch (e: any) {
-    message.error(e.message)
+    if (isCurrent()) message.error(e.message)
   } finally {
-    savingBatchClone.value = false
+    if (isCurrent()) savingBatchClone.value = false
   }
 }
+
+// Closing stale dialogs also prevents them from becoming usable when a newer query is ready.
+function invalidateBatchOperations() {
+  ++batchSelectionGeneration
+  ++batchDeleteRequest
+  batchDeleteDialog?.destroy()
+  batchDeleteDialog = null
+  batchDeleting.value = false
+  batchAttrVisible.value = false
+  batchChassisVisible.value = false
+  batchCloneVisible.value = false
+  if (ipForm.useSelection) ipModalVisible.value = false
+}
+watch(selectedRowKeys, invalidateBatchOperations, { deep: true, flush: 'sync' })
+watch([() => store.currentProject?.id, () => store.projectEpoch, () => store.activeView], () => {
+  invalidateBatchOperations()
+  ipModalVisible.value = false
+}, { flush: 'sync' })
+onBeforeUnmount(() => {
+  batchDisposed = true
+  invalidateBatchOperations()
+  ipModalVisible.value = false
+})
+
+
 </script>
 
 <style scoped>
@@ -1437,6 +1597,9 @@ async function submitBatchClone() {
 .filter-controls {
   flex-wrap: wrap;
 }
+.keyword-filter-group { display: inline-flex; align-items: center; gap: 6px; flex-shrink: 0; }
+.keyword-status { padding: 4px 12px; color: #b45309; font-size: 12px; display: flex; gap: 8px; align-items: center; }
+.keyword-status.error { color: #d03050; }
 .batch-tags-field {
   display: flex;
   align-items: center;

@@ -1,6 +1,7 @@
 package service
 
 import (
+	"context"
 	"database/sql"
 	"fmt"
 	"math"
@@ -250,6 +251,13 @@ func EnsureCabinetAndValidateUTx(
 
 // ComputeDeviceUConflicts computes live U-slot conflicts for all devices in a project DB.
 func ComputeDeviceUConflicts(pdb *sql.DB) (map[string]string, error) {
+	return computeDeviceUConflicts(context.Background(), pdb)
+}
+
+func computeDeviceUConflicts(ctx context.Context, pdb interface {
+	Query(string, ...any) (*sql.Rows, error)
+	QueryRow(string, ...any) *sql.Row
+}) (map[string]string, error) {
 	defaultU, err := GetProjectDefaultRackU(pdb)
 	if err != nil {
 		return nil, err
@@ -313,6 +321,9 @@ func ComputeDeviceUConflicts(pdb *sql.DB) (map[string]string, error) {
 
 	conflicts := make(map[string]string)
 	for k, devs := range byRack {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		totalU := cabTotals[k]
 		if totalU <= 0 {
 			totalU = defaultU
@@ -323,6 +334,11 @@ func ComputeDeviceUConflicts(pdb *sql.DB) (map[string]string, error) {
 				reasons = append(reasons, fmt.Sprintf("超出机柜容量(%dU)", totalU))
 			}
 			for j, b := range devs {
+				if j%256 == 0 {
+					if err := ctx.Err(); err != nil {
+						return nil, err
+					}
+				}
 				if i == j {
 					continue
 				}

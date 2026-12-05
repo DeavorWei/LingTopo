@@ -638,7 +638,16 @@ export interface ProjectInterfaceRow {
   cable_length: number | null
 }
 
+export type KeywordMode = 'text' | 'regex'
+export type FilterMatchScope = 'devices' | 'links' | 'oob'
+export interface FilterMatchesResult {
+  scope: FilterMatchScope
+  keyword_mode: KeywordMode
+  ids: string[]
+}
+
 export interface ProjectInterfacesFilter {
+  keyword_mode?: KeywordMode
   tags?: string[]
   tag?: string
   tag_mode?: TagFilterMode
@@ -1065,6 +1074,7 @@ export interface AllocateMgmtIPResult {
 }
 
 export interface TableExportQuery {
+  keyword_mode?: KeywordMode
   device_id?: string
   port_rate?: string
   connector?: string

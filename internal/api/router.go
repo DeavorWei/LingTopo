@@ -12,9 +12,11 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/gin-gonic/gin"
 	"lingtopo/internal/config"
+	"lingtopo/internal/filter"
 	"lingtopo/internal/logger"
 	"lingtopo/internal/model"
 	"lingtopo/internal/service"
@@ -55,6 +57,8 @@ type ServerDeps struct {
 	Lifecycle       *RequestLifecycle
 	AllowedOrigins  []string
 	Auth            *AuthManager
+	// KeywordQueryTimeout bounds interactive regex scans; zero uses five seconds.
+	KeywordQueryTimeout time.Duration
 }
 
 func okResp(c *gin.Context, data any) {
@@ -1071,6 +1075,32 @@ func NewRouter(deps *ServerDeps) *gin.Engine {
 				okResp(c, res)
 			})
 
+			proj.GET("/filter-matches", func(c *gin.Context) {
+				scope := c.Query("scope")
+				if scope != "devices" && scope != "links" && scope != "oob" {
+					c.JSON(http.StatusBadRequest, gin.H{"code": -1, "message": "scope 仅支持 devices、links 或 oob", "data": gin.H{"kind": "invalid_filter_scope", "field": "scope"}})
+					return
+				}
+				mode := filter.KeywordMode(c.Query("keyword_mode"))
+				if mode == "" {
+					mode = filter.KeywordModeText
+				}
+				queryCtx, cancel := keywordQueryContext(c, deps)
+				defer cancel()
+				ids, err := deps.DeviceSvc.ListProjectFilterMatches(queryCtx, c.Param("pid"), scope, c.Query("keyword"), mode)
+				if queryCtx.Err() != nil {
+					err = queryCtx.Err()
+				}
+				if err != nil {
+					keywordQueryError(c, err)
+					return
+				}
+				if ids == nil {
+					ids = []string{}
+				}
+				okResp(c, gin.H{"scope": scope, "keyword_mode": mode, "ids": ids})
+			})
+
 			proj.GET("/interfaces", func(c *gin.Context) {
 				tags, err := parseTagQuery(c)
 				if err != nil {
@@ -1080,22 +1110,28 @@ func NewRouter(deps *ServerDeps) *gin.Engine {
 				page, _ := strconv.Atoi(c.Query("page"))
 				pageSize, _ := strconv.Atoi(c.Query("page_size"))
 				flt := model.ProjectInterfacesFilter{
-					Keyword:   c.Query("keyword"),
-					DeviceID:  c.Query("device_id"),
-					Room:      c.Query("room"),
-					Role:      c.Query("role"),
-					PortRate:  c.Query("port_rate"),
-					Connector: c.Query("connector"),
-					PortRole:  c.Query("port_role"),
-					Occupied:  c.Query("occupied"),
-					Tags:      tags,
-					TagMode:   c.Query("tag_mode"),
-					Page:      page,
-					PageSize:  pageSize,
+					Keyword:     c.Query("keyword"),
+					KeywordMode: c.Query("keyword_mode"),
+					DeviceID:    c.Query("device_id"),
+					Room:        c.Query("room"),
+					Role:        c.Query("role"),
+					PortRate:    c.Query("port_rate"),
+					Connector:   c.Query("connector"),
+					PortRole:    c.Query("port_role"),
+					Occupied:    c.Query("occupied"),
+					Tags:        tags,
+					TagMode:     c.Query("tag_mode"),
+					Page:        page,
+					PageSize:    pageSize,
 				}
-				res, err := deps.DeviceSvc.ListProjectInterfaces(c.Param("pid"), flt)
+				queryCtx, cancel := keywordQueryContext(c, deps)
+				defer cancel()
+				res, err := deps.DeviceSvc.ListProjectInterfacesContext(queryCtx, c.Param("pid"), flt)
+				if queryCtx.Err() != nil {
+					err = queryCtx.Err()
+				}
 				if err != nil {
-					errResp(c, http.StatusBadRequest, err)
+					keywordQueryError(c, err)
 					return
 				}
 				okResp(c, res)
@@ -1560,7 +1596,7 @@ func NewRouter(deps *ServerDeps) *gin.Engine {
 				isBoolTrue := func(v string) bool {
 					return strings.EqualFold(v, "1") || strings.EqualFold(v, "true")
 				}
-				b, dlName, err := deps.LLDExpSvc.ExportTableXLSXFiltered(c.Param("pid"), tab, service.TableExportFilter{
+				b, dlName, err := deps.LLDExpSvc.ExportTableXLSXFilteredContext(c.Request.Context(), c.Param("pid"), tab, service.TableExportFilter{
 					Tags:              tags,
 					TagMode:           c.Query("tag_mode"),
 					LinkTagScope:      c.Query("link_tag_scope"),
@@ -1571,6 +1607,7 @@ func NewRouter(deps *ServerDeps) *gin.Engine {
 					PortRole:          c.Query("port_role"),
 					Occupied:          c.Query("occupied"),
 					Keyword:           c.Query("keyword"),
+					KeywordMode:       c.Query("keyword_mode"),
 					UsageFilter:       c.Query("usage"),
 					OOBOnlyMissing:    isBoolTrue(c.Query("oob_only_missing")),
 					OOBOnlyMissingIP:  isBoolTrue(c.Query("oob_only_missing_ip")),
@@ -1589,7 +1626,7 @@ func NewRouter(deps *ServerDeps) *gin.Engine {
 					OnlyMediaWarning:  isBoolTrue(c.Query("only_media_warning")),
 				})
 				if err != nil {
-					errResp(c, http.StatusBadRequest, err)
+					keywordQueryError(c, err)
 					return
 				}
 				c.Header("Content-Disposition", fmt.Sprintf(`attachment; filename*=UTF-8''%s`, urlEncodeFilename(dlName)))
