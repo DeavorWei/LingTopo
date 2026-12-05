@@ -2,7 +2,12 @@
   <div
     ref="wrapperRef"
     class="canvas-wrapper"
-    :class="{ 'connect-cursor': interactionMode === 'connect', 'dark-stage': themeColors.isDark }"
+    :class="{
+      'connect-cursor': interactionMode === 'connect',
+      'box-select-cursor': interactionMode === 'box_select' && !spacePanActive,
+      'space-pan-active': spacePanActive,
+      'dark-stage': themeColors.isDark
+    }"
     @dragover.prevent
     @drop="onDropToCanvas"
     @mousemove="onWrapperMouseMove"
@@ -278,14 +283,15 @@
         <template #trigger>
           <button
             class="tool-btn"
-            :class="{ active: interactionMode === 'box_select' }"
+            :class="{ active: interactionMode === 'box_select', 'temp-hand': spacePanActive }"
             @click="setInteractionMode(interactionMode === 'box_select' ? 'select' : 'box_select')"
           >
-            <BoxSelect :size="16" />
-            <span>框选</span>
+            <Hand v-if="spacePanActive" :size="16" />
+            <BoxSelect v-else :size="16" />
+            <span>{{ spacePanActive ? '抓手' : '框选' }}</span>
           </button>
         </template>
-        拉框多选设备进行对齐、等距或批量改色
+        拉框多选设备（按住 Space 空格键可临时抓手拖动画布）
       </n-tooltip>
       <n-tooltip placement="right" trigger="hover">
         <template #trigger>
@@ -368,6 +374,14 @@
       <span class="minimap-badge">小地图</span>
     </div>
 
+    <!-- Box-Select Mode Status Hint -->
+    <div v-if="interactionMode === 'box_select'" class="box-select-hint" :class="{ panning: spacePanActive }">
+      <Hand v-if="spacePanActive" :size="13" />
+      <BoxSelect v-else :size="13" />
+      <span v-if="spacePanActive">临时抓手模式：拖动画布调整视图，松开 <kbd>Space</kbd> 恢复框选</span>
+      <span v-else>框选模式：拖动画框多选，按住 <kbd>Space</kbd> 临时抓手拖动画布</span>
+    </div>
+
     <!-- Live Rubber-band Preview Line while pending source port -->
     <svg v-if="rubberBandLine" class="connect-preview-overlay">
       <line
@@ -375,13 +389,36 @@
         :y1="rubberBandLine.y1"
         :x2="rubberBandLine.x2"
         :y2="rubberBandLine.y2"
-        stroke="#2563eb"
-        stroke-width="2"
+        :stroke="rubberBandLine.stroke"
+        :stroke-width="rubberBandLine.snapped ? 2.6 : 2"
         stroke-dasharray="6 4"
       />
       <circle :cx="rubberBandLine.x1" :cy="rubberBandLine.y1" r="3.5" fill="#f59e0b" />
-      <circle :cx="rubberBandLine.x2" :cy="rubberBandLine.y2" r="3.5" fill="#2563eb" />
+      <circle
+        v-if="rubberBandLine.snapped"
+        :cx="rubberBandLine.x2"
+        :cy="rubberBandLine.y2"
+        r="9"
+        fill="none"
+        :stroke="rubberBandLine.stroke"
+        stroke-width="1.5"
+        opacity="0.6"
+      />
+      <circle :cx="rubberBandLine.x2" :cy="rubberBandLine.y2" :r="rubberBandLine.snapped ? 5 : 3.5" :fill="rubberBandLine.stroke" />
     </svg>
+
+    <!-- Connect Mode Device Hover Highlight Pill -->
+    <div
+      v-if="connectHoverHint"
+      class="connect-hover-hint"
+      :class="[connectHoverHint.tone, { below: connectHoverHint.placeBelow }]"
+      :style="{ left: `${connectHoverHint.x}px`, top: `${connectHoverHint.y}px` }"
+    >
+      <span class="chh-dot"></span>
+      <span class="chh-host">{{ connectHoverHint.hostname }}</span>
+      <span class="chh-meta">{{ connectHoverHint.portText }}</span>
+      <span class="chh-action">{{ connectHoverHint.actionText }}</span>
+    </div>
 
     <!-- Sleek Dark Floating On-Canvas Port Picker -->
     <div
@@ -559,6 +596,7 @@ import {
   Maximize2,
   MousePointer2,
   BoxSelect,
+  Hand,
   Cable,
   StickyNote,
   Cloud,
@@ -691,6 +729,8 @@ const themeColors = computed(() => resolveCanvasTheme(prefs.canvasTheme, prefs.c
 const themeOptions = computed(() => Object.values(CANVAS_THEMES))
 
 const interactionMode = ref<'select' | 'box_select' | 'connect'>('select')
+const spacePanActive = ref(false)
+const hoveredConnectDeviceId = ref<string | null>(null)
 const usageFilter = ref<string>('')
 const canUndo = ref(false)
 const canRedo = ref(false)
@@ -993,16 +1033,91 @@ const filteredPickerPorts = computed(() => {
 })
 
 const rubberBandLine = computed(() => {
-  if (!pendingSrc.value || !pointerPos.value || !graph || !wrapperRef.value) return null
+  void viewportTick.value
+  if (!pendingSrc.value || !graph || !wrapperRef.value) return null
   const n = graph.getCellById(pendingSrc.value.deviceId)
   if (!n || !n.isNode()) return null
   const center = n.getBBox().center
-  const gPt = graph.localToGraph(center)
+  const gPt = graph.localToGraph(center.x, center.y)
+
+  const hoveredId = interactionMode.value === 'connect' ? hoveredConnectDeviceId.value : null
+  if (hoveredId && hoveredId !== pendingSrc.value.deviceId) {
+    const tNode = graph.getCellById(hoveredId)
+    const tDev = store.devices.find((d) => d.id === hoveredId)
+    if (tNode && tNode.isNode()) {
+      const tCenter = tNode.getBBox().center
+      const tPt = graph.localToGraph(tCenter.x, tCenter.y)
+      const isTargetFull = Boolean(tDev && tDev.total_ports > 0 && tDev.used_ports >= tDev.total_ports)
+      return {
+        x1: gPt.x,
+        y1: gPt.y,
+        x2: tPt.x,
+        y2: tPt.y,
+        snapped: true,
+        stroke: isTargetFull ? '#ef4444' : '#10b981'
+      }
+    }
+  }
+
+  if (!pointerPos.value) return null
   return {
     x1: gPt.x,
     y1: gPt.y,
     x2: pointerPos.value.x,
-    y2: pointerPos.value.y
+    y2: pointerPos.value.y,
+    snapped: false,
+    stroke: '#2563eb'
+  }
+})
+
+const connectHoverHint = computed(() => {
+  void viewportTick.value
+  if (interactionMode.value !== 'connect' || !hoveredConnectDeviceId.value || !graph || !wrapperRef.value) {
+    return null
+  }
+  const devId = hoveredConnectDeviceId.value
+  if (portPicker.visible && portPicker.deviceId === devId) {
+    return null
+  }
+  const dev = store.devices.find((d) => d.id === devId)
+  const node = graph.getCellById(devId)
+  if (!dev || !node || !node.isNode()) return null
+
+  const bbox = node.getBBox()
+  const stageW = wrapperRef.value.clientWidth || 800
+  const topCenter = graph.localToGraph(bbox.x + bbox.width / 2, bbox.y)
+  const placeBelow = topCenter.y < 92
+  const anchorPt = placeBelow ? graph.localToGraph(bbox.x + bbox.width / 2, bbox.y + bbox.height) : topCenter
+  const x = Math.max(96, Math.min(Math.round(anchorPt.x), stageW - 96))
+  const y = Math.round(anchorPt.y + (placeBelow ? 10 : -10))
+
+  const freePorts = Math.max(0, dev.total_ports - dev.used_ports)
+  const isFull = dev.total_ports > 0 && freePorts <= 0
+  const isSameSrc = pendingSrc.value?.deviceId === dev.id
+
+  let tone: 'src' | 'full' | 'target' | 'candidate' = 'candidate'
+  let actionText = '点击选源端口'
+  if (isSameSrc) {
+    tone = 'src'
+    actionText = '重选源端口'
+  } else if (isFull) {
+    tone = 'full'
+    actionText = '端口已满'
+  } else if (pendingSrc.value) {
+    tone = 'target'
+    actionText = '点击选对端端口'
+  }
+
+  const portText = dev.total_ports > 0 ? `空闲 ${freePorts}/${dev.total_ports}口` : '点击查看端口'
+
+  return {
+    x,
+    y,
+    placeBelow,
+    tone,
+    hostname: dev.hostname,
+    portText,
+    actionText
   }
 })
 
@@ -1074,28 +1189,55 @@ function currentNodeWidth(): number {
   return prefs.nodeStyle === 'compact' ? COMPACT_ICON_W : CARD_NODE_W
 }
 
+function isSpaceKey(ev: KeyboardEvent): boolean {
+  return ev.code === 'Space' || ev.key === ' '
+}
+
+function applyGraphInteractionState() {
+  if (!graph) return
+  if (interactionMode.value === 'box_select') {
+    if (spacePanActive.value) {
+      graph.disableRubberband?.()
+      graph.disableSelection?.()
+      graph.enablePanning()
+      setAllPortMagnetsOpacity(0)
+    } else {
+      graph.disablePanning()
+      graph.enableSelection?.()
+      graph.enableRubberband?.()
+    }
+  } else {
+    graph.disableRubberband?.()
+    graph.enableSelection?.()
+    graph.enablePanning()
+  }
+}
+
+function setSpacePanActive(active: boolean) {
+  const next = active && interactionMode.value === 'box_select'
+  if (spacePanActive.value === next) return
+  spacePanActive.value = next
+  applyGraphInteractionState()
+}
+
 function setInteractionMode(mode: 'select' | 'box_select' | 'connect') {
   interactionMode.value = mode
+  spacePanActive.value = false
+  hoveredConnectDeviceId.value = null
   if (mode !== 'connect') {
     cancelConnectFlow(false)
   } else {
     closePortPicker()
     setAllPortMagnetsOpacity(0)
   }
-  if (graph) {
-    if (mode === 'box_select') {
-      graph.disablePanning()
-      graph.enableRubberband?.()
-    } else {
-      graph.disableRubberband?.()
-      graph.enablePanning()
-    }
-  }
+  applyGraphInteractionState()
+  refreshNodeHighlights()
 }
 
 function cancelConnectFlow(exitConnectMode = false) {
   pendingSrc.value = null
   queuedDstDeviceId.value = null
+  hoveredConnectDeviceId.value = null
   closePortPicker()
   if (exitConnectMode) {
     setInteractionMode('select')
@@ -1160,6 +1302,8 @@ function categoryTheme(dev: ProjectDevice) {
 
 function refreshNodeHighlights() {
   if (!graph) return
+  const isConnectMode = interactionMode.value === 'connect'
+  const hoveredId = isConnectMode ? hoveredConnectDeviceId.value : null
   const activeDevId = portPicker.visible ? portPicker.deviceId : pendingSrc.value?.deviceId || ''
   const selectedSet = new Set(store.selectedDeviceIds)
   if (store.selectedDeviceId) selectedSet.add(store.selectedDeviceId)
@@ -1175,16 +1319,85 @@ function refreshNodeHighlights() {
     }
   }
 
+  const defaultStrokeWidth = prefs.nodeStyle === 'compact' ? 1.8 : 1.6
+
   for (const node of graph.getNodes()) {
     const data = node.getData()
     if (!data?.deviceId) continue
     const dev = store.devices.find((d) => d.id === data.deviceId)
     if (!dev) continue
     const theme = categoryTheme(dev)
-    const isHighlighted = selectedSet.has(dev.id) || activeDevId === dev.id
-    node.attr('card/stroke', isHighlighted ? '#f59e0b' : theme.border)
-    node.attr('card/strokeWidth', isHighlighted ? 3.2 : 1.8)
-    const dimmed = neighborSet !== null && !neighborSet.has(dev.id)
+    const isHoveredConnect = hoveredId === dev.id
+    const isActiveConnect = activeDevId === dev.id
+    const isSelected = selectedSet.has(dev.id)
+
+    if (isHoveredConnect) {
+      const isPendingSrc = pendingSrc.value?.deviceId === dev.id
+      const isFull = dev.total_ports > 0 && dev.used_ports >= dev.total_ports
+      if (isPendingSrc) {
+        node.attr('card/stroke', '#f59e0b')
+        node.attr('card/strokeWidth', 3.4)
+        node.attr('card/filter', 'drop-shadow(0 0 8px rgba(245, 158, 11, 0.5))')
+        node.attr('connectHalo', {
+          opacity: 1,
+          stroke: '#f59e0b',
+          fill: 'rgba(245, 158, 11, 0.18)',
+          strokeDasharray: ''
+        })
+      } else if (isFull) {
+        node.attr('card/stroke', '#ef4444')
+        node.attr('card/strokeWidth', 3.0)
+        node.attr('card/filter', 'drop-shadow(0 0 8px rgba(239, 68, 68, 0.42))')
+        node.attr('connectHalo', {
+          opacity: 1,
+          stroke: '#ef4444',
+          fill: 'rgba(239, 68, 68, 0.15)',
+          strokeDasharray: '5 3'
+        })
+      } else if (pendingSrc.value) {
+        node.attr('card/stroke', '#10b981')
+        node.attr('card/strokeWidth', 3.4)
+        node.attr('card/filter', 'drop-shadow(0 0 10px rgba(16, 185, 129, 0.52))')
+        node.attr('connectHalo', {
+          opacity: 1,
+          stroke: '#10b981',
+          fill: 'rgba(16, 185, 129, 0.18)',
+          strokeDasharray: '6 3'
+        })
+      } else {
+        node.attr('card/stroke', '#2563eb')
+        node.attr('card/strokeWidth', 3.2)
+        node.attr('card/filter', 'drop-shadow(0 0 9px rgba(37, 99, 235, 0.48))')
+        node.attr('connectHalo', {
+          opacity: 1,
+          stroke: '#2563eb',
+          fill: 'rgba(37, 99, 235, 0.16)',
+          strokeDasharray: ''
+        })
+      }
+    } else if (isActiveConnect) {
+      node.attr('card/stroke', '#f59e0b')
+      node.attr('card/strokeWidth', 3.2)
+      node.attr('card/filter', 'drop-shadow(0 0 6px rgba(245, 158, 11, 0.35))')
+      node.attr('connectHalo', {
+        opacity: 0.75,
+        stroke: '#f59e0b',
+        fill: 'rgba(245, 158, 11, 0.10)',
+        strokeDasharray: ''
+      })
+    } else if (isSelected) {
+      node.attr('card/stroke', '#f59e0b')
+      node.attr('card/strokeWidth', 3.2)
+      node.attr('card/filter', 'none')
+      node.attr('connectHalo', { opacity: 0 })
+    } else {
+      node.attr('card/stroke', theme.border)
+      node.attr('card/strokeWidth', defaultStrokeWidth)
+      node.attr('card/filter', 'none')
+      node.attr('connectHalo', { opacity: 0 })
+    }
+
+    const dimmed = neighborSet !== null && !neighborSet.has(dev.id) && !isHoveredConnect
     node.attr('.', { opacity: dimmed ? 0.22 : 1 })
   }
 
@@ -1376,7 +1589,28 @@ function onGlobalKeyDown(ev: KeyboardEvent) {
     return
   }
 
+  if (
+    isSpaceKey(ev) &&
+    interactionMode.value === 'box_select' &&
+    !ev.ctrlKey &&
+    !ev.metaKey &&
+    !ev.altKey &&
+    !ev.isComposing &&
+    !annModalVisible.value &&
+    !bundleDialogVisible.value
+  ) {
+    ev.preventDefault()
+    if (target && target.tagName === 'BUTTON') {
+      ;(target as HTMLButtonElement).blur()
+    }
+    if (!ev.repeat) {
+      setSpacePanActive(true)
+    }
+    return
+  }
+
   if (ev.key === 'Escape') {
+    setSpacePanActive(false)
     closeContextMenu()
     if (portPicker.visible || pendingSrc.value) {
       cancelConnectFlow(false)
@@ -1433,6 +1667,25 @@ function onGlobalKeyDown(ev: KeyboardEvent) {
     } else {
       void removeSelectedFromCanvas()
     }
+  }
+}
+
+function onGlobalKeyUp(ev: KeyboardEvent) {
+  if (isSpaceKey(ev) && spacePanActive.value) {
+    ev.preventDefault()
+    setSpacePanActive(false)
+  }
+}
+
+function onWindowBlur() {
+  if (spacePanActive.value) {
+    setSpacePanActive(false)
+  }
+}
+
+function onVisibilityChange() {
+  if (typeof document !== 'undefined' && document.hidden && spacePanActive.value) {
+    setSpacePanActive(false)
   }
 }
 
@@ -1516,7 +1769,7 @@ function initGraph() {
       maxScale: 2.5
     },
     interacting: {
-      nodeMovable: () => interactionMode.value !== 'connect'
+      nodeMovable: () => interactionMode.value !== 'connect' && !spacePanActive.value
     },
     connecting: {
       allowBlank: false,
@@ -1586,16 +1839,29 @@ function initGraph() {
   })
 
   graph.on('node:mouseenter', ({ node }) => {
-    if (interactionMode.value === 'connect' || !node.getData()?.deviceId) return
+    if (spacePanActive.value) return
+    const devId = node.getData()?.deviceId
+    if (!devId) return
+    if (interactionMode.value === 'connect') {
+      hoveredConnectDeviceId.value = devId
+      refreshNodeHighlights()
+      return
+    }
     setNodeMagnetsOpacity(node, 1)
   })
 
   graph.on('node:mouseleave', ({ node }) => {
-    if (!node.getData()?.deviceId) return
+    const devId = node.getData()?.deviceId
+    if (!devId) return
+    if (hoveredConnectDeviceId.value === devId) {
+      hoveredConnectDeviceId.value = null
+      refreshNodeHighlights()
+    }
     setNodeMagnetsOpacity(node, 0)
   })
 
   graph.on('node:click', ({ node }) => {
+    if (spacePanActive.value) return
     closeContextMenu()
     const data = node.getData()
     if (data?.annotationId) return
@@ -1618,6 +1884,7 @@ function initGraph() {
   })
 
   graph.on('node:dblclick', ({ node }) => {
+    if (spacePanActive.value) return
     const data = node.getData()
     if (data?.annotationId) {
       const ann = store.annotations.find((a) => a.id === data.annotationId)
@@ -1650,6 +1917,7 @@ function initGraph() {
   })
 
   graph.on('blank:click', () => {
+    if (spacePanActive.value) return
     closeContextMenu()
     if (portPicker.visible) {
       closePortPicker()
@@ -1745,6 +2013,7 @@ function initGraph() {
   })
 
   graph.on('edge:click', ({ edge }) => {
+    if (spacePanActive.value) return
     closeContextMenu()
     const data = edge.getData()
     if (data?.isSchematic) {
@@ -2364,11 +2633,25 @@ function addDeviceNodeToGraph(dev: ProjectDevice, isSelected: boolean) {
     const barFillW = Math.max(portRatio > 0 ? 4 : 0, Math.round(barMaxW * portRatio))
 
     const markup: any[] = [
+      { tagName: 'rect', selector: 'connectHalo' },
       { tagName: 'rect', selector: 'card' },
       { tagName: 'rect', selector: 'accentStrip' },
       { tagName: 'text', selector: 'codeText' }
     ]
     const attrs: Record<string, any> = {
+      connectHalo: {
+        x: -6,
+        y: -6,
+        width: COMPACT_ICON_W + 12,
+        height: COMPACT_ICON_H + 12,
+        rx: 14,
+        ry: 14,
+        fill: 'rgba(37, 99, 235, 0.16)',
+        stroke: '#2563eb',
+        strokeWidth: 2.2,
+        opacity: 0,
+        style: { pointerEvents: 'none' }
+      },
       card: {
         width: COMPACT_ICON_W,
         height: COMPACT_ICON_H,
@@ -2475,6 +2758,7 @@ function addDeviceNodeToGraph(dev: ProjectDevice, isSelected: boolean) {
   if (prefs.labelFields.role && dev.role) extraParts.push(dev.role)
 
   const markup: any[] = [
+    { tagName: 'rect', selector: 'connectHalo' },
     { tagName: 'rect', selector: 'card' },
     { tagName: 'rect', selector: 'headerBar' },
     { tagName: 'text', selector: 'badgeText' },
@@ -2484,6 +2768,19 @@ function addDeviceNodeToGraph(dev: ProjectDevice, isSelected: boolean) {
   ]
   const barW = Math.round((CARD_NODE_W - 20) * portRatio)
   const attrs: Record<string, any> = {
+    connectHalo: {
+      x: -6,
+      y: -6,
+      width: CARD_NODE_W + 12,
+      height: layout.nodeH + 12,
+      rx: 11,
+      ry: 11,
+      fill: 'rgba(37, 99, 235, 0.16)',
+      stroke: '#2563eb',
+      strokeWidth: 2.2,
+      opacity: 0,
+      style: { pointerEvents: 'none' }
+    },
     card: {
       width: CARD_NODE_W,
       height: layout.nodeH,
@@ -2682,6 +2979,9 @@ function syncGraphFromStore() {
 
     const onCanvasDevs = store.devices.filter((d) => d.on_canvas)
     const onCanvasSet = new Set(onCanvasDevs.map((d) => d.id))
+    if (hoveredConnectDeviceId.value && !onCanvasSet.has(hoveredConnectDeviceId.value)) {
+      hoveredConnectDeviceId.value = null
+    }
     const activeHighlightId = portPicker.visible ? portPicker.deviceId : pendingSrc.value?.deviceId || ''
     const selectedSet = new Set(store.selectedDeviceIds)
     if (store.selectedDeviceId) selectedSet.add(store.selectedDeviceId)
@@ -3918,6 +4218,8 @@ function exportSVGString(): Promise<string> {
       resolve('')
       return
     }
+    hoveredConnectDeviceId.value = null
+    refreshNodeHighlights()
     setAllPortMagnetsOpacity(0)
     let settled = false
     const timer = setTimeout(() => {
@@ -3953,6 +4255,8 @@ function exportPNGDataURL(scale = 2): Promise<string> {
       resolve('')
       return
     }
+    hoveredConnectDeviceId.value = null
+    refreshNodeHighlights()
     setAllPortMagnetsOpacity(0)
     let settled = false
     const timer = setTimeout(() => {
@@ -4085,6 +4389,8 @@ watch(
     if (wasActive && !isActive) {
       void flushPositionsNow()
       closeContextMenu()
+      setSpacePanActive(false)
+      hoveredConnectDeviceId.value = null
       if (interactionMode.value !== 'select' || portPicker.visible || pendingSrc.value) {
         cancelConnectFlow(true)
       }
@@ -4153,11 +4459,17 @@ watch(
 onMounted(() => {
   initGraph()
   window.addEventListener('keydown', onGlobalKeyDown)
+  window.addEventListener('keyup', onGlobalKeyUp)
+  window.addEventListener('blur', onWindowBlur)
+  document.addEventListener('visibilitychange', onVisibilityChange)
 })
 
 onBeforeUnmount(() => {
   cleanupMiniMapListeners?.()
   window.removeEventListener('keydown', onGlobalKeyDown)
+  window.removeEventListener('keyup', onGlobalKeyUp)
+  window.removeEventListener('blur', onWindowBlur)
+  document.removeEventListener('visibilitychange', onVisibilityChange)
   if (posDebounceTimer) clearTimeout(posDebounceTimer)
   if (viewportDebounceTimer) clearTimeout(viewportDebounceTimer)
   resizeObserver?.disconnect()
@@ -4176,6 +4488,25 @@ onBeforeUnmount(() => {
 }
 .canvas-wrapper.connect-cursor :deep(.x6-graph-svg) {
   cursor: crosshair;
+}
+.canvas-wrapper.connect-cursor :deep(.x6-node:not([data-cell-id^="ann_node_"]):not([data-cell-id^="room_frame_"]):not([data-cell-id^="domain_frame_"])) {
+  cursor: pointer;
+}
+.canvas-wrapper.box-select-cursor :deep(.x6-graph-svg) {
+  cursor: crosshair;
+}
+.canvas-wrapper.space-pan-active :deep(.x6-graph),
+.canvas-wrapper.space-pan-active :deep(.x6-graph-svg),
+.canvas-wrapper.space-pan-active :deep(.x6-node) {
+  cursor: grab !important;
+}
+.canvas-wrapper.space-pan-active :deep(.x6-graph.x6-graph-panning),
+.canvas-wrapper.space-pan-active :deep(.x6-graph.x6-graph-panning .x6-graph-svg),
+.canvas-wrapper.space-pan-active :deep(.x6-graph.x6-graph-panning .x6-node) {
+  cursor: grabbing !important;
+}
+.canvas-wrapper.space-pan-active :deep(.x6-widget-selection-box) {
+  pointer-events: none;
 }
 .x6-stage {
   flex: 1;
@@ -4442,6 +4773,44 @@ onBeforeUnmount(() => {
   color: #1d4ed8;
   font-weight: 700;
 }
+.tool-btn.active.temp-hand {
+  background: #fef3c7;
+  border-color: #f59e0b;
+  color: #b45309;
+}
+.box-select-hint {
+  position: absolute;
+  bottom: 16px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 14;
+  pointer-events: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 12px;
+  border-radius: 999px;
+  background: rgba(15, 23, 42, 0.84);
+  color: #f8fafc;
+  font-size: 11.5px;
+  box-shadow: 0 4px 12px rgba(15, 23, 42, 0.22);
+  white-space: nowrap;
+}
+.box-select-hint.panning {
+  background: rgba(180, 83, 9, 0.92);
+  color: #fffbeb;
+}
+.box-select-hint kbd {
+  display: inline-block;
+  padding: 0 5px;
+  margin: 0 2px;
+  border-radius: 4px;
+  background: rgba(255, 255, 255, 0.16);
+  border: 1px solid rgba(255, 255, 255, 0.28);
+  font-family: Consolas, monospace;
+  font-size: 10.5px;
+  font-weight: 700;
+}
 .canvas-minimap {
   position: absolute;
   right: 14px;
@@ -4496,6 +4865,71 @@ onBeforeUnmount(() => {
   height: 100%;
   pointer-events: none;
   z-index: 11;
+}
+.connect-hover-hint {
+  position: absolute;
+  transform: translate(-50%, -100%);
+  z-index: 18;
+  pointer-events: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 10px;
+  border-radius: 999px;
+  background: rgba(15, 23, 42, 0.92);
+  border: 1px solid rgba(59, 130, 246, 0.55);
+  color: #f8fafc;
+  font-size: 11.5px;
+  white-space: nowrap;
+  box-shadow: 0 6px 18px rgba(15, 23, 42, 0.28);
+}
+.connect-hover-hint.below {
+  transform: translate(-50%, 0);
+}
+.connect-hover-hint .chh-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: #3b82f6;
+  flex-shrink: 0;
+}
+.connect-hover-hint .chh-host {
+  font-weight: 700;
+}
+.connect-hover-hint .chh-meta {
+  color: #cbd5e1;
+  font-family: Consolas, Microsoft YaHei, sans-serif;
+}
+.connect-hover-hint .chh-action {
+  color: #93c5fd;
+  font-weight: 600;
+}
+.connect-hover-hint.target {
+  border-color: rgba(16, 185, 129, 0.72);
+}
+.connect-hover-hint.target .chh-dot {
+  background: #10b981;
+}
+.connect-hover-hint.target .chh-action {
+  color: #6ee7b7;
+}
+.connect-hover-hint.src {
+  border-color: rgba(245, 158, 11, 0.72);
+}
+.connect-hover-hint.src .chh-dot {
+  background: #f59e0b;
+}
+.connect-hover-hint.src .chh-action {
+  color: #fcd34d;
+}
+.connect-hover-hint.full {
+  border-color: rgba(239, 68, 68, 0.72);
+}
+.connect-hover-hint.full .chh-dot {
+  background: #ef4444;
+}
+.connect-hover-hint.full .chh-action {
+  color: #fca5a5;
 }
 .canvas-port-picker {
   position: absolute;
