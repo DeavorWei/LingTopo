@@ -156,6 +156,12 @@ func MigrateProjectDB(db *sql.DB, dbPath string) error {
 		}
 	}
 
+	if curVer < 6 {
+		if _, err := tx.Exec(projectV6DDL); err != nil {
+			return fmt.Errorf("迁移工程表结构至 v6 失败: %w", err)
+		}
+	}
+
 	if err := tx.Commit(); err != nil {
 		return err
 	}

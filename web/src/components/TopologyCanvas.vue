@@ -5,6 +5,7 @@
     :class="{
       'connect-cursor': interactionMode === 'connect',
       'box-select-cursor': interactionMode === 'box_select' && !spacePanActive,
+      'select-frame-drag': interactionMode === 'select' && !spacePanActive,
       'space-pan-active': spacePanActive,
       'dark-stage': themeColors.isDark
     }"
@@ -130,7 +131,7 @@
 
         <div class="hud-sep"></div>
 
-        <!-- Auto Layout Menu (Region / Region+Room / Room / Tier C6+D4) -->
+        <!-- Auto Layout Menu -->
         <n-dropdown trigger="click" :options="layoutMenuOptions" @select="handleLayoutCommand">
           <n-button size="tiny" secondary type="primary">
             <template #icon><Layers :size="13" /></template>
@@ -138,10 +139,133 @@
             <ChevronDown :size="12" style="margin-left: 3px" />
           </n-button>
         </n-dropdown>
+
+        <!-- Saved Topology Views & Quick Switcher -->
+        <n-popover
+          v-model:show="layoutPopoverVisible"
+          trigger="click"
+          placement="bottom-start"
+          :width="352"
+        >
+          <template #trigger>
+            <n-button
+              size="tiny"
+              :type="activeCanvasLayout ? 'info' : 'default'"
+              secondary
+              class="layout-switcher-btn"
+            >
+              <template #icon><Bookmark :size="13" /></template>
+              <span class="layout-btn-lbl">
+                {{ activeCanvasLayout ? `视图: ${truncateText(activeCanvasLayout.name, 10)}` : '拓扑视图' }}
+              </span>
+              <span v-if="store.canvasLayouts.length > 0" class="layout-count-pill tabular-nums">
+                {{ store.canvasLayouts.length }}
+              </span>
+              <ChevronDown :size="12" style="margin-left: 2px" />
+            </n-button>
+          </template>
+          <div class="pop-section">
+            <div class="pop-title-row">
+              <span>拓扑视图与快速切换</span>
+              <span v-if="store.canvasLayouts.length > 0" class="layout-pop-count tabular-nums">
+                共 {{ store.canvasLayouts.length }} 套
+              </span>
+            </div>
+            <div class="layout-pop-hint">
+              保存当前画布位置、标注、视角与显示风格，仅切换拓扑呈现，不影响设备台账与连线。
+            </div>
+            <div class="layout-pop-actions">
+              <n-button size="tiny" type="primary" style="flex: 1" @click="openSaveLayoutModal()">
+                <template #icon><Plus :size="13" /></template>
+                保存当前拓扑
+              </n-button>
+              <n-button
+                v-if="activeCanvasLayout"
+                size="tiny"
+                secondary
+                type="info"
+                :loading="savingLayout"
+                @click="overwriteCanvasLayout(activeCanvasLayout)"
+              >
+                <template #icon><Save :size="13" /></template>
+                更新「{{ truncateText(activeCanvasLayout.name, 8) }}」
+              </n-button>
+            </div>
+            <div class="pop-divider"></div>
+            <div v-if="store.canvasLayouts.length === 0" class="layout-empty">
+              暂无已保存拓扑视图。调整好当前演示布局后点击上方「保存当前拓扑」即可快速切换。
+            </div>
+            <div v-else class="layout-list">
+              <div
+                v-for="lay in store.canvasLayouts"
+                :key="lay.id"
+                class="layout-item"
+                :class="{ active: lay.id === store.activeCanvasLayoutId }"
+                @click="switchToCanvasLayout(lay)"
+              >
+                <div class="layout-item-main">
+                  <div class="layout-item-title-row">
+                    <span class="layout-item-name">{{ lay.name }}</span>
+                    <n-tag v-if="lay.id === store.activeCanvasLayoutId" size="tiny" type="info" :bordered="false">
+                      当前
+                    </n-tag>
+                  </div>
+                  <div v-if="lay.description" class="layout-item-desc">{{ lay.description }}</div>
+                  <div class="layout-item-meta tabular-nums">
+                    {{ lay.device_count }} 台设备 · 更新于 {{ formatLayoutTime(lay.updated_at) }}
+                  </div>
+                </div>
+                <div class="layout-item-actions" @click.stop>
+                  <n-tooltip trigger="hover">
+                    <template #trigger>
+                      <n-button
+                        size="tiny"
+                        quaternary
+                        type="info"
+                        :loading="switchingLayoutId === lay.id"
+                        @click="switchToCanvasLayout(lay)"
+                      >
+                        <template #icon><Check :size="13" /></template>
+                      </n-button>
+                    </template>
+                    切换至此拓扑视图
+                  </n-tooltip>
+                  <n-tooltip trigger="hover">
+                    <template #trigger>
+                      <n-button size="tiny" quaternary @click="overwriteCanvasLayout(lay)">
+                        <template #icon><Save :size="13" /></template>
+                      </n-button>
+                    </template>
+                    用当前画布覆盖此视图
+                  </n-tooltip>
+                  <n-tooltip trigger="hover">
+                    <template #trigger>
+                      <n-button size="tiny" quaternary @click="openEditLayoutModal(lay)">
+                        <template #icon><Pencil :size="13" /></template>
+                      </n-button>
+                    </template>
+                    重命名 / 编辑说明
+                  </n-tooltip>
+                  <n-tooltip trigger="hover">
+                    <template #trigger>
+                      <n-button size="tiny" quaternary type="error" @click="confirmDeleteLayout(lay)">
+                        <template #icon><Trash2 :size="13" /></template>
+                      </n-button>
+                    </template>
+                    删除此视图
+                  </n-tooltip>
+                </div>
+              </div>
+            </div>
+          </div>
+        </n-popover>
       </div>
 
-      <!-- Right HUD: Search, Usage Filter Legend, Undo/Redo, Zoom -->
+      <!-- Right HUD: Search, Usage Filter Legend, Save Status, Undo/Redo, Zoom -->
       <div class="hud-pill">
+        <span v-if="saveStatus !== 'idle'" class="save-status-chip" :class="saveStatus">
+          {{ saveStatus === 'saving' ? '正在保存位置...' : '位置已保存' }}
+        </span>
         <n-select
           ref="searchSelectRef"
           :value="null"
@@ -270,25 +394,26 @@
         <template #trigger>
           <button
             class="tool-btn"
-            :class="{ active: interactionMode === 'select' }"
+            :class="{ active: interactionMode === 'select', 'temp-hand': interactionMode === 'select' && spacePanActive }"
             @click="setInteractionMode('select')"
           >
-            <MousePointer2 :size="16" />
-            <span>选择</span>
+            <Hand v-if="interactionMode === 'select' && spacePanActive" :size="16" />
+            <MousePointer2 v-else :size="16" />
+            <span>{{ interactionMode === 'select' && spacePanActive ? '抓手' : '选择' }}</span>
           </button>
         </template>
-        选择与拖拽画布/节点 (Esc)
+        选择与拖拽节点/区域/机房框（按住 Space 空格键可临时抓手拖动画布）(Esc)
       </n-tooltip>
       <n-tooltip placement="right" trigger="hover">
         <template #trigger>
           <button
             class="tool-btn"
-            :class="{ active: interactionMode === 'box_select', 'temp-hand': spacePanActive }"
+            :class="{ active: interactionMode === 'box_select', 'temp-hand': interactionMode === 'box_select' && spacePanActive }"
             @click="setInteractionMode(interactionMode === 'box_select' ? 'select' : 'box_select')"
           >
-            <Hand v-if="spacePanActive" :size="16" />
+            <Hand v-if="interactionMode === 'box_select' && spacePanActive" :size="16" />
             <BoxSelect v-else :size="16" />
-            <span>{{ spacePanActive ? '抓手' : '框选' }}</span>
+            <span>{{ interactionMode === 'box_select' && spacePanActive ? '抓手' : '框选' }}</span>
           </button>
         </template>
         拉框多选设备（按住 Space 空格键可临时抓手拖动画布）
@@ -374,11 +499,13 @@
       <span class="minimap-badge">小地图</span>
     </div>
 
-    <!-- Box-Select Mode Status Hint -->
-    <div v-if="interactionMode === 'box_select'" class="box-select-hint" :class="{ panning: spacePanActive }">
+    <!-- Box-Select & Temporary Space-Pan Mode Status Hint -->
+    <div v-if="interactionMode === 'box_select' || (interactionMode === 'select' && spacePanActive)" class="box-select-hint" :class="{ panning: spacePanActive }">
       <Hand v-if="spacePanActive" :size="13" />
       <BoxSelect v-else :size="13" />
-      <span v-if="spacePanActive">临时抓手模式：拖动画布调整视图，松开 <kbd>Space</kbd> 恢复框选</span>
+      <span v-if="spacePanActive">
+        临时抓手模式：拖动画布调整视图，松开 <kbd>Space</kbd> 恢复{{ interactionMode === 'box_select' ? '框选' : '选择' }}
+      </span>
       <span v-else>框选模式：拖动画框多选，按住 <kbd>Space</kbd> 临时抓手拖动画布</span>
     </div>
 
@@ -515,12 +642,51 @@
       </template>
     </div>
 
-    <div v-if="canvasDevicesCount === 0 && store.annotations.length === 0" class="canvas-empty-hint">
+    <div v-if="!store.loadingProject && canvasDevicesCount === 0 && store.annotations.length === 0" class="canvas-empty-hint">
       <h3>拓扑画布尚无设备</h3>
       <p>从左侧【标准/自建设备】拖拽或双击设备添加到此画布，或点击顶部【Excel 导入】批量生成。</p>
       <p class="sub">规划还原：先录入设备台账后，可点击顶部「连线表还原拓扑」按连线表一键生成全网连线与分层拓扑。</p>
       <p class="sub">快捷视图：上方支持一键切换「紧凑图标 / 经典卡片」与画布底色主题，左侧「标注/外部」可添加云网示意。</p>
     </div>
+
+    <!-- Save / Rename Topology View Modal -->
+    <n-modal
+      v-model:show="layoutModalVisible"
+      preset="card"
+      :title="layoutModalMode === 'edit' ? '编辑拓扑视图信息' : '保存当前拓扑视图'"
+      style="width: min(460px, 92vw)"
+      :mask-closable="false"
+    >
+      <div class="layout-form">
+        <div class="layout-field">
+          <label class="layout-label">视图名称 <span style="color: #ef4444">*</span></label>
+          <n-input
+            v-model:value="layoutForm.name"
+            placeholder="如：核心骨干演示视图 / 全网机房视图"
+            maxlength="64"
+            autofocus
+            @keyup.enter="submitLayoutModal"
+          />
+        </div>
+        <div class="layout-field">
+          <label class="layout-label">演示场景说明（选填）</label>
+          <n-input
+            v-model:value="layoutForm.description"
+            type="textarea"
+            :rows="2"
+            placeholder="记录该拓扑视图对应的演示重点、受众或展示范围"
+          />
+        </div>
+      </div>
+      <template #footer>
+        <div style="display: flex; justify-content: flex-end; gap: 8px">
+          <n-button @click="layoutModalVisible = false">取消</n-button>
+          <n-button type="primary" :loading="savingLayout" @click="submitLayoutModal">
+            {{ layoutModalMode === 'edit' ? '保存修改' : '保存当前拓扑' }}
+          </n-button>
+        </div>
+      </template>
+    </n-modal>
 
     <!-- Centered Link Bundle Details Modal -->
     <n-modal
@@ -580,6 +746,7 @@ import {
   NTag,
   NPopover,
   NCheckbox,
+  NInput,
   NRadioGroup,
   NRadioButton,
   NDropdown,
@@ -610,10 +777,14 @@ import {
   Copy,
   Trash2,
   Monitor,
-  ChevronDown
+  ChevronDown,
+  Bookmark,
+  Save,
+  Pencil,
+  Check
 } from 'lucide-vue-next'
 import { useWorkspaceStore } from '@/stores/workspace'
-import { api } from '@/api/client'
+import { api, CLIENT_ID } from '@/api/client'
 import CanvasAnnotationModal from '@/components/CanvasAnnotationModal.vue'
 import {
   CANVAS_THEMES,
@@ -635,7 +806,14 @@ import {
   saveCanvasPreferences,
   type CanvasPreferences
 } from '@/utils/canvas_theme'
-import type { CanvasAnnotation, CanvasAnnotationKind, DeviceInterface, ProjectDevice, ProjectLink } from '@/types/models'
+import type {
+  CanvasAnnotation,
+  CanvasAnnotationKind,
+  CanvasLayoutSummary,
+  DeviceInterface,
+  ProjectDevice,
+  ProjectLink
+} from '@/types/models'
 
 const message = useMessage()
 const dialog = useDialog()
@@ -717,10 +895,139 @@ const containerRef = ref<HTMLDivElement | null>(null)
 const searchSelectRef = ref<any>(null)
 
 const prefs = reactive<CanvasPreferences>(loadCanvasPreferences())
+let suppressPrefsSaveCount = 0
+let prefsLocalSaveTimer: ReturnType<typeof setTimeout> | null = null
+let prefsRemoteSaveTimer: ReturnType<typeof setTimeout> | null = null
+let pendingPrefsSave: Record<string, any> | null = null
+
+function serializeCanvasPrefsPayload(): Record<string, any> {
+  return {
+    nodeStyle: prefs.nodeStyle,
+    labelFields: { ...prefs.labelFields },
+    canvasTheme: prefs.canvasTheme,
+    customBgColor: prefs.customBgColor,
+    gridMode: prefs.gridMode,
+    showRoomFrames: prefs.showRoomFrames,
+    showDomainFrames: prefs.showDomainFrames,
+    showMiniMap: prefs.showMiniMap,
+    neighborHighlight: prefs.neighborHighlight,
+    frameGroupMode: prefs.frameGroupMode,
+    aggregateLinksMode: store.aggregateLinksMode
+  }
+}
+
+function applySavedCanvasPrefs(raw: Record<string, any> | null | undefined) {
+  if (!raw || typeof raw !== 'object') return
+  suppressPrefsSaveCount++
+  suppressNextDeviceSyncOnce()
+  try {
+    if (raw.nodeStyle === 'compact' || raw.nodeStyle === 'card') {
+      prefs.nodeStyle = raw.nodeStyle
+    }
+    if (raw.labelFields && typeof raw.labelFields === 'object') {
+      Object.assign(prefs.labelFields, {
+        hostname: raw.labelFields.hostname ?? prefs.labelFields.hostname,
+        model: raw.labelFields.model ?? prefs.labelFields.model,
+        location: raw.labelFields.location ?? prefs.labelFields.location,
+        ports: raw.labelFields.ports ?? prefs.labelFields.ports,
+        mgmt_ip: raw.labelFields.mgmt_ip ?? prefs.labelFields.mgmt_ip,
+        role: raw.labelFields.role ?? prefs.labelFields.role,
+        tier: raw.labelFields.tier ?? prefs.labelFields.tier,
+        status: raw.labelFields.status ?? prefs.labelFields.status
+      })
+    }
+    if (
+      raw.canvasTheme === 'light_grid' ||
+      raw.canvasTheme === 'pure_white' ||
+      raw.canvasTheme === 'eye_care' ||
+      raw.canvasTheme === 'dark_tech' ||
+      raw.canvasTheme === 'custom'
+    ) {
+      prefs.canvasTheme = raw.canvasTheme
+    }
+    if (typeof raw.customBgColor === 'string' && raw.customBgColor.trim()) {
+      prefs.customBgColor = raw.customBgColor
+    }
+    if (raw.gridMode === 'dot' || raw.gridMode === 'mesh' || raw.gridMode === 'none') {
+      prefs.gridMode = raw.gridMode
+    }
+    if (typeof raw.showRoomFrames === 'boolean') prefs.showRoomFrames = raw.showRoomFrames
+    if (typeof raw.showDomainFrames === 'boolean') prefs.showDomainFrames = raw.showDomainFrames
+    if (typeof raw.showMiniMap === 'boolean') prefs.showMiniMap = raw.showMiniMap
+    if (typeof raw.neighborHighlight === 'boolean') prefs.neighborHighlight = raw.neighborHighlight
+    if (
+      raw.frameGroupMode === 'room' ||
+      raw.frameGroupMode === 'region' ||
+      raw.frameGroupMode === 'region_room' ||
+      raw.frameGroupMode === 'room_only' ||
+      raw.frameGroupMode === 'tier'
+    ) {
+      prefs.frameGroupMode = raw.frameGroupMode
+    }
+    if (typeof raw.aggregateLinksMode === 'boolean') {
+      store.aggregateLinksMode = raw.aggregateLinksMode
+    }
+    saveCanvasPreferences(prefs)
+  } finally {
+    void nextTick().then(() => {
+      suppressPrefsSaveCount = Math.max(0, suppressPrefsSaveCount - 1)
+    })
+  }
+}
+
+function scheduleSaveCanvasPrefs() {
+  if (prefsLocalSaveTimer) clearTimeout(prefsLocalSaveTimer)
+  prefsLocalSaveTimer = setTimeout(() => {
+    prefsLocalSaveTimer = null
+    saveCanvasPreferences(prefs)
+  }, 150)
+
+  const pid = store.currentProject?.id
+  if (!pid) return
+  pendingPrefsSave = serializeCanvasPrefsPayload()
+  if (prefsRemoteSaveTimer) clearTimeout(prefsRemoteSaveTimer)
+  prefsRemoteSaveTimer = setTimeout(() => {
+    prefsRemoteSaveTimer = null
+    void flushPrefsNow(pid)
+  }, 300)
+}
+
+async function flushPrefsNow(explicitPid?: string, useKeepalive = false) {
+  if (prefsLocalSaveTimer) {
+    clearTimeout(prefsLocalSaveTimer)
+    prefsLocalSaveTimer = null
+    saveCanvasPreferences(prefs)
+  }
+  if (prefsRemoteSaveTimer) {
+    clearTimeout(prefsRemoteSaveTimer)
+    prefsRemoteSaveTimer = null
+  }
+  const pid = explicitPid || store.currentProject?.id
+  const payload = pendingPrefsSave
+  if (!pid || !payload) return
+  pendingPrefsSave = null
+  store.savedCanvasPrefs = payload
+  try {
+    if (useKeepalive && typeof fetch === 'function') {
+      void fetch(`/api/v1/projects/${encodeURIComponent(pid)}/canvas/prefs`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json', 'X-Client-ID': CLIENT_ID },
+        body: JSON.stringify(payload),
+        keepalive: true
+      })
+      return
+    }
+    await api.saveCanvasPrefs(pid, payload)
+  } catch {
+    // non-fatal visual preference sync error
+  }
+}
+
 watch(
-  prefs,
-  (val) => {
-    saveCanvasPreferences(val)
+  [prefs, () => store.aggregateLinksMode],
+  () => {
+    if (suppressPrefsSaveCount > 0) return
+    scheduleSaveCanvasPrefs()
   },
   { deep: true }
 )
@@ -735,14 +1042,31 @@ const usageFilter = ref<string>('')
 const canUndo = ref(false)
 const canRedo = ref(false)
 const viewportTick = ref(0)
+const saveStatus = ref<'idle' | 'saving' | 'saved'>('idle')
+let saveStatusTimer: ReturnType<typeof setTimeout> | null = null
 
 let graph: Graph | null = null
 let resizeObserver: ResizeObserver | null = null
 let posDebounceTimer: ReturnType<typeof setTimeout> | null = null
+let dirtyMoveCommitTimer: ReturnType<typeof setTimeout> | null = null
 let viewportDebounceTimer: ReturnType<typeof setTimeout> | null = null
 let restoredProjectId = ''
 let lastCleanedProjectId = ''
 const pendingPositions = new Map<string, { x: number; y: number }>()
+const pendingPrevPositions = new Map<string, { x: number; y: number }>()
+const dirtyMovedDeviceIds = new Map<string, any>()
+const dirtyMovedAnnotationIds = new Map<string, any>()
+let pendingViewportSave: { tx: number; ty: number; zoom: number } | null = null
+let activeFrameDrag: {
+  frameId: string
+  lastX: number
+  lastY: number
+  memberDeviceIds: string[]
+  childFrameIds: string[]
+  startDevicePositions: Map<string, { x: number; y: number }>
+  moved: boolean
+} | null = null
+let suppressPosHandler = false
 let isSyncingGraph = false
 // Counter instead of a single boolean: several async write-backs can be in flight
 // concurrently and each one must suppress exactly one store-driven resync tick.
@@ -750,6 +1074,8 @@ let suppressDeviceSyncCount = 0
 let dirtyGraphSync = false
 let lastCanvasSyncFingerprint = ''
 let cleanupMiniMapListeners: (() => void) | null = null
+const lastNodeHighlightSig = new Map<string, string>()
+const lastEdgeHighlightSig = new Map<string, string>()
 
 function suppressNextDeviceSyncOnce() {
   suppressDeviceSyncCount++
@@ -867,6 +1193,193 @@ const bundleDialogVisible = ref(false)
 const activeBundleTitle = ref('')
 const activeBundleLinks = ref<ProjectLink[]>([])
 const activeBundlePair = ref<{ a: string; b: string } | null>(null)
+
+const layoutPopoverVisible = ref(false)
+const layoutModalVisible = ref(false)
+const layoutModalMode = ref<'create' | 'edit'>('create')
+const editingLayoutId = ref('')
+const savingLayout = ref(false)
+const switchingLayoutId = ref('')
+const layoutForm = reactive({
+  name: '',
+  description: ''
+})
+
+const activeCanvasLayout = computed(
+  () => store.canvasLayouts.find((l) => l.id === store.activeCanvasLayoutId) || null
+)
+
+function formatLayoutTime(t?: string) {
+  if (!t) return '-'
+  return t.replace('T', ' ').slice(0, 16)
+}
+
+function getCurrentViewportSnapshot() {
+  if (!graph) return store.savedViewport
+  const tr = graph.translate()
+  const zoom = graph.zoom()
+  if (zoom < 0.1 || zoom > 5.0) return store.savedViewport
+  return {
+    tx: Math.round(tr.tx * 10) / 10,
+    ty: Math.round(tr.ty * 10) / 10,
+    zoom: Math.round(zoom * 1000) / 1000
+  }
+}
+
+function openSaveLayoutModal() {
+  layoutModalMode.value = 'create'
+  editingLayoutId.value = ''
+  layoutForm.name = ''
+  layoutForm.description = ''
+  layoutPopoverVisible.value = false
+  layoutModalVisible.value = true
+}
+
+function openEditLayoutModal(lay: CanvasLayoutSummary) {
+  layoutModalMode.value = 'edit'
+  editingLayoutId.value = lay.id
+  layoutForm.name = lay.name
+  layoutForm.description = lay.description || ''
+  layoutPopoverVisible.value = false
+  layoutModalVisible.value = true
+}
+
+async function submitLayoutModal() {
+  const pid = store.currentProject?.id
+  if (!pid) return
+  const name = layoutForm.name.trim()
+  if (!name) {
+    message.warning('请填写拓扑视图名称')
+    return
+  }
+  savingLayout.value = true
+  try {
+    if (layoutModalMode.value === 'edit' && editingLayoutId.value) {
+      const updated = await api.updateCanvasLayout(pid, editingLayoutId.value, {
+        name,
+        description: layoutForm.description.trim()
+      })
+      const idx = store.canvasLayouts.findIndex((x) => x.id === updated.id)
+      if (idx >= 0) store.canvasLayouts[idx] = updated
+      layoutModalVisible.value = false
+      message.success(`已更新拓扑视图「${updated.name}」`)
+    } else {
+      await flushPendingSaves()
+      const vp = getCurrentViewportSnapshot()
+      const prefsPayload = serializeCanvasPrefsPayload()
+      const saved = await api.saveCanvasLayout(pid, {
+        name,
+        description: layoutForm.description.trim(),
+        viewport: vp,
+        prefs: prefsPayload
+      })
+      store.canvasLayouts = [saved, ...store.canvasLayouts.filter((x) => x.id !== saved.id)]
+      store.activeCanvasLayoutId = saved.id
+      layoutModalVisible.value = false
+      message.success(`已保存当前拓扑视图「${saved.name}」`)
+    }
+  } catch (e: any) {
+    message.error(e?.message || '操作失败')
+  } finally {
+    savingLayout.value = false
+  }
+}
+
+async function overwriteCanvasLayout(lay: CanvasLayoutSummary) {
+  const pid = store.currentProject?.id
+  if (!pid) return
+  savingLayout.value = true
+  try {
+    await flushPendingSaves()
+    const updated = await api.updateCanvasLayout(pid, lay.id, {
+      update_snapshot: true,
+      viewport: getCurrentViewportSnapshot(),
+      prefs: serializeCanvasPrefsPayload()
+    })
+    store.canvasLayouts = [updated, ...store.canvasLayouts.filter((x) => x.id !== updated.id)]
+    store.activeCanvasLayoutId = updated.id
+    message.success(`已用当前画布更新视图「${updated.name}」`)
+  } catch (e: any) {
+    message.error(e?.message || '更新拓扑视图失败')
+  } finally {
+    savingLayout.value = false
+  }
+}
+
+async function switchToCanvasLayout(lay: CanvasLayoutSummary) {
+  const pid = store.currentProject?.id
+  if (!pid || switchingLayoutId.value) return
+  switchingLayoutId.value = lay.id
+  try {
+    await flushPendingSaves()
+    const res = await api.applyCanvasLayout(pid, lay.id)
+    if (res.prefs) {
+      applySavedCanvasPrefs(res.prefs)
+    }
+    const [devs, canvasState] = await Promise.all([api.listDevices(pid), api.getCanvasState(pid)])
+    suppressDeviceSyncCount++
+    try {
+      store.devices = devs || []
+      store.annotations = canvasState.annotations || []
+      store.savedViewport = res.viewport ?? canvasState.viewport ?? null
+      store.savedCanvasPrefs = res.prefs ?? canvasState.prefs ?? store.savedCanvasPrefs
+      store.canvasLayouts = canvasState.layouts || store.canvasLayouts
+      store.activeCanvasLayoutId = lay.id
+      store.selectedDeviceId = null
+      store.selectedDeviceIds = []
+      await nextTick()
+    } finally {
+      suppressDeviceSyncCount = Math.max(0, suppressDeviceSyncCount - 1)
+    }
+    restoredProjectId = pid
+    syncGraphFromStore()
+    if (graph) {
+      const vp = store.savedViewport
+      if (vp && vp.zoom >= 0.1) {
+        isSyncingGraph = true
+        try {
+          graph.zoomTo(vp.zoom)
+          graph.translate(vp.tx, vp.ty)
+        } finally {
+          isSyncingGraph = false
+        }
+      } else {
+        setTimeout(() => fitView(), 40)
+      }
+      viewportTick.value++
+    }
+    layoutPopoverVisible.value = false
+    const skipHint = res.skipped_devices > 0 ? `（跳过 ${res.skipped_devices} 台已删除设备）` : ''
+    message.success(`已切换至拓扑视图「${lay.name}」${skipHint}`)
+  } catch (e: any) {
+    message.error(e?.message || '切换拓扑视图失败')
+  } finally {
+    switchingLayoutId.value = ''
+  }
+}
+
+function confirmDeleteLayout(lay: CanvasLayoutSummary) {
+  const pid = store.currentProject?.id
+  if (!pid) return
+  dialog.warning({
+    title: '删除拓扑视图',
+    content: `确定删除已保存的拓扑视图「${lay.name}」吗？此操作仅删除视图快照，不会影响设备台账或连线。`,
+    positiveText: '确认删除',
+    negativeText: '取消',
+    onPositiveClick: async () => {
+      try {
+        await api.deleteCanvasLayout(pid, lay.id)
+        store.canvasLayouts = store.canvasLayouts.filter((x) => x.id !== lay.id)
+        if (store.activeCanvasLayoutId === lay.id) {
+          store.activeCanvasLayoutId = ''
+        }
+        message.success(`已删除拓扑视图「${lay.name}」`)
+      } catch (e: any) {
+        message.error(e?.message || '删除失败')
+      }
+    }
+  })
+}
 
 const annModalVisible = ref(false)
 const annModalKind = ref<CanvasAnnotationKind>('text')
@@ -1193,34 +1706,70 @@ function isSpaceKey(ev: KeyboardEvent): boolean {
   return ev.code === 'Space' || ev.key === ' '
 }
 
+function syncFrameInteractivity() {
+  if (!graph) return
+  const canInteract = interactionMode.value === 'select' && !spacePanActive.value
+  const pointerVal = canInteract ? 'auto' : 'none'
+  const cursorVal = canInteract ? 'move' : 'default'
+  const update = () => {
+    for (const node of graph!.getNodes()) {
+      const data = node.getData()
+      if (!data?.isDraggableFrame) continue
+      if (typeof node.setAttrs === 'function') {
+        node.setAttrs({
+          box: { style: { pointerEvents: pointerVal, cursor: cursorVal } },
+          title: { style: { pointerEvents: pointerVal, cursor: cursorVal } }
+        })
+      } else if (typeof node.attr === 'function') {
+        node.attr('box/style/pointerEvents', pointerVal)
+        node.attr('box/style/cursor', cursorVal)
+        node.attr('title/style/pointerEvents', pointerVal)
+        node.attr('title/style/cursor', cursorVal)
+      }
+    }
+  }
+  if (typeof graph.batchUpdate === 'function') {
+    graph.batchUpdate('sync-frame-interactivity', update)
+  } else {
+    update()
+  }
+}
+
 function applyGraphInteractionState() {
   if (!graph) return
-  if (interactionMode.value === 'box_select') {
-    if (spacePanActive.value) {
-      graph.disableRubberband?.()
-      graph.disableSelection?.()
-      graph.enablePanning()
-      setAllPortMagnetsOpacity(0)
-    } else {
-      graph.disablePanning()
-      graph.enableSelection?.()
-      graph.enableRubberband?.()
-    }
+  if (spacePanActive.value && (interactionMode.value === 'select' || interactionMode.value === 'box_select')) {
+    graph.disableRubberband?.()
+    graph.disableSelection?.()
+    graph.enablePanning()
+    setAllPortMagnetsOpacity(0)
+  } else if (interactionMode.value === 'box_select') {
+    graph.disablePanning()
+    graph.enableSelection?.()
+    graph.enableRubberband?.()
   } else {
     graph.disableRubberband?.()
     graph.enableSelection?.()
     graph.enablePanning()
   }
+  syncFrameInteractivity()
 }
 
 function setSpacePanActive(active: boolean) {
-  const next = active && interactionMode.value === 'box_select'
+  const next = active && (interactionMode.value === 'select' || interactionMode.value === 'box_select')
   if (spacePanActive.value === next) return
+  if (next && activeFrameDrag) {
+    if (activeFrameDrag.moved) finalizeFrameDrag()
+    else activeFrameDrag = null
+  }
   spacePanActive.value = next
   applyGraphInteractionState()
 }
 
 function setInteractionMode(mode: 'select' | 'box_select' | 'connect') {
+  if (activeFrameDrag) {
+    if (activeFrameDrag.moved) finalizeFrameDrag()
+    else activeFrameDrag = null
+  }
   interactionMode.value = mode
   spacePanActive.value = false
   hoveredConnectDeviceId.value = null
@@ -1300,7 +1849,7 @@ function categoryTheme(dev: ProjectDevice) {
   return { ...base, isLightBg: true }
 }
 
-function refreshNodeHighlights() {
+function refreshNodeHighlights(force = false) {
   if (!graph) return
   const isConnectMode = interactionMode.value === 'connect'
   const hoveredId = isConnectMode ? hoveredConnectDeviceId.value : null
@@ -1308,7 +1857,7 @@ function refreshNodeHighlights() {
   const selectedSet = new Set(store.selectedDeviceIds)
   if (store.selectedDeviceId) selectedSet.add(store.selectedDeviceId)
 
-  // D3 neighbor highlight set
+  // Neighbor highlight set
   let neighborSet: Set<string> | null = null
   const primaryId = store.selectedDeviceId
   if (prefs.neighborHighlight && primaryId) {
@@ -1319,113 +1868,145 @@ function refreshNodeHighlights() {
     }
   }
 
+  const devById = new Map(store.devices.map((d) => [d.id, d]))
   const defaultStrokeWidth = prefs.nodeStyle === 'compact' ? 1.8 : 1.6
 
-  for (const node of graph.getNodes()) {
-    const data = node.getData()
-    if (!data?.deviceId) continue
-    const dev = store.devices.find((d) => d.id === data.deviceId)
-    if (!dev) continue
-    const theme = categoryTheme(dev)
-    const isHoveredConnect = hoveredId === dev.id
-    const isActiveConnect = activeDevId === dev.id
-    const isSelected = selectedSet.has(dev.id)
+  const applyHighlights = () => {
+    for (const node of graph!.getNodes()) {
+      const data = node.getData()
+      if (!data?.deviceId) continue
+      const dev = devById.get(data.deviceId)
+      if (!dev) continue
+      const theme = categoryTheme(dev)
+      const isHoveredConnect = hoveredId === dev.id
+      const isActiveConnect = activeDevId === dev.id
+      const isSelected = selectedSet.has(dev.id)
+      const dimmed = neighborSet !== null && !neighborSet.has(dev.id) && !isHoveredConnect
 
-    if (isHoveredConnect) {
-      const isPendingSrc = pendingSrc.value?.deviceId === dev.id
-      const isFull = dev.total_ports > 0 && dev.used_ports >= dev.total_ports
-      if (isPendingSrc) {
-        node.attr('card/stroke', '#f59e0b')
-        node.attr('card/strokeWidth', 3.4)
-        node.attr('card/filter', 'drop-shadow(0 0 8px rgba(245, 158, 11, 0.5))')
-        node.attr('connectHalo', {
-          opacity: 1,
-          stroke: '#f59e0b',
-          fill: 'rgba(245, 158, 11, 0.18)',
-          strokeDasharray: ''
-        })
-      } else if (isFull) {
-        node.attr('card/stroke', '#ef4444')
-        node.attr('card/strokeWidth', 3.0)
-        node.attr('card/filter', 'drop-shadow(0 0 8px rgba(239, 68, 68, 0.42))')
-        node.attr('connectHalo', {
-          opacity: 1,
-          stroke: '#ef4444',
-          fill: 'rgba(239, 68, 68, 0.15)',
-          strokeDasharray: '5 3'
-        })
-      } else if (pendingSrc.value) {
-        node.attr('card/stroke', '#10b981')
-        node.attr('card/strokeWidth', 3.4)
-        node.attr('card/filter', 'drop-shadow(0 0 10px rgba(16, 185, 129, 0.52))')
-        node.attr('connectHalo', {
-          opacity: 1,
-          stroke: '#10b981',
-          fill: 'rgba(16, 185, 129, 0.18)',
-          strokeDasharray: '6 3'
-        })
-      } else {
-        node.attr('card/stroke', '#2563eb')
-        node.attr('card/strokeWidth', 3.2)
-        node.attr('card/filter', 'drop-shadow(0 0 9px rgba(37, 99, 235, 0.48))')
-        node.attr('connectHalo', {
-          opacity: 1,
-          stroke: '#2563eb',
-          fill: 'rgba(37, 99, 235, 0.16)',
-          strokeDasharray: ''
-        })
+      let modeKey = 'normal'
+      if (isHoveredConnect) {
+        const isPendingSrc = pendingSrc.value?.deviceId === dev.id
+        const isFull = dev.total_ports > 0 && dev.used_ports >= dev.total_ports
+        modeKey = isPendingSrc ? 'hover-src' : isFull ? 'hover-full' : pendingSrc.value ? 'hover-dst' : 'hover-cand'
+      } else if (isActiveConnect) {
+        modeKey = 'active-connect'
+      } else if (isSelected) {
+        modeKey = 'selected'
       }
-    } else if (isActiveConnect) {
-      node.attr('card/stroke', '#f59e0b')
-      node.attr('card/strokeWidth', 3.2)
-      node.attr('card/filter', 'drop-shadow(0 0 6px rgba(245, 158, 11, 0.35))')
-      node.attr('connectHalo', {
-        opacity: 0.75,
-        stroke: '#f59e0b',
-        fill: 'rgba(245, 158, 11, 0.10)',
-        strokeDasharray: ''
-      })
-    } else if (isSelected) {
-      node.attr('card/stroke', '#f59e0b')
-      node.attr('card/strokeWidth', 3.2)
-      node.attr('card/filter', 'none')
-      node.attr('connectHalo', { opacity: 0 })
-    } else {
-      node.attr('card/stroke', theme.border)
-      node.attr('card/strokeWidth', defaultStrokeWidth)
-      node.attr('card/filter', 'none')
-      node.attr('connectHalo', { opacity: 0 })
+      const sig = `${modeKey}|${dimmed ? 1 : 0}|${theme.border}|${defaultStrokeWidth}`
+      if (!force && lastNodeHighlightSig.get(dev.id) === sig) {
+        continue
+      }
+      lastNodeHighlightSig.set(dev.id, sig)
+
+      if (isHoveredConnect) {
+        const isPendingSrc = pendingSrc.value?.deviceId === dev.id
+        const isFull = dev.total_ports > 0 && dev.used_ports >= dev.total_ports
+        if (isPendingSrc) {
+          node.attr('card/stroke', '#f59e0b')
+          node.attr('card/strokeWidth', 3.4)
+          node.attr('card/filter', 'drop-shadow(0 0 8px rgba(245, 158, 11, 0.5))')
+          node.attr('connectHalo', {
+            opacity: 1,
+            stroke: '#f59e0b',
+            fill: 'rgba(245, 158, 11, 0.18)',
+            strokeDasharray: ''
+          })
+        } else if (isFull) {
+          node.attr('card/stroke', '#ef4444')
+          node.attr('card/strokeWidth', 3.0)
+          node.attr('card/filter', 'drop-shadow(0 0 8px rgba(239, 68, 68, 0.42))')
+          node.attr('connectHalo', {
+            opacity: 1,
+            stroke: '#ef4444',
+            fill: 'rgba(239, 68, 68, 0.15)',
+            strokeDasharray: '5 3'
+          })
+        } else if (pendingSrc.value) {
+          node.attr('card/stroke', '#10b981')
+          node.attr('card/strokeWidth', 3.4)
+          node.attr('card/filter', 'drop-shadow(0 0 10px rgba(16, 185, 129, 0.52))')
+          node.attr('connectHalo', {
+            opacity: 1,
+            stroke: '#10b981',
+            fill: 'rgba(16, 185, 129, 0.18)',
+            strokeDasharray: '6 3'
+          })
+        } else {
+          node.attr('card/stroke', '#2563eb')
+          node.attr('card/strokeWidth', 3.2)
+          node.attr('card/filter', 'drop-shadow(0 0 9px rgba(37, 99, 235, 0.48))')
+          node.attr('connectHalo', {
+            opacity: 1,
+            stroke: '#2563eb',
+            fill: 'rgba(37, 99, 235, 0.16)',
+            strokeDasharray: ''
+          })
+        }
+      } else if (isActiveConnect) {
+        node.attr('card/stroke', '#f59e0b')
+        node.attr('card/strokeWidth', 3.2)
+        node.attr('card/filter', 'drop-shadow(0 0 6px rgba(245, 158, 11, 0.35))')
+        node.attr('connectHalo', {
+          opacity: 0.75,
+          stroke: '#f59e0b',
+          fill: 'rgba(245, 158, 11, 0.10)',
+          strokeDasharray: ''
+        })
+      } else if (isSelected) {
+        node.attr('card/stroke', '#f59e0b')
+        node.attr('card/strokeWidth', 3.2)
+        node.attr('card/filter', 'none')
+        node.attr('connectHalo', { opacity: 0 })
+      } else {
+        node.attr('card/stroke', theme.border)
+        node.attr('card/strokeWidth', defaultStrokeWidth)
+        node.attr('card/filter', 'none')
+        node.attr('connectHalo', { opacity: 0 })
+      }
+
+      node.attr('.', { opacity: dimmed ? 0.22 : 1 })
     }
 
-    const dimmed = neighborSet !== null && !neighborSet.has(dev.id) && !isHoveredConnect
-    node.attr('.', { opacity: dimmed ? 0.22 : 1 })
+    for (const edge of graph!.getEdges()) {
+      const edata = edge.getData()
+      let nextOpacity = 1
+      if (edata?.isSchematic) {
+        const linkedId = edata?.linkedDeviceId || ''
+        let schDimmed = false
+        if (neighborSet !== null && primaryId && linkedId) {
+          schDimmed = !neighborSet.has(linkedId)
+        }
+        if (usageFilter.value) {
+          schDimmed = true
+        }
+        nextOpacity = schDimmed ? 0.16 : 1
+      } else {
+        const srcId = edata?.nodeA
+        const dstId = edata?.nodeB
+        let edgeDimmed = false
+        if (neighborSet !== null && primaryId) {
+          edgeDimmed = srcId !== primaryId && dstId !== primaryId
+        }
+        if (usageFilter.value) {
+          const matchUsage = usageFilter.value === 'cross_room' ? edata?.isCrossRoom : edata?.usage === usageFilter.value
+          if (!matchUsage) edgeDimmed = true
+        }
+        nextOpacity = edgeDimmed ? 0.16 : 1
+      }
+      const edgeSig = String(nextOpacity)
+      if (!force && lastEdgeHighlightSig.get(edge.id) === edgeSig) {
+        continue
+      }
+      lastEdgeHighlightSig.set(edge.id, edgeSig)
+      edge.attr('line/opacity', nextOpacity)
+    }
   }
 
-  for (const edge of graph.getEdges()) {
-    const edata = edge.getData()
-    if (edata?.isSchematic) {
-      const linkedId = edata?.linkedDeviceId || ''
-      let schDimmed = false
-      if (neighborSet !== null && primaryId && linkedId) {
-        schDimmed = !neighborSet.has(linkedId)
-      }
-      if (usageFilter.value) {
-        schDimmed = true
-      }
-      edge.attr('line/opacity', schDimmed ? 0.16 : 1)
-      continue
-    }
-    const srcId = edata?.nodeA
-    const dstId = edata?.nodeB
-    let edgeDimmed = false
-    if (neighborSet !== null && primaryId) {
-      edgeDimmed = srcId !== primaryId && dstId !== primaryId
-    }
-    if (usageFilter.value) {
-      const matchUsage = usageFilter.value === 'cross_room' ? edata?.isCrossRoom : edata?.usage === usageFilter.value
-      if (!matchUsage) edgeDimmed = true
-    }
-    edge.attr('line/opacity', edgeDimmed ? 0.16 : 1)
+  if (typeof graph.batchUpdate === 'function') {
+    graph.batchUpdate('refresh-highlights', applyHighlights)
+  } else {
+    applyHighlights()
   }
 }
 
@@ -1591,13 +2172,14 @@ function onGlobalKeyDown(ev: KeyboardEvent) {
 
   if (
     isSpaceKey(ev) &&
-    interactionMode.value === 'box_select' &&
+    (interactionMode.value === 'select' || interactionMode.value === 'box_select') &&
     !ev.ctrlKey &&
     !ev.metaKey &&
     !ev.altKey &&
     !ev.isComposing &&
     !annModalVisible.value &&
-    !bundleDialogVisible.value
+    !bundleDialogVisible.value &&
+    !layoutModalVisible.value
   ) {
     ev.preventDefault()
     if (target && target.tagName === 'BUTTON') {
@@ -1678,6 +2260,10 @@ function onGlobalKeyUp(ev: KeyboardEvent) {
 }
 
 function onWindowBlur() {
+  if (activeFrameDrag) {
+    if (activeFrameDrag.moved) finalizeFrameDrag()
+    else activeFrameDrag = null
+  }
   if (spacePanActive.value) {
     setSpacePanActive(false)
   }
@@ -1769,7 +2355,14 @@ function initGraph() {
       maxScale: 2.5
     },
     interacting: {
-      nodeMovable: () => interactionMode.value !== 'connect' && !spacePanActive.value
+      nodeMovable: (cellView?: any) => {
+        if (interactionMode.value === 'connect' || spacePanActive.value) return false
+        const data = cellView?.cell?.getData?.()
+        if (data?.isRoomFrame) {
+          return Boolean(data.isDraggableFrame) && interactionMode.value === 'select'
+        }
+        return true
+      }
     },
     connecting: {
       allowBlank: false,
@@ -1860,10 +2453,35 @@ function initGraph() {
     setNodeMagnetsOpacity(node, 0)
   })
 
+  graph.on('node:mousedown', ({ node }) => {
+    if (isSyncingGraph || spacePanActive.value) return
+    if (interactionMode.value !== 'select') return
+    const data = node.getData()
+    if (data?.isDraggableFrame) {
+      beginFrameDrag(node)
+    }
+  })
+
   graph.on('node:click', ({ node }) => {
     if (spacePanActive.value) return
     closeContextMenu()
     const data = node.getData()
+    if (data?.isRoomFrame) {
+      if (activeFrameDrag?.frameId === node.id && !activeFrameDrag.moved) {
+        activeFrameDrag = null
+        if (portPicker.visible) {
+          closePortPicker()
+          return
+        }
+        void store.closeInspector().then((ok) => {
+          if (!ok) return
+          store.selectedDeviceId = null
+          store.selectedDeviceIds = []
+          refreshNodeHighlights()
+        })
+      }
+      return
+    }
     if (data?.annotationId) return
     if (!data?.deviceId) return
     if (interactionMode.value === 'connect') {
@@ -1908,6 +2526,8 @@ function initGraph() {
       openContextMenuAt(e.clientX, e.clientY, 'device', data.deviceId)
     } else if (data?.annotationId) {
       openContextMenuAt(e.clientX, e.clientY, 'annotation', data.annotationId)
+    } else if (data?.isRoomFrame) {
+      openContextMenuAt(e.clientX, e.clientY, 'blank')
     }
   })
 
@@ -1950,51 +2570,90 @@ function initGraph() {
     scheduleSaveViewport()
   })
 
-  graph.on('node:change:position', ({ node }) => {
-    if (isSyncingGraph) return
+  graph.on('node:change:position', ({ node, previous }: any) => {
+    if (isSyncingGraph || suppressPosHandler) return
     const data = node.getData()
+    if (data?.isDraggableFrame && interactionMode.value === 'select' && !spacePanActive.value) {
+      if (!activeFrameDrag || activeFrameDrag.frameId !== node.id) {
+        const initPos =
+          previous && Number.isFinite(previous.x) && Number.isFinite(previous.y)
+            ? { x: previous.x, y: previous.y }
+            : undefined
+        beginFrameDrag(node, initPos)
+      }
+      if (!activeFrameDrag) return
+      const pos = node.getPosition()
+      const dx = pos.x - activeFrameDrag.lastX
+      const dy = pos.y - activeFrameDrag.lastY
+      if (dx === 0 && dy === 0) return
+
+      if (!activeFrameDrag.moved) {
+        graph?.cleanSelection?.()
+      }
+      activeFrameDrag.lastX = pos.x
+      activeFrameDrag.lastY = pos.y
+      activeFrameDrag.moved = true
+
+      isSyncingGraph = true
+      try {
+        const translateGroup = () => {
+          for (const devId of activeFrameDrag!.memberDeviceIds) {
+            const devNode = graph?.getCellById(devId)
+            if (devNode && devNode.isNode()) {
+              const dp = devNode.getPosition()
+              devNode.position(dp.x + dx, dp.y + dy)
+            }
+          }
+          for (const childFrameId of activeFrameDrag!.childFrameIds) {
+            const childFrame = graph?.getCellById(childFrameId)
+            if (childFrame && childFrame.isNode()) {
+              const fp = childFrame.getPosition()
+              childFrame.position(fp.x + dx, fp.y + dy)
+            }
+          }
+        }
+        if (typeof graph?.batchUpdate === 'function') {
+          graph.batchUpdate('drag-frame-group', translateGroup)
+        } else {
+          translateGroup()
+        }
+      } finally {
+        isSyncingGraph = false
+      }
+      return
+    }
     if (data?.deviceId) {
+      dirtyMovedDeviceIds.set(data.deviceId, node)
       updateParallelEdgesForNode(node)
+      scheduleDirtyMoveCommit()
+    } else if (data?.annotationId) {
+      dirtyMovedAnnotationIds.set(data.annotationId, node)
+      scheduleDirtyMoveCommit()
     }
   })
 
   graph.on('node:moved', ({ node }) => {
     if (isSyncingGraph) return
     const data = node.getData()
-    if (data?.annotationId && store.currentProject) {
-      const ann = store.annotations.find((a) => a.id === data.annotationId)
-      if (ann) {
-        const prevX = ann.x
-        const prevY = ann.y
-        const pos = node.getPosition()
-        void api
-          .updateAnnotation(store.currentProject.id, ann.id, {
-            x: Math.round(pos.x),
-            y: Math.round(pos.y)
-          })
-          .then((updated) => {
-            suppressNextDeviceSyncOnce()
-            const idx = store.annotations.findIndex((x) => x.id === updated.id)
-            if (idx >= 0) store.annotations[idx] = updated
-          })
-          .catch((e: any) => {
-            isSyncingGraph = true
-            try {
-              node.position(prevX, prevY)
-            } finally {
-              isSyncingGraph = false
-            }
-            message.error(`保存标注坐标失败: ${e?.message || '未知错误'}`)
-          })
-      }
+    if (data?.isDraggableFrame) {
+      finalizeFrameDrag()
+      return
+    }
+    if (data?.annotationId) {
+      dirtyMovedAnnotationIds.set(data.annotationId, node)
+      commitDirtyMovedNodes(false)
       return
     }
     if (!data?.deviceId) return
-    const pos = node.getPosition()
-    pendingPositions.set(data.deviceId, { x: Math.round(pos.x), y: Math.round(pos.y) })
-    renderFrameOverlays()
-    scheduleFlushPositions()
-    viewportTick.value++
+    dirtyMovedDeviceIds.set(data.deviceId, node)
+    commitDirtyMovedNodes(false)
+  })
+
+  // Selection plugin drags (already-selected node or multi-selected group) emit box:mouseup
+  // instead of node:moved, so commit all moved nodes on box:mouseup as well.
+  graph.on('box:mouseup', () => {
+    if (isSyncingGraph) return
+    commitDirtyMovedNodes(false)
   })
 
   graph.on('edge:connected', ({ edge }) => {
@@ -2056,17 +2715,211 @@ function initGraph() {
   syncGraphFromStore()
 }
 
-async function flushPositionsNow() {
+function beginFrameDrag(node: any, initialPos?: { x: number; y: number }) {
+  if (!graph) return
+  const data = node.getData()
+  if (!data?.isDraggableFrame) return
+
+  const rawIds: string[] = Array.isArray(data.memberDeviceIds) ? data.memberDeviceIds : []
+  const memberDeviceIds: string[] = []
+  const memberSet = new Set<string>()
+  const startDevicePositions = new Map<string, { x: number; y: number }>()
+
+  for (const devId of rawIds) {
+    if (memberSet.has(devId)) continue
+    const cell = graph.getCellById(devId)
+    if (cell && cell.isNode()) {
+      memberSet.add(devId)
+      memberDeviceIds.push(devId)
+      const p = cell.getPosition()
+      startDevicePositions.set(devId, { x: p.x, y: p.y })
+    }
+  }
+
+  const childFrameIds: string[] = []
+  for (const other of graph.getNodes()) {
+    if (other.id === node.id) continue
+    const od = other.getData()
+    if (!od?.isRoomFrame) continue
+    const otherMembers: string[] = Array.isArray(od.memberDeviceIds) ? od.memberDeviceIds : []
+    if (otherMembers.length > 0 && otherMembers.every((id) => memberSet.has(id))) {
+      childFrameIds.push(other.id)
+    }
+  }
+
+  const pos = initialPos || node.getPosition()
+  activeFrameDrag = {
+    frameId: node.id,
+    lastX: pos.x,
+    lastY: pos.y,
+    memberDeviceIds,
+    childFrameIds,
+    startDevicePositions,
+    moved: false
+  }
+}
+
+function finalizeFrameDrag() {
+  if (!activeFrameDrag) return
+  const drag = activeFrameDrag
+  activeFrameDrag = null
+  if (!drag.moved || !graph || drag.memberDeviceIds.length === 0) return
+
+  const finalPositions = new Map<string, { x: number; y: number }>()
+  for (const devId of drag.memberDeviceIds) {
+    const devNode = graph.getCellById(devId)
+    if (devNode && devNode.isNode()) {
+      const p = devNode.getPosition()
+      finalPositions.set(devId, { x: Math.round(p.x), y: Math.round(p.y) })
+    }
+  }
+
+  // Record a single undoable History batch moving all member devices from start -> final
+  isSyncingGraph = true
+  try {
+    for (const [devId, sp] of drag.startDevicePositions.entries()) {
+      const devNode = graph.getCellById(devId)
+      if (devNode && devNode.isNode()) {
+        devNode.position(sp.x, sp.y)
+      }
+    }
+  } finally {
+    isSyncingGraph = false
+  }
+
+  suppressPosHandler = true
+  try {
+    const applyFinal = () => {
+      for (const [devId, fp] of finalPositions.entries()) {
+        const devNode = graph?.getCellById(devId)
+        if (devNode && devNode.isNode()) {
+          devNode.position(fp.x, fp.y)
+        }
+      }
+    }
+    if (typeof graph.batchUpdate === 'function') {
+      graph.batchUpdate('frame-drag-commit', applyFinal)
+    } else {
+      applyFinal()
+    }
+  } finally {
+    suppressPosHandler = false
+  }
+
+  for (const devId of drag.memberDeviceIds) {
+    const devNode = graph.getCellById(devId)
+    if (devNode && devNode.isNode()) {
+      updateParallelEdgesForNode(devNode)
+      dirtyMovedDeviceIds.set(devId, devNode)
+    }
+  }
+  commitDirtyMovedNodes(false)
+  updateUndoRedoFlags()
+}
+
+function scheduleDirtyMoveCommit() {
+  if (dirtyMoveCommitTimer) clearTimeout(dirtyMoveCommitTimer)
+  dirtyMoveCommitTimer = setTimeout(() => {
+    dirtyMoveCommitTimer = null
+    commitDirtyMovedNodes(false)
+  }, 350)
+}
+
+function commitDirtyMovedNodes(immediate = false) {
+  if (dirtyMoveCommitTimer) {
+    clearTimeout(dirtyMoveCommitTimer)
+    dirtyMoveCommitTimer = null
+  }
+  if (!graph) return
+
+  const pid = store.currentProject?.id
+  const movedDevPatches: { id: string; canvas_x: number; canvas_y: number }[] = []
+
+  if (dirtyMovedDeviceIds.size > 0) {
+    const devById = new Map(store.devices.map((d) => [d.id, d]))
+    for (const [devId, evNode] of dirtyMovedDeviceIds.entries()) {
+      const cell = evNode || graph.getCellById(devId)
+      if (!cell || (typeof cell.isNode === 'function' && !cell.isNode())) continue
+      const pos = cell.getPosition()
+      const rx = Math.round(pos.x)
+      const ry = Math.round(pos.y)
+      const dev = devById.get(devId)
+      if (dev && !pendingPrevPositions.has(devId)) {
+        pendingPrevPositions.set(devId, { x: dev.canvas_x, y: dev.canvas_y })
+      }
+      pendingPositions.set(devId, { x: rx, y: ry })
+      movedDevPatches.push({ id: devId, canvas_x: rx, canvas_y: ry })
+    }
+    dirtyMovedDeviceIds.clear()
+  }
+
+  if (movedDevPatches.length > 0) {
+    updateStorePositionsSilently(movedDevPatches)
+  }
+
+  if (dirtyMovedAnnotationIds.size > 0 && pid) {
+    const annEntries = Array.from(dirtyMovedAnnotationIds.entries())
+    dirtyMovedAnnotationIds.clear()
+    for (const [annId, evNode] of annEntries) {
+      const ann = store.annotations.find((a) => a.id === annId)
+      const cell = evNode || graph.getCellById(`ann_node_${annId}`)
+      if (!ann || !cell || (typeof cell.isNode === 'function' && !cell.isNode())) continue
+      const pos = cell.getPosition()
+      const rx = Math.round(pos.x)
+      const ry = Math.round(pos.y)
+      if (Math.round(ann.x) === rx && Math.round(ann.y) === ry) continue
+      const prevX = ann.x
+      const prevY = ann.y
+      void api
+        .updateAnnotation(pid, ann.id, { x: rx, y: ry })
+        .then((updated) => {
+          suppressNextDeviceSyncOnce()
+          const idx = store.annotations.findIndex((x) => x.id === updated.id)
+          if (idx >= 0) store.annotations[idx] = updated
+        })
+        .catch((e: any) => {
+          if (graph) {
+            isSyncingGraph = true
+            try {
+              cell.position(prevX, prevY)
+            } finally {
+              isSyncingGraph = false
+            }
+          }
+          message.error(`保存标注坐标失败: ${e?.message || '未知错误'}`)
+        })
+    }
+  } else {
+    dirtyMovedAnnotationIds.clear()
+  }
+
+  if (movedDevPatches.length > 0) {
+    renderFrameOverlays()
+    viewportTick.value++
+    if (!immediate) {
+      scheduleFlushPositions()
+    }
+  }
+}
+
+async function flushPositionsNow(explicitPid?: string, useKeepalive = false) {
+  commitDirtyMovedNodes(true)
   if (posDebounceTimer) {
     clearTimeout(posDebounceTimer)
     posDebounceTimer = null
   }
-  if (!store.currentProject || pendingPositions.size === 0) return
+  const pid = explicitPid || store.currentProject?.id
+  if (!pid || pendingPositions.size === 0) return
+
   const prevPositions = new Map<string, { x: number; y: number }>()
+  const devById = new Map(store.devices.map((x) => [x.id, x]))
   const patches = Array.from(pendingPositions.entries()).map(([id, p]) => {
-    const dev = store.devices.find((x) => x.id === id)
-    if (dev) {
-      prevPositions.set(id, { x: dev.canvas_x, y: dev.canvas_y })
+    const prev = pendingPrevPositions.get(id)
+    if (prev) {
+      prevPositions.set(id, prev)
+    } else {
+      const dev = devById.get(id)
+      if (dev) prevPositions.set(id, { x: dev.canvas_x, y: dev.canvas_y })
     }
     return {
       id,
@@ -2076,10 +2929,38 @@ async function flushPositionsNow() {
     }
   })
   pendingPositions.clear()
+  pendingPrevPositions.clear()
+
+  if (useKeepalive && typeof fetch === 'function') {
+    try {
+      void fetch(`/api/v1/projects/${encodeURIComponent(pid)}/devices/positions`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json', 'X-Client-ID': CLIENT_ID },
+        body: JSON.stringify({ positions: patches }),
+        keepalive: true
+      })
+    } catch {
+      // ignore keepalive failure on unload
+    }
+    return
+  }
+
+  if (saveStatusTimer) {
+    clearTimeout(saveStatusTimer)
+    saveStatusTimer = null
+  }
+  saveStatus.value = 'saving'
+
   try {
-    await api.patchPositions(store.currentProject.id, patches)
+    await api.patchPositions(pid, patches)
     updateStorePositionsSilently(patches)
+    saveStatus.value = 'saved'
+    saveStatusTimer = setTimeout(() => {
+      saveStatusTimer = null
+      if (saveStatus.value === 'saved') saveStatus.value = 'idle'
+    }, 1800)
   } catch (e: any) {
+    saveStatus.value = 'idle'
     if (graph) {
       isSyncingGraph = true
       try {
@@ -2093,6 +2974,14 @@ async function flushPositionsNow() {
             }
           }
         })
+        updateStorePositionsSilently(
+          patches
+            .map((pt) => {
+              const prev = prevPositions.get(pt.id)
+              return prev ? { id: pt.id, canvas_x: prev.x, canvas_y: prev.y } : null
+            })
+            .filter((x): x is { id: string; canvas_x: number; canvas_y: number } => Boolean(x))
+        )
         renderFrameOverlays()
         viewportTick.value++
       } finally {
@@ -2107,24 +2996,60 @@ function scheduleFlushPositions() {
   if (posDebounceTimer) clearTimeout(posDebounceTimer)
   posDebounceTimer = setTimeout(() => {
     void flushPositionsNow()
-  }, 300)
+  }, 180)
 }
 
 function scheduleSaveViewport() {
   if (isSyncingGraph || !graph || !store.currentProject) return
+  const tr = graph.translate()
+  const zoom = graph.zoom()
+  if (zoom >= 0.1 && zoom <= 5.0) {
+    pendingViewportSave = {
+      tx: Math.round(tr.tx * 10) / 10,
+      ty: Math.round(tr.ty * 10) / 10,
+      zoom: Math.round(zoom * 1000) / 1000
+    }
+  }
   if (viewportDebounceTimer) clearTimeout(viewportDebounceTimer)
   viewportDebounceTimer = setTimeout(() => {
-    if (!graph || !store.currentProject) return
-    const tr = graph.translate()
-    const zoom = graph.zoom()
-    if (zoom >= 0.1 && zoom <= 5.0) {
-      void api.saveCanvasViewport(store.currentProject.id, {
-        tx: Math.round(tr.tx * 10) / 10,
-        ty: Math.round(tr.ty * 10) / 10,
-        zoom: Math.round(zoom * 1000) / 1000
+    viewportDebounceTimer = null
+    void flushViewportNow()
+  }, 450)
+}
+
+async function flushViewportNow(explicitPid?: string, useKeepalive = false) {
+  if (viewportDebounceTimer) {
+    clearTimeout(viewportDebounceTimer)
+    viewportDebounceTimer = null
+  }
+  const pid = explicitPid || store.currentProject?.id
+  const vp = pendingViewportSave
+  if (!pid || !vp || vp.zoom < 0.1 || vp.zoom > 5.0) return
+  pendingViewportSave = null
+  store.savedViewport = vp
+  try {
+    if (useKeepalive && typeof fetch === 'function') {
+      void fetch(`/api/v1/projects/${encodeURIComponent(pid)}/canvas/viewport`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json', 'X-Client-ID': CLIENT_ID },
+        body: JSON.stringify(vp),
+        keepalive: true
       })
+      return
     }
-  }, 600)
+    await api.saveCanvasViewport(pid, vp)
+  } catch {
+    // non-fatal viewport persistence error
+  }
+}
+
+async function flushPendingSaves(useKeepalive = false, explicitPid?: string) {
+  const pid = explicitPid || store.currentProject?.id
+  await Promise.all([
+    flushPositionsNow(pid, useKeepalive),
+    flushViewportNow(pid, useKeepalive),
+    flushPrefsNow(pid, useKeepalive)
+  ])
 }
 
 async function alignSelectedNodes(mode: 'left' | 'centerH' | 'right' | 'top' | 'centerV' | 'bottom') {
@@ -2567,18 +3492,21 @@ function updateParallelEdgesForNode(node: any) {
   const connected = graph.getConnectedEdges(node)
   if (!connected.length) return
 
-  const pairKeys = new Set<string>()
+  const byPairKey = new Map<string, Edge[]>()
   for (const edge of connected) {
     const pk = edge.getData()?.pairKey
-    if (pk) pairKeys.add(pk)
+    if (!pk) continue
+    let arr = byPairKey.get(pk)
+    if (!arr) {
+      arr = []
+      byPairKey.set(pk, arr)
+    }
+    arr.push(edge)
   }
-  if (pairKeys.size === 0) return
+  if (byPairKey.size === 0) return
 
-  const allEdges = graph.getEdges()
   graph.batchUpdate('drag-parallel-edges', () => {
-    for (const pk of pairKeys) {
-      const group: Edge[] = allEdges.filter((e) => e.getData()?.pairKey === pk)
-      if (!group.length) continue
+    for (const group of byPairKey.values()) {
       group.sort((a, b) => (a.getData()?.pairIdx ?? 0) - (b.getData()?.pairIdx ?? 0))
 
       const firstData = group[0].getData()
@@ -2618,133 +3546,152 @@ function updateParallelEdgesForNode(node: any) {
   })
 }
 
-function addDeviceNodeToGraph(dev: ProjectDevice, isSelected: boolean) {
-  if (!graph) return
-  const theme = categoryTheme(dev)
-  const canvasTh = themeColors.value
+const COMPACT_NODE_MARKUP: any[] = [
+  { tagName: 'rect', selector: 'connectHalo' },
+  { tagName: 'rect', selector: 'card' },
+  { tagName: 'rect', selector: 'accentStrip' },
+  { tagName: 'text', selector: 'codeText' },
+  { tagName: 'circle', selector: 'conflictDot' },
+  { tagName: 'rect', selector: 'portTrack' },
+  { tagName: 'rect', selector: 'portBar' },
+  { tagName: 'text', selector: 'extLine0' },
+  { tagName: 'text', selector: 'extLine1' },
+  { tagName: 'text', selector: 'extLine2' }
+]
+
+const CARD_NODE_MARKUP: any[] = [
+  { tagName: 'rect', selector: 'connectHalo' },
+  { tagName: 'rect', selector: 'card' },
+  { tagName: 'rect', selector: 'headerBar' },
+  { tagName: 'text', selector: 'badgeText' },
+  { tagName: 'text', selector: 'locText' },
+  { tagName: 'text', selector: 'hostText' },
+  { tagName: 'text', selector: 'subText' },
+  { tagName: 'text', selector: 'extraText' },
+  { tagName: 'rect', selector: 'portTrack' },
+  { tagName: 'rect', selector: 'portBar' }
+]
+
+function buildCompactNodeAttrs(
+  dev: ProjectDevice,
+  theme: ReturnType<typeof categoryTheme>,
+  canvasTh: ReturnType<typeof resolveCanvasTheme>,
+  isSelected: boolean
+): Record<string, any> {
+  const isDashedStatus = dev.status === 'reused' || dev.status === 'relocated' || dev.status === 'retired'
+  const portRatio = dev.total_ports > 0 ? Math.min(1, dev.used_ports / dev.total_ports) : 0
+  const barColor = portRatio >= 0.9 ? '#ef4444' : portRatio >= 0.6 ? '#f59e0b' : '#22c55e'
+  const extLines = buildCompactExternalLines(dev, prefs.labelFields)
+  const shortCode = deviceShortCode(dev)
+  const barMaxW = COMPACT_ICON_W - 14
+  const barFillW = Math.max(portRatio > 0 ? 4 : 0, Math.round(barMaxW * portRatio))
+
+  const attrs: Record<string, any> = {
+    connectHalo: {
+      x: -6,
+      y: -6,
+      width: COMPACT_ICON_W + 12,
+      height: COMPACT_ICON_H + 12,
+      rx: 14,
+      ry: 14,
+      fill: 'rgba(37, 99, 235, 0.16)',
+      stroke: '#2563eb',
+      strokeWidth: 2.2,
+      opacity: 0,
+      style: { pointerEvents: 'none' }
+    },
+    card: {
+      width: COMPACT_ICON_W,
+      height: COMPACT_ICON_H,
+      rx: 10,
+      ry: 10,
+      fill: theme.bg,
+      stroke: isSelected ? '#f59e0b' : theme.border,
+      strokeWidth: isSelected ? 3.2 : 1.8,
+      strokeDasharray: isDashedStatus ? '6 3' : ''
+    },
+    accentStrip: {
+      x: 1.5,
+      y: 1.5,
+      width: COMPACT_ICON_W - 3,
+      height: 7,
+      rx: 6,
+      ry: 6,
+      fill: theme.header
+    },
+    codeText: {
+      text: shortCode,
+      refX: 0.5,
+      refY: prefs.labelFields.ports ? 26 : 29,
+      textAnchor: 'middle',
+      textVerticalAnchor: 'middle',
+      fill: theme.isLightBg ? theme.textDark : '#ffffff',
+      fontSize: shortCode.length >= 3 ? 15 : 17,
+      fontWeight: 800,
+      fontFamily: 'Consolas, Microsoft YaHei, sans-serif'
+    },
+    conflictDot: {
+      cx: COMPACT_ICON_W - 9,
+      cy: 14,
+      r: 4,
+      fill: '#ef4444',
+      stroke: '#ffffff',
+      strokeWidth: 1.2,
+      display: dev.u_conflict ? '' : 'none'
+    },
+    portTrack: {
+      x: 7,
+      y: COMPACT_ICON_H - 9,
+      width: barMaxW,
+      height: 4,
+      rx: 2,
+      fill: theme.isLightBg ? 'rgba(15,23,42,0.12)' : 'rgba(255,255,255,0.22)',
+      display: prefs.labelFields.ports ? '' : 'none'
+    },
+    portBar: {
+      x: 7,
+      y: COMPACT_ICON_H - 9,
+      width: barFillW,
+      height: 4,
+      rx: 2,
+      fill: barColor,
+      display: prefs.labelFields.ports ? '' : 'none'
+    }
+  }
+
+  for (let i = 0; i < 3; i++) {
+    const sel = `extLine${i}`
+    const line = extLines[i] || ''
+    attrs[sel] = {
+      text: line,
+      refX: 0.5,
+      refY: COMPACT_ICON_H + 14 + i * 15,
+      textAnchor: 'middle',
+      textVerticalAnchor: 'middle',
+      fill: i === 0 ? canvasTh.textPrimary : canvasTh.textSecondary,
+      stroke: canvasTh.labelHalo,
+      strokeWidth: 3.5,
+      paintOrder: 'stroke',
+      fontSize: i === 0 ? 11.5 : 10.5,
+      fontWeight: i === 0 ? 700 : 500,
+      fontFamily: i === 0 ? 'Microsoft YaHei, sans-serif' : 'Consolas, Microsoft YaHei, sans-serif',
+      display: line ? '' : 'none'
+    }
+  }
+
+  return attrs
+}
+
+function buildCardNodeAttrs(
+  dev: ProjectDevice,
+  theme: ReturnType<typeof categoryTheme>,
+  isSelected: boolean
+) {
+  const layout = getCardNodeLayout(dev)
   const isDashedStatus = dev.status === 'reused' || dev.status === 'relocated' || dev.status === 'retired'
   const portRatio = dev.total_ports > 0 ? Math.min(1, dev.used_ports / dev.total_ports) : 0
   const barColor = portRatio >= 0.9 ? '#ef4444' : portRatio >= 0.6 ? '#f59e0b' : '#22c55e'
 
-  if (prefs.nodeStyle === 'compact') {
-    const extLines = buildCompactExternalLines(dev, prefs.labelFields)
-    const shortCode = deviceShortCode(dev)
-    const barMaxW = COMPACT_ICON_W - 14
-    const barFillW = Math.max(portRatio > 0 ? 4 : 0, Math.round(barMaxW * portRatio))
-
-    const markup: any[] = [
-      { tagName: 'rect', selector: 'connectHalo' },
-      { tagName: 'rect', selector: 'card' },
-      { tagName: 'rect', selector: 'accentStrip' },
-      { tagName: 'text', selector: 'codeText' }
-    ]
-    const attrs: Record<string, any> = {
-      connectHalo: {
-        x: -6,
-        y: -6,
-        width: COMPACT_ICON_W + 12,
-        height: COMPACT_ICON_H + 12,
-        rx: 14,
-        ry: 14,
-        fill: 'rgba(37, 99, 235, 0.16)',
-        stroke: '#2563eb',
-        strokeWidth: 2.2,
-        opacity: 0,
-        style: { pointerEvents: 'none' }
-      },
-      card: {
-        width: COMPACT_ICON_W,
-        height: COMPACT_ICON_H,
-        rx: 10,
-        ry: 10,
-        fill: theme.bg,
-        stroke: isSelected ? '#f59e0b' : theme.border,
-        strokeWidth: isSelected ? 3.2 : 1.8,
-        strokeDasharray: isDashedStatus ? '6 3' : undefined
-      },
-      accentStrip: {
-        x: 1.5,
-        y: 1.5,
-        width: COMPACT_ICON_W - 3,
-        height: 7,
-        rx: 6,
-        ry: 6,
-        fill: theme.header
-      },
-      codeText: {
-        text: shortCode,
-        refX: 0.5,
-        refY: prefs.labelFields.ports ? 26 : 29,
-        textAnchor: 'middle',
-        textVerticalAnchor: 'middle',
-        fill: theme.isLightBg ? theme.textDark : '#ffffff',
-        fontSize: shortCode.length >= 3 ? 15 : 17,
-        fontWeight: 800,
-        fontFamily: 'Consolas, Microsoft YaHei, sans-serif'
-      }
-    }
-
-    if (dev.u_conflict) {
-      markup.push({ tagName: 'circle', selector: 'conflictDot' })
-      attrs.conflictDot = { cx: COMPACT_ICON_W - 9, cy: 14, r: 4, fill: '#ef4444', stroke: '#ffffff', strokeWidth: 1.2 }
-    }
-
-    if (prefs.labelFields.ports) {
-      markup.push({ tagName: 'rect', selector: 'portTrack' }, { tagName: 'rect', selector: 'portBar' })
-      attrs.portTrack = {
-        x: 7,
-        y: COMPACT_ICON_H - 9,
-        width: barMaxW,
-        height: 4,
-        rx: 2,
-        fill: theme.isLightBg ? 'rgba(15,23,42,0.12)' : 'rgba(255,255,255,0.22)'
-      }
-      attrs.portBar = {
-        x: 7,
-        y: COMPACT_ICON_H - 9,
-        width: barFillW,
-        height: 4,
-        rx: 2,
-        fill: barColor
-      }
-    }
-
-    extLines.forEach((line, i) => {
-      const sel = `extLine${i}`
-      markup.push({ tagName: 'text', selector: sel })
-      attrs[sel] = {
-        text: line,
-        refX: 0.5,
-        refY: COMPACT_ICON_H + 14 + i * 15,
-        textAnchor: 'middle',
-        textVerticalAnchor: 'middle',
-        fill: i === 0 ? canvasTh.textPrimary : canvasTh.textSecondary,
-        stroke: canvasTh.labelHalo,
-        strokeWidth: 3.5,
-        paintOrder: 'stroke',
-        fontSize: i === 0 ? 11.5 : 10.5,
-        fontWeight: i === 0 ? 700 : 500,
-        fontFamily: i === 0 ? 'Microsoft YaHei, sans-serif' : 'Consolas, Microsoft YaHei, sans-serif'
-      }
-    })
-
-    graph.addNode({
-      id: dev.id,
-      x: dev.canvas_x || 160,
-      y: dev.canvas_y || 140,
-      width: COMPACT_ICON_W,
-      height: COMPACT_ICON_H,
-      zIndex: 10,
-      data: { deviceId: dev.id, region: dev.region, room: dev.room, tier: dev.tier || '' },
-      ports: makeDevicePortAttrs(),
-      markup,
-      attrs
-    })
-    return
-  }
-
-  // Classic Card Mode (supports custom colors + optional fields)
-  const layout = getCardNodeLayout(dev)
   const statusTag = prefs.labelFields.status && deviceStatusPrefix(dev.status) ? `${deviceStatusPrefix(dev.status)} ` : ''
   const uLabel = formatCanvasCabinetUText(dev)
   const locStr = prefs.labelFields.location ? [dev.cabinet, uLabel].filter(Boolean).join('·') || dev.room || '未落柜' : ''
@@ -2757,16 +3704,9 @@ function addDeviceNodeToGraph(dev: ProjectDevice, isSelected: boolean) {
   if (prefs.labelFields.tier && dev.tier) extraParts.push(dev.tier)
   if (prefs.labelFields.role && dev.role) extraParts.push(dev.role)
 
-  const markup: any[] = [
-    { tagName: 'rect', selector: 'connectHalo' },
-    { tagName: 'rect', selector: 'card' },
-    { tagName: 'rect', selector: 'headerBar' },
-    { tagName: 'text', selector: 'badgeText' },
-    { tagName: 'text', selector: 'locText' },
-    { tagName: 'text', selector: 'hostText' },
-    { tagName: 'text', selector: 'subText' }
-  ]
   const barW = Math.round((CARD_NODE_W - 20) * portRatio)
+  const extraStr = extraParts.length > 0 ? truncateText(extraParts.join(' · '), 28) : ''
+
   const attrs: Record<string, any> = {
     connectHalo: {
       x: -6,
@@ -2789,7 +3729,7 @@ function addDeviceNodeToGraph(dev: ProjectDevice, isSelected: boolean) {
       fill: theme.bg,
       stroke: isSelected ? '#f59e0b' : theme.border,
       strokeWidth: isSelected ? 3.2 : 1.6,
-      strokeDasharray: isDashedStatus ? '6 3' : undefined
+      strokeDasharray: isDashedStatus ? '6 3' : ''
     },
     headerBar: { width: CARD_NODE_W, height: 22, rx: 6, ry: 6, fill: theme.header },
     badgeText: {
@@ -2834,54 +3774,210 @@ function addDeviceNodeToGraph(dev: ProjectDevice, isSelected: boolean) {
       fill: theme.isLightBg ? '#475569' : '#cbd5e1',
       fontSize: 10.5,
       fontFamily: 'Consolas, Microsoft YaHei, sans-serif'
-    }
-  }
-
-  if (extraParts.length > 0) {
-    markup.push({ tagName: 'text', selector: 'extraText' })
-    attrs.extraText = {
-      text: truncateText(extraParts.join(' · '), 28),
+    },
+    extraText: {
+      text: extraStr,
       refX: 0.5,
       refY: layout.extraRefY,
       textAnchor: 'middle',
       textVerticalAnchor: 'middle',
       fill: theme.isLightBg ? '#64748b' : '#cbd5e1',
       fontSize: 10,
-      fontFamily: 'Consolas, Microsoft YaHei, sans-serif'
-    }
-  }
-  if (prefs.labelFields.ports) {
-    markup.push({ tagName: 'rect', selector: 'portTrack' }, { tagName: 'rect', selector: 'portBar' })
-    attrs.portTrack = {
+      fontFamily: 'Consolas, Microsoft YaHei, sans-serif',
+      display: extraStr ? '' : 'none'
+    },
+    portTrack: {
       x: 10,
       y: layout.nodeH - 6,
       width: CARD_NODE_W - 20,
       height: 3,
       rx: 1.5,
-      fill: theme.isLightBg ? '#e2e8f0' : 'rgba(255,255,255,0.2)'
-    }
-    attrs.portBar = {
+      fill: theme.isLightBg ? '#e2e8f0' : 'rgba(255,255,255,0.2)',
+      display: prefs.labelFields.ports ? '' : 'none'
+    },
+    portBar: {
       x: 10,
       y: layout.nodeH - 6,
       width: barW,
       height: 3,
       rx: 1.5,
-      fill: barColor
+      fill: barColor,
+      display: prefs.labelFields.ports ? '' : 'none'
     }
   }
 
+  return { layout, attrs }
+}
+
+function addDeviceNodeToGraph(dev: ProjectDevice, isSelected: boolean) {
+  if (!graph) return
+  const theme = categoryTheme(dev)
+  const canvasTh = themeColors.value
+  const posX = Number.isFinite(dev.canvas_x) ? dev.canvas_x : 160
+  const posY = Number.isFinite(dev.canvas_y) ? dev.canvas_y : 140
+
+  if (prefs.nodeStyle === 'compact') {
+    graph.addNode({
+      id: dev.id,
+      x: posX,
+      y: posY,
+      width: COMPACT_ICON_W,
+      height: COMPACT_ICON_H,
+      zIndex: 10,
+      data: { deviceId: dev.id, region: dev.region, room: dev.room, tier: dev.tier || '' },
+      ports: makeDevicePortAttrs(),
+      markup: COMPACT_NODE_MARKUP,
+      attrs: buildCompactNodeAttrs(dev, theme, canvasTh, isSelected)
+    })
+    return
+  }
+
+  const { layout, attrs } = buildCardNodeAttrs(dev, theme, isSelected)
   graph.addNode({
     id: dev.id,
-    x: dev.canvas_x || 160,
-    y: dev.canvas_y || 140,
+    x: posX,
+    y: posY,
     width: CARD_NODE_W,
     height: layout.nodeH,
     zIndex: 10,
     data: { deviceId: dev.id, region: dev.region, room: dev.room, tier: dev.tier || '' },
     ports: makeDevicePortAttrs(),
-    markup,
+    markup: CARD_NODE_MARKUP,
     attrs
   })
+}
+
+function updateDeviceLabelFieldsInPlace() {
+  if (!graph) return
+  if (!props.active) {
+    dirtyGraphSync = true
+    return
+  }
+  isSyncingGraph = true
+  try {
+    const devById = new Map(store.devices.map((d) => [d.id, d]))
+    const canvasTh = themeColors.value
+    const selectedSet = new Set(store.selectedDeviceIds)
+    if (store.selectedDeviceId) selectedSet.add(store.selectedDeviceId)
+    const activeHighlightId = portPicker.visible ? portPicker.deviceId : pendingSrc.value?.deviceId || ''
+
+    const run = () => {
+      for (const node of graph!.getNodes()) {
+        const data = node.getData()
+        if (!data?.deviceId) continue
+        const dev = devById.get(data.deviceId)
+        if (!dev) continue
+        const isSelected = selectedSet.has(dev.id) || activeHighlightId === dev.id
+
+        if (prefs.nodeStyle === 'compact') {
+          const extLines = buildCompactExternalLines(dev, prefs.labelFields)
+          const portRatio = dev.total_ports > 0 ? Math.min(1, dev.used_ports / dev.total_ports) : 0
+          const barColor = portRatio >= 0.9 ? '#ef4444' : portRatio >= 0.6 ? '#f59e0b' : '#22c55e'
+          const barMaxW = COMPACT_ICON_W - 14
+          const barFillW = Math.max(portRatio > 0 ? 4 : 0, Math.round(barMaxW * portRatio))
+          const patch: Record<string, any> = {
+            codeText: { refY: prefs.labelFields.ports ? 26 : 29 },
+            portTrack: { display: prefs.labelFields.ports ? '' : 'none' },
+            portBar: { width: barFillW, fill: barColor, display: prefs.labelFields.ports ? '' : 'none' }
+          }
+          for (let i = 0; i < 3; i++) {
+            const line = extLines[i] || ''
+            patch[`extLine${i}`] = {
+              text: line,
+              fill: i === 0 ? canvasTh.textPrimary : canvasTh.textSecondary,
+              stroke: canvasTh.labelHalo,
+              display: line ? '' : 'none'
+            }
+          }
+          if (typeof node.setAttrs === 'function') {
+            node.setAttrs(patch)
+          }
+        } else {
+          const theme = categoryTheme(dev)
+          const { layout, attrs } = buildCardNodeAttrs(dev, theme, isSelected)
+          const curSize = node.getSize()
+          if (Math.round(curSize.height) !== Math.round(layout.nodeH) && typeof node.resize === 'function') {
+            node.resize(CARD_NODE_W, layout.nodeH)
+          }
+          if (typeof node.setAttrs === 'function') {
+            node.setAttrs({
+              connectHalo: { height: layout.nodeH + 12 },
+              card: { height: layout.nodeH },
+              badgeText: { text: attrs.badgeText.text },
+              locText: { text: attrs.locText.text },
+              hostText: { text: attrs.hostText.text, refY: layout.hostRefY },
+              subText: { text: attrs.subText.text, refY: layout.subRefY },
+              extraText: { text: attrs.extraText.text, refY: layout.extraRefY, display: attrs.extraText.display },
+              portTrack: { y: layout.nodeH - 6, display: attrs.portTrack.display },
+              portBar: { y: layout.nodeH - 6, width: attrs.portBar.width, fill: attrs.portBar.fill, display: attrs.portBar.display }
+            })
+          }
+        }
+      }
+      if (prefs.showRoomFrames || prefs.showDomainFrames) {
+        renderFrameOverlays()
+      }
+    }
+
+    if (typeof graph.batchUpdate === 'function') {
+      graph.batchUpdate('update-label-fields', run)
+    } else {
+      run()
+    }
+    lastCanvasSyncFingerprint = computeCanvasSyncFingerprint()
+  } finally {
+    isSyncingGraph = false
+  }
+}
+
+function updateCanvasThemeInPlace() {
+  if (!graph) return
+  if (!props.active) {
+    dirtyGraphSync = true
+    return
+  }
+  isSyncingGraph = true
+  try {
+    const run = () => {
+      applyGraphThemeAndGrid()
+      const canvasTh = themeColors.value
+      if (prefs.nodeStyle === 'compact') {
+        for (const node of graph!.getNodes()) {
+          if (!node.getData()?.deviceId || typeof node.setAttrs !== 'function') continue
+          node.setAttrs({
+            extLine0: { fill: canvasTh.textPrimary, stroke: canvasTh.labelHalo },
+            extLine1: { fill: canvasTh.textSecondary, stroke: canvasTh.labelHalo },
+            extLine2: { fill: canvasTh.textSecondary, stroke: canvasTh.labelHalo }
+          })
+        }
+      }
+      for (const edge of graph!.getEdges()) {
+        const d = edge.getData()
+        if (!d || d.isSchematic) continue
+        const style = edgeVisualStyle(d.usage, d.isCrossRoom, d.linkIds?.length || 1, Boolean(d.isIndividual))
+        d.strokeColor = style.stroke
+        d.textColor = style.textColor
+        edge.attr('line/stroke', style.stroke)
+        if (d.isIndividual) {
+          const metrics = computePairParallelMetrics(d.pairA, d.pairB, 1)
+          edge.setLabels(
+            buildIndividualLinkLabels(d.srcPortName, d.dstPortName, style.stroke, style.textColor, metrics.dotDist, metrics.portDist)
+          )
+        }
+      }
+      if (prefs.showRoomFrames || prefs.showDomainFrames) {
+        renderFrameOverlays()
+      }
+    }
+    if (typeof graph.batchUpdate === 'function') {
+      graph.batchUpdate('update-theme', run)
+    } else {
+      run()
+    }
+    lastCanvasSyncFingerprint = computeCanvasSyncFingerprint()
+  } finally {
+    isSyncingGraph = false
+  }
 }
 
 function addAnnotationNodeAndEdge(ann: CanvasAnnotation, onCanvasSet: Set<string>) {
@@ -2972,6 +4068,14 @@ function syncGraphFromStore() {
   if (!graph) return
   isSyncingGraph = true
   try {
+    const pid = store.currentProject?.id || ''
+    if (pid && pid !== restoredProjectId && store.savedCanvasPrefs) {
+      applySavedCanvasPrefs(store.savedCanvasPrefs)
+    }
+
+    lastNodeHighlightSig.clear()
+    lastEdgeHighlightSig.clear()
+
     applyGraphThemeAndGrid()
     // resetCells([]) triggers Scheduler.onModelReseted -> clearJobs + removeZPivots + resetViews,
     // guaranteeing no stale SVG cell views or frame overlays can ever linger on the stage.
@@ -2986,164 +4090,171 @@ function syncGraphFromStore() {
     const selectedSet = new Set(store.selectedDeviceIds)
     if (store.selectedDeviceId) selectedSet.add(store.selectedDeviceId)
 
-    for (const dev of onCanvasDevs) {
-      addDeviceNodeToGraph(dev, selectedSet.has(dev.id) || activeHighlightId === dev.id)
-    }
-
-    for (const ann of store.annotations) {
-      addAnnotationNodeAndEdge(ann, onCanvasSet)
-    }
-
-    renderFrameOverlays()
-
-    const visibleLinks = store.links.filter(
-      (l) => onCanvasSet.has(l.src_device_id) && onCanvasSet.has(l.dst_device_id)
-    )
-
-    interface EdgeDescriptor {
-      id: string
-      nodeA: string
-      nodeB: string
-      pairA: string
-      pairB: string
-      pairKey: string
-      usage: string
-      isCrossRoom: boolean
-      isIndividual: boolean
-      srcPortName: string
-      dstPortName: string
-      label: string
-      linkIds: string[]
-      title: string
-    }
-
-    const descriptors: EdgeDescriptor[] = []
-    if (store.aggregateLinksMode) {
-      const bundleMap = new Map<string, ProjectLink[]>()
-      for (const l of visibleLinks) {
-        const [a, b] = l.src_device_id < l.dst_device_id ? [l.src_device_id, l.dst_device_id] : [l.dst_device_id, l.src_device_id]
-        const key = `${a}||${b}||${l.link_usage}||${l.link_group || ''}`
-        const arr = bundleMap.get(key) || []
-        arr.push(l)
-        bundleMap.set(key, arr)
+    const buildGraphCells = () => {
+      for (const dev of onCanvasDevs) {
+        addDeviceNodeToGraph(dev, selectedSet.has(dev.id) || activeHighlightId === dev.id)
       }
 
-      for (const [key, list] of bundleMap.entries()) {
-        const first = list[0]
-        const [a, b] = first.src_device_id < first.dst_device_id ? [first.src_device_id, first.dst_device_id] : [first.dst_device_id, first.src_device_id]
-        let label = ''
-        if (first.link_usage === 'peer-link') label = `peer-link (×${list.length})`
-        else if (first.link_usage === 'dad') label = `DAD (×${list.length})`
-        else if (first.link_usage === 'stack-link') label = `stack-link (×${list.length})`
-        else if (first.link_group) label = `${first.link_group} (×${list.length})`
-        else if (list.length > 1) label = `×${list.length} · ${first.src_port_rate}`
-        else label = `${first.src_port_name} ↔ ${first.dst_port_name}`
+      for (const ann of store.annotations) {
+        addAnnotationNodeAndEdge(ann, onCanvasSet)
+      }
 
-        descriptors.push({
-          id: `edge_${key}`,
-          nodeA: first.src_device_id,
-          nodeB: first.dst_device_id,
-          pairA: a,
-          pairB: b,
-          pairKey: `${a}||${b}`,
-          usage: first.link_usage,
-          isCrossRoom: first.space_type === 'cross_room',
-          isIndividual: false,
-          srcPortName: first.src_port_name,
-          dstPortName: first.dst_port_name,
-          label,
-          linkIds: list.map((x) => x.id),
-          title: `${first.src_hostname} ↔ ${first.dst_hostname} · ${label}`
+      renderFrameOverlays()
+
+      const visibleLinks = store.links.filter(
+        (l) => onCanvasSet.has(l.src_device_id) && onCanvasSet.has(l.dst_device_id)
+      )
+
+      interface EdgeDescriptor {
+        id: string
+        nodeA: string
+        nodeB: string
+        pairA: string
+        pairB: string
+        pairKey: string
+        usage: string
+        isCrossRoom: boolean
+        isIndividual: boolean
+        srcPortName: string
+        dstPortName: string
+        label: string
+        linkIds: string[]
+        title: string
+      }
+
+      const descriptors: EdgeDescriptor[] = []
+      if (store.aggregateLinksMode) {
+        const bundleMap = new Map<string, ProjectLink[]>()
+        for (const l of visibleLinks) {
+          const [a, b] = l.src_device_id < l.dst_device_id ? [l.src_device_id, l.dst_device_id] : [l.dst_device_id, l.src_device_id]
+          const key = `${a}||${b}||${l.link_usage}||${l.link_group || ''}`
+          const arr = bundleMap.get(key) || []
+          arr.push(l)
+          bundleMap.set(key, arr)
+        }
+
+        for (const [key, list] of bundleMap.entries()) {
+          const first = list[0]
+          const [a, b] = first.src_device_id < first.dst_device_id ? [first.src_device_id, first.dst_device_id] : [first.dst_device_id, first.src_device_id]
+          let label = ''
+          if (first.link_usage === 'peer-link') label = `peer-link (×${list.length})`
+          else if (first.link_usage === 'dad') label = `DAD (×${list.length})`
+          else if (first.link_usage === 'stack-link') label = `stack-link (×${list.length})`
+          else if (first.link_group) label = `${first.link_group} (×${list.length})`
+          else if (list.length > 1) label = `×${list.length} · ${first.src_port_rate}`
+          else label = `${first.src_port_name} ↔ ${first.dst_port_name}`
+
+          descriptors.push({
+            id: `edge_${key}`,
+            nodeA: first.src_device_id,
+            nodeB: first.dst_device_id,
+            pairA: a,
+            pairB: b,
+            pairKey: `${a}||${b}`,
+            usage: first.link_usage,
+            isCrossRoom: first.space_type === 'cross_room',
+            isIndividual: false,
+            srcPortName: first.src_port_name,
+            dstPortName: first.dst_port_name,
+            label,
+            linkIds: list.map((x) => x.id),
+            title: `${first.src_hostname} ↔ ${first.dst_hostname} · ${label}`
+          })
+        }
+      } else {
+        for (const l of visibleLinks) {
+          const [a, b] = l.src_device_id < l.dst_device_id ? [l.src_device_id, l.dst_device_id] : [l.dst_device_id, l.src_device_id]
+          descriptors.push({
+            id: `edge_lnk_${l.id}`,
+            nodeA: l.src_device_id,
+            nodeB: l.dst_device_id,
+            pairA: a,
+            pairB: b,
+            pairKey: `${a}||${b}`,
+            usage: l.link_usage,
+            isCrossRoom: l.space_type === 'cross_room',
+            isIndividual: true,
+            srcPortName: l.src_port_name,
+            dstPortName: l.dst_port_name,
+            label: `${l.src_port_name} ↔ ${l.dst_port_name}`,
+            linkIds: [l.id],
+            title: `${l.src_hostname}(${l.src_port_name}) ↔ ${l.dst_hostname}(${l.dst_port_name})`
+          })
+        }
+      }
+
+      const byPair = new Map<string, EdgeDescriptor[]>()
+      for (const desc of descriptors) {
+        const arr = byPair.get(desc.pairKey) || []
+        arr.push(desc)
+        byPair.set(desc.pairKey, arr)
+      }
+
+      for (const group of byPair.values()) {
+        group.sort((x, y) => x.srcPortName.localeCompare(y.srcPortName) || x.id.localeCompare(y.id))
+        const total = group.length
+        const metrics = computePairParallelMetrics(group[0].pairA, group[0].pairB, total)
+
+        group.forEach((desc, idx) => {
+          const style = edgeVisualStyle(desc.usage, desc.isCrossRoom, desc.linkIds.length, desc.isIndividual)
+          const offset = (idx - (total - 1) / 2) * metrics.spacing
+          const ox = Math.round(metrics.nx * offset * 10) / 10
+          const oy = Math.round(metrics.ny * offset * 10) / 10
+
+          const labels = desc.isIndividual
+            ? buildIndividualLinkLabels(desc.srcPortName, desc.dstPortName, style.stroke, style.textColor, metrics.dotDist, metrics.portDist)
+            : buildAggregatedEdgeLabel(desc.label, style.textColor, style.stroke)
+
+          graph!.addEdge({
+            id: desc.id,
+            source: { cell: desc.nodeA, anchor: { name: 'center', args: { dx: ox, dy: oy } }, connectionPoint: CARD_CONN_POINT },
+            target: { cell: desc.nodeB, anchor: { name: 'center', args: { dx: ox, dy: oy } }, connectionPoint: CARD_CONN_POINT },
+            vertices: [],
+            router: { name: 'normal' },
+            connector: { name: 'normal' },
+            zIndex: 6,
+            data: {
+              linkIds: desc.linkIds,
+              title: desc.title,
+              pair: { a: desc.nodeA, b: desc.nodeB },
+              pairKey: desc.pairKey,
+              pairA: desc.pairA,
+              pairB: desc.pairB,
+              pairIdx: idx,
+              nodeA: desc.nodeA,
+              nodeB: desc.nodeB,
+              usage: desc.usage,
+              isCrossRoom: desc.isCrossRoom,
+              isIndividual: desc.isIndividual,
+              srcPortName: desc.srcPortName,
+              dstPortName: desc.dstPortName,
+              strokeColor: style.stroke,
+              textColor: style.textColor
+            },
+            attrs: {
+              line: {
+                stroke: style.stroke,
+                strokeWidth: style.width,
+                strokeDasharray: style.dash,
+                targetMarker: null,
+                sourceMarker: null,
+                style: { cursor: 'pointer' }
+              }
+            },
+            labels
+          })
         })
       }
+    }
+
+    if (typeof graph.batchUpdate === 'function') {
+      graph.batchUpdate('sync-graph', buildGraphCells)
     } else {
-      for (const l of visibleLinks) {
-        const [a, b] = l.src_device_id < l.dst_device_id ? [l.src_device_id, l.dst_device_id] : [l.dst_device_id, l.src_device_id]
-        descriptors.push({
-          id: `edge_lnk_${l.id}`,
-          nodeA: l.src_device_id,
-          nodeB: l.dst_device_id,
-          pairA: a,
-          pairB: b,
-          pairKey: `${a}||${b}`,
-          usage: l.link_usage,
-          isCrossRoom: l.space_type === 'cross_room',
-          isIndividual: true,
-          srcPortName: l.src_port_name,
-          dstPortName: l.dst_port_name,
-          label: `${l.src_port_name} ↔ ${l.dst_port_name}`,
-          linkIds: [l.id],
-          title: `${l.src_hostname}(${l.src_port_name}) ↔ ${l.dst_hostname}(${l.dst_port_name})`
-        })
-      }
+      buildGraphCells()
     }
 
-    const byPair = new Map<string, EdgeDescriptor[]>()
-    for (const desc of descriptors) {
-      const arr = byPair.get(desc.pairKey) || []
-      arr.push(desc)
-      byPair.set(desc.pairKey, arr)
-    }
-
-    for (const group of byPair.values()) {
-      group.sort((x, y) => x.srcPortName.localeCompare(y.srcPortName) || x.id.localeCompare(y.id))
-      const total = group.length
-      const metrics = computePairParallelMetrics(group[0].pairA, group[0].pairB, total)
-
-      group.forEach((desc, idx) => {
-        const style = edgeVisualStyle(desc.usage, desc.isCrossRoom, desc.linkIds.length, desc.isIndividual)
-        const offset = (idx - (total - 1) / 2) * metrics.spacing
-        const ox = Math.round(metrics.nx * offset * 10) / 10
-        const oy = Math.round(metrics.ny * offset * 10) / 10
-
-        const labels = desc.isIndividual
-          ? buildIndividualLinkLabels(desc.srcPortName, desc.dstPortName, style.stroke, style.textColor, metrics.dotDist, metrics.portDist)
-          : buildAggregatedEdgeLabel(desc.label, style.textColor, style.stroke)
-
-        graph!.addEdge({
-          id: desc.id,
-          source: { cell: desc.nodeA, anchor: { name: 'center', args: { dx: ox, dy: oy } }, connectionPoint: CARD_CONN_POINT },
-          target: { cell: desc.nodeB, anchor: { name: 'center', args: { dx: ox, dy: oy } }, connectionPoint: CARD_CONN_POINT },
-          vertices: [],
-          router: { name: 'normal' },
-          connector: { name: 'normal' },
-          zIndex: 6,
-          data: {
-            linkIds: desc.linkIds,
-            title: desc.title,
-            pair: { a: desc.nodeA, b: desc.nodeB },
-            pairKey: desc.pairKey,
-            pairA: desc.pairA,
-            pairB: desc.pairB,
-            pairIdx: idx,
-            nodeA: desc.nodeA,
-            nodeB: desc.nodeB,
-            usage: desc.usage,
-            isCrossRoom: desc.isCrossRoom,
-            isIndividual: desc.isIndividual,
-            srcPortName: desc.srcPortName,
-            dstPortName: desc.dstPortName,
-            strokeColor: style.stroke,
-            textColor: style.textColor
-          },
-          attrs: {
-            line: {
-              stroke: style.stroke,
-              strokeWidth: style.width,
-              strokeDasharray: style.dash,
-              targetMarker: null,
-              sourceMarker: null,
-              style: { cursor: 'pointer' }
-            }
-          },
-          labels
-        })
-      })
-    }
-
-    refreshNodeHighlights()
+    refreshNodeHighlights(true)
     lastCanvasSyncFingerprint = computeCanvasSyncFingerprint()
-    const pid = store.currentProject?.id || ''
     if (pid && pid !== lastCleanedProjectId) {
       lastCleanedProjectId = pid
     }
@@ -3427,7 +4538,36 @@ function renderFrameOverlays() {
     }
   }
 
-  const addFrameNode = (idPrefix: string, idx: number, opts: { x: number; y: number; width: number; height: number; zIndex: number; rx: number; fill: string; stroke: string; strokeWidth: number; dash: string; title: string; titleColor: string; fontSize: number; refX: number }) => {
+  const addFrameNode = (
+    idPrefix: string,
+    idx: number,
+    opts: {
+      x: number
+      y: number
+      width: number
+      height: number
+      zIndex: number
+      rx: number
+      fill: string
+      stroke: string
+      strokeWidth: number
+      dash: string
+      title: string
+      titleColor: string
+      fontSize: number
+      refX: number
+      frameKind: 'region' | 'room' | 'tier' | 'domain'
+      memberDeviceIds: string[]
+    }
+  ) => {
+    const isDraggable = opts.frameKind === 'region' || opts.frameKind === 'room'
+    const canInteract = isDraggable && interactionMode.value === 'select' && !spacePanActive.value
+    const boxStyle = isDraggable
+      ? { pointerEvents: canInteract ? 'auto' : 'none', cursor: canInteract ? 'move' : 'default' }
+      : { pointerEvents: 'none' }
+    const titleStyle = isDraggable
+      ? { pointerEvents: canInteract ? 'auto' : 'none', cursor: canInteract ? 'move' : 'default' }
+      : { pointerEvents: 'none' }
     graph!.addNode({
       id: `${idPrefix}_${idx}`,
       x: opts.x,
@@ -3435,9 +4575,15 @@ function renderFrameOverlays() {
       width: opts.width,
       height: opts.height,
       zIndex: opts.zIndex,
-      movable: false,
+      movable: isDraggable,
       selectable: false,
-      data: { isRoomFrame: true },
+      data: {
+        isRoomFrame: true,
+        isDraggableFrame: isDraggable,
+        frameKind: opts.frameKind,
+        frameTitle: opts.title,
+        memberDeviceIds: opts.memberDeviceIds
+      },
       markup: [{ tagName: 'rect', selector: 'box' }, { tagName: 'text', selector: 'title' }],
       attrs: {
         box: {
@@ -3449,7 +4595,7 @@ function renderFrameOverlays() {
           stroke: opts.stroke,
           strokeWidth: opts.strokeWidth,
           strokeDasharray: opts.dash,
-          style: { pointerEvents: 'none' }
+          style: boxStyle
         },
         title: {
           text: opts.title,
@@ -3461,7 +4607,7 @@ function renderFrameOverlays() {
           fontSize: opts.fontSize,
           fontWeight: 700,
           fontFamily: 'Microsoft YaHei, sans-serif',
-          style: { pointerEvents: 'none' }
+          style: titleStyle
         }
       }
     })
@@ -3524,7 +4670,9 @@ function renderFrameOverlays() {
         title: `M-LAG 域 (${comp.length}台)`,
         titleColor: themeColors.value.isDark ? '#d8b4fe' : '#6b21a8',
         fontSize: 11,
-        refX: 10
+        refX: 10,
+        frameKind: 'domain',
+        memberDeviceIds: comp
       })
     }
     for (const comp of buildComponents('stack-link')) {
@@ -3548,7 +4696,9 @@ function renderFrameOverlays() {
         title: `堆叠域 (${comp.length}台)`,
         titleColor: themeColors.value.isDark ? '#6ee7b7' : '#047857',
         fontSize: 11,
-        refX: 10
+        refX: 10,
+        frameKind: 'domain',
+        memberDeviceIds: comp
       })
     }
   }
@@ -3564,11 +4714,12 @@ function renderFrameOverlays() {
   let idx = 0
 
   if (prefs.frameGroupMode === 'region_room') {
-    const regGroups = new Map<string, { title: string; xs: number[]; ys: number[]; hasInnerRoom: boolean }>()
-    const roomGroups = new Map<string, { reg: string; title: string; xs: number[]; ys: number[] }>()
+    const regGroups = new Map<string, { title: string; xs: number[]; ys: number[]; hasInnerRoom: boolean; deviceIds: string[] }>()
+    const roomGroups = new Map<string, { reg: string; title: string; xs: number[]; ys: number[]; deviceIds: string[] }>()
 
     for (const n of devNodes) {
       const data = n.getData()
+      const devId = data?.deviceId as string | undefined
       const reg = resolveDeviceRegion(data || {})
       const room = (data?.room || '').trim()
       const b = boundsForNode(n)
@@ -3576,23 +4727,25 @@ function renderFrameOverlays() {
         const rk = `${reg || '__noreg__'}::${room}`
         let rmg = roomGroups.get(rk)
         if (!rmg) {
-          rmg = { reg, title: `[机房] ${room}`, xs: [], ys: [] }
+          rmg = { reg, title: `[机房] ${room}`, xs: [], ys: [], deviceIds: [] }
           roomGroups.set(rk, rmg)
         }
         rmg.xs.push(b.minX, b.maxX)
         rmg.ys.push(b.minY, b.maxY)
+        if (devId) rmg.deviceIds.push(devId)
       } else if (reg) {
         let rg = regGroups.get(reg)
         if (!rg) {
-          rg = { title: `[区域] ${reg}`, xs: [], ys: [], hasInnerRoom: false }
+          rg = { title: `[区域] ${reg}`, xs: [], ys: [], hasInnerRoom: false, deviceIds: [] }
           regGroups.set(reg, rg)
         }
         rg.xs.push(b.minX, b.maxX)
         rg.ys.push(b.minY, b.maxY)
+        if (devId) rg.deviceIds.push(devId)
       }
     }
 
-    const roomBoxes: { title: string; minX: number; minY: number; width: number; height: number }[] = []
+    const roomBoxes: { title: string; minX: number; minY: number; width: number; height: number; deviceIds: string[] }[] = []
     for (const [, rmg] of roomGroups.entries()) {
       const minX = Math.min(...rmg.xs) - FRAME_LAYOUT_METRICS.roomPadX
       const maxX = Math.max(...rmg.xs) + FRAME_LAYOUT_METRICS.roomPadX
@@ -3606,16 +4759,17 @@ function renderFrameOverlays() {
       )
       const width = Math.max(minW, maxX - minX)
       const height = Math.max(FRAME_LAYOUT_METRICS.roomMinH, maxY - minY)
-      roomBoxes.push({ title: rmg.title, minX, minY, width, height })
+      roomBoxes.push({ title: rmg.title, minX, minY, width, height, deviceIds: rmg.deviceIds })
       if (rmg.reg) {
         let rg = regGroups.get(rmg.reg)
         if (!rg) {
-          rg = { title: `[区域] ${rmg.reg}`, xs: [], ys: [], hasInnerRoom: true }
+          rg = { title: `[区域] ${rmg.reg}`, xs: [], ys: [], hasInnerRoom: true, deviceIds: [] }
           regGroups.set(rmg.reg, rg)
         }
         rg.hasInnerRoom = true
         rg.xs.push(minX, minX + width)
         rg.ys.push(minY, minY + height)
+        rg.deviceIds.push(...rmg.deviceIds)
       }
     }
 
@@ -3649,7 +4803,9 @@ function renderFrameOverlays() {
         title: rg.title,
         titleColor: c.pill,
         fontSize: FRAME_LAYOUT_METRICS.regTitleFont,
-        refX: FRAME_LAYOUT_METRICS.regTitleRefX
+        refX: FRAME_LAYOUT_METRICS.regTitleRefX,
+        frameKind: 'region',
+        memberDeviceIds: rg.deviceIds
       })
     }
     for (const rb of roomBoxes) {
@@ -3667,40 +4823,49 @@ function renderFrameOverlays() {
         title: rb.title,
         titleColor: themeColors.value.isDark ? '#cbd5e1' : '#334155',
         fontSize: FRAME_LAYOUT_METRICS.roomTitleFont,
-        refX: FRAME_LAYOUT_METRICS.roomTitleRefX
+        refX: FRAME_LAYOUT_METRICS.roomTitleRefX,
+        frameKind: 'room',
+        memberDeviceIds: rb.deviceIds
       })
     }
     return
   }
 
-  const groups = new Map<string, { title: string; xs: number[]; ys: number[] }>()
+  const groups = new Map<string, { title: string; frameKind: 'region' | 'room' | 'tier'; xs: number[]; ys: number[]; deviceIds: string[] }>()
   for (const n of devNodes) {
     const data = n.getData()
-    const dev = devById.get(data?.deviceId || '')
+    const devId = data?.deviceId as string | undefined
+    const dev = devById.get(devId || '')
     const reg = resolveDeviceRegion(data || {})
     const room = (data?.room || '').trim()
     let groupKey = ''
     let title = ''
+    let frameKind: 'region' | 'room' | 'tier' = 'room'
 
     if (prefs.frameGroupMode === 'tier' && dev) {
       const tIdx = classifyDeviceTier(dev, 0)
       groupKey = `tier::${tIdx}`
       title = TIER_GROUP_NAMES[tIdx]
+      frameKind = 'tier'
     } else if (prefs.frameGroupMode === 'region') {
       if (!reg) continue
       groupKey = `region::${reg}`
       title = `[区域] ${reg}`
+      frameKind = 'region'
     } else if (prefs.frameGroupMode === 'room_only') {
       if (!room) continue
       groupKey = `room_only::${room}`
       title = `[机房] ${room}`
+      frameKind = 'room'
     } else if (room) {
       const label = reg && reg !== '默认区域' ? `${reg} · ${room}` : room
       groupKey = `room::${label}`
       title = `[机房] ${label}`
+      frameKind = 'room'
     } else if (reg) {
       groupKey = `region_only::${reg}`
       title = `[区域] ${reg}`
+      frameKind = 'region'
     } else {
       continue
     }
@@ -3708,11 +4873,12 @@ function renderFrameOverlays() {
     const b = boundsForNode(n)
     let g = groups.get(groupKey)
     if (!g) {
-      g = { title, xs: [], ys: [] }
+      g = { title, frameKind, xs: [], ys: [], deviceIds: [] }
       groups.set(groupKey, g)
     }
     g.xs.push(b.minX, b.maxX)
     g.ys.push(b.minY, b.maxY)
+    if (devId) g.deviceIds.push(devId)
   }
 
   let colorIdx = 0
@@ -3742,7 +4908,9 @@ function renderFrameOverlays() {
       title: g.title,
       titleColor: c.pill,
       fontSize: FRAME_LAYOUT_METRICS.singleTitleFont,
-      refX: FRAME_LAYOUT_METRICS.singleTitleRefX
+      refX: FRAME_LAYOUT_METRICS.singleTitleRefX,
+      frameKind: g.frameKind,
+      memberDeviceIds: g.deviceIds
     })
   }
 }
@@ -4310,6 +5478,7 @@ defineExpose({
   exportSVGString,
   exportPNGDataURL,
   flushPositionsNow,
+  flushPendingSaves,
   prepareOffscreenCapture
 })
 
@@ -4324,18 +5493,23 @@ function truncateText(s: string, maxLen: number): string {
 // every cell and invalidate the X6 History (undo/redo) stack.
 function computeCanvasSyncFingerprint(): string {
   const devSig = store.devices
-    .map((d) => {
-      const { canvas_x: _cx, canvas_y: _cy, ...rest } = d
-      return `${d.id}@${d.on_canvas ? 1 : 0}:${JSON.stringify(rest)}`
-    })
-    .join('|')
-  const linkSig = store.links.map((l) => JSON.stringify(l)).join('|')
+    .map(
+      (d) =>
+        `${d.id}@${d.on_canvas ? 1 : 0}|${d.hostname}|${d.model}|${d.category}|${d.form_factor}|${d.status}|${d.region}|${d.room}|${d.cabinet}|${d.u_start ?? ''}|${d.u_height}|${d.u_range_text}|${d.mgmt_ip}|${d.role}|${d.tier}|${d.total_ports}|${d.used_ports}|${d.u_conflict ? 1 : 0}|${d.canvas_color}`
+    )
+    .join(';')
+  const linkSig = store.links
+    .map(
+      (l) =>
+        `${l.id}|${l.src_device_id}|${l.dst_device_id}|${l.src_port_name}|${l.dst_port_name}|${l.src_port_rate}|${l.link_usage}|${l.link_group}|${l.space_type}`
+    )
+    .join(';')
   const annSig = store.annotations
-    .map((a) => {
-      const { x: _ax, y: _ay, ...rest } = a
-      return JSON.stringify(rest)
-    })
-    .join('|')
+    .map(
+      (a) =>
+        `${a.id}|${a.kind}|${a.title}|${a.content}|${a.width}|${a.height}|${a.bg_color}|${a.border_color}|${a.text_color}|${a.linked_device_id}|${a.link_label}|${a.z_index}`
+    )
+    .join(';')
   const prefsSig = JSON.stringify([
     prefs.nodeStyle,
     prefs.labelFields,
@@ -4356,25 +5530,47 @@ function syncGraphPositionsOnly() {
   if (!graph) return
   isSyncingGraph = true
   try {
+    const devById = new Map(store.devices.map((d) => [d.id, d]))
+    const annById = new Map(store.annotations.map((a) => [a.id, a]))
     let dirty = false
-    for (const node of graph.getNodes()) {
-      const data = node.getData()
-      if (data?.deviceId) {
-        const dev = store.devices.find((d) => d.id === data.deviceId)
-        if (dev?.on_canvas) {
-          node.position(Math.round(dev.canvas_x), Math.round(dev.canvas_y))
-          dirty = true
-        }
-      } else if (data?.annotationId) {
-        const ann = store.annotations.find((a) => a.id === data.annotationId)
-        if (ann) {
-          node.position(Math.round(ann.x), Math.round(ann.y))
-          dirty = true
+    const applyPositions = () => {
+      for (const node of graph!.getNodes()) {
+        const data = node.getData()
+        if (data?.deviceId) {
+          const dev = devById.get(data.deviceId)
+          if (dev?.on_canvas) {
+            const rx = Math.round(dev.canvas_x)
+            const ry = Math.round(dev.canvas_y)
+            const cur = node.getPosition()
+            if (Math.round(cur.x) !== rx || Math.round(cur.y) !== ry) {
+              node.position(rx, ry)
+              updateParallelEdgesForNode(node)
+              dirty = true
+            }
+          }
+        } else if (data?.annotationId) {
+          const ann = annById.get(data.annotationId)
+          if (ann) {
+            const rx = Math.round(ann.x)
+            const ry = Math.round(ann.y)
+            const cur = node.getPosition()
+            if (Math.round(cur.x) !== rx || Math.round(cur.y) !== ry) {
+              node.position(rx, ry)
+              dirty = true
+            }
+          }
         }
       }
+      if (dirty) {
+        renderFrameOverlays()
+      }
+    }
+    if (typeof graph.batchUpdate === 'function') {
+      graph.batchUpdate('sync-positions-only', applyPositions)
+    } else {
+      applyPositions()
     }
     if (dirty) {
-      renderFrameOverlays()
       refreshNodeHighlights()
       viewportTick.value++
     }
@@ -4387,7 +5583,7 @@ watch(
   () => props.active,
   async (isActive, wasActive) => {
     if (wasActive && !isActive) {
-      void flushPositionsNow()
+      void flushPendingSaves()
       closeContextMenu()
       setSpacePanActive(false)
       hoveredConnectDeviceId.value = null
@@ -4424,14 +5620,7 @@ watch(
     store.links,
     store.annotations,
     store.aggregateLinksMode,
-    prefs.nodeStyle,
-    prefs.labelFields,
-    prefs.canvasTheme,
-    prefs.customBgColor,
-    prefs.gridMode,
-    prefs.showRoomFrames,
-    prefs.showDomainFrames,
-    prefs.frameGroupMode
+    prefs.nodeStyle
   ],
   () => {
     if (suppressDeviceSyncCount > 0) return
@@ -4449,6 +5638,58 @@ watch(
 )
 
 watch(
+  () => prefs.labelFields,
+  () => {
+    if (suppressDeviceSyncCount > 0) return
+    updateDeviceLabelFieldsInPlace()
+  },
+  { deep: true }
+)
+
+watch(
+  () => [prefs.canvasTheme, prefs.customBgColor],
+  () => {
+    if (suppressDeviceSyncCount > 0) return
+    updateCanvasThemeInPlace()
+  }
+)
+
+watch(
+  () => prefs.gridMode,
+  () => {
+    if (suppressDeviceSyncCount > 0 || !graph) return
+    if (!props.active) {
+      dirtyGraphSync = true
+      return
+    }
+    applyGraphThemeAndGrid()
+    lastCanvasSyncFingerprint = computeCanvasSyncFingerprint()
+  }
+)
+
+watch(
+  () => [prefs.showRoomFrames, prefs.showDomainFrames, prefs.frameGroupMode],
+  () => {
+    if (suppressDeviceSyncCount > 0 || !graph) return
+    if (!props.active) {
+      dirtyGraphSync = true
+      return
+    }
+    isSyncingGraph = true
+    try {
+      if (typeof graph.batchUpdate === 'function') {
+        graph.batchUpdate('update-frames', () => renderFrameOverlays())
+      } else {
+        renderFrameOverlays()
+      }
+      lastCanvasSyncFingerprint = computeCanvasSyncFingerprint()
+    } finally {
+      isSyncingGraph = false
+    }
+  }
+)
+
+watch(
   () => [store.selectedDeviceId, store.selectedDeviceIds, prefs.neighborHighlight, usageFilter.value],
   () => {
     refreshNodeHighlights()
@@ -4456,22 +5697,40 @@ watch(
   { deep: true }
 )
 
+function onBeforeUnload() {
+  void flushPendingSaves(true)
+}
+
+function onPageHide() {
+  void flushPendingSaves(true)
+}
+
 onMounted(() => {
   initGraph()
   window.addEventListener('keydown', onGlobalKeyDown)
   window.addEventListener('keyup', onGlobalKeyUp)
   window.addEventListener('blur', onWindowBlur)
+  window.addEventListener('beforeunload', onBeforeUnload)
+  window.addEventListener('pagehide', onPageHide)
   document.addEventListener('visibilitychange', onVisibilityChange)
 })
 
 onBeforeUnmount(() => {
+  const pid = store.currentProject?.id
+  void flushPendingSaves(false, pid)
   cleanupMiniMapListeners?.()
   window.removeEventListener('keydown', onGlobalKeyDown)
   window.removeEventListener('keyup', onGlobalKeyUp)
   window.removeEventListener('blur', onWindowBlur)
+  window.removeEventListener('beforeunload', onBeforeUnload)
+  window.removeEventListener('pagehide', onPageHide)
   document.removeEventListener('visibilitychange', onVisibilityChange)
+  if (dirtyMoveCommitTimer) clearTimeout(dirtyMoveCommitTimer)
   if (posDebounceTimer) clearTimeout(posDebounceTimer)
   if (viewportDebounceTimer) clearTimeout(viewportDebounceTimer)
+  if (prefsLocalSaveTimer) clearTimeout(prefsLocalSaveTimer)
+  if (prefsRemoteSaveTimer) clearTimeout(prefsRemoteSaveTimer)
+  if (saveStatusTimer) clearTimeout(saveStatusTimer)
   resizeObserver?.disconnect()
   graph?.dispose()
   graph = null
@@ -4486,23 +5745,43 @@ onBeforeUnmount(() => {
   display: flex;
   flex-direction: column;
 }
+.canvas-wrapper.connect-cursor :deep(.x6-graph),
+.canvas-wrapper.connect-cursor :deep(.x6-graph.x6-graph-pannable),
 .canvas-wrapper.connect-cursor :deep(.x6-graph-svg) {
-  cursor: crosshair;
+  cursor: crosshair !important;
 }
 .canvas-wrapper.connect-cursor :deep(.x6-node:not([data-cell-id^="ann_node_"]):not([data-cell-id^="room_frame_"]):not([data-cell-id^="domain_frame_"])) {
   cursor: pointer;
 }
+.canvas-wrapper.box-select-cursor :deep(.x6-graph),
 .canvas-wrapper.box-select-cursor :deep(.x6-graph-svg) {
-  cursor: crosshair;
+  cursor: crosshair !important;
+}
+.canvas-wrapper.select-frame-drag :deep(.x6-graph),
+.canvas-wrapper.select-frame-drag :deep(.x6-graph.x6-graph-pannable),
+.canvas-wrapper.select-frame-drag :deep(.x6-graph.x6-graph-panning),
+.canvas-wrapper.select-frame-drag :deep(.x6-graph-svg) {
+  cursor: default !important;
+}
+.canvas-wrapper.select-frame-drag :deep(.x6-node:not([data-cell-id^="domain_frame_"])),
+.canvas-wrapper.select-frame-drag :deep(.x6-node[data-cell-id^="room_frame_"].node-moving),
+.canvas-wrapper.select-frame-drag :deep(.x6-node[data-cell-id^="room_frame_"].node-moving *),
+.canvas-wrapper.select-frame-drag :deep(.x6-widget-selection-box) {
+  cursor: move !important;
+}
+.canvas-wrapper.select-frame-drag :deep(.x6-port-body) {
+  cursor: crosshair !important;
 }
 .canvas-wrapper.space-pan-active :deep(.x6-graph),
 .canvas-wrapper.space-pan-active :deep(.x6-graph-svg),
-.canvas-wrapper.space-pan-active :deep(.x6-node) {
+.canvas-wrapper.space-pan-active :deep(.x6-node),
+.canvas-wrapper.space-pan-active :deep(.x6-node *) {
   cursor: grab !important;
 }
 .canvas-wrapper.space-pan-active :deep(.x6-graph.x6-graph-panning),
 .canvas-wrapper.space-pan-active :deep(.x6-graph.x6-graph-panning .x6-graph-svg),
-.canvas-wrapper.space-pan-active :deep(.x6-graph.x6-graph-panning .x6-node) {
+.canvas-wrapper.space-pan-active :deep(.x6-graph.x6-graph-panning .x6-node),
+.canvas-wrapper.space-pan-active :deep(.x6-graph.x6-graph-panning .x6-node *) {
   cursor: grabbing !important;
 }
 .canvas-wrapper.space-pan-active :deep(.x6-widget-selection-box) {
@@ -5123,5 +6402,141 @@ onBeforeUnmount(() => {
   display: flex;
   justify-content: space-between;
   align-items: center;
+}
+.layout-switcher-btn {
+  max-width: 196px;
+}
+.layout-btn-lbl {
+  max-width: 112px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.layout-count-pill {
+  margin-left: 4px;
+  padding: 0 5px;
+  border-radius: 999px;
+  font-size: 10px;
+  font-weight: 700;
+  background: rgba(37, 99, 235, 0.14);
+  color: #1d4ed8;
+}
+.layout-pop-count {
+  font-size: 11px;
+  color: #64748b;
+  font-weight: 500;
+}
+.layout-pop-hint {
+  font-size: 11.5px;
+  color: #64748b;
+  line-height: 1.45;
+}
+.layout-pop-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.layout-empty {
+  padding: 18px 10px;
+  text-align: center;
+  font-size: 12px;
+  color: #94a3b8;
+  background: #f8fafc;
+  border: 1px dashed #cbd5e1;
+  border-radius: 8px;
+}
+.layout-list {
+  max-height: 280px;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding-right: 2px;
+}
+.layout-item {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 10px;
+  border: 1px solid #e2e8f0;
+  border-radius: 8px;
+  background: #ffffff;
+  cursor: pointer;
+  transition: border-color 0.15s ease, background 0.15s ease;
+}
+.layout-item:hover {
+  border-color: #93c5fd;
+  background: #f8fafc;
+}
+.layout-item.active {
+  border-color: #3b82f6;
+  background: #eff6ff;
+}
+.layout-item-main {
+  min-width: 0;
+  flex: 1;
+}
+.layout-item-title-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.layout-item-name {
+  font-size: 12.5px;
+  font-weight: 650;
+  color: #0f172a;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.layout-item-desc {
+  margin-top: 2px;
+  font-size: 11px;
+  color: #475569;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.layout-item-meta {
+  margin-top: 2px;
+  font-size: 10.5px;
+  color: #94a3b8;
+}
+.layout-item-actions {
+  display: flex;
+  align-items: center;
+  gap: 1px;
+  flex-shrink: 0;
+}
+.save-status-chip {
+  font-size: 11px;
+  font-weight: 600;
+  padding: 1px 7px;
+  border-radius: 999px;
+  white-space: nowrap;
+}
+.save-status-chip.saving {
+  background: #fef3c7;
+  color: #92400e;
+}
+.save-status-chip.saved {
+  background: #dcfce7;
+  color: #166534;
+}
+.layout-form {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+.layout-field {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.layout-label {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: #334155;
 }
 </style>

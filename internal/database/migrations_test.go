@@ -89,6 +89,10 @@ func TestMigrateProjectDB_V1ToV2AndBackupAndIdempotent(t *testing.T) {
 	if err != nil || !hasAnn {
 		t.Fatalf("expected canvas_annotations table to exist after migration")
 	}
+	hasLayouts, err := tableExists(migrated, "canvas_layouts")
+	if err != nil || !hasLayouts {
+		t.Fatalf("expected canvas_layouts table to exist after migration")
+	}
 	var batchIDVal string
 	if err := migrated.QueryRow(`SELECT COALESCE(batch_id, '') FROM recycle_bin_items LIMIT 1`).Scan(&batchIDVal); err != nil && err != sql.ErrNoRows {
 		t.Fatalf("expected recycle_bin_items.batch_id column after v5 migration, got err=%v", err)

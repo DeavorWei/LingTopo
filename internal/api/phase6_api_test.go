@@ -62,4 +62,35 @@ func TestPhase6_Snapshot_Diff_And_SystemInfo(t *testing.T) {
 	if diffRep.AddedDevices != 1 || diffRep.RemovedDevices != 0 || diffRep.ModifiedDevices != 0 {
 		t.Fatalf("expected 1 added device in diff, got %+v", diffRep)
 	}
+
+	// 4. Canvas prefs & saved topology layouts API
+	if code := env.doJSON(http.MethodPut, fmt.Sprintf("/api/v1/projects/%s/canvas/prefs", proj.ID), map[string]any{
+		"nodeStyle": "compact",
+		"gridMode":  "mesh",
+	}, nil); code != http.StatusOK {
+		t.Fatalf("PUT /canvas/prefs failed: %d", code)
+	}
+	var savedLay model.CanvasLayoutSummary
+	if code := env.doJSON(http.MethodPost, fmt.Sprintf("/api/v1/projects/%s/canvas/layouts", proj.ID), map[string]any{
+		"name":        "API演示视图",
+		"description": "测试切换",
+	}, &savedLay); code != http.StatusOK {
+		t.Fatalf("POST /canvas/layouts failed: %d", code)
+	}
+	var listRes struct {
+		Layouts        []model.CanvasLayoutSummary `json:"layouts"`
+		ActiveLayoutID string                      `json:"active_layout_id"`
+	}
+	if code := env.doJSON(http.MethodGet, fmt.Sprintf("/api/v1/projects/%s/canvas/layouts", proj.ID), nil, &listRes); code != http.StatusOK {
+		t.Fatalf("GET /canvas/layouts failed: %d", code)
+	}
+	if len(listRes.Layouts) != 1 || listRes.ActiveLayoutID != savedLay.ID {
+		t.Fatalf("unexpected layouts list: %+v", listRes)
+	}
+	if code := env.doJSON(http.MethodPost, fmt.Sprintf("/api/v1/projects/%s/canvas/layouts/%s/apply", proj.ID, savedLay.ID), nil, nil); code != http.StatusOK {
+		t.Fatalf("POST /canvas/layouts/:lid/apply failed: %d", code)
+	}
+	if code := env.doJSON(http.MethodDelete, fmt.Sprintf("/api/v1/projects/%s/canvas/layouts/%s", proj.ID, savedLay.ID), nil, nil); code != http.StatusOK {
+		t.Fatalf("DELETE /canvas/layouts/:lid failed: %d", code)
+	}
 }

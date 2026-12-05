@@ -1873,6 +1873,84 @@ func NewRouter(deps *ServerDeps) *gin.Engine {
 				deps.WSHub.BroadcastProjectUpdate(pid, c.GetHeader("X-Client-ID"), "canvas_annotation_deleted", "canvas")
 				okResp(c, gin.H{"deleted": true})
 			})
+
+			proj.PUT("/canvas/prefs", func(c *gin.Context) {
+				raw, err := io.ReadAll(io.LimitReader(c.Request.Body, 64*1024))
+				if err != nil {
+					errResp(c, http.StatusBadRequest, err)
+					return
+				}
+				if err := deps.CanvasSvc.SaveCanvasPrefs(c.Param("pid"), json.RawMessage(raw)); err != nil {
+					errResp(c, http.StatusBadRequest, err)
+					return
+				}
+				okResp(c, gin.H{"saved": true})
+			})
+
+			proj.GET("/canvas/layouts", func(c *gin.Context) {
+				layouts, activeID, err := deps.CanvasSvc.ListCanvasLayouts(c.Param("pid"))
+				if err != nil {
+					errResp(c, http.StatusBadRequest, err)
+					return
+				}
+				okResp(c, gin.H{
+					"layouts":          layouts,
+					"active_layout_id": activeID,
+				})
+			})
+
+			proj.POST("/canvas/layouts", func(c *gin.Context) {
+				var req model.SaveCanvasLayoutRequest
+				if err := c.ShouldBindJSON(&req); err != nil {
+					errResp(c, http.StatusBadRequest, err)
+					return
+				}
+				pid := c.Param("pid")
+				saved, err := deps.CanvasSvc.SaveCanvasLayout(pid, &req)
+				if err != nil {
+					errResp(c, http.StatusBadRequest, err)
+					return
+				}
+				deps.WSHub.BroadcastProjectUpdate(pid, c.GetHeader("X-Client-ID"), "canvas_layout_saved", "canvas")
+				okResp(c, saved)
+			})
+
+			proj.PUT("/canvas/layouts/:lid", func(c *gin.Context) {
+				var req model.UpdateCanvasLayoutRequest
+				if err := c.ShouldBindJSON(&req); err != nil {
+					errResp(c, http.StatusBadRequest, err)
+					return
+				}
+				pid := c.Param("pid")
+				updated, err := deps.CanvasSvc.UpdateCanvasLayout(pid, c.Param("lid"), &req)
+				if err != nil {
+					errResp(c, http.StatusBadRequest, err)
+					return
+				}
+				deps.WSHub.BroadcastProjectUpdate(pid, c.GetHeader("X-Client-ID"), "canvas_layout_updated", "canvas")
+				okResp(c, updated)
+			})
+
+			proj.POST("/canvas/layouts/:lid/apply", func(c *gin.Context) {
+				pid := c.Param("pid")
+				res, err := deps.CanvasSvc.ApplyCanvasLayout(pid, c.Param("lid"))
+				if err != nil {
+					errResp(c, http.StatusBadRequest, err)
+					return
+				}
+				deps.WSHub.BroadcastProjectUpdate(pid, c.GetHeader("X-Client-ID"), "canvas_layout_applied", "positions", "canvas")
+				okResp(c, res)
+			})
+
+			proj.DELETE("/canvas/layouts/:lid", func(c *gin.Context) {
+				pid := c.Param("pid")
+				if err := deps.CanvasSvc.DeleteCanvasLayout(pid, c.Param("lid")); err != nil {
+					errResp(c, http.StatusBadRequest, err)
+					return
+				}
+				deps.WSHub.BroadcastProjectUpdate(pid, c.GetHeader("X-Client-ID"), "canvas_layout_deleted", "canvas")
+				okResp(c, gin.H{"deleted": true})
+			})
 		}
 	}
 

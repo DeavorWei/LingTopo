@@ -143,6 +143,19 @@ CREATE TABLE IF NOT EXISTS canvas_annotations (
 );
 `
 
+const projectV6DDL = `
+CREATE TABLE IF NOT EXISTS canvas_layouts (
+    id           TEXT PRIMARY KEY,
+    name         TEXT NOT NULL UNIQUE,
+    description  TEXT NOT NULL DEFAULT '',
+    device_count INTEGER NOT NULL DEFAULT 0,
+    payload_json TEXT NOT NULL DEFAULT '{}',
+    created_at   TEXT NOT NULL DEFAULT '',
+    updated_at   TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS idx_canvas_layouts_updated ON canvas_layouts(updated_at DESC);
+`
+
 // ProjectDBManager manages isolated per-project SQLite connections in ./lingTopoData/projects/*.ltopo.
 type ProjectDBManager struct {
 	mu          sync.Mutex

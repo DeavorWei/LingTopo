@@ -551,6 +551,7 @@ async function handleExitToHub() {
     const ok = await store.closeInspector()
     if (!ok) return
   }
+  await topoStudioRef.value?.flushPendingSaves?.()
   store.closeCurrentProject()
 }
 
@@ -560,6 +561,7 @@ async function handleSwitchProject(pid: string) {
     const ok = await store.closeInspector()
     if (!ok) return
   }
+  await topoStudioRef.value?.flushPendingSaves?.()
   await store.openProject(pid)
 }
 
@@ -1272,6 +1274,7 @@ function handleShutdown() {
     negativeText: '取消',
     onPositiveClick: async () => {
       try {
+        await topoStudioRef.value?.flushPendingSaves?.()
         await api.shutdownSystem()
         message.success('服务已安全退出')
       } catch (e: any) {

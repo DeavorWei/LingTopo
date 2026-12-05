@@ -1,6 +1,9 @@
 package model
 
-import "fmt"
+import (
+	"encoding/json"
+	"fmt"
+)
 
 // ProjectCabinet represents a physical rack definition inside a project's .ltopo DB.
 type ProjectCabinet struct {
@@ -597,10 +600,67 @@ type CanvasViewport struct {
 	Zoom float64 `json:"zoom"`
 }
 
-// CanvasState bundles saved viewport and canvas-only annotations/schematic nodes.
+// CanvasState bundles saved viewport, canvas preferences, saved layout views, and canvas-only annotations/schematic nodes.
 type CanvasState struct {
-	Viewport    *CanvasViewport    `json:"viewport"`
-	Annotations []CanvasAnnotation `json:"annotations"`
+	Viewport       *CanvasViewport       `json:"viewport"`
+	Prefs          json.RawMessage       `json:"prefs,omitempty"`
+	ActiveLayoutID string                `json:"active_layout_id"`
+	Layouts        []CanvasLayoutSummary `json:"layouts"`
+	Annotations    []CanvasAnnotation    `json:"annotations"`
+}
+
+// CanvasLayoutPosition captures a single device's canvas placement and color inside a saved topology layout view.
+type CanvasLayoutPosition struct {
+	DeviceID    string  `json:"device_id"`
+	OnCanvas    bool    `json:"on_canvas"`
+	CanvasX     float64 `json:"canvas_x"`
+	CanvasY     float64 `json:"canvas_y"`
+	CanvasColor string  `json:"canvas_color"`
+}
+
+// CanvasLayoutPayload stores a complete restorable topology layout snapshot (visual state only).
+type CanvasLayoutPayload struct {
+	Positions   []CanvasLayoutPosition `json:"positions"`
+	Viewport    *CanvasViewport        `json:"viewport,omitempty"`
+	Annotations []CanvasAnnotation     `json:"annotations"`
+	Prefs       json.RawMessage        `json:"prefs,omitempty"`
+}
+
+// CanvasLayoutSummary represents metadata for a saved topology layout view in canvas_layouts.
+type CanvasLayoutSummary struct {
+	ID          string `json:"id"`
+	Name        string `json:"name"`
+	Description string `json:"description"`
+	DeviceCount int    `json:"device_count"`
+	CreatedAt   string `json:"created_at"`
+	UpdatedAt   string `json:"updated_at"`
+}
+
+// SaveCanvasLayoutRequest creates or overwrites a named topology layout view from the current canvas.
+type SaveCanvasLayoutRequest struct {
+	Name        string          `json:"name"`
+	Description string          `json:"description"`
+	Viewport    *CanvasViewport `json:"viewport,omitempty"`
+	Prefs       json.RawMessage `json:"prefs,omitempty"`
+	OverwriteID string          `json:"overwrite_id,omitempty"`
+}
+
+// UpdateCanvasLayoutRequest renames, edits description, or refreshes the snapshot of a saved layout view.
+type UpdateCanvasLayoutRequest struct {
+	Name           *string         `json:"name,omitempty"`
+	Description    *string         `json:"description,omitempty"`
+	UpdateSnapshot bool            `json:"update_snapshot,omitempty"`
+	Viewport       *CanvasViewport `json:"viewport,omitempty"`
+	Prefs          json.RawMessage `json:"prefs,omitempty"`
+}
+
+// ApplyCanvasLayoutResult reports the outcome of switching to a saved topology layout view.
+type ApplyCanvasLayoutResult struct {
+	Layout         CanvasLayoutSummary `json:"layout"`
+	AppliedDevices int                 `json:"applied_devices"`
+	SkippedDevices int                 `json:"skipped_devices"`
+	Viewport       *CanvasViewport     `json:"viewport,omitempty"`
+	Prefs          json.RawMessage     `json:"prefs,omitempty"`
 }
 
 // BatchDeviceColorRequest updates custom canvas node background color for multiple devices.

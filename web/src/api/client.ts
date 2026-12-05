@@ -449,10 +449,29 @@ export const api = {
     http.delete<any, { deleted: boolean }>(`/projects/${pid}/recycle-bin/batches/${encodeURIComponent(batchId)}`),
   emptyRecycleBin: (pid: string) => http.delete<any, { emptied: boolean }>(`/projects/${pid}/recycle-bin`),
 
-  // Canvas Viewport & D5 Annotations / External Schematic Nodes
+  // Canvas Viewport, Preferences, Saved Layouts & Annotations / External Schematic Nodes
   getCanvasState: (pid: string) => http.get<any, import('@/types/models').CanvasState>(`/projects/${pid}/canvas/state`),
   saveCanvasViewport: (pid: string, vp: { tx: number; ty: number; zoom: number }) =>
     http.put<any, { saved: boolean }>(`/projects/${pid}/canvas/viewport`, vp),
+  saveCanvasPrefs: (pid: string, prefs: Record<string, any>) =>
+    http.put<any, { saved: boolean }>(`/projects/${pid}/canvas/prefs`, prefs),
+  listCanvasLayouts: (pid: string) =>
+    http.get<any, { layouts: import('@/types/models').CanvasLayoutSummary[]; active_layout_id: string }>(
+      `/projects/${pid}/canvas/layouts`
+    ),
+  saveCanvasLayout: (pid: string, payload: import('@/types/models').SaveCanvasLayoutRequest) =>
+    http.post<any, import('@/types/models').CanvasLayoutSummary>(`/projects/${pid}/canvas/layouts`, payload),
+  updateCanvasLayout: (pid: string, lid: string, payload: import('@/types/models').UpdateCanvasLayoutRequest) =>
+    http.put<any, import('@/types/models').CanvasLayoutSummary>(
+      `/projects/${pid}/canvas/layouts/${encodeURIComponent(lid)}`,
+      payload
+    ),
+  applyCanvasLayout: (pid: string, lid: string) =>
+    http.post<any, import('@/types/models').ApplyCanvasLayoutResult>(
+      `/projects/${pid}/canvas/layouts/${encodeURIComponent(lid)}/apply`
+    ),
+  deleteCanvasLayout: (pid: string, lid: string) =>
+    http.delete<any, { deleted: boolean }>(`/projects/${pid}/canvas/layouts/${encodeURIComponent(lid)}`),
   createAnnotation: (pid: string, payload: Partial<import('@/types/models').CanvasAnnotation>) =>
     http.post<any, import('@/types/models').CanvasAnnotation>(`/projects/${pid}/canvas/annotations`, payload),
   updateAnnotation: (pid: string, aid: string, payload: Partial<import('@/types/models').CanvasAnnotation>) =>

@@ -301,6 +301,7 @@ async function placeAllReadyToCanvas() {
 defineExpose({
   focusDevice: (did: string) => canvasRef.value?.focusDevice(did),
   fitView: () => canvasRef.value?.fitView(),
+  flushPendingSaves: () => canvasRef.value?.flushPendingSaves?.() ?? Promise.resolve(),
   exportPNGDataURL: (scale = 2) => (canvasRef.value ? canvasRef.value.exportPNGDataURL(scale) : Promise.resolve('')),
   exportSVGString: () => (canvasRef.value ? canvasRef.value.exportSVGString() : Promise.resolve('')),
   prepareOffscreenCapture: (w = 1440, h = 900) => canvasRef.value?.prepareOffscreenCapture(w, h)

@@ -692,7 +692,7 @@ export interface ProjectSnapshot {
   bom: BOMSummaryResponse
   settings: ProjectSettings
   health: HealthCheckSummary | null
-  canvas: { viewport?: { tx: number; ty: number; zoom: number } | null; annotations?: CanvasAnnotation[] } | null
+  canvas: CanvasState | null
 }
 
 export interface FieldDiff {
@@ -777,8 +777,44 @@ export interface CanvasViewport {
   zoom: number
 }
 
+export interface CanvasLayoutSummary {
+  id: string
+  name: string
+  description: string
+  device_count: number
+  created_at: string
+  updated_at: string
+}
+
+export interface SaveCanvasLayoutRequest {
+  name: string
+  description?: string
+  viewport?: CanvasViewport | null
+  prefs?: Record<string, any> | null
+  overwrite_id?: string
+}
+
+export interface UpdateCanvasLayoutRequest {
+  name?: string
+  description?: string
+  update_snapshot?: boolean
+  viewport?: CanvasViewport | null
+  prefs?: Record<string, any> | null
+}
+
+export interface ApplyCanvasLayoutResult {
+  layout: CanvasLayoutSummary
+  applied_devices: number
+  skipped_devices: number
+  viewport?: CanvasViewport | null
+  prefs?: Record<string, any> | null
+}
+
 export interface CanvasState {
   viewport: CanvasViewport | null
+  prefs?: Record<string, any> | null
+  active_layout_id?: string
+  layouts?: CanvasLayoutSummary[]
   annotations: CanvasAnnotation[]
 }
 

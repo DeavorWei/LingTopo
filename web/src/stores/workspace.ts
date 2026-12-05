@@ -5,6 +5,7 @@ import { feLogger } from '@/utils/fe_logger'
 import type {
   BOMSummaryResponse,
   CanvasAnnotation,
+  CanvasLayoutSummary,
   CanvasViewport,
   DeviceTemplate,
   FiberTypeDict,
@@ -62,6 +63,9 @@ export const useWorkspaceStore = defineStore('workspace', () => {
   const racks = ref<ProjectCabinet[]>([])
   const annotations = ref<CanvasAnnotation[]>([])
   const savedViewport = ref<CanvasViewport | null>(null)
+  const savedCanvasPrefs = ref<Record<string, any> | null>(null)
+  const canvasLayouts = ref<CanvasLayoutSummary[]>([])
+  const activeCanvasLayoutId = ref<string>('')
   const healthReport = ref<HealthCheckSummary | null>(null)
   const projectSettings = ref<ProjectSettings>({
     regions: [],
@@ -105,7 +109,11 @@ export const useWorkspaceStore = defineStore('workspace', () => {
   const savedAggMode =
     typeof window !== 'undefined' ? window.localStorage.getItem('lingtopo_agg_links') === '1' : false
   const aggregateLinksMode = ref<boolean>(savedAggMode)
+  const globalLoading = ref<boolean>(true)
+  const globalLoaded = ref<boolean>(false)
+  const globalLoadError = ref<string>('')
   const loadingProject = ref<boolean>(false)
+  const openingProjectId = ref<string | null>(null)
 
   let ws: WebSocket | null = null
   let reconnectTimer: ReturnType<typeof setTimeout> | null = null
@@ -339,25 +347,35 @@ export const useWorkspaceStore = defineStore('workspace', () => {
   })
 
   async function initGlobalData() {
-    const [sys, projs, ifSpecs, tpls, cards, optics, fibers, aliases] = await Promise.all([
-      api.getSystemInfo(),
-      api.listProjects(),
-      api.listInterfaceTypes(),
-      api.listTemplates(),
-      api.listLinecards(),
-      api.listOpticModules(),
-      api.listFiberTypes(),
-      api.listPortAliases()
-    ])
-    systemInfo.value = sys
-    projects.value = projs || []
-    interfaceTypes.value = ifSpecs || []
-    templates.value = tpls || []
-    linecards.value = cards || []
-    opticModules.value = optics || []
-    fiberTypes.value = fibers || []
-    portAliases.value = aliases || []
-    connectWebSocket()
+    globalLoading.value = true
+    globalLoadError.value = ''
+    try {
+      const [sys, projs, ifSpecs, tpls, cards, optics, fibers, aliases] = await Promise.all([
+        api.getSystemInfo(),
+        api.listProjects(),
+        api.listInterfaceTypes(),
+        api.listTemplates(),
+        api.listLinecards(),
+        api.listOpticModules(),
+        api.listFiberTypes(),
+        api.listPortAliases()
+      ])
+      systemInfo.value = sys
+      projects.value = projs || []
+      interfaceTypes.value = ifSpecs || []
+      templates.value = tpls || []
+      linecards.value = cards || []
+      opticModules.value = optics || []
+      fiberTypes.value = fibers || []
+      portAliases.value = aliases || []
+      globalLoaded.value = true
+      connectWebSocket()
+    } catch (e: any) {
+      globalLoadError.value = e?.message || '连接本地服务失败'
+      throw e
+    } finally {
+      globalLoading.value = false
+    }
   }
 
   async function refreshProjects() {
@@ -381,11 +399,43 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     portAliases.value = aliases || []
   }
 
+  function applyProjectSnapshot(snap: import('@/types/models').ProjectSnapshot, fallbackProj?: ProjectRegistry | null) {
+    if (snap.project) currentProject.value = snap.project
+    else if (fallbackProj) currentProject.value = fallbackProj
+    devices.value = snap.devices || []
+    if (inspectorVisible.value && inspectorDeviceId.value && !devices.value.some((d) => d.id === inspectorDeviceId.value)) {
+      inspectorVisible.value = false
+      inspectorDeviceId.value = null
+    }
+    links.value = snap.links || []
+    racks.value = snap.racks || []
+    bom.value = snap.bom || null
+    healthReport.value = snap.health || null
+    annotations.value = snap.canvas?.annotations || []
+    savedViewport.value = snap.canvas?.viewport || null
+    savedCanvasPrefs.value = snap.canvas?.prefs || null
+    canvasLayouts.value = snap.canvas?.layouts || []
+    activeCanvasLayoutId.value = snap.canvas?.active_layout_id || ''
+    projectSettings.value = snap.settings || {
+      regions: [],
+      rooms: [],
+      default_region: '',
+      default_room: '',
+      default_rack_u: 42,
+      setup_completed: true,
+      health_disabled_rules: [],
+      hostname_regex: ''
+    }
+  }
+
   async function openProject(projectId: string) {
     loadingProject.value = true
+    openingProjectId.value = projectId
     try {
-      const proj = await api.getProject(projectId, true)
-      currentProject.value = proj
+      const [proj, snap] = await Promise.all([
+        api.getProject(projectId, true),
+        api.getProjectSnapshot(projectId)
+      ])
       selectedDeviceId.value = null
       selectedDeviceIds.value = []
       activeView.value = 'topology'
@@ -393,11 +443,12 @@ export const useWorkspaceStore = defineStore('workspace', () => {
       inspectorVisible.value = false
       inspectorDeviceId.value = null
       inspectorTab.value = 'info'
-      await reloadProjectAll(projectId)
+      applyProjectSnapshot(snap, proj)
       sendWSSubscribe(projectId)
       feLogger.info('workspace', `Entered project ${proj.name} (${proj.id})`)
     } finally {
       loadingProject.value = false
+      openingProjectId.value = null
     }
   }
 
@@ -415,6 +466,9 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     racks.value = []
     annotations.value = []
     savedViewport.value = null
+    savedCanvasPrefs.value = null
+    canvasLayouts.value = []
+    activeCanvasLayoutId.value = ''
     healthReport.value = null
     projectSettings.value = {
       regions: [],
@@ -441,28 +495,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     const targetId = pid || currentProject.value?.id
     if (!targetId) return
     const snap = await api.getProjectSnapshot(targetId)
-    if (snap.project) currentProject.value = snap.project
-    devices.value = snap.devices || []
-    if (inspectorVisible.value && inspectorDeviceId.value && !devices.value.some((d) => d.id === inspectorDeviceId.value)) {
-      inspectorVisible.value = false
-      inspectorDeviceId.value = null
-    }
-    links.value = snap.links || []
-    racks.value = snap.racks || []
-    bom.value = snap.bom || null
-    healthReport.value = snap.health || null
-    annotations.value = snap.canvas?.annotations || []
-    savedViewport.value = snap.canvas?.viewport || null
-    projectSettings.value = snap.settings || {
-      regions: [],
-      rooms: [],
-      default_region: '',
-      default_room: '',
-      default_rack_u: 42,
-      setup_completed: true,
-      health_disabled_rules: [],
-      hostname_regex: ''
-    }
+    applyProjectSnapshot(snap)
   }
 
   async function reloadByScopes(pid: string, scopes: string[]) {
@@ -478,6 +511,9 @@ export const useWorkspaceStore = defineStore('workspace', () => {
       if (canvasRes) {
         annotations.value = canvasRes.annotations || []
         savedViewport.value = canvasRes.viewport || null
+        savedCanvasPrefs.value = canvasRes.prefs || null
+        canvasLayouts.value = canvasRes.layouts || []
+        activeCanvasLayoutId.value = canvasRes.active_layout_id || ''
       }
       return
     }
@@ -584,6 +620,9 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     racks,
     annotations,
     savedViewport,
+    savedCanvasPrefs,
+    canvasLayouts,
+    activeCanvasLayoutId,
     bom,
     healthReport,
     healthErrorCount,
@@ -605,7 +644,11 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     healthCursorActive,
     currentHealthCursorIssue,
     aggregateLinksMode,
+    globalLoading,
+    globalLoaded,
+    globalLoadError,
     loadingProject,
+    openingProjectId,
     uConflictCount,
     uniqueRegions,
     uniqueRooms,
