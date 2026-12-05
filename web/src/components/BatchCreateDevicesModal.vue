@@ -206,7 +206,8 @@ watch(
     }
     cfg.region = store.projectSettings.default_region || store.uniqueRegions[0] || null
     cfg.room = store.projectSettings.default_room || store.uniqueRooms[0] || null
-  }
+  },
+  { immediate: true }
 )
 
 function incrementCabinet(baseCab: string, cabOffset: number): string {
@@ -319,7 +320,8 @@ watch(
     previewTimer = setTimeout(() => {
       void refreshServerPreview()
     }, 200)
-  }
+  },
+  { immediate: true }
 )
 
 onBeforeUnmount(() => {

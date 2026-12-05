@@ -41,9 +41,9 @@
           </button>
         </div>
 
-        <div class="tpl-list">
+        <div ref="tplListRef" class="tpl-list" @scroll="onPaletteListScroll">
           <div
-            v-for="tpl in filteredPaletteTemplates"
+            v-for="tpl in visiblePaletteTemplates"
             :key="tpl.id"
             class="tpl-card"
             :class="`cat-border-${tpl.category.toLowerCase()}`"
@@ -64,12 +64,20 @@
                   title="快速添加到画布"
                   @click.stop="$emit('create-from-template', { template: tpl, x: 0, y: 0, onCanvas: true, autoSpot: true })"
                 >
-                  <Plus :size="13" />
+                  +
                 </button>
               </div>
             </div>
             <div class="tpl-model mono">{{ tpl.model }}</div>
             <div class="tpl-desc">{{ tpl.display_name || tpl.vendor }}</div>
+          </div>
+          <div v-if="visiblePaletteTemplates.length < filteredPaletteTemplates.length" class="tpl-load-more">
+            <span class="tabular-nums">
+              已显示 {{ visiblePaletteTemplates.length }} / {{ filteredPaletteTemplates.length }} 款机型
+            </span>
+            <button type="button" class="tpl-load-more-btn" @click="loadMorePaletteTemplates">
+              加载更多
+            </button>
           </div>
         </div>
 
@@ -167,7 +175,7 @@
 </template>
 
 <script setup lang="ts">
-import { ref, computed, onMounted, onBeforeUnmount } from 'vue'
+import { ref, computed, watch, onMounted, onBeforeUnmount } from 'vue'
 import { NInput, NButton, NTag, useMessage } from 'naive-ui'
 import { Search, Plus } from 'lucide-vue-next'
 import { useWorkspaceStore } from '@/stores/workspace'
@@ -199,6 +207,9 @@ const paletteSearch = ref('')
 const paletteCategory = ref('')
 const paletteFormFactor = ref<'' | 'fixed' | 'chassis'>('')
 const placingAll = ref(false)
+const PALETTE_PAGE_SIZE = 40
+const paletteVisibleCount = ref(PALETTE_PAGE_SIZE)
+const tplListRef = ref<HTMLElement | null>(null)
 
 const viewportWidth = ref(typeof window !== 'undefined' ? window.innerWidth : 1920)
 function onResize() {
@@ -246,6 +257,29 @@ const filteredPaletteTemplates = computed(() => {
     )
   })
 })
+
+const visiblePaletteTemplates = computed(() =>
+  filteredPaletteTemplates.value.slice(0, paletteVisibleCount.value)
+)
+
+watch([paletteSearch, paletteCategory, paletteFormFactor], () => {
+  paletteVisibleCount.value = PALETTE_PAGE_SIZE
+  if (tplListRef.value) tplListRef.value.scrollTop = 0
+})
+
+function loadMorePaletteTemplates() {
+  if (paletteVisibleCount.value < filteredPaletteTemplates.value.length) {
+    paletteVisibleCount.value += PALETTE_PAGE_SIZE
+  }
+}
+
+function onPaletteListScroll(ev: Event) {
+  const el = ev.target as HTMLElement | null
+  if (!el) return
+  if (el.scrollTop + el.clientHeight >= el.scrollHeight - 160) {
+    loadMorePaletteTemplates()
+  }
+}
 
 const offCanvasDevices = computed(() => store.devices.filter((d) => !d.on_canvas))
 const placeableOffCanvasDevices = computed(() =>
@@ -477,11 +511,39 @@ defineExpose({
   border: 1px solid #e2e8f0;
   background: #ffffff;
   color: #475569;
+  font-size: 14px;
+  font-weight: 600;
+  line-height: 1;
   display: flex;
   align-items: center;
   justify-content: center;
   cursor: pointer;
   opacity: 0;
+}
+.tpl-load-more {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 8px;
+  border: 1px dashed #cbd5e1;
+  border-radius: 6px;
+  background: #f8fafc;
+  color: #64748b;
+  font-size: 11px;
+}
+.tpl-load-more-btn {
+  border: 1px solid #93c5fd;
+  background: #eff6ff;
+  color: #1d4ed8;
+  border-radius: 4px;
+  padding: 2px 8px;
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+}
+.tpl-load-more-btn:hover {
+  background: #dbeafe;
 }
 .tpl-card:hover .tpl-quick-add {
   opacity: 1;

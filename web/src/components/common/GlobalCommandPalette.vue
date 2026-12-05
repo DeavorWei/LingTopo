@@ -86,7 +86,8 @@ watch(
     activeIdx.value = 0
     await nextTick()
     inputRef.value?.focus()
-  }
+  },
+  { immediate: true }
 )
 
 const viewShortcuts: { view: WorkspaceViewKey; title: string; subtitle: string }[] = [

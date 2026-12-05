@@ -169,7 +169,8 @@ watch(
     if (visible && store.currentProject) {
       await loadAll()
     }
-  }
+  },
+  { immediate: true }
 )
 
 async function loadAll() {

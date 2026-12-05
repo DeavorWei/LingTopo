@@ -214,7 +214,8 @@ watch(
       deleteUnmatched.value = false
       for (const k of Object.keys(manualMappings)) delete manualMappings[k]
     }
-  }
+  },
+  { immediate: true }
 )
 
 async function loadPreview(tplId: string | null) {

@@ -1,7 +1,7 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest'
 import { mount, flushPromises } from '@vue/test-utils'
 import { createPinia, setActivePinia } from 'pinia'
-import { defineComponent, h, ref } from 'vue'
+import { defineComponent, h, nextTick, ref } from 'vue'
 import { NDialogProvider, NMessageProvider, NNotificationProvider } from 'naive-ui'
 import TopologyCanvas from '@/components/TopologyCanvas.vue'
 import { useWorkspaceStore } from '@/stores/workspace'
@@ -9,7 +9,7 @@ import { api } from '@/api/client'
 import { canSendSessionRequest, sessionWriteHeaders, setAuthSession } from '@/api/auth_session'
 import type { CanvasAnnotation, ProjectDevice } from '@/types/models'
 import { feLogger } from '@/utils/fe_logger'
-import { CANVAS_PREFS_STORAGE_KEY, DEFAULT_CANVAS_PREFS } from '@/utils/canvas_theme'
+import { CANVAS_PREFS_STORAGE_KEY, CARD_NODE_W, COMPACT_ICON_W, DEFAULT_CANVAS_PREFS } from '@/utils/canvas_theme'
 
 const mockGraphInstances: any[] = []
 const mockResizeCallbacks: ResizeObserverCallback[] = []
@@ -19,12 +19,14 @@ vi.mock('@antv/x6', () => {
     opts: any
     handlers: Record<string, Function[]> = {}
     nodesById = new Map<string, any>()
+    edgesById = new Map<string, any>()
     resize = vi.fn()
     use = vi.fn()
     dispose = vi.fn()
     clearCells = vi.fn()
     resetCells = vi.fn(() => {
       this.nodesById.clear()
+      this.edgesById.clear()
     })
     batchUpdate = vi.fn((_name: string, fn: Function) => fn())
     addNode = vi.fn((cfg: any) => {
@@ -32,6 +34,7 @@ vi.mock('@antv/x6', () => {
       let curY = cfg?.y ?? 0
       let curW = cfg?.width ?? 68
       let curH = cfg?.height ?? 50
+      const ports: any[] = Array.isArray(cfg?.ports?.items) ? [...cfg.ports.items] : []
       const node = {
         id: cfg?.id || 'n1',
         cfg,
@@ -57,7 +60,11 @@ vi.mock('@antv/x6', () => {
           curY = y
         }),
         setData: vi.fn(),
-        getPorts: vi.fn(() => []),
+        getPorts: vi.fn(() => ports),
+        addPorts: vi.fn((items: any[]) => {
+          ports.push(...items)
+          return node
+        }),
         portProp: vi.fn()
       }
       this.nodesById.set(node.id, node)
@@ -67,9 +74,21 @@ vi.mock('@antv/x6', () => {
       const id = typeof cell === 'string' ? cell : cell?.id
       if (id) this.nodesById.delete(id)
     })
-    addEdge = vi.fn()
+    addEdge = vi.fn((cfg: any) => {
+      const edge = {
+        id: cfg?.id || 'e1',
+        cfg,
+        isNode: () => false,
+        getData: () => cfg?.data || {},
+        attr: vi.fn(),
+        setAttrs: vi.fn(),
+        setLabels: vi.fn()
+      }
+      this.edgesById.set(edge.id, edge)
+      return edge
+    })
     getNodes = vi.fn(() => Array.from(this.nodesById.values()))
-    getEdges = vi.fn(() => [])
+    getEdges = vi.fn(() => Array.from(this.edgesById.values()))
     getConnectedEdges = vi.fn(() => [])
     getCellById = vi.fn((id: string) => this.nodesById.get(id) || null)
     enablePanning = vi.fn()
@@ -269,6 +288,275 @@ describe('TopologyCanvas.vue keep-alive & lifecycle guards', () => {
     mounted.push(wrapper)
     return { wrapper, active, canvasRef }
   }
+
+  it.each([
+    { name: 'default preferences', savedPrefs: null, nodeWidth: COMPACT_ICON_W, background: '#f8fafc' },
+    { name: 'saved preferences', savedPrefs: { nodeStyle: 'card', canvasTheme: 'dark_tech' }, nodeWidth: CARD_NODE_W, background: '#0f172a' }
+  ])('builds the initial graph only once with $name', async ({ savedPrefs, nodeWidth, background }) => {
+    showProject('A', savedPrefs)
+    mountCanvas()
+    await flushPromises()
+
+    expect(mockGraphInstances).toHaveLength(1)
+    const graph = mockGraphInstances[0]
+    expect(graph.opts.async).toBe(false)
+    expect(graph.opts.background).toEqual({ color: background })
+    expect(graph.resetCells).toHaveBeenCalledExactlyOnceWith([])
+    expect(graph.addNode.mock.calls.map(([config]: any[]) => config.id)).toEqual(['shared', 'ann_node_shared'])
+    expect(graph.getCellById('shared').getSize().width).toBe(nodeWidth)
+  })
+
+  it.each([true, false])('preserves cells for an equivalent preference object while active=%s', async (isActive) => {
+    const savedPrefs = { canvasTheme: 'pure_white', nodeStyle: 'compact', labelFields: { model: true, mgmt_ip: true } }
+    const store = showProject('A', savedPrefs)
+    const { active, canvasRef } = mountCanvas()
+    await flushPromises()
+    const graph = mockGraphInstances[0]
+    const deviceNode = graph.getCellById('shared')
+    const annotationNode = graph.getCellById('ann_node_shared')
+    active.value = isActive
+    await flushPromises()
+    graph.resetCells.mockClear()
+    graph.addNode.mockClear()
+
+    const previousPrefs = store.savedCanvasPrefs
+    // Equivalent nested values and a different insertion order must not rebuild cells.
+    store.savedCanvasPrefs = { labelFields: { mgmt_ip: true, model: true }, nodeStyle: 'compact', canvasTheme: 'pure_white' }
+    expect(store.savedCanvasPrefs).not.toBe(previousPrefs)
+    await flushPromises()
+    expect(graph.resetCells).not.toHaveBeenCalled()
+    active.value = true
+    await flushPromises()
+
+    expect(graph.resetCells).not.toHaveBeenCalled()
+    expect(graph.addNode).not.toHaveBeenCalled()
+    expect(graph.getCellById('shared')).toBe(deviceNode)
+    expect(graph.getCellById('ann_node_shared')).toBe(annotationNode)
+    await canvasRef.value.flushPendingSaves()
+    expect(api.saveCanvasPrefs).not.toHaveBeenCalled()
+  })
+
+  it.each([
+    { name: 'null', savedPrefs: null },
+    { name: 'an empty object', savedPrefs: {} },
+    {
+      name: 'unknown fields and invalid enums',
+      savedPrefs: {
+        nodeStyle: 'unsupported', canvasTheme: 'unsupported', gridMode: 'unsupported', frameGroupMode: 'unsupported',
+        unknownPreference: true, labelFields: { unknownLabel: true }
+      }
+    }
+  ])('keeps default cells when remote preferences normalize from $name', async ({ savedPrefs }) => {
+    const store = showProject('A', structuredClone(DEFAULT_CANVAS_PREFS))
+    const { canvasRef } = mountCanvas()
+    await flushPromises()
+    const graph = mockGraphInstances[0]
+    const deviceNode = graph.getCellById('shared')
+    const annotationNode = graph.getCellById('ann_node_shared')
+    const previousPrefs = store.savedCanvasPrefs
+    graph.resetCells.mockClear()
+    graph.addNode.mockClear()
+
+    store.savedCanvasPrefs = savedPrefs
+    expect(store.savedCanvasPrefs).not.toBe(previousPrefs)
+    await flushPromises()
+
+    expect(graph.resetCells).not.toHaveBeenCalled()
+    expect(graph.addNode).not.toHaveBeenCalled()
+    expect(graph.getCellById('shared')).toBe(deviceNode)
+    expect(graph.getCellById('ann_node_shared')).toBe(annotationNode)
+    expect(store.aggregateLinksMode).toBe(false)
+    await canvasRef.value.flushPendingSaves()
+    expect(api.saveCanvasPrefs).not.toHaveBeenCalled()
+    expect(localStorage.getItem(CANVAS_PREFS_STORAGE_KEY + ':A')).toBeNull()
+  })
+
+  it('applies an in-place mutation of nested remote label preferences without saving it back', async () => {
+    const store = showProject('A', { nodeStyle: 'card', labelFields: { hostname: true } })
+    const { canvasRef } = mountCanvas()
+    await flushPromises()
+    const graph = mockGraphInstances[0]
+    const deviceNode = graph.getCellById('shared')
+    expect(deviceNode.cfg.attrs.hostText.text).toBe('A')
+    const previousPrefs = store.savedCanvasPrefs!
+    const previousLabelFields = previousPrefs.labelFields
+    deviceNode.setAttrs.mockClear()
+
+    store.savedCanvasPrefs!.labelFields.hostname = false
+    expect(store.savedCanvasPrefs).toBe(previousPrefs)
+    expect(store.savedCanvasPrefs!.labelFields).toBe(previousLabelFields)
+    await flushPromises()
+
+    const currentDeviceNode = graph.getCellById('shared')
+    const hostTextUpdates = currentDeviceNode.setAttrs.mock.calls
+      .map(([attrs]: any[]) => attrs.hostText?.text)
+      .filter((text: string | undefined) => text !== undefined)
+    expect(hostTextUpdates.at(-1) ?? currentDeviceNode.cfg.attrs.hostText.text).toBe('CE6881')
+    await canvasRef.value.flushPendingSaves()
+    expect(api.saveCanvasPrefs).not.toHaveBeenCalled()
+  })
+
+  it('still syncs structural changes arriving with equivalent remote preferences', async () => {
+    const savedPrefs = { nodeStyle: 'compact', canvasTheme: 'pure_white' }
+    const store = showProject('A', savedPrefs)
+    mountCanvas()
+    await flushPromises()
+    const graph = mockGraphInstances[0]
+    graph.resetCells.mockClear()
+
+    store.savedCanvasPrefs = { ...savedPrefs }
+    store.devices = [makeDevice('shared', 'updated-device', 30, 40), makeDevice('new-device', 'new-device', 50, 60)]
+    store.annotations = [makeAnnotation('new-annotation', 70, 80)]
+    await flushPromises()
+
+    expect(graph.resetCells).toHaveBeenCalledExactlyOnceWith([])
+    expect(graph.getCellById('shared').getPosition()).toEqual({ x: 30, y: 40 })
+    expect(graph.getCellById('new-device').getPosition()).toEqual({ x: 50, y: 60 })
+    expect(graph.getCellById('ann_node_new-annotation').getPosition()).toEqual({ x: 70, y: 80 })
+    expect(graph.getCellById('ann_node_shared')).toBeNull()
+  })
+
+  it.each([true, false])('syncs new structure with changed card preferences in the same tick (preferences first=%s)', async (prefsFirst) => {
+    const store = showProject('A', {
+      nodeStyle: 'card', labelFields: { hostname: true }, canvasTheme: 'pure_white', gridMode: 'dot'
+    })
+    const { wrapper, canvasRef } = mountCanvas()
+    await flushPromises()
+    const graph = mockGraphInstances[0]
+    graph.resetCells.mockClear()
+    graph.drawBackground.mockClear()
+
+    const applyPreferences = () => {
+      store.savedCanvasPrefs = {
+        nodeStyle: 'card', labelFields: { hostname: false, model: true }, canvasTheme: 'dark_tech', gridMode: 'none'
+      }
+    }
+    const applyStructure = () => {
+      store.devices = [makeDevice('shared', 'updated-device', 30, 40), makeDevice('new-device', 'new-device', 50, 60)]
+      store.annotations = [makeAnnotation('new-annotation', 70, 80)]
+    }
+    if (prefsFirst) {
+      applyPreferences()
+      applyStructure()
+    } else {
+      applyStructure()
+      applyPreferences()
+    }
+    await flushPromises()
+
+    expect(graph.getCellById('new-device')).not.toBeNull()
+    expect(graph.getCellById('ann_node_new-annotation')).not.toBeNull()
+    expect(graph.resetCells).toHaveBeenCalledExactlyOnceWith([])
+    expect(graph.getCellById('shared').getPosition()).toEqual({ x: 30, y: 40 })
+    expect(graph.getCellById('shared').cfg.attrs.hostText.text).toBe('CE6881')
+    expect(graph.getCellById('new-device').getPosition()).toEqual({ x: 50, y: 60 })
+    expect(graph.getCellById('ann_node_new-annotation').getPosition()).toEqual({ x: 70, y: 80 })
+    expect(graph.getCellById('ann_node_shared')).toBeNull()
+    expect(graph.drawBackground).toHaveBeenLastCalledWith({ color: '#0f172a' })
+    expect(graph.hideGrid).toHaveBeenCalled()
+    expect(wrapper.find('.canvas-wrapper').classes()).toContain('dark-stage')
+    await canvasRef.value.flushPendingSaves()
+    expect(api.saveCanvasPrefs).not.toHaveBeenCalled()
+  })
+
+  it('preserves cells when a compensation snapshot repeats the current project and preferences', async () => {
+    const store = showProject('A', { canvasTheme: 'pure_white', labelFields: { model: true } })
+    const { canvasRef } = mountCanvas()
+    await flushPromises()
+    const graph = mockGraphInstances[0]
+    const deviceNode = graph.getCellById('shared')
+    const annotationNode = graph.getCellById('ann_node_shared')
+    const previousDevice = store.devices[0]
+    const previousAnnotation = store.annotations[0]
+    const previousPrefs = store.savedCanvasPrefs
+    vi.mocked(api.getProjectSnapshot).mockResolvedValueOnce(JSON.parse(JSON.stringify({
+      project: store.currentProject,
+      devices: store.devices,
+      links: store.links,
+      racks: store.racks,
+      canvas: {
+        annotations: store.annotations,
+        viewport: store.savedViewport,
+        prefs: store.savedCanvasPrefs,
+        layouts: store.canvasLayouts,
+        active_layout_id: store.activeCanvasLayoutId
+      }
+    })))
+    graph.resetCells.mockClear()
+    graph.addNode.mockClear()
+
+    // The WebSocket handshake compensation uses this real store merge path.
+    await store.reloadProjectAll()
+    await flushPromises()
+
+    expect(api.getProjectSnapshot).toHaveBeenCalledExactlyOnceWith('A')
+    expect(store.devices[0]).not.toBe(previousDevice)
+    expect(store.annotations[0]).not.toBe(previousAnnotation)
+    expect(store.savedCanvasPrefs).not.toBe(previousPrefs)
+    expect(graph.resetCells).not.toHaveBeenCalled()
+    expect(graph.addNode).not.toHaveBeenCalled()
+    expect(graph.getCellById('shared')).toBe(deviceNode)
+    expect(graph.getCellById('ann_node_shared')).toBe(annotationNode)
+    await canvasRef.value.flushPendingSaves()
+    expect(api.saveCanvasPrefs).not.toHaveBeenCalled()
+  })
+
+  it.each([true, false])('applies changed remote preferences while active=%s without saving them back', async (isActive) => {
+    const store = showProject('A', { nodeStyle: 'compact', canvasTheme: 'pure_white' })
+    const { wrapper, active, canvasRef } = mountCanvas()
+    await flushPromises()
+    const graph = mockGraphInstances[0]
+    expect(graph.getCellById('shared').getSize().width).toBe(COMPACT_ICON_W)
+    active.value = isActive
+    await flushPromises()
+    graph.resetCells.mockClear()
+    graph.drawBackground.mockClear()
+
+    store.savedCanvasPrefs = { nodeStyle: 'card', canvasTheme: 'dark_tech', gridMode: 'none', aggregateLinksMode: true }
+    await flushPromises()
+    if (!isActive) expect(graph.resetCells).not.toHaveBeenCalled()
+    active.value = true
+    await flushPromises()
+
+    expect(graph.resetCells).toHaveBeenCalledExactlyOnceWith([])
+    expect(graph.getCellById('shared').getSize().width).toBe(CARD_NODE_W)
+    expect(graph.drawBackground).toHaveBeenLastCalledWith({ color: '#0f172a' })
+    expect(graph.hideGrid).toHaveBeenCalled()
+    expect(wrapper.find('.canvas-wrapper').classes()).toContain('dark-stage')
+    expect(store.aggregateLinksMode).toBe(true)
+    await canvasRef.value.flushPendingSaves()
+    expect(api.saveCanvasPrefs).not.toHaveBeenCalled()
+  })
+
+  it('isolates a project switch even when preferences and graph content are identical', async () => {
+    const savedPrefs = { nodeStyle: 'card', canvasTheme: 'pure_white' }
+    const store = showProject('A', savedPrefs)
+    store.devices = [makeDevice('shared', 'same-device', 10, 20)]
+    store.savedViewport = { tx: 10, ty: 20, zoom: 1.1 }
+    mountCanvas()
+    await flushPromises()
+    const graph = mockGraphInstances[0]
+    const previousDeviceNode = graph.getCellById('shared')
+    const previousAnnotationNode = graph.getCellById('ann_node_shared')
+    graph.resetCells.mockClear()
+    graph.translate.mockClear()
+    graph.zoomTo.mockClear()
+
+    showProject('B', { ...savedPrefs })
+    store.devices = [makeDevice('shared', 'same-device', 10, 20)]
+    store.savedViewport = { tx: 70, ty: 80, zoom: 1.4 }
+    await flushPromises()
+
+    expect(store.currentProject?.id).toBe('B')
+    expect(mockGraphInstances).toHaveLength(1)
+    expect(graph.resetCells).toHaveBeenCalledExactlyOnceWith([])
+    expect(graph.getCellById('shared')).not.toBe(previousDeviceNode)
+    expect(graph.getCellById('ann_node_shared')).not.toBe(previousAnnotationNode)
+    expect(graph.getCellById('shared').getPosition()).toEqual({ x: 10, y: 20 })
+    expect(graph.getCellById('shared').getSize().width).toBe(CARD_NODE_W)
+    expect(graph.translate).toHaveBeenLastCalledWith(70, 80)
+    expect(graph.zoomTo).toHaveBeenLastCalledWith(1.4)
+  })
 
   it('isolates keyboard shortcuts, blocks zero-size ResizeObserver, flushes positions, and defers sync when inactive', async () => {
     const store = useWorkspaceStore()
@@ -529,14 +817,15 @@ describe('TopologyCanvas.vue keep-alive & lifecycle guards', () => {
     expect(connectBtn.classes()).toContain('active')
 
     // Hover dev_1 (has free ports)
-    node1.attr.mockClear()
+    node1.setAttrs.mockClear()
     graph.emitMock('node:mouseenter', { node: node1 })
     await flushPromises()
 
-    expect(node1.attr).toHaveBeenCalledWith('card/stroke', '#2563eb')
-    expect(node1.attr).toHaveBeenCalledWith(
-      'connectHalo',
-      expect.objectContaining({ opacity: 1, stroke: '#2563eb' })
+    expect(node1.setAttrs).toHaveBeenCalledWith(
+      expect.objectContaining({
+        card: expect.objectContaining({ stroke: '#2563eb' }),
+        connectHalo: expect.objectContaining({ opacity: 1, stroke: '#2563eb' })
+      })
     )
     const hint1 = wrapper.find('.connect-hover-hint')
     expect(hint1.exists()).toBe(true)
@@ -546,22 +835,27 @@ describe('TopologyCanvas.vue keep-alive & lifecycle guards', () => {
     expect(hint1.text()).toContain('点击选源端口')
 
     // Leave dev_1
-    node1.attr.mockClear()
+    node1.setAttrs.mockClear()
     graph.emitMock('node:mouseleave', { node: node1 })
     await flushPromises()
 
-    expect(node1.attr).toHaveBeenCalledWith('connectHalo', { opacity: 0 })
+    expect(node1.setAttrs).toHaveBeenCalledWith(
+      expect.objectContaining({
+        connectHalo: { opacity: 0 }
+      })
+    )
     expect(wrapper.find('.connect-hover-hint').exists()).toBe(false)
 
     // Hover dev_2 (all ports occupied -> full warning)
-    node2.attr.mockClear()
+    node2.setAttrs.mockClear()
     graph.emitMock('node:mouseenter', { node: node2 })
     await flushPromises()
 
-    expect(node2.attr).toHaveBeenCalledWith('card/stroke', '#ef4444')
-    expect(node2.attr).toHaveBeenCalledWith(
-      'connectHalo',
-      expect.objectContaining({ opacity: 1, stroke: '#ef4444' })
+    expect(node2.setAttrs).toHaveBeenCalledWith(
+      expect.objectContaining({
+        card: expect.objectContaining({ stroke: '#ef4444' }),
+        connectHalo: expect.objectContaining({ opacity: 1, stroke: '#ef4444' })
+      })
     )
     const hint2 = wrapper.find('.connect-hover-hint')
     expect(hint2.exists()).toBe(true)
@@ -570,11 +864,15 @@ describe('TopologyCanvas.vue keep-alive & lifecycle guards', () => {
     expect(hint2.text()).toContain('端口已满')
 
     // Exit connect mode clears hover highlight
-    node2.attr.mockClear()
+    node2.setAttrs.mockClear()
     await connectBtn.trigger('click')
     await flushPromises()
     expect(wrapper.find('.connect-hover-hint').exists()).toBe(false)
-    expect(node2.attr).toHaveBeenCalledWith('connectHalo', { opacity: 0 })
+    expect(node2.setAttrs).toHaveBeenCalledWith(
+      expect.objectContaining({
+        connectHalo: { opacity: 0 }
+      })
+    )
 
     wrapper.unmount()
   })
@@ -1382,5 +1680,128 @@ describe('TopologyCanvas.vue keep-alive & lifecycle guards', () => {
     await operation
     expectBIntact(store, state)
     expect(api.saveCanvasPrefs).not.toHaveBeenCalled()
+  })
+
+  it('skips redundant highlight attr writes and lazily mounts magnet ports only on node hover', async () => {
+    showProject('A', null)
+    mountCanvas()
+    await flushPromises()
+
+    const graph = mockGraphInstances[0]
+    const node = graph.getCellById('shared')
+    expect(node).toBeTruthy()
+    expect(node.attr).not.toHaveBeenCalled()
+    expect(node.setAttrs).not.toHaveBeenCalled()
+    expect(node.cfg.ports.items).toEqual([])
+    expect(node.getPorts()).toEqual([])
+
+    graph.emitMock('node:mouseenter', { node })
+    expect(node.addPorts).toHaveBeenCalledOnce()
+    expect(node.getPorts().map((p: any) => p.id)).toEqual(['p_top', 'p_right', 'p_bottom', 'p_left'])
+
+    graph.emitMock('node:mouseleave', { node })
+    expect(node.portProp).toHaveBeenCalledTimes(4)
+  })
+
+  it('defers large-graph initial build after first paint, stages edges, and avoids rebuild on WebSocket compensation', async () => {
+    vi.useFakeTimers()
+    try {
+      const store = useWorkspaceStore()
+      store.currentProject = { id: 'BIG', name: 'BIG', db_filename: 'big.ltopo' } as any
+      store.devices = Array.from({ length: 30 }, (_, i) => makeDevice(`d_${i}`, `SW-${i}`, (i % 6) * 160, Math.floor(i / 6) * 140))
+      store.links = Array.from({ length: 30 }, (_, i) => ({
+        id: `l_${i}`,
+        src_device_id: `d_${i}`,
+        src_hostname: `SW-${i}`,
+        src_port_name: 'GE1/0/1',
+        src_port_rate: '10G',
+        dst_device_id: `d_${(i + 1) % 30}`,
+        dst_hostname: `SW-${(i + 1) % 30}`,
+        dst_port_name: 'GE1/0/2',
+        link_usage: 'uplink',
+        link_group: '',
+        space_type: 'same_room'
+      } as any))
+
+      const { wrapper } = mountCanvas()
+      const graph = mockGraphInstances[0]
+      await nextTick()
+
+      // Before next paint: shell mounted immediately without running synchronous resetCells
+      expect(graph.resetCells).not.toHaveBeenCalled()
+      expect(wrapper.find('.canvas-building-pill').exists()).toBe(true)
+
+      // Equivalent snapshot arriving before Stage 1 does not trigger a duplicate build
+      store.devices = store.devices.map((d) => ({ ...d }))
+      await flushPromises()
+      expect(graph.resetCells).not.toHaveBeenCalled()
+
+      // Advance Stage 1 (nodes built, edges deferred to Stage 2)
+      await vi.advanceTimersByTimeAsync(32)
+      await flushPromises()
+      expect(graph.resetCells).toHaveBeenCalledTimes(1)
+      expect(graph.addNode).toHaveBeenCalledTimes(30)
+      expect(graph.addEdge).not.toHaveBeenCalled()
+      expect(wrapper.find('.canvas-building-pill').exists()).toBe(false)
+
+      // WebSocket compensation snapshot between Stage 1 and Stage 2 must not rebuild
+      store.devices = store.devices.map((d) => ({ ...d }))
+      store.links = store.links.map((l) => ({ ...l }))
+      await flushPromises()
+      expect(graph.resetCells).toHaveBeenCalledTimes(1)
+
+      // Advance Stage 2 (edges built)
+      await vi.advanceTimersByTimeAsync(32)
+      await flushPromises()
+      expect(graph.resetCells).toHaveBeenCalledTimes(1)
+      expect(graph.addEdge).toHaveBeenCalledTimes(30)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('flushes deferred large-graph build synchronously for focusDevice and cancels cleanly on unmount', async () => {
+    vi.useFakeTimers()
+    try {
+      const store = useWorkspaceStore()
+      store.currentProject = { id: 'BIG2', name: 'BIG2', db_filename: 'big2.ltopo' } as any
+      store.devices = Array.from({ length: 30 }, (_, i) => makeDevice(`d_${i}`, `SW-${i}`, i * 40, i * 20))
+      store.links = Array.from({ length: 26 }, (_, i) => ({
+        id: `l_${i}`,
+        src_device_id: `d_${i}`,
+        src_hostname: `SW-${i}`,
+        src_port_name: 'GE1/0/1',
+        src_port_rate: '10G',
+        dst_device_id: `d_${i + 1}`,
+        dst_hostname: `SW-${i + 1}`,
+        dst_port_name: 'GE1/0/2',
+        link_usage: 'uplink',
+        link_group: '',
+        space_type: 'same_room'
+      } as any))
+
+      const { wrapper, canvasRef } = mountCanvas()
+      const graph = mockGraphInstances[0]
+      expect(graph.resetCells).not.toHaveBeenCalled()
+
+      canvasRef.value.focusDevice('d_5')
+      expect(graph.resetCells).toHaveBeenCalledTimes(1)
+      expect(graph.addNode).toHaveBeenCalledTimes(30)
+      expect(graph.addEdge).toHaveBeenCalledTimes(26)
+      expect(graph.centerCell).toHaveBeenCalledOnce()
+
+      wrapper.unmount()
+
+      // Remount and unmount immediately while Stage 1 is still pending -> no stray build fires
+      mockGraphInstances.length = 0
+      const second = mountCanvas()
+      const graph2 = mockGraphInstances[0]
+      expect(graph2.resetCells).not.toHaveBeenCalled()
+      second.wrapper.unmount()
+      await vi.advanceTimersByTimeAsync(100)
+      expect(graph2.resetCells).not.toHaveBeenCalled()
+    } finally {
+      vi.useRealTimers()
+    }
   })
 })

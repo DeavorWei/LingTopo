@@ -217,7 +217,8 @@ watch(
   (open) => {
     if (!open) return
     void loadHistory()
-  }
+  },
+  { immediate: true }
 )
 
 async function loadHistory() {

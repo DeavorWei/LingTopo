@@ -456,7 +456,8 @@ watch(
     if (visible && selectedFile.value) {
       void runPreflight()
     }
-  }
+  },
+  { immediate: true }
 )
 
 // Automatically re-run preflight if user imports devices or configures chassis cards while modal is open

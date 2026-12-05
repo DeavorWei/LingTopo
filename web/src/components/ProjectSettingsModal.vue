@@ -675,7 +675,8 @@ watch(
     } finally {
       loadingData.value = false
     }
-  }
+  },
+  { immediate: true }
 )
 
 function buildRenames() {

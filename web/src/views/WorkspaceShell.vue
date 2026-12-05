@@ -231,6 +231,7 @@
 
     <!-- Unified Single-Device Creation Modal (All Form Factors & Categories) -->
     <n-modal
+      v-if="openedModals.createDev || createDevModalVisible"
       v-model:show="createDevModalVisible"
       preset="card"
       :title="createForm.isChassis ? '新增框式机框设备' : '新增单台设备实例'"
@@ -363,13 +364,19 @@
     </n-modal>
 
     <!-- Modals & Transitional Drawers -->
-    <GlobalCommandPalette v-model="cmdPaletteVisible" @navigate="onPaletteNavigate" />
+    <GlobalCommandPalette
+      v-if="openedModals.cmdPalette || cmdPaletteVisible"
+      v-model="cmdPaletteVisible"
+      @navigate="onPaletteNavigate"
+    />
     <ProjectSettingsModal
+      v-if="openedModals.projectSettings || projectSettingsVisible"
       v-model="projectSettingsVisible"
       :init-mode="projectSettingsInitMode"
       :initial-tab="projectSettingsInitialTab"
     />
     <LinkCreatorModal
+      v-if="openedModals.linkModal || linkModalVisible"
       v-model="linkModalVisible"
       :initial-src-device-id="linkSrcDevId"
       :initial-src-interface-id="linkSrcIfId"
@@ -378,26 +385,40 @@
       :edit-link="editingLink"
     />
     <BatchLengthModal
+      v-if="openedModals.batchLength || batchLengthVisible"
       v-model="batchLengthVisible"
       :preselected-ids="batchSelectedIds"
       @applied="onBatchLinksApplied"
     />
     <TopologyRestoreModal
+      v-if="openedModals.topoRestore || topoRestoreVisible"
       v-model="topoRestoreVisible"
       @restored="onTopologyRestored"
       @request-import-devices="excelInputRef?.click()"
       @config-chassis="(d) => store.openInspector(d.id, 'chassis')"
     />
-    <BackupRecycleModal v-model="backupModalVisible" />
-    <BatchCreateDevicesModal v-model="batchCreateVisible" />
+    <BackupRecycleModal
+      v-if="openedModals.backupModal || backupModalVisible"
+      v-model="backupModalVisible"
+    />
+    <BatchCreateDevicesModal
+      v-if="openedModals.batchCreate || batchCreateVisible"
+      v-model="batchCreateVisible"
+    />
     <ExcelImportPreviewModal
+      v-if="openedModals.excelPreview || excelPreviewVisible"
       v-model="excelPreviewVisible"
       :preview="excelPreviewData"
       :committing="committingExcelImport"
       @confirm-import="confirmCommitExcelImport"
     />
-    <ChangeDeviceTemplateModal v-model="changeTemplateVisible" :device="changeTemplateDevice" />
+    <ChangeDeviceTemplateModal
+      v-if="openedModals.changeTemplate || changeTemplateVisible"
+      v-model="changeTemplateVisible"
+      :device="changeTemplateDevice"
+    />
     <ExportCenterModal
+      v-if="openedModals.exportCenter || exportCenterVisible"
       v-model="exportCenterVisible"
       :capture-p-n-g="captureCanvasPNG"
       :capture-s-v-g="captureCanvasSVG"
@@ -407,7 +428,7 @@
 </template>
 
 <script setup lang="ts">
-import { ref, reactive, computed, watch, nextTick, onMounted, onBeforeUnmount, h } from 'vue'
+import { ref, reactive, computed, watch, nextTick, onMounted, onBeforeUnmount, h, defineAsyncComponent } from 'vue'
 import {
   NButton,
   NSelect,
@@ -446,11 +467,11 @@ import {
 import { useWorkspaceStore, type WorkspaceViewKey } from '@/stores/workspace'
 import { api } from '@/api/client'
 import TopologyStudioView from '@/views/workspace/TopologyStudioView.vue'
-import DeviceLedgerView from '@/views/workspace/DeviceLedgerView.vue'
-import LinkMatrixView from '@/views/workspace/LinkMatrixView.vue'
-import RackStudioView from '@/views/workspace/RackStudioView.vue'
-import BomCenterView from '@/views/workspace/BomCenterView.vue'
-import ProjectSettingsView from '@/views/workspace/ProjectSettingsView.vue'
+const DeviceLedgerView = defineAsyncComponent(() => import('@/views/workspace/DeviceLedgerView.vue'))
+const LinkMatrixView = defineAsyncComponent(() => import('@/views/workspace/LinkMatrixView.vue'))
+const RackStudioView = defineAsyncComponent(() => import('@/views/workspace/RackStudioView.vue'))
+const BomCenterView = defineAsyncComponent(() => import('@/views/workspace/BomCenterView.vue'))
+const ProjectSettingsView = defineAsyncComponent(() => import('@/views/workspace/ProjectSettingsView.vue'))
 import DeviceInspectorPanel from '@/components/common/DeviceInspectorPanel.vue'
 import HealthIssueSidePanel from '@/components/common/HealthIssueSidePanel.vue'
 import GlobalCommandPalette from '@/components/common/GlobalCommandPalette.vue'
@@ -489,6 +510,20 @@ const backupModalVisible = ref(false)
 const batchCreateVisible = ref(false)
 const exportCenterVisible = ref(false)
 const offscreenCaptureActive = ref(false)
+
+const openedModals = reactive({
+  createDev: false,
+  cmdPalette: false,
+  projectSettings: false,
+  linkModal: false,
+  batchLength: false,
+  topoRestore: false,
+  backupModal: false,
+  batchCreate: false,
+  excelPreview: false,
+  changeTemplate: false,
+  exportCenter: false
+})
 
 const changeTemplateVisible = ref(false)
 const changeTemplateDevice = ref<ProjectDevice | null>(null)
@@ -1030,6 +1065,48 @@ function openEditLinkModal(lnk: ProjectLink) {
 const batchLengthVisible = ref(false)
 const batchSelectedIds = ref<string[]>([])
 const topoRestoreVisible = ref(false)
+
+watch(
+  [
+    createDevModalVisible,
+    cmdPaletteVisible,
+    projectSettingsVisible,
+    linkModalVisible,
+    batchLengthVisible,
+    topoRestoreVisible,
+    backupModalVisible,
+    batchCreateVisible,
+    excelPreviewVisible,
+    changeTemplateVisible,
+    exportCenterVisible
+  ],
+  ([
+    createDev,
+    cmdPalette,
+    projectSettings,
+    linkModal,
+    batchLength,
+    topoRestore,
+    backupModal,
+    batchCreate,
+    excelPreview,
+    changeTemplate,
+    exportCenter
+  ]) => {
+    if (createDev) openedModals.createDev = true
+    if (cmdPalette) openedModals.cmdPalette = true
+    if (projectSettings) openedModals.projectSettings = true
+    if (linkModal) openedModals.linkModal = true
+    if (batchLength) openedModals.batchLength = true
+    if (topoRestore) openedModals.topoRestore = true
+    if (backupModal) openedModals.backupModal = true
+    if (batchCreate) openedModals.batchCreate = true
+    if (excelPreview) openedModals.excelPreview = true
+    if (changeTemplate) openedModals.changeTemplate = true
+    if (exportCenter) openedModals.exportCenter = true
+  },
+  { flush: 'sync' }
+)
 
 function openBatchLength(ids: string[]) {
   batchSelectedIds.value = ids
