@@ -1,20 +1,29 @@
 package service
 
 import (
+	"crypto/sha256"
+	"database/sql"
+	"encoding/hex"
+	"encoding/json"
 	"fmt"
+	"regexp"
+	"sort"
 	"strings"
+	"time"
 
 	"lingtopo/internal/model"
 )
 
 // LinkMediaContext provides endpoint port and selected media attributes for unified media validation.
 type LinkMediaContext struct {
-	SrcHostname       string
-	SrcPortName       string
-	SrcConnector      string
-	SrcPortRate       string
-	SrcSupportedRates []string
-	SrcPortRole       string
+	SrcInterfaceSpecCode string
+	DstInterfaceSpecCode string
+	SrcHostname          string
+	SrcPortName          string
+	SrcConnector         string
+	SrcPortRate          string
+	SrcSupportedRates    []string
+	SrcPortRole          string
 
 	DstHostname       string
 	DstPortName       string
@@ -37,6 +46,112 @@ type MediaValidationResult struct {
 	UnknownOptics []string
 }
 
+// LinkMediaContextFromProjectLink builds the validation context from enriched link data.
+// Callers that restore or import links must populate these fields from fresh endpoint rows.
+func LinkMediaContextFromProjectLink(link model.ProjectLink) LinkMediaContext {
+	return LinkMediaContext{
+		SrcInterfaceSpecCode: link.SrcInterfaceSpecCode, DstInterfaceSpecCode: link.DstInterfaceSpecCode,
+		SrcHostname: link.SrcHostname, SrcPortName: link.SrcPortName, SrcConnector: link.SrcConnector,
+		SrcPortRate: link.SrcPortRate, SrcSupportedRates: append([]string(nil), link.SrcSupportedRates...), SrcPortRole: link.SrcPortRole,
+		DstHostname: link.DstHostname, DstPortName: link.DstPortName, DstConnector: link.DstConnector,
+		DstPortRate: link.DstPortRate, DstSupportedRates: append([]string(nil), link.DstSupportedRates...), DstPortRole: link.DstPortRole,
+		PartCategory: link.PartCategory, SrcOpticType: link.SrcOpticType, DstOpticType: link.DstOpticType,
+		FiberType: link.FiberType, SpaceType: link.SpaceType,
+	}
+}
+
+// NewLinkMediaConfirmation captures complete capabilities and resolved dictionary
+// values, in addition to the full issue set. Equal message text alone is never proof.
+func NewLinkMediaConfirmation(link model.ProjectLink, ctx LinkMediaContext, result MediaValidationResult, opticMap map[string]model.OpticModuleDict, fiberMap map[string]model.FiberTypeDict) (*model.LinkMediaConfirmation, error) {
+	if len(result.Errors) == 0 {
+		return nil, nil
+	}
+	srcOpt, hasSrcOpt := lookupOpticDict(opticMap, ctx.SrcOpticType)
+	dstOpt, hasDstOpt := lookupOpticDict(opticMap, ctx.DstOpticType)
+	fiber, hasFiber := lookupFiberDict(fiberMap, ctx.FiberType)
+	payload := struct {
+		Version                                                  int
+		SrcDeviceID, SrcInterfaceID, DstDeviceID, DstInterfaceID string
+		Context                                                  LinkMediaContext
+		Result                                                   MediaValidationResult
+		SrcOptic, DstOptic                                       model.OpticModuleDict
+		Fiber                                                    model.FiberTypeDict
+		HasSrcOptic, HasDstOptic, HasFiber                       bool
+	}{1, link.SrcDeviceID, link.SrcInterfaceID, link.DstDeviceID, link.DstInterfaceID,
+		ctx, result, srcOpt, dstOpt, fiber, hasSrcOpt, hasDstOpt, hasFiber}
+	raw, err := json.Marshal(payload)
+	if err != nil {
+		return nil, fmt.Errorf("无法生成介质确认指纹: %w", err)
+	}
+	sum := sha256.Sum256(raw)
+	return &model.LinkMediaConfirmation{Version: 1, Fingerprint: hex.EncodeToString(sum[:]),
+		Errors: append([]string(nil), result.Errors...), ConfirmedAt: time.Now().UTC().Format(time.RFC3339Nano)}, nil
+}
+
+func MatchesLinkMediaConfirmation(confirmation *model.LinkMediaConfirmation, link model.ProjectLink, ctx LinkMediaContext, result MediaValidationResult, opticMap map[string]model.OpticModuleDict, fiberMap map[string]model.FiberTypeDict) (bool, error) {
+	if confirmation == nil || confirmation.Version != 1 || len(result.Errors) == 0 {
+		return false, nil
+	}
+	current, err := NewLinkMediaConfirmation(link, ctx, result, opticMap, fiberMap)
+	if err != nil {
+		return false, err
+	}
+	if current.Fingerprint != confirmation.Fingerprint || len(current.Errors) != len(confirmation.Errors) {
+		return false, nil
+	}
+	for i := range current.Errors {
+		if current.Errors[i] != confirmation.Errors[i] {
+			return false, nil
+		}
+	}
+	return true, nil
+}
+
+// LoadLinkMediaConfirmation does not infer authority from remarks. A missing table
+// in an unmigrated historical snapshot means no authorization; other SQL/JSON
+// failures are returned to the caller instead of silently accepting evidence.
+func LoadLinkMediaConfirmation(q interface{ QueryRow(string, ...any) *sql.Row }, linkID string) (*model.LinkMediaConfirmation, error) {
+	var raw string
+	err := q.QueryRow("SELECT payload_json FROM link_media_confirmations WHERE link_id=?", linkID).Scan(&raw)
+	if err == sql.ErrNoRows || (err != nil && strings.Contains(err.Error(), "no such table: link_media_confirmations")) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	var confirmation model.LinkMediaConfirmation
+	if err := json.Unmarshal([]byte(raw), &confirmation); err != nil {
+		return nil, fmt.Errorf("连线 [%s] 人工确认证据损坏: %w", linkID, err)
+	}
+	if confirmation.Version != 1 || len(confirmation.Fingerprint) != 64 || len(confirmation.Errors) == 0 || confirmation.ConfirmedAt == "" {
+		return nil, fmt.Errorf("连线 [%s] 人工确认证据结构无效", linkID)
+	}
+	return &confirmation, nil
+}
+
+// StoreLinkMediaConfirmationTx is also used by topology/recycle restoration; the
+// caller must first produce fresh explicit evidence or verify an existing snapshot.
+func StoreLinkMediaConfirmationTx(tx *sql.Tx, linkID string, confirmation *model.LinkMediaConfirmation) error {
+	if _, err := tx.Exec(`CREATE TABLE IF NOT EXISTS link_media_confirmations (
+		link_id TEXT PRIMARY KEY REFERENCES project_links(id) ON DELETE CASCADE,
+		payload_json TEXT NOT NULL)`); err != nil {
+		return err
+	}
+	if confirmation == nil {
+		_, err := tx.Exec("DELETE FROM link_media_confirmations WHERE link_id=?", linkID)
+		return err
+	}
+	if confirmation.Version != 1 || len(confirmation.Fingerprint) != 64 || len(confirmation.Errors) == 0 || confirmation.ConfirmedAt == "" {
+		return fmt.Errorf("人工确认证据结构无效")
+	}
+	raw, err := json.Marshal(confirmation)
+	if err != nil {
+		return err
+	}
+	_, err = tx.Exec("INSERT INTO link_media_confirmations(link_id,payload_json) VALUES(?,?) ON CONFLICT(link_id) DO UPDATE SET payload_json=excluded.payload_json", linkID, string(raw))
+	return err
+}
+
 // NegotiatePortRates computes effective port rates across two endpoints using their supported_rates intersection.
 // Returns an error string when the two ports share no compatible rate at all.
 func NegotiatePortRates(
@@ -45,6 +160,11 @@ func NegotiatePortRates(
 ) (effSrcRate, effDstRate, targetSrcRate, targetDstRate, warn, errMsg string) {
 	effSrcRate = strings.TrimSpace(srcRate)
 	effDstRate = strings.TrimSpace(dstRate)
+	srcSupported = nonemptyRates(srcSupported)
+	dstSupported = nonemptyRates(dstSupported)
+	if effSrcRate == "" && effDstRate == "" && len(srcSupported) == 0 && len(dstSupported) == 0 {
+		return // Both endpoints have unknown rates; no incompatibility has been established.
+	}
 
 	if len(srcSupported) == 0 && effSrcRate != "" {
 		srcSupported = []string{effSrcRate}
@@ -175,6 +295,14 @@ func ValidateLinkMedia(
 			res.Errors = append(res.Errors, "RJ45 电口不支持插接 DAC/AOC/专用堆叠线缆")
 		}
 		cableForm := extractConnectorFormFromLabel(fiberName)
+		cableRate := integratedCableRate(fiberName)
+		if partCat == "stack_cable" && !cableRatePattern.MatchString(fiberName) {
+			cableRate = "" // Dedicated stack protocols may exceed their connector's Ethernet rate.
+		}
+		if cableRate != "" {
+			checkIntegratedCableRate("源端", ctx.SrcPortName, ctx.SrcPortRate, ctx.SrcSupportedRates, cableRate, &res)
+			checkIntegratedCableRate("目的端", ctx.DstPortName, ctx.DstPortRate, ctx.DstSupportedRates, cableRate, &res)
+		}
 		if cableForm != "" {
 			checkIntegratedCableConnector("源端", ctx.SrcPortName, ctx.SrcConnector, cableForm, &res)
 			checkIntegratedCableConnector("目的端", ctx.DstPortName, ctx.DstConnector, cableForm, &res)
@@ -242,6 +370,44 @@ func checkOpticFiberCompatibility(sideLabel string, om model.OpticModuleDict, ft
 	} else if om.OpticalInterface == "MPO-16" && ft.OpticalInterface == "MPO-12" && ft.FiberCores < 16 {
 		res.Errors = append(res.Errors, fmt.Sprintf("%s16芯MPO模块 [%s] 需要 16 芯 MPO 光纤，当前 [%s] 芯数不足", sideLabel, om.Model, ft.Name))
 	}
+}
+
+func nonemptyRates(rates []string) []string {
+	var out []string
+	for _, r := range rates {
+		if r = strings.TrimSpace(r); r != "" {
+			out = append(out, r)
+		}
+	}
+	return out
+}
+
+var cableRatePattern = regexp.MustCompile(`(?i)([0-9]+(?:\.[0-9]+)?[GMT])(?:BPS)?`)
+
+func integratedCableRate(label string) string {
+	if rate := cableRatePattern.FindStringSubmatch(label); len(rate) > 1 {
+		return strings.ToUpper(rate[1])
+	}
+	if _, rank := connectorFamilyAndRank(extractConnectorFormFromLabel(label)); rank > 0 {
+		return fmt.Sprintf("%dG", rank)
+	}
+	return ""
+}
+
+func checkIntegratedCableRate(side, portName, portRate string, supported []string, cableRate string, res *MediaValidationResult) {
+	rates := nonemptyRates(supported)
+	if len(rates) == 0 && strings.TrimSpace(portRate) != "" {
+		rates = []string{strings.TrimSpace(portRate)}
+	}
+	if len(rates) == 0 {
+		return // Unknown port capability cannot prove a mismatch.
+	}
+	for _, rate := range rates {
+		if strings.EqualFold(rate, cableRate) {
+			return
+		}
+	}
+	res.Errors = append(res.Errors, fmt.Sprintf("%s接口 [%s (支持 %s)] 不支持 %s 速率线缆", side, portName, strings.Join(rates, "/"), cableRate))
 }
 
 func checkIntegratedCableConnector(sideLabel, portName, portConn, cableForm string, res *MediaValidationResult) {
@@ -389,41 +555,33 @@ func RecommendLinkMediaPair(
 	fiberMap map[string]model.FiberTypeDict,
 ) (srcOptic, dstOptic, fiber string) {
 	pickOpticsFromSpec := func(sp model.InterfaceTypeDict, desiredCat, r string) []string {
-		var exact, anyRate []string
+		var exact []string
 		for _, opt := range sp.AllowedParts {
 			if opt.PartCategory != desiredCat {
 				continue
 			}
 			for _, m := range opt.OpticModels {
-				anyRate = append(anyRate, m)
-				if r == "" || strings.EqualFold(opt.Rate, r) {
+				if r == "" || opt.Rate == "" || strings.EqualFold(opt.Rate, r) {
 					exact = append(exact, m)
 				}
 			}
 		}
-		if len(exact) > 0 {
-			return exact
-		}
-		return anyRate
+		return exact
 	}
 
 	pickCablesFromSpec := func(sp model.InterfaceTypeDict, desiredCat, r string) []string {
-		var exact, anyRate []string
+		var exact []string
 		for _, opt := range sp.AllowedParts {
 			if opt.PartCategory != desiredCat {
 				continue
 			}
 			for _, c := range opt.CableTypes {
-				anyRate = append(anyRate, c)
-				if r == "" || strings.EqualFold(opt.Rate, r) {
+				if r == "" || opt.Rate == "" || strings.EqualFold(opt.Rate, r) {
 					exact = append(exact, c)
 				}
 			}
 		}
-		if len(exact) > 0 {
-			return exact
-		}
-		return anyRate
+		return exact
 	}
 
 	switch partCat {
@@ -437,7 +595,10 @@ func RecommendLinkMediaPair(
 			srcCands = []string{fallbackOpticByRate(rate, isCrossRoom)}
 		}
 		if len(dstCands) == 0 {
-			dstCands = srcCands
+			dstCands = []string{fallbackOpticByRate(rate, isCrossRoom)}
+		}
+		if len(cableCands) == 0 {
+			cableCands = []string{fallbackCableByCategory(partCat, rate, srcConn, isCrossRoom)}
 		}
 
 		// Score and select a valid compatible (optic, fiber) pair
@@ -468,6 +629,10 @@ func RecommendLinkMediaPair(
 					sameModelBonus = 10
 				}
 				for _, fName := range cableCands {
+					validation := ValidateLinkMedia(LinkMediaContext{PartCategory: partCat, SrcOpticType: sName, DstOpticType: dName, FiberType: fName, SrcConnector: srcConn, DstConnector: dstConn, SrcPortRate: rate, DstPortRate: rate, SrcSupportedRates: nonemptyRates([]string{rate}), DstSupportedRates: nonemptyRates([]string{rate})}, opticMap, fiberMap)
+					if len(validation.Errors) > 0 {
+						continue
+					}
 					ft, okF := lookupFiberDict(fiberMap, fName)
 					if okS && okF {
 						var tmp MediaValidationResult
@@ -544,7 +709,7 @@ func RecommendLinkMediaPair(
 		// Pick cable compatible with BOTH endpoints
 		for _, cName := range cables {
 			cForm := extractConnectorFormFromLabel(cName)
-			var tmp MediaValidationResult
+			tmp := ValidateLinkMedia(LinkMediaContext{PartCategory: partCat, FiberType: cName, SrcConnector: srcConn, DstConnector: dstConn, SrcPortRate: rate, DstPortRate: rate, SrcSupportedRates: nonemptyRates([]string{rate}), DstSupportedRates: nonemptyRates([]string{rate})}, opticMap, fiberMap)
 			if cForm != "" {
 				checkIntegratedCableConnector("", "", srcConn, cForm, &tmp)
 				checkIntegratedCableConnector("", "", dstConn, cForm, &tmp)
@@ -557,6 +722,30 @@ func RecommendLinkMediaPair(
 		if fiber == "" {
 			fiber = fallbackCableByCategory(partCat, rate, srcConn, isCrossRoom)
 		}
+	}
+	valid := func(src, dst, cable string) bool {
+		res := ValidateLinkMedia(LinkMediaContext{PartCategory: partCat, SrcOpticType: src, DstOpticType: dst, FiberType: cable, SrcConnector: srcConn, DstConnector: dstConn, SrcPortRate: rate, DstPortRate: rate, SrcSupportedRates: nonemptyRates([]string{rate}), DstSupportedRates: nonemptyRates([]string{rate})}, opticMap, fiberMap)
+		return len(res.Errors) == 0
+	}
+	if !valid(srcOptic, dstOptic, fiber) {
+		// A generic fallback may assume a different connector generation/rate.
+		// Prefer a known compatible finished cable instead of returning that mismatch.
+		mode := map[string]string{"dac": "DAC", "aoc": "AOC", "stack_cable": "Stack"}[partCat]
+		if mode != "" {
+			var keys []string
+			for key, spec := range fiberMap {
+				if strings.EqualFold(spec.FiberMode, mode) {
+					keys = append(keys, key)
+				}
+			}
+			sort.Strings(keys)
+			for _, key := range keys {
+				if valid("", "", key) {
+					return "", "", key
+				}
+			}
+		}
+		return "", "", ""
 	}
 	return
 }

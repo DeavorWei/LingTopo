@@ -3,7 +3,6 @@ package database
 import (
 	"database/sql"
 	"fmt"
-	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -26,9 +25,19 @@ func MigrateGlobalDB(db *sql.DB, dbPath string) error {
 	if err != nil {
 		return err
 	}
-	if hadTables && curVer < config.GlobalSchemaVersion {
-		_, _ = db.Exec(`PRAGMA wal_checkpoint(TRUNCATE);`)
-		if err := backupBeforeMigration(dbPath, curVer, config.GlobalSchemaVersion); err != nil {
+	builtins := builtinDeviceTemplates(time.Now().Format("2006-01-02 15:04:05"))
+	needsModelRepair := false
+	if hadTables && curVer == config.GlobalSchemaVersion {
+		needsModelRepair, err = templateModelsNeedRepair(db, builtins)
+		if err != nil {
+			return fmt.Errorf("检查设备型号唯一约束失败: %w", err)
+		}
+	}
+	if hadTables && (curVer < config.GlobalSchemaVersion || needsModelRepair) {
+		if err := CheckpointDB(db); err != nil {
+			return fmt.Errorf("迁移前 global.db WAL 落盘失败: %w", err)
+		}
+		if err := backupBeforeMigration(db, dbPath, curVer, config.GlobalSchemaVersion); err != nil {
 			return fmt.Errorf("迁移前备份 global.db 失败: %w", err)
 		}
 	}
@@ -71,6 +80,25 @@ func MigrateGlobalDB(db *sql.DB, dbPath string) error {
 		}
 	}
 
+	// Enforce normalized model uniqueness for every open path, including databases already
+	// marked v4 and fresh databases. OpenGlobalDB seeds after this; direct migration callers
+	// must receive the same invariant even when they do not seed builtin rows.
+	invariantTx, err := db.Begin()
+	if err != nil {
+		return err
+	}
+	if err := ensureUniqueTemplateModels(invariantTx, builtins); err != nil {
+		_ = invariantTx.Rollback()
+		return fmt.Errorf("建立设备型号唯一约束失败: %w", err)
+	}
+	if err := EnsureGlobalAliasInvariants(invariantTx); err != nil {
+		_ = invariantTx.Rollback()
+		return fmt.Errorf("建立型号别名规范化约束失败: %w", err)
+	}
+	if err := invariantTx.Commit(); err != nil {
+		return fmt.Errorf("提交设备型号与别名唯一约束失败: %w", err)
+	}
+
 	if _, err := db.Exec(fmt.Sprintf(`PRAGMA user_version = %d;`, config.GlobalSchemaVersion)); err != nil {
 		return fmt.Errorf("更新 global.db user_version 失败: %w", err)
 	}
@@ -92,8 +120,10 @@ func MigrateProjectDB(db *sql.DB, dbPath string) error {
 		return err
 	}
 	if hadTables && curVer < config.ProjectSchemaVersion {
-		_, _ = db.Exec(`PRAGMA wal_checkpoint(TRUNCATE);`)
-		if err := backupBeforeMigration(dbPath, curVer, config.ProjectSchemaVersion); err != nil {
+		if err := CheckpointDB(db); err != nil {
+			return fmt.Errorf("迁移前工程 WAL 落盘失败: %w", err)
+		}
+		if err := backupBeforeMigration(db, dbPath, curVer, config.ProjectSchemaVersion); err != nil {
 			return fmt.Errorf("迁移前备份工程文件失败: %w", err)
 		}
 	}
@@ -162,6 +192,12 @@ func MigrateProjectDB(db *sql.DB, dbPath string) error {
 		}
 	}
 
+	// Keep the same invariants on normal open, direct migration, import and
+	// recovery paths, including databases already at the current schema version.
+	if err := EnsureProjectDataInvariants(tx); err != nil {
+		return fmt.Errorf("建立工程名称与媒体确认约束失败: %w", err)
+	}
+
 	if err := tx.Commit(); err != nil {
 		return err
 	}
@@ -225,24 +261,32 @@ func addColumnIfMissing(tx *sql.Tx, tableName, colName, colDef string) error {
 	return nil
 }
 
-func backupBeforeMigration(dbPath string, fromVer, toVer int) error {
+func backupBeforeMigration(db *sql.DB, dbPath string, fromVer, toVer int) error {
 	clean := strings.TrimSpace(dbPath)
 	if clean == "" || clean == ":memory:" || strings.Contains(clean, "mode=memory") {
 		return nil
 	}
 	info, err := os.Stat(clean)
-	if err != nil || info.IsDir() || info.Size() == 0 {
-		return nil
+	if err != nil {
+		return err
+	}
+	if info.IsDir() || info.Size() == 0 {
+		return fmt.Errorf("迁移源文件不是有效数据库: %s", clean)
 	}
 
 	parent := filepath.Dir(clean)
 	rootCandidate := filepath.Dir(parent)
 	backupsCandidate := filepath.Join(rootCandidate, "backups")
 	var targetDir string
-	if st, err := os.Stat(backupsCandidate); err == nil && st.IsDir() {
+	if st, err := os.Stat(backupsCandidate); err == nil {
+		if !st.IsDir() {
+			return fmt.Errorf("迁移备份目录不是目录: %s", backupsCandidate)
+		}
 		targetDir = filepath.Join(backupsCandidate, "_migrations")
-	} else {
+	} else if os.IsNotExist(err) {
 		targetDir = filepath.Join(parent, "_migrations")
+	} else {
+		return fmt.Errorf("读取迁移备份目录失败: %w", err)
 	}
 	if err := os.MkdirAll(targetDir, 0755); err != nil {
 		return err
@@ -251,23 +295,8 @@ func backupBeforeMigration(dbPath string, fromVer, toVer int) error {
 	base := filepath.Base(clean)
 	ext := filepath.Ext(base)
 	stem := strings.TrimSuffix(base, ext)
-	ts := time.Now().Format("20060102_150405")
+	ts := time.Now().Format("20060102_150405.000000000")
 	dst := filepath.Join(targetDir, fmt.Sprintf("%s_v%d_to_v%d_%s%s", stem, fromVer, toVer, ts, ext))
 
-	in, err := os.Open(clean)
-	if err != nil {
-		return err
-	}
-	defer in.Close()
-
-	out, err := os.Create(dst)
-	if err != nil {
-		return err
-	}
-	defer func() { _ = out.Close() }()
-
-	if _, err := io.Copy(out, in); err != nil {
-		return err
-	}
-	return out.Sync()
+	return SnapshotSQLite(db, dst)
 }

@@ -784,10 +784,14 @@ import {
   Check
 } from 'lucide-vue-next'
 import { useWorkspaceStore } from '@/stores/workspace'
-import { api, CLIENT_ID } from '@/api/client'
+import { api, getWriteHeaders } from '@/api/client'
+import { checkSessionResponse } from '@/api/auth_session'
+import { createCanvasHistoryOptions } from '@/utils/canvasHistory'
+import { feLogger } from '@/utils/fe_logger'
 import CanvasAnnotationModal from '@/components/CanvasAnnotationModal.vue'
 import {
   CANVAS_THEMES,
+  DEFAULT_CANVAS_PREFS,
   CARD_NODE_BASE_H,
   CARD_NODE_W,
   COMPACT_ICON_H,
@@ -801,7 +805,6 @@ import {
   estimateFrameMinWidth,
   formatCanvasCabinetUText,
   isLightHex,
-  loadCanvasPreferences,
   resolveCanvasTheme,
   saveCanvasPreferences,
   type CanvasPreferences
@@ -894,11 +897,13 @@ const wrapperRef = ref<HTMLDivElement | null>(null)
 const containerRef = ref<HTMLDivElement | null>(null)
 const searchSelectRef = ref<any>(null)
 
-const prefs = reactive<CanvasPreferences>(loadCanvasPreferences())
+let canvasProjectId = store.currentProject?.id || ''
+const prefs = reactive<CanvasPreferences>(structuredClone(DEFAULT_CANVAS_PREFS))
+let prefsProjectId = ''
 let suppressPrefsSaveCount = 0
-let prefsLocalSaveTimer: ReturnType<typeof setTimeout> | null = null
 let prefsRemoteSaveTimer: ReturnType<typeof setTimeout> | null = null
-let pendingPrefsSave: Record<string, any> | null = null
+const pendingPrefsSave = new Map<string, Record<string, any>>()
+const prefsWrites = new Map<string, Promise<void>>()
 
 function serializeCanvasPrefsPayload(): Record<string, any> {
   return {
@@ -916,111 +921,91 @@ function serializeCanvasPrefsPayload(): Record<string, any> {
   }
 }
 
-function applySavedCanvasPrefs(raw: Record<string, any> | null | undefined) {
-  if (!raw || typeof raw !== 'object') return
+function applySavedCanvasPrefs(pid: string, raw: Record<string, any> | null | undefined) {
+  if (pid !== canvasProjectId || pid !== (store.currentProject?.id || '')) return
+  const saved = raw && typeof raw === 'object' ? raw : {}
   suppressPrefsSaveCount++
   suppressNextDeviceSyncOnce()
   try {
-    if (raw.nodeStyle === 'compact' || raw.nodeStyle === 'card') {
-      prefs.nodeStyle = raw.nodeStyle
+    Object.assign(prefs, structuredClone(DEFAULT_CANVAS_PREFS))
+    Object.assign(prefs.labelFields, DEFAULT_CANVAS_PREFS.labelFields)
+    if (saved.nodeStyle === 'compact' || saved.nodeStyle === 'card') prefs.nodeStyle = saved.nodeStyle
+    if (saved.labelFields && typeof saved.labelFields === 'object') {
+      Object.assign(prefs.labelFields, Object.fromEntries(
+        Object.keys(DEFAULT_CANVAS_PREFS.labelFields).map((key) => [key, saved.labelFields[key] ?? DEFAULT_CANVAS_PREFS.labelFields[key as keyof CanvasPreferences['labelFields']]])
+      ))
     }
-    if (raw.labelFields && typeof raw.labelFields === 'object') {
-      Object.assign(prefs.labelFields, {
-        hostname: raw.labelFields.hostname ?? prefs.labelFields.hostname,
-        model: raw.labelFields.model ?? prefs.labelFields.model,
-        location: raw.labelFields.location ?? prefs.labelFields.location,
-        ports: raw.labelFields.ports ?? prefs.labelFields.ports,
-        mgmt_ip: raw.labelFields.mgmt_ip ?? prefs.labelFields.mgmt_ip,
-        role: raw.labelFields.role ?? prefs.labelFields.role,
-        tier: raw.labelFields.tier ?? prefs.labelFields.tier,
-        status: raw.labelFields.status ?? prefs.labelFields.status
-      })
-    }
-    if (
-      raw.canvasTheme === 'light_grid' ||
-      raw.canvasTheme === 'pure_white' ||
-      raw.canvasTheme === 'eye_care' ||
-      raw.canvasTheme === 'dark_tech' ||
-      raw.canvasTheme === 'custom'
-    ) {
-      prefs.canvasTheme = raw.canvasTheme
-    }
-    if (typeof raw.customBgColor === 'string' && raw.customBgColor.trim()) {
-      prefs.customBgColor = raw.customBgColor
-    }
-    if (raw.gridMode === 'dot' || raw.gridMode === 'mesh' || raw.gridMode === 'none') {
-      prefs.gridMode = raw.gridMode
-    }
-    if (typeof raw.showRoomFrames === 'boolean') prefs.showRoomFrames = raw.showRoomFrames
-    if (typeof raw.showDomainFrames === 'boolean') prefs.showDomainFrames = raw.showDomainFrames
-    if (typeof raw.showMiniMap === 'boolean') prefs.showMiniMap = raw.showMiniMap
-    if (typeof raw.neighborHighlight === 'boolean') prefs.neighborHighlight = raw.neighborHighlight
-    if (
-      raw.frameGroupMode === 'room' ||
-      raw.frameGroupMode === 'region' ||
-      raw.frameGroupMode === 'region_room' ||
-      raw.frameGroupMode === 'room_only' ||
-      raw.frameGroupMode === 'tier'
-    ) {
-      prefs.frameGroupMode = raw.frameGroupMode
-    }
-    if (typeof raw.aggregateLinksMode === 'boolean') {
-      store.aggregateLinksMode = raw.aggregateLinksMode
-    }
-    saveCanvasPreferences(prefs)
+    if (['light_grid', 'pure_white', 'eye_care', 'dark_tech', 'custom'].includes(saved.canvasTheme)) prefs.canvasTheme = saved.canvasTheme
+    if (typeof saved.customBgColor === 'string' && saved.customBgColor.trim()) prefs.customBgColor = saved.customBgColor
+    if (['dot', 'mesh', 'none'].includes(saved.gridMode)) prefs.gridMode = saved.gridMode
+    if (typeof saved.showRoomFrames === 'boolean') prefs.showRoomFrames = saved.showRoomFrames
+    if (typeof saved.showDomainFrames === 'boolean') prefs.showDomainFrames = saved.showDomainFrames
+    if (typeof saved.showMiniMap === 'boolean') prefs.showMiniMap = saved.showMiniMap
+    if (typeof saved.neighborHighlight === 'boolean') prefs.neighborHighlight = saved.neighborHighlight
+    if (['room', 'region', 'region_room', 'room_only', 'tier'].includes(saved.frameGroupMode)) prefs.frameGroupMode = saved.frameGroupMode
+    store.aggregateLinksMode = saved.aggregateLinksMode === true
   } finally {
-    void nextTick().then(() => {
-      suppressPrefsSaveCount = Math.max(0, suppressPrefsSaveCount - 1)
-    })
+    suppressPrefsSaveCount--
   }
 }
 
-function scheduleSaveCanvasPrefs() {
-  if (prefsLocalSaveTimer) clearTimeout(prefsLocalSaveTimer)
-  prefsLocalSaveTimer = setTimeout(() => {
-    prefsLocalSaveTimer = null
-    saveCanvasPreferences(prefs)
-  }, 150)
+function reportCanvasSaveFailure(kind: string, error: unknown) {
+  const detail = error instanceof Error ? error.message : String(error)
+  feLogger.error('topology_canvas', `Failed to persist canvas ${kind}: ${detail}`)
+  message.error(`保存画布${kind}失败：${detail || '未知错误'}`)
+}
 
-  const pid = store.currentProject?.id
-  if (!pid) return
-  pendingPrefsSave = serializeCanvasPrefsPayload()
+function scheduleSaveCanvasPrefs() {
+  const pid = canvasProjectId
+  if (!pid || store.currentProject?.id !== pid || prefsProjectId !== pid) return
+  const payload = serializeCanvasPrefsPayload()
+  pendingPrefsSave.set(pid, payload)
+  store.invalidateProjectResources(pid, ['canvas'])
   if (prefsRemoteSaveTimer) clearTimeout(prefsRemoteSaveTimer)
   prefsRemoteSaveTimer = setTimeout(() => {
     prefsRemoteSaveTimer = null
-    void flushPrefsNow(pid)
+    void flushPrefsNow(pid).catch(() => {})
   }, 300)
 }
 
 async function flushPrefsNow(explicitPid?: string, useKeepalive = false) {
-  if (prefsLocalSaveTimer) {
-    clearTimeout(prefsLocalSaveTimer)
-    prefsLocalSaveTimer = null
-    saveCanvasPreferences(prefs)
-  }
-  if (prefsRemoteSaveTimer) {
-    clearTimeout(prefsRemoteSaveTimer)
+  const pid = explicitPid || canvasProjectId
+  if (!pid) return
+  if (pid === canvasProjectId) {
+    if (prefsRemoteSaveTimer) clearTimeout(prefsRemoteSaveTimer)
     prefsRemoteSaveTimer = null
   }
-  const pid = explicitPid || store.currentProject?.id
-  const payload = pendingPrefsSave
-  if (!pid || !payload) return
-  pendingPrefsSave = null
-  store.savedCanvasPrefs = payload
-  try {
-    if (useKeepalive && typeof fetch === 'function') {
-      void fetch(`/api/v1/projects/${encodeURIComponent(pid)}/canvas/prefs`, {
-        method: 'PUT',
-        headers: { 'Content-Type': 'application/json', 'X-Client-ID': CLIENT_ID },
-        body: JSON.stringify(payload),
-        keepalive: true
-      })
-      return
+  const running = prefsWrites.get(pid)
+  if (running) return running
+  const write = async () => {
+    while (pendingPrefsSave.has(pid)) {
+      const payload = pendingPrefsSave.get(pid)!
+      try {
+        if (useKeepalive && typeof fetch === 'function') {
+          const response = await fetch('/api/v1/projects/' + encodeURIComponent(pid) + '/canvas/prefs', {
+            method: 'PUT', headers: getWriteHeaders(), credentials: 'same-origin',
+            body: JSON.stringify(payload), keepalive: true
+          })
+          checkSessionResponse(response)
+          if (!response.ok) throw new Error('HTTP ' + response.status)
+        } else {
+          await api.saveCanvasPrefs(pid, payload)
+        }
+        saveCanvasPreferences(payload as CanvasPreferences, pid)
+        store.invalidateProjectResources(pid, ['canvas'])
+        if (pendingPrefsSave.get(pid) === payload) {
+          pendingPrefsSave.delete(pid)
+          if (store.currentProject?.id === pid && canvasProjectId === pid) store.savedCanvasPrefs = payload
+        }
+      } catch (error) {
+        reportCanvasSaveFailure('偏好', error)
+        throw error
+      }
     }
-    await api.saveCanvasPrefs(pid, payload)
-  } catch {
-    // non-fatal visual preference sync error
   }
+  const promise = write().finally(() => { prefsWrites.delete(pid) })
+  prefsWrites.set(pid, promise)
+  return promise
 }
 
 watch(
@@ -1029,7 +1014,7 @@ watch(
     if (suppressPrefsSaveCount > 0) return
     scheduleSaveCanvasPrefs()
   },
-  { deep: true }
+  { deep: true, flush: 'sync' }
 )
 
 const themeColors = computed(() => resolveCanvasTheme(prefs.canvasTheme, prefs.customBgColor))
@@ -1052,11 +1037,110 @@ let dirtyMoveCommitTimer: ReturnType<typeof setTimeout> | null = null
 let viewportDebounceTimer: ReturnType<typeof setTimeout> | null = null
 let restoredProjectId = ''
 let lastCleanedProjectId = ''
-const pendingPositions = new Map<string, { x: number; y: number }>()
-const pendingPrevPositions = new Map<string, { x: number; y: number }>()
+type CanvasPoint = { x: number; y: number }
+type CanvasMembershipPatch = { id: string; on_canvas: boolean; canvas_x: number; canvas_y: number }
+interface CoordinateQueue {
+  membership: Map<string, CanvasMembershipPatch>
+  pending: Map<string, CanvasPoint>
+  devices: Map<string, CanvasPoint>
+  annotations: Map<string, CanvasPoint>
+  confirmedDevices: Map<string, CanvasPoint>
+  confirmedAnnotations: Map<string, CanvasPoint>
+  deviceTail: Promise<void>
+  annotationTail: Promise<void>
+  error: unknown
+  errorVersion: number
+  acknowledgedErrorVersion: number
+}
+const coordinateQueues = new Map<string, CoordinateQueue>()
+
+function coordinateQueue(pid: string): CoordinateQueue {
+  let queue = coordinateQueues.get(pid)
+  if (!queue) {
+    queue = {
+      membership: new Map(), pending: new Map(), devices: new Map(), annotations: new Map(),
+      confirmedDevices: new Map(), confirmedAnnotations: new Map(),
+      deviceTail: Promise.resolve(), annotationTail: Promise.resolve(), error: null,
+      errorVersion: 0, acknowledgedErrorVersion: 0
+    }
+    coordinateQueues.set(pid, queue)
+  }
+  return queue
+}
+
+function queueDevicePatches(pid: string, patches: { id: string; canvas_x: number; canvas_y: number }[]) {
+  if (pid !== canvasProjectId || store.currentProject?.id !== pid) return
+  const queue = coordinateQueue(pid)
+  for (const patch of patches) {
+    const row = store.devices.find((device) => device.id === patch.id)
+    if (!row?.on_canvas || queue.membership.get(row.id)?.on_canvas === false) continue
+    if (!queue.devices.has(row.id)) queue.confirmedDevices.set(row.id, { x: row.canvas_x, y: row.canvas_y })
+    const target = { x: patch.canvas_x, y: patch.canvas_y }
+    queue.pending.set(row.id, target)
+    queue.devices.set(row.id, target)
+  }
+  store.invalidateProjectResources(pid, ['devices'])
+  updateStorePositionsSilently(patches)
+  syncGraphPositionsOnly()
+}
+
+function mergeQueuedDevices(pid: string, rows: ProjectDevice[]) {
+  const queue = coordinateQueue(pid)
+  return rows.map((row) => {
+    const pending = queue.devices.get(row.id)
+    const membership = queue.membership.get(row.id)
+    if (!pending && !membership) queue.confirmedDevices.set(row.id, { x: row.canvas_x, y: row.canvas_y })
+    if (membership) return { ...row, ...membership }
+    return pending ? { ...row, canvas_x: pending.x, canvas_y: pending.y } : row
+  })
+}
+
+function mergeQueuedAnnotations(pid: string, rows: CanvasAnnotation[]) {
+  const queue = coordinateQueue(pid)
+  return rows.map((row) => {
+    const pending = queue.annotations.get(row.id)
+    if (!pending) queue.confirmedAnnotations.set(row.id, { x: row.x, y: row.y })
+    return pending ? { ...row, x: pending.x, y: pending.y } : row
+  })
+}
+
+function queueAnnotationPosition(pid: string, ann: CanvasAnnotation, x: number, y: number) {
+  const queue = coordinateQueue(pid)
+  const target = { x, y }
+  if (!queue.annotations.has(ann.id)) queue.confirmedAnnotations.set(ann.id, { x: ann.x, y: ann.y })
+  queue.annotations.set(ann.id, target)
+  store.invalidateProjectResources(pid, ['canvas'])
+  suppressNextDeviceSyncOnce()
+  ann.x = x
+  ann.y = y
+  const write = async () => {
+    try {
+      await api.updateAnnotation(pid, ann.id, target)
+      queue.confirmedAnnotations.set(ann.id, target)
+      store.invalidateProjectResources(pid, ['canvas'])
+      if (queue.annotations.get(ann.id) === target) queue.annotations.delete(ann.id)
+    } catch (error) {
+      queue.error = error
+      queue.errorVersion++
+      if (queue.annotations.get(ann.id) === target) {
+        queue.annotations.delete(ann.id)
+        const confirmed = queue.confirmedAnnotations.get(ann.id)
+        if (store.currentProject?.id === pid && canvasProjectId === pid) {
+          const row = store.annotations.find((a) => a.id === ann.id)
+          if (row && confirmed) { row.x = confirmed.x; row.y = confirmed.y }
+          syncGraphPositionsOnly()
+        }
+      }
+      reportCanvasSaveFailure('标注坐标', error)
+    }
+  }
+  queue.annotationTail = queue.annotationTail.then(write)
+}
+
 const dirtyMovedDeviceIds = new Map<string, any>()
 const dirtyMovedAnnotationIds = new Map<string, any>()
-let pendingViewportSave: { tx: number; ty: number; zoom: number } | null = null
+const pendingViewportSaves = new Map<string, { tx: number; ty: number; zoom: number }>()
+const viewportWrites = new Map<string, Promise<void>>()
 let activeFrameDrag: {
   frameId: string
   lastX: number
@@ -1244,86 +1328,102 @@ function openEditLayoutModal(lay: CanvasLayoutSummary) {
   layoutModalVisible.value = true
 }
 
+let layoutOperationSequence = 0
+function beginLayoutOperation(pid: string, resources: string[]) {
+  const seq = ++layoutOperationSequence
+  let guard = store.guardProjectResources(pid, [])
+  return {
+    current: () => seq === layoutOperationSequence && canvasProjectId === pid && guard(),
+    reserve: () => { guard = store.guardProjectResources(pid, resources) },
+    latest: () => seq === layoutOperationSequence
+  }
+}
+
 async function submitLayoutModal() {
   const pid = store.currentProject?.id
-  if (!pid) return
+  if (!pid || pid !== canvasProjectId) return
   const name = layoutForm.name.trim()
   if (!name) {
     message.warning('请填写拓扑视图名称')
     return
   }
+  const description = layoutForm.description.trim()
+  const editId = layoutModalMode.value === 'edit' ? editingLayoutId.value : ''
+  const operation = beginLayoutOperation(pid, ['canvas'])
   savingLayout.value = true
   try {
-    if (layoutModalMode.value === 'edit' && editingLayoutId.value) {
-      const updated = await api.updateCanvasLayout(pid, editingLayoutId.value, {
-        name,
-        description: layoutForm.description.trim()
-      })
+    if (editId) {
+      operation.reserve()
+      const updated = await api.updateCanvasLayout(pid, editId, { name, description })
+      if (!operation.current()) return
       const idx = store.canvasLayouts.findIndex((x) => x.id === updated.id)
       if (idx >= 0) store.canvasLayouts[idx] = updated
       layoutModalVisible.value = false
-      message.success(`已更新拓扑视图「${updated.name}」`)
+      message.success('已更新拓扑视图「' + updated.name + '」')
     } else {
-      await flushPendingSaves()
-      const vp = getCurrentViewportSnapshot()
-      const prefsPayload = serializeCanvasPrefsPayload()
+      await flushPendingSaves(false, pid)
+      if (!operation.current()) return
+      operation.reserve()
       const saved = await api.saveCanvasLayout(pid, {
-        name,
-        description: layoutForm.description.trim(),
-        viewport: vp,
-        prefs: prefsPayload
+        name, description, viewport: getCurrentViewportSnapshot(), prefs: serializeCanvasPrefsPayload()
       })
+      if (!operation.current()) return
       store.canvasLayouts = [saved, ...store.canvasLayouts.filter((x) => x.id !== saved.id)]
       store.activeCanvasLayoutId = saved.id
       layoutModalVisible.value = false
-      message.success(`已保存当前拓扑视图「${saved.name}」`)
+      message.success('已保存当前拓扑视图「' + saved.name + '」')
     }
   } catch (e: any) {
-    message.error(e?.message || '操作失败')
+    if (operation.current()) message.error(e?.message || '操作失败')
   } finally {
-    savingLayout.value = false
+    if (operation.latest()) savingLayout.value = false
   }
 }
 
 async function overwriteCanvasLayout(lay: CanvasLayoutSummary) {
   const pid = store.currentProject?.id
-  if (!pid) return
+  if (!pid || pid !== canvasProjectId) return
+  const operation = beginLayoutOperation(pid, ['canvas'])
   savingLayout.value = true
   try {
-    await flushPendingSaves()
+    await flushPendingSaves(false, pid)
+    if (!operation.current()) return
+    operation.reserve()
     const updated = await api.updateCanvasLayout(pid, lay.id, {
-      update_snapshot: true,
-      viewport: getCurrentViewportSnapshot(),
-      prefs: serializeCanvasPrefsPayload()
+      update_snapshot: true, viewport: getCurrentViewportSnapshot(), prefs: serializeCanvasPrefsPayload()
     })
+    if (!operation.current()) return
     store.canvasLayouts = [updated, ...store.canvasLayouts.filter((x) => x.id !== updated.id)]
     store.activeCanvasLayoutId = updated.id
-    message.success(`已用当前画布更新视图「${updated.name}」`)
+    message.success('已用当前画布更新视图「' + updated.name + '」')
   } catch (e: any) {
-    message.error(e?.message || '更新拓扑视图失败')
+    if (operation.current()) message.error(e?.message || '更新拓扑视图失败')
   } finally {
-    savingLayout.value = false
+    if (operation.latest()) savingLayout.value = false
   }
 }
 
 async function switchToCanvasLayout(lay: CanvasLayoutSummary) {
   const pid = store.currentProject?.id
-  if (!pid || switchingLayoutId.value) return
+  if (!pid || pid !== canvasProjectId || switchingLayoutId.value) return
+  const operation = beginLayoutOperation(pid, ['devices', 'canvas'])
   switchingLayoutId.value = lay.id
   try {
-    await flushPendingSaves()
+    await flushPendingSaves(false, pid)
+    if (!operation.current()) return
+    operation.reserve()
     const res = await api.applyCanvasLayout(pid, lay.id)
-    if (res.prefs) {
-      applySavedCanvasPrefs(res.prefs)
-    }
+    if (!operation.current()) return
     const [devs, canvasState] = await Promise.all([api.listDevices(pid), api.getCanvasState(pid)])
+    if (!operation.current()) return
     suppressDeviceSyncCount++
     try {
-      store.devices = devs || []
-      store.annotations = canvasState.annotations || []
-      store.savedViewport = res.viewport ?? canvasState.viewport ?? null
-      store.savedCanvasPrefs = res.prefs ?? canvasState.prefs ?? store.savedCanvasPrefs
-      store.canvasLayouts = canvasState.layouts || store.canvasLayouts
+      store.devices = mergeQueuedDevices(pid, devs || [])
+      store.annotations = mergeQueuedAnnotations(pid, canvasState.annotations || [])
+      store.savedViewport = res.viewport !== undefined ? res.viewport : canvasState.viewport ?? null
+      store.savedCanvasPrefs = res.prefs !== undefined ? res.prefs : canvasState.prefs ?? null
+      applySavedCanvasPrefs(pid, store.savedCanvasPrefs)
+      store.canvasLayouts = canvasState.layouts || []
       store.activeCanvasLayoutId = lay.id
       store.selectedDeviceId = null
       store.selectedDeviceIds = []
@@ -1331,6 +1431,7 @@ async function switchToCanvasLayout(lay: CanvasLayoutSummary) {
     } finally {
       suppressDeviceSyncCount = Math.max(0, suppressDeviceSyncCount - 1)
     }
+    if (!operation.current()) return
     restoredProjectId = pid
     syncGraphFromStore()
     if (graph) {
@@ -1344,17 +1445,17 @@ async function switchToCanvasLayout(lay: CanvasLayoutSummary) {
           isSyncingGraph = false
         }
       } else {
-        setTimeout(() => fitView(), 40)
+        setTimeout(() => { if (operation.current()) fitView() }, 40)
       }
       viewportTick.value++
     }
     layoutPopoverVisible.value = false
-    const skipHint = res.skipped_devices > 0 ? `（跳过 ${res.skipped_devices} 台已删除设备）` : ''
-    message.success(`已切换至拓扑视图「${lay.name}」${skipHint}`)
+    const skipHint = res.skipped_devices > 0 ? '（跳过 ' + res.skipped_devices + ' 台已删除设备）' : ''
+    message.success('已切换至拓扑视图「' + lay.name + '」' + skipHint)
   } catch (e: any) {
-    message.error(e?.message || '切换拓扑视图失败')
+    if (operation.current()) message.error(e?.message || '切换拓扑视图失败')
   } finally {
-    switchingLayoutId.value = ''
+    if (operation.latest()) switchingLayoutId.value = ''
   }
 }
 
@@ -1388,6 +1489,7 @@ const annModalY = ref(120)
 const editingAnnotation = ref<CanvasAnnotation | null>(null)
 
 function openNewAnnotationModal(kind: CanvasAnnotationKind, x?: number, y?: number) {
+  if (!store.captureProjectContext() || store.currentProject?.id !== canvasProjectId) return
   editingAnnotation.value = null
   annModalKind.value = kind
   if (x !== undefined && y !== undefined) {
@@ -1482,12 +1584,17 @@ async function ctxSetColor(color: string) {
   await store.reloadProjectAll()
 }
 
+function openEditAnnotationModal(ann: CanvasAnnotation) {
+  if (!store.captureProjectContext() || store.currentProject?.id !== canvasProjectId) return
+  editingAnnotation.value = { ...ann }
+  annModalVisible.value = true
+}
+
 function ctxEditAnnotation() {
   const ann = ctxAnnotation.value
   closeContextMenu()
   if (!ann) return
-  editingAnnotation.value = ann
-  annModalVisible.value = true
+  openEditAnnotationModal(ann)
 }
 
 async function ctxDeleteAnnotation() {
@@ -2110,52 +2217,27 @@ function updateUndoRedoFlags() {
 
 function doUndo() {
   if (!graph || !graph.canUndo?.()) return
+  commitDirtyMovedNodes(true)
   graph.undo()
   syncMovedPositionsAfterHistory()
 }
 
 function doRedo() {
   if (!graph || !graph.canRedo?.()) return
+  commitDirtyMovedNodes(true)
   graph.redo()
   syncMovedPositionsAfterHistory()
 }
 
 function syncMovedPositionsAfterHistory() {
   if (!graph) return
-  const pid = store.currentProject?.id
   for (const n of graph.getNodes()) {
     const data = n.getData()
-    if (!data) continue
-    const pos = n.getPosition()
-    const rx = Math.round(pos.x)
-    const ry = Math.round(pos.y)
-    if (data.annotationId) {
-      // Undo/redo of annotation moves must write the restored position back to the
-      // backend as well, otherwise the next reload would bounce the annotation back.
-      const ann = store.annotations.find((a) => a.id === data.annotationId)
-      if (ann && pid && (Math.round(ann.x) !== rx || Math.round(ann.y) !== ry)) {
-        void api
-          .updateAnnotation(pid, ann.id, { x: rx, y: ry })
-          .then((updated) => {
-            suppressNextDeviceSyncOnce()
-            const idx = store.annotations.findIndex((x) => x.id === updated.id)
-            if (idx >= 0) store.annotations[idx] = updated
-          })
-          .catch((e: any) => {
-            message.error(`撤销/重做回写标注坐标失败: ${e?.message || '未知错误'}`)
-          })
-      }
-      continue
-    }
-    if (!data.deviceId) continue
-    const dev = store.devices.find((d) => d.id === data.deviceId)
-    if (dev && (Math.round(dev.canvas_x) !== rx || Math.round(dev.canvas_y) !== ry)) {
-      pendingPositions.set(data.deviceId, { x: rx, y: ry })
-      updateParallelEdgesForNode(n)
-    }
+    if (data?.annotationId) dirtyMovedAnnotationIds.set(data.annotationId, n)
+    else if (data?.deviceId) dirtyMovedDeviceIds.set(data.deviceId, n)
   }
+  commitDirtyMovedNodes(false)
   renderFrameOverlays()
-  scheduleFlushPositions()
   updateUndoRedoFlags()
   viewportTick.value++
 }
@@ -2390,20 +2472,7 @@ function initGraph() {
   graph.use(new Export())
   graph.use(new Snapline({ enabled: true }))
   graph.use(
-    new History({
-      enabled: true,
-      ignoreAdd: true,
-      ignoreRemove: true,
-      beforeAddCommand: (event, args: any) => {
-        if (isSyncingGraph) return false
-        if (event === 'cell:change:*') {
-          if (args?.key !== 'position') return false
-          const d = args?.cell?.getData?.()
-          if (!d?.deviceId && !d?.annotationId) return false
-        }
-        return true
-      }
-    })
+    new History(createCanvasHistoryOptions(() => isSyncingGraph))
   )
   graph.use(
     new Selection({
@@ -2507,8 +2576,7 @@ function initGraph() {
     if (data?.annotationId) {
       const ann = store.annotations.find((a) => a.id === data.annotationId)
       if (ann) {
-        editingAnnotation.value = ann
-        annModalVisible.value = true
+        openEditAnnotationModal(ann)
       }
       return
     }
@@ -2678,8 +2746,7 @@ function initGraph() {
     if (data?.isSchematic) {
       const ann = store.annotations.find((a) => a.id === data.annotationId)
       if (ann) {
-        editingAnnotation.value = ann
-        annModalVisible.value = true
+        openEditAnnotationModal(ann)
       }
       return
     }
@@ -2832,7 +2899,9 @@ function commitDirtyMovedNodes(immediate = false) {
   }
   if (!graph) return
 
-  const pid = store.currentProject?.id
+  const pid = canvasProjectId
+  if (!pid || store.currentProject?.id !== pid) return
+  const queue = coordinateQueue(pid)
   const movedDevPatches: { id: string; canvas_x: number; canvas_y: number }[] = []
 
   if (dirtyMovedDeviceIds.size > 0) {
@@ -2844,10 +2913,12 @@ function commitDirtyMovedNodes(immediate = false) {
       const rx = Math.round(pos.x)
       const ry = Math.round(pos.y)
       const dev = devById.get(devId)
-      if (dev && !pendingPrevPositions.has(devId)) {
-        pendingPrevPositions.set(devId, { x: dev.canvas_x, y: dev.canvas_y })
-      }
-      pendingPositions.set(devId, { x: rx, y: ry })
+      if (!dev?.on_canvas || queue.membership.get(devId)?.on_canvas === false) continue
+      if (!queue.devices.has(devId)) queue.confirmedDevices.set(devId, { x: dev.canvas_x, y: dev.canvas_y })
+      const target = { x: rx, y: ry }
+      queue.pending.set(devId, target)
+      queue.devices.set(devId, target)
+      if (pid) store.invalidateProjectResources(pid, ['devices'])
       movedDevPatches.push({ id: devId, canvas_x: rx, canvas_y: ry })
     }
     dirtyMovedDeviceIds.clear()
@@ -2868,26 +2939,7 @@ function commitDirtyMovedNodes(immediate = false) {
       const rx = Math.round(pos.x)
       const ry = Math.round(pos.y)
       if (Math.round(ann.x) === rx && Math.round(ann.y) === ry) continue
-      const prevX = ann.x
-      const prevY = ann.y
-      void api
-        .updateAnnotation(pid, ann.id, { x: rx, y: ry })
-        .then((updated) => {
-          suppressNextDeviceSyncOnce()
-          const idx = store.annotations.findIndex((x) => x.id === updated.id)
-          if (idx >= 0) store.annotations[idx] = updated
-        })
-        .catch((e: any) => {
-          if (graph) {
-            isSyncingGraph = true
-            try {
-              cell.position(prevX, prevY)
-            } finally {
-              isSyncingGraph = false
-            }
-          }
-          message.error(`保存标注坐标失败: ${e?.message || '未知错误'}`)
-        })
+      queueAnnotationPosition(pid, ann, rx, ry)
     }
   } else {
     dirtyMovedAnnotationIds.clear()
@@ -2903,93 +2955,64 @@ function commitDirtyMovedNodes(immediate = false) {
 }
 
 async function flushPositionsNow(explicitPid?: string, useKeepalive = false) {
-  commitDirtyMovedNodes(true)
-  if (posDebounceTimer) {
-    clearTimeout(posDebounceTimer)
+  const pid = explicitPid || canvasProjectId
+  if (!pid) return
+  if (pid === canvasProjectId && store.currentProject?.id === pid) commitDirtyMovedNodes(true)
+  if (pid === canvasProjectId) {
+    if (posDebounceTimer) clearTimeout(posDebounceTimer)
     posDebounceTimer = null
   }
-  const pid = explicitPid || store.currentProject?.id
-  if (!pid || pendingPositions.size === 0) return
-
-  const prevPositions = new Map<string, { x: number; y: number }>()
-  const devById = new Map(store.devices.map((x) => [x.id, x]))
-  const patches = Array.from(pendingPositions.entries()).map(([id, p]) => {
-    const prev = pendingPrevPositions.get(id)
-    if (prev) {
-      prevPositions.set(id, prev)
-    } else {
-      const dev = devById.get(id)
-      if (dev) prevPositions.set(id, { x: dev.canvas_x, y: dev.canvas_y })
+  const queue = coordinateQueue(pid)
+  if (queue.pending.size === 0) return queue.deviceTail
+  const targets = new Map(queue.pending)
+  const patches = [...targets].map(([id, p]) => ({ id, on_canvas: true, canvas_x: p.x, canvas_y: p.y }))
+  queue.pending.clear()
+  const write = async () => {
+    const isVisible = () => canvasProjectId === pid && store.currentProject?.id === pid
+    if (isVisible()) {
+      if (saveStatusTimer) clearTimeout(saveStatusTimer)
+      saveStatus.value = 'saving'
     }
-    return {
-      id,
-      on_canvas: true,
-      canvas_x: p.x,
-      canvas_y: p.y
-    }
-  })
-  pendingPositions.clear()
-  pendingPrevPositions.clear()
-
-  if (useKeepalive && typeof fetch === 'function') {
     try {
-      void fetch(`/api/v1/projects/${encodeURIComponent(pid)}/devices/positions`, {
-        method: 'PATCH',
-        headers: { 'Content-Type': 'application/json', 'X-Client-ID': CLIENT_ID },
-        body: JSON.stringify({ positions: patches }),
-        keepalive: true
-      })
-    } catch {
-      // ignore keepalive failure on unload
-    }
-    return
-  }
-
-  if (saveStatusTimer) {
-    clearTimeout(saveStatusTimer)
-    saveStatusTimer = null
-  }
-  saveStatus.value = 'saving'
-
-  try {
-    await api.patchPositions(pid, patches)
-    updateStorePositionsSilently(patches)
-    saveStatus.value = 'saved'
-    saveStatusTimer = setTimeout(() => {
-      saveStatusTimer = null
-      if (saveStatus.value === 'saved') saveStatus.value = 'idle'
-    }, 1800)
-  } catch (e: any) {
-    saveStatus.value = 'idle'
-    if (graph) {
-      isSyncingGraph = true
-      try {
-        graph.batchUpdate('rollback-positions', () => {
-          for (const pt of patches) {
-            const prev = prevPositions.get(pt.id)
-            const cell = graph?.getCellById(pt.id)
-            if (prev && cell && cell.isNode()) {
-              cell.position(prev.x, prev.y)
-              updateParallelEdgesForNode(cell)
-            }
-          }
+      if (useKeepalive && typeof fetch === 'function') {
+        const response = await fetch('/api/v1/projects/' + encodeURIComponent(pid) + '/devices/positions', {
+          method: 'PATCH', headers: getWriteHeaders(), credentials: 'same-origin',
+          body: JSON.stringify({ positions: patches }), keepalive: true
         })
-        updateStorePositionsSilently(
-          patches
-            .map((pt) => {
-              const prev = prevPositions.get(pt.id)
-              return prev ? { id: pt.id, canvas_x: prev.x, canvas_y: prev.y } : null
-            })
-            .filter((x): x is { id: string; canvas_x: number; canvas_y: number } => Boolean(x))
-        )
-        renderFrameOverlays()
-        viewportTick.value++
-      } finally {
-        isSyncingGraph = false
+        checkSessionResponse(response)
+        if (!response.ok) throw new Error('保存节点坐标失败')
+      } else {
+        await api.patchPositions(pid, patches)
       }
+      store.invalidateProjectResources(pid, ['devices'])
+      for (const [id, target] of targets) {
+        queue.confirmedDevices.set(id, target)
+        if (queue.devices.get(id) === target) queue.devices.delete(id)
+      }
+      if (isVisible()) {
+        saveStatus.value = 'saved'
+        saveStatusTimer = setTimeout(() => { saveStatusTimer = null; saveStatus.value = 'idle' }, 1800)
+      }
+    } catch (error) {
+      queue.error = error
+      queue.errorVersion++
+      const rollback: { id: string; canvas_x: number; canvas_y: number }[] = []
+      for (const [id, target] of targets) {
+        if (queue.devices.get(id) !== target) continue
+        queue.devices.delete(id)
+        const confirmed = queue.confirmedDevices.get(id)
+        if (confirmed) rollback.push({ id, canvas_x: confirmed.x, canvas_y: confirmed.y })
+      }
+      if (isVisible()) {
+        updateStorePositionsSilently(rollback)
+        syncGraphPositionsOnly()
+        saveStatus.value = 'idle'
+      }
+      reportCanvasSaveFailure('节点坐标', error)
     }
-    message.error(`保存节点坐标失败，已回滚: ${e.message}`)
   }
+  queue.deviceTail = queue.deviceTail.then(write)
+  await queue.deviceTail
 }
 
 function scheduleFlushPositions() {
@@ -3000,60 +3023,96 @@ function scheduleFlushPositions() {
 }
 
 function scheduleSaveViewport() {
-  if (isSyncingGraph || !graph || !store.currentProject) return
+  const pid = canvasProjectId
+  if (isSyncingGraph || !graph || !pid || store.currentProject?.id !== pid) return
   const tr = graph.translate()
   const zoom = graph.zoom()
   if (zoom >= 0.1 && zoom <= 5.0) {
-    pendingViewportSave = {
-      tx: Math.round(tr.tx * 10) / 10,
-      ty: Math.round(tr.ty * 10) / 10,
+    pendingViewportSaves.set(pid, {
+      tx: Math.round(tr.tx * 10) / 10, ty: Math.round(tr.ty * 10) / 10,
       zoom: Math.round(zoom * 1000) / 1000
-    }
+    })
+    store.invalidateProjectResources(pid, ['canvas'])
   }
   if (viewportDebounceTimer) clearTimeout(viewportDebounceTimer)
   viewportDebounceTimer = setTimeout(() => {
     viewportDebounceTimer = null
-    void flushViewportNow()
+    void flushViewportNow(pid).catch(() => {})
   }, 450)
 }
 
 async function flushViewportNow(explicitPid?: string, useKeepalive = false) {
-  if (viewportDebounceTimer) {
-    clearTimeout(viewportDebounceTimer)
+  const pid = explicitPid || canvasProjectId
+  if (!pid) return
+  if (pid === canvasProjectId) {
+    if (viewportDebounceTimer) clearTimeout(viewportDebounceTimer)
     viewportDebounceTimer = null
   }
-  const pid = explicitPid || store.currentProject?.id
-  const vp = pendingViewportSave
-  if (!pid || !vp || vp.zoom < 0.1 || vp.zoom > 5.0) return
-  pendingViewportSave = null
-  store.savedViewport = vp
-  try {
-    if (useKeepalive && typeof fetch === 'function') {
-      void fetch(`/api/v1/projects/${encodeURIComponent(pid)}/canvas/viewport`, {
-        method: 'PUT',
-        headers: { 'Content-Type': 'application/json', 'X-Client-ID': CLIENT_ID },
-        body: JSON.stringify(vp),
-        keepalive: true
-      })
-      return
+  const running = viewportWrites.get(pid)
+  if (running) return running
+  const write = async () => {
+    while (pendingViewportSaves.has(pid)) {
+      const vp = pendingViewportSaves.get(pid)!
+      try {
+        if (useKeepalive && typeof fetch === 'function') {
+          const response = await fetch('/api/v1/projects/' + encodeURIComponent(pid) + '/canvas/viewport', {
+            method: 'PUT', headers: getWriteHeaders(), credentials: 'same-origin',
+            body: JSON.stringify(vp), keepalive: true
+          })
+          checkSessionResponse(response)
+          if (!response.ok) throw new Error('HTTP ' + response.status)
+        } else {
+          await api.saveCanvasViewport(pid, vp)
+        }
+        store.invalidateProjectResources(pid, ['canvas'])
+        if (pendingViewportSaves.get(pid) === vp) {
+          pendingViewportSaves.delete(pid)
+          if (store.currentProject?.id === pid && canvasProjectId === pid) store.savedViewport = vp
+        }
+      } catch (error) {
+        reportCanvasSaveFailure('视角', error)
+        throw error
+      }
     }
-    await api.saveCanvasViewport(pid, vp)
-  } catch {
-    // non-fatal viewport persistence error
   }
+  const promise = write().finally(() => { viewportWrites.delete(pid) })
+  viewportWrites.set(pid, promise)
+  return promise
 }
 
 async function flushPendingSaves(useKeepalive = false, explicitPid?: string) {
-  const pid = explicitPid || store.currentProject?.id
-  await Promise.all([
-    flushPositionsNow(pid, useKeepalive),
-    flushViewportNow(pid, useKeepalive),
-    flushPrefsNow(pid, useKeepalive)
-  ])
+  const pid = explicitPid || canvasProjectId
+  if (!pid) return
+  const queue = coordinateQueue(pid)
+  const errorVersion = queue.errorVersion
+  const unacknowledgedError = errorVersion > queue.acknowledgedErrorVersion
+  for (;;) {
+    const results = await Promise.allSettled([
+      flushPositionsNow(pid, useKeepalive),
+      flushViewportNow(pid, useKeepalive),
+      flushPrefsNow(pid, useKeepalive)
+    ])
+    const annotationTail = queue.annotationTail
+    const deviceTail = queue.deviceTail
+    await Promise.all([annotationTail, deviceTail])
+    const coordinateFailed = unacknowledgedError || queue.errorVersion > errorVersion
+    if (coordinateFailed) queue.acknowledgedErrorVersion = queue.errorVersion
+    const failure = results.find((result) => result.status === 'rejected')
+    if (failure?.status === 'rejected') throw failure.reason
+    if (coordinateFailed) throw queue.error
+    // Edits can arrive while an earlier request is in flight. Drain them before
+    // navigation, snapshot refresh or export treats this project as fully saved.
+    const dirtyVisibleNodes = pid === canvasProjectId && store.currentProject?.id === pid
+      && (dirtyMovedDeviceIds.size > 0 || dirtyMovedAnnotationIds.size > 0)
+    if (queue.annotationTail === annotationTail && queue.deviceTail === deviceTail
+      && queue.pending.size === 0 && !pendingPrefsSave.has(pid) && !pendingViewportSaves.has(pid)
+      && !dirtyVisibleNodes) return
+  }
 }
 
 async function alignSelectedNodes(mode: 'left' | 'centerH' | 'right' | 'top' | 'centerV' | 'bottom') {
-  if (!graph || !store.currentProject) return
+  const pid = canvasProjectId
+  if (!graph || !pid || store.currentProject?.id !== pid) return
   const nodes = store.selectedDeviceIds
     .map((id) => graph!.getCellById(id))
     .filter((c): c is any => Boolean(c && c.isNode()))
@@ -3068,7 +3127,6 @@ async function alignSelectedNodes(mode: 'left' | 'centerH' | 'right' | 'top' | '
   const midY = (minY + maxBottom) / 2
 
   const patches: { id: string; on_canvas: boolean; canvas_x: number; canvas_y: number }[] = []
-  const prevBoxes = boxes.map((b) => ({ node: b.node, x: b.x, y: b.y }))
   graph.batchUpdate('align-nodes', () => {
     for (const b of boxes) {
       let nx = b.x
@@ -3085,28 +3143,13 @@ async function alignSelectedNodes(mode: 'left' | 'centerH' | 'right' | 'top' | '
     }
   })
   renderFrameOverlays()
-  try {
-    await api.patchPositions(store.currentProject.id, patches)
-    updateStorePositionsSilently(patches)
-  } catch (e: any) {
-    isSyncingGraph = true
-    try {
-      graph.batchUpdate('rollback-align', () => {
-        for (const p of prevBoxes) {
-          p.node.position(p.x, p.y)
-          updateParallelEdgesForNode(p.node)
-        }
-      })
-      renderFrameOverlays()
-    } finally {
-      isSyncingGraph = false
-    }
-    message.error(`对齐坐标保存失败: ${e.message}`)
-  }
+  queueDevicePatches(pid, patches)
+  try { await flushPendingSaves(false, pid) } catch { /* Persistence reported the failure and restored confirmed coordinates. */ }
 }
 
 async function distributeSelectedNodes(axis: 'h' | 'v') {
-  if (!graph || !store.currentProject) return
+  const pid = canvasProjectId
+  if (!graph || !pid || store.currentProject?.id !== pid) return
   const nodes = store.selectedDeviceIds
     .map((id) => graph!.getCellById(id))
     .filter((c): c is any => Boolean(c && c.isNode()))
@@ -3140,24 +3183,8 @@ async function distributeSelectedNodes(axis: 'h' | 'v') {
     }
   })
   renderFrameOverlays()
-  try {
-    await api.patchPositions(store.currentProject.id, patches)
-    updateStorePositionsSilently(patches)
-  } catch (e: any) {
-    isSyncingGraph = true
-    try {
-      graph.batchUpdate('rollback-distribute', () => {
-        for (const it of items) {
-          it.node.position(it.box.x, it.box.y)
-          updateParallelEdgesForNode(it.node)
-        }
-      })
-      renderFrameOverlays()
-    } finally {
-      isSyncingGraph = false
-    }
-    message.error(`等距分布保存失败: ${e.message}`)
-  }
+  queueDevicePatches(pid, patches)
+  try { await flushPendingSaves(false, pid) } catch { /* Persistence reported the failure and restored confirmed coordinates. */ }
 }
 
 async function applyBatchDeviceColor(color: string) {
@@ -3176,23 +3203,77 @@ async function cloneSelectedDevices() {
 }
 
 async function cloneDeviceList(ids: string[]) {
-  if (!store.currentProject || ids.length === 0) return
+  const context = store.captureProjectContext()
+  if (!context || context.projectId !== canvasProjectId || ids.length === 0) return
+  const sourceIds = [...new Set(ids)]
   try {
     let createdCount = 0
-    for (const id of ids) {
-      await api.cloneDevice(store.currentProject.id, id, 45, 45)
+    for (const id of sourceIds) {
+      if (!store.isProjectContextCurrent(context)) return
+      await api.cloneDevice(context.projectId, id, 45, 45)
       createdCount++
     }
-    await store.reloadProjectAll()
-    message.success(`已复制 ${createdCount} 台设备`)
+    if (!store.isProjectContextCurrent(context)) return
+    await store.reloadProjectAll(context.projectId)
+    if (store.isProjectContextCurrent(context)) message.success(`已复制 ${createdCount} 台设备`)
   } catch (e: any) {
-    message.error(e.message)
+    if (store.isProjectContextCurrent(context)) message.error(e.message)
   }
 }
 
+async function persistCanvasMembership(pid: string, patches: CanvasMembershipPatch[]) {
+  const context = store.captureProjectContext()
+  const project = store.currentProject
+  const queue = coordinateQueue(pid)
+  const targets = new Map(patches.map((patch) => [patch.id, patch]))
+  const originalRows = new Map(store.devices.filter((row) => targets.has(row.id)).map((row) => [row.id, row]))
+  const previousMembership = new Map([...originalRows].map(([id, row]) => [id, row.on_canvas]))
+  for (const [id, patch] of targets) {
+    const row = originalRows.get(id)
+    if (!queue.devices.has(id) && row) queue.confirmedDevices.set(id, { x: row.canvas_x, y: row.canvas_y })
+    // Revoke unsubmitted moves before appending membership behind all in-flight
+    // coordinate writes. Stale graph events cannot re-enqueue a hidden device.
+    dirtyMovedDeviceIds.delete(id)
+    queue.pending.delete(id)
+    queue.devices.delete(id)
+    queue.membership.set(id, patch)
+    if (row && store.currentProject?.id === pid && canvasProjectId === pid) Object.assign(row, patch)
+  }
+  store.invalidateProjectResources(pid, ['devices'])
+  const write = queue.deviceTail.then(async () => {
+    try {
+      await api.patchPositions(pid, patches)
+      for (const [id, patch] of targets) {
+        queue.confirmedDevices.set(id, { x: patch.canvas_x, y: patch.canvas_y })
+        if (queue.membership.get(id) === patch) queue.membership.delete(id)
+      }
+      store.invalidateProjectResources(pid, ['devices'])
+    } catch (error) {
+      queue.error = error
+      queue.errorVersion++
+      for (const [id, patch] of targets) {
+        if (queue.membership.get(id) !== patch) continue
+        queue.membership.delete(id)
+        const row = store.devices.find((device) => device.id === id)
+        const confirmed = queue.confirmedDevices.get(id)
+        if (row && confirmed && context && store.isProjectContextCurrent(context) && store.currentProject === project && canvasProjectId === pid) {
+          Object.assign(row, { on_canvas: previousMembership.get(id), canvas_x: confirmed.x, canvas_y: confirmed.y })
+        }
+      }
+      throw error
+    }
+  })
+  // Keep the queue usable after failure; callers/flush observe the recorded error.
+  queue.deviceTail = write.catch(() => {})
+  await write
+}
+
 async function softRemoveDevicesFromCanvas(devs: ProjectDevice[]) {
-  const pid = store.currentProject?.id
-  if (!pid || devs.length === 0) return
+  const context = store.captureProjectContext()
+  if (!context || context.projectId !== canvasProjectId || devs.length === 0) return
+  const pid = context.projectId
+  commitDirtyMovedNodes(true)
+  devs = devs.map((dev) => ({ ...dev }))
   const removePatches = devs.map((dev) => ({
     id: dev.id,
     on_canvas: false,
@@ -3206,15 +3287,18 @@ async function softRemoveDevicesFromCanvas(devs: ProjectDevice[]) {
     canvas_y: dev.canvas_y || 0
   }))
   try {
-    await api.patchPositions(pid, removePatches)
+    await persistCanvasMembership(pid, removePatches)
+    if (!store.isProjectContextCurrent(context)) return
     const removedSet = new Set(devs.map((d) => d.id))
     store.selectedDeviceIds = store.selectedDeviceIds.filter((id) => !removedSet.has(id))
     if (store.selectedDeviceId && removedSet.has(store.selectedDeviceId)) {
       store.selectedDeviceId = null
     }
-    await store.reloadProjectAll()
+    await store.reloadProjectAll(pid)
+    if (!store.isProjectContextCurrent(context)) return
   } catch (e: any) {
-    message.error(e.message)
+    coordinateQueue(pid).acknowledgedErrorVersion = coordinateQueue(pid).errorVersion
+    if (store.isProjectContextCurrent(context)) message.error(e.message)
     return
   }
   const label = devs.length === 1 ? `[${devs[0].hostname}]` : `${devs.length} 台设备`
@@ -3231,12 +3315,15 @@ async function softRemoveDevicesFromCanvas(devs: ProjectDevice[]) {
           type: 'primary',
           onClick: async () => {
             notif.destroy()
+            if (!store.isProjectContextCurrent(context)) return
             try {
-              await api.patchPositions(pid, undoPatches)
-              await store.reloadProjectAll()
-              message.success(`已撤销移出，恢复 ${label} 到画布原位置`)
+              await persistCanvasMembership(pid, undoPatches)
+              if (!store.isProjectContextCurrent(context)) return
+              await store.reloadProjectAll(pid)
+              if (store.isProjectContextCurrent(context)) message.success(`已撤销移出，恢复 ${label} 到画布原位置`)
             } catch (e: any) {
-              message.error(e.message)
+              coordinateQueue(pid).acknowledgedErrorVersion = coordinateQueue(pid).errorVersion
+              if (store.isProjectContextCurrent(context)) message.error(e.message)
             }
           }
         },
@@ -4069,9 +4156,6 @@ function syncGraphFromStore() {
   isSyncingGraph = true
   try {
     const pid = store.currentProject?.id || ''
-    if (pid && pid !== restoredProjectId && store.savedCanvasPrefs) {
-      applySavedCanvasPrefs(store.savedCanvasPrefs)
-    }
 
     lastNodeHighlightSig.clear()
     lastEdgeHighlightSig.clear()
@@ -4920,19 +5004,18 @@ async function applyAutoLayoutPatches(
   mode: CanvasPreferences['frameGroupMode'],
   successMsg: string
 ) {
-  if (!store.currentProject) return
-  await api.patchPositions(store.currentProject.id, patches)
-  suppressDeviceSyncCount++
-  try {
-    prefs.showRoomFrames = true
-    prefs.frameGroupMode = mode
-    await store.reloadProjectAll()
-    await nextTick()
-  } finally {
-    suppressDeviceSyncCount = Math.max(0, suppressDeviceSyncCount - 1)
-  }
+  const pid = canvasProjectId
+  if (!pid || store.currentProject?.id !== pid) return
+  const operation = beginLayoutOperation(pid, [])
+  queueDevicePatches(pid, patches)
+  await flushPendingSaves(false, pid)
+  if (!operation.current()) return
+  prefs.showRoomFrames = true
+  prefs.frameGroupMode = mode
+  await flushPendingSaves(false, pid)
+  if (!operation.current()) return
   syncGraphFromStore()
-  setTimeout(() => fitView(), 60)
+  setTimeout(() => { if (operation.current()) fitView() }, 60)
   message.success(successMsg)
 }
 
@@ -5580,10 +5663,60 @@ function syncGraphPositionsOnly() {
 }
 
 watch(
+  [() => store.projectEpoch, () => store.loadingProject],
+  () => {
+    annModalVisible.value = false
+    editingAnnotation.value = null
+    layoutModalVisible.value = false
+    closeContextMenu()
+  },
+  { flush: 'sync' }
+)
+
+let canvasProjectWatchSequence = 0
+watch(
+  () => store.currentProject?.id,
+  async (pid, oldPid) => {
+    const seq = ++canvasProjectWatchSequence
+    // Change ownership before any await: graph and preference watchers may run this same tick.
+    canvasProjectId = pid || ''
+    prefsProjectId = canvasProjectId
+    ++layoutOperationSequence
+    savingLayout.value = false
+    switchingLayoutId.value = ''
+    layoutModalVisible.value = false
+    restoredProjectId = ''
+    dirtyMovedDeviceIds.clear()
+    dirtyMovedAnnotationIds.clear()
+    activeFrameDrag = null
+    applySavedCanvasPrefs(canvasProjectId, pid ? pendingPrefsSave.get(pid) ?? store.savedCanvasPrefs : null)
+    if (oldPid && oldPid !== pid) void flushPendingSaves(false, oldPid).catch(() => {})
+    await nextTick()
+    if (seq === canvasProjectWatchSequence && graph) syncGraphFromStore()
+  },
+  { immediate: true }
+)
+
+watch(
+  () => store.savedCanvasPrefs,
+  async (saved) => {
+    const pid = store.currentProject?.id
+    if (!pid || pid !== canvasProjectId || pid !== prefsProjectId || pendingPrefsSave.has(pid)) return
+    applySavedCanvasPrefs(pid, saved)
+    await nextTick()
+    if (pid === store.currentProject?.id && pid === canvasProjectId && graph) {
+      if (props.active) syncGraphFromStore()
+      else dirtyGraphSync = true
+    }
+  },
+  { deep: true, flush: 'sync' }
+)
+
+watch(
   () => props.active,
   async (isActive, wasActive) => {
     if (wasActive && !isActive) {
-      void flushPendingSaves()
+      void flushPendingSaves().catch(() => {})
       closeContextMenu()
       setSpacePanActive(false)
       hoveredConnectDeviceId.value = null
@@ -5698,14 +5831,19 @@ watch(
 )
 
 function onBeforeUnload() {
-  void flushPendingSaves(true)
+  void flushPendingSaves(true).catch(() => {})
 }
 
 function onPageHide() {
-  void flushPendingSaves(true)
+  void flushPendingSaves(true).catch(() => {})
 }
 
 onMounted(() => {
+  store.registerCanvasPersistence({
+    flush: async (pid) => { await flushPendingSaves(false, pid) },
+    mergeDevices: mergeQueuedDevices,
+    mergeAnnotations: mergeQueuedAnnotations
+  })
   initGraph()
   window.addEventListener('keydown', onGlobalKeyDown)
   window.addEventListener('keyup', onGlobalKeyUp)
@@ -5717,7 +5855,8 @@ onMounted(() => {
 
 onBeforeUnmount(() => {
   const pid = store.currentProject?.id
-  void flushPendingSaves(false, pid)
+  void flushPendingSaves(false, pid).catch(() => {})
+  store.registerCanvasPersistence(null)
   cleanupMiniMapListeners?.()
   window.removeEventListener('keydown', onGlobalKeyDown)
   window.removeEventListener('keyup', onGlobalKeyUp)
@@ -5728,7 +5867,6 @@ onBeforeUnmount(() => {
   if (dirtyMoveCommitTimer) clearTimeout(dirtyMoveCommitTimer)
   if (posDebounceTimer) clearTimeout(posDebounceTimer)
   if (viewportDebounceTimer) clearTimeout(viewportDebounceTimer)
-  if (prefsLocalSaveTimer) clearTimeout(prefsLocalSaveTimer)
   if (prefsRemoteSaveTimer) clearTimeout(prefsRemoteSaveTimer)
   if (saveStatusTimer) clearTimeout(saveStatusTimer)
   resizeObserver?.disconnect()

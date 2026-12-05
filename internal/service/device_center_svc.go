@@ -48,8 +48,15 @@ func (s *DeviceCenterService) ListInterfaceTypes() ([]model.InterfaceTypeDict, e
 		); err != nil {
 			return nil, err
 		}
-		_ = json.Unmarshal([]byte(ratesJSON), &item.SupportedRates)
-		_ = json.Unmarshal([]byte(partsJSON), &item.AllowedParts)
+		if err := decodeCatalogArray(ratesJSON, &item.SupportedRates, false); err != nil {
+			return nil, fmt.Errorf("接口规格 [%s] 速率数据损坏: %w", item.Code, err)
+		}
+		if err := decodeCatalogArray(partsJSON, &item.AllowedParts, false); err != nil {
+			return nil, fmt.Errorf("接口规格 [%s] 部件数据损坏: %w", item.Code, err)
+		}
+		if err := model.ValidateInterfaceTypeSpec(item); err != nil {
+			return nil, fmt.Errorf("接口规格 [%s] 能力数据损坏: %w", item.Code, err)
+		}
 		list = append(list, item)
 	}
 	return list, rows.Err()
@@ -176,6 +183,9 @@ func (s *DeviceCenterService) GetTemplate(id string) (*model.DeviceTemplate, err
 	if err != nil {
 		return nil, err
 	}
+	if err := s.validateStoredTemplateCapabilities(&t); err != nil {
+		return nil, fmt.Errorf("设备模板 [%s] 能力数据无效: %w", t.ID, err)
+	}
 	return &t, nil
 }
 
@@ -185,7 +195,7 @@ func (s *DeviceCenterService) FindTemplateByModel(modelName string) (*model.Devi
 		SELECT id, vendor, category, form_factor, model, display_name, u_height, power_w, weight_kg, icon_type,
 		       port_groups_json, chassis_slots_json, remark, is_builtin, created_at, updated_at
 		FROM device_templates WHERE LOWER(TRIM(model)) = LOWER(TRIM(?))
-		ORDER BY is_builtin ASC LIMIT 1
+		ORDER BY is_builtin DESC, id ASC LIMIT 1
 	`, modelName)
 	t, err := scanDeviceTemplateRow(row)
 	if err == sql.ErrNoRows {
@@ -193,6 +203,9 @@ func (s *DeviceCenterService) FindTemplateByModel(modelName string) (*model.Devi
 	}
 	if err != nil {
 		return nil, err
+	}
+	if err := s.validateStoredTemplateCapabilities(&t); err != nil {
+		return nil, fmt.Errorf("设备模板 [%s] 能力数据无效: %w", t.ID, err)
 	}
 	return &t, nil
 }
@@ -315,7 +328,9 @@ func (s *DeviceCenterService) ListLinecards() ([]model.LinecardTemplate, error) 
 			return nil, err
 		}
 		c.IsBuiltin = isBuiltin == 1
-		_ = json.Unmarshal([]byte(pgJSON), &c.PortGroups)
+		if err := decodeStoredPortGroups(pgJSON, &c.PortGroups, false); err != nil {
+			return nil, fmt.Errorf("板卡 [%s] 端口组数据损坏: %w", c.ID, err)
+		}
 		c.TotalPorts = countPortGroups(c.PortGroups)
 		cards = append(cards, c)
 	}
@@ -338,7 +353,16 @@ func (s *DeviceCenterService) GetLinecard(id string) (*model.LinecardTemplate, e
 		return nil, err
 	}
 	c.IsBuiltin = isBuiltin == 1
-	_ = json.Unmarshal([]byte(pgJSON), &c.PortGroups)
+	if err := decodeStoredPortGroups(pgJSON, &c.PortGroups, false); err != nil {
+		return nil, fmt.Errorf("板卡 [%s] 端口组数据损坏: %w", c.ID, err)
+	}
+	specs, err := s.GetInterfaceTypeMap()
+	if err != nil {
+		return nil, err
+	}
+	if err := enrichAndValidatePortGroups(c.PortGroups, specs, "1"); err != nil {
+		return nil, fmt.Errorf("板卡 [%s] 能力数据无效: %w", c.ID, err)
+	}
 	c.TotalPorts = countPortGroups(c.PortGroups)
 	return &c, nil
 }
@@ -648,6 +672,9 @@ func (s *DeviceCenterService) normalizeAndValidateTemplate(req *model.DeviceTemp
 			return fmt.Errorf("框式设备至少需要定义 1 个业务板槽位")
 		}
 	}
+	if err := validateChassisSlots(req.ChassisSlots, req.FormFactor == "chassis"); err != nil {
+		return err
+	}
 	if len(req.PortGroups) > 0 {
 		if err := enrichAndValidatePortGroups(req.PortGroups, specMap, ""); err != nil {
 			return err
@@ -750,25 +777,8 @@ func ExpandPortGroups(groups []model.PortGroupDef, slotNo string) ([]ExpandedPor
 func enrichAndValidatePortGroups(groups []model.PortGroupDef, specMap map[string]model.InterfaceTypeDict, previewSlot string) error {
 	for i := range groups {
 		g := &groups[i]
-		if sp, ok := specMap[g.InterfaceSpecCode]; ok {
-			if g.Connector == "" {
-				g.Connector = sp.Connector
-			}
-			if g.DefaultRate == "" {
-				g.DefaultRate = sp.DefaultRate
-			}
-			if len(g.SupportedRates) == 0 {
-				g.SupportedRates = sp.SupportedRates
-			}
-			if g.PortRole == "" {
-				g.PortRole = sp.PortRole
-			}
-			if strings.TrimSpace(g.Prefix) == "" {
-				g.Prefix = sp.DefaultPrefix
-			}
-			if strings.TrimSpace(g.GroupName) == "" {
-				g.GroupName = sp.Name
-			}
+		if err := model.NormalizePortGroupSpec(g, specMap); err != nil {
+			return err
 		}
 		if g.Count <= 0 {
 			return fmt.Errorf("接口组 [%s] 的端口数量必须大于 0", g.GroupName)
@@ -781,6 +791,21 @@ func enrichAndValidatePortGroups(groups []model.PortGroupDef, specMap map[string
 	return err
 }
 
+// Validate historical snapshots when consumed; normalization only affects the detached in-memory copy.
+func (s *DeviceCenterService) validateStoredTemplateCapabilities(t *model.DeviceTemplate) error {
+	if len(t.PortGroups) == 0 && t.FormFactor != "chassis" && t.Category != "Accessory" {
+		return fmt.Errorf("固定接口设备端口组不能为空")
+	}
+	if err := validateChassisSlots(t.ChassisSlots, t.FormFactor == "chassis"); err != nil {
+		return err
+	}
+	specs, err := s.GetInterfaceTypeMap()
+	if err != nil {
+		return err
+	}
+	return enrichAndValidatePortGroups(t.PortGroups, specs, "")
+}
+
 func countPortGroups(groups []model.PortGroupDef) int {
 	total := 0
 	for _, g := range groups {
@@ -789,6 +814,70 @@ func countPortGroups(groups []model.PortGroupDef) int {
 		}
 	}
 	return total
+}
+
+// Empty groups are valid only for chassis and accessories; JSON null must not erase fixed-device ports.
+func decodeCatalogArray(raw string, dest any, allowNull bool) error {
+	trimmed := strings.TrimSpace(raw)
+	if !strings.HasPrefix(trimmed, "[") && !(allowNull && trimmed == "null") {
+		return fmt.Errorf("需要 JSON 数组")
+	}
+	return json.Unmarshal([]byte(trimmed), dest)
+}
+
+func decodeStoredPortGroups(raw string, groups *[]model.PortGroupDef, allowEmpty bool) error {
+	if err := decodeCatalogArray(raw, groups, allowEmpty); err != nil {
+		return err
+	}
+	if !allowEmpty && len(*groups) == 0 {
+		return fmt.Errorf("端口组不能为空")
+	}
+	var rawGroups []map[string]json.RawMessage
+	if err := json.Unmarshal([]byte(raw), &rawGroups); err != nil {
+		return err
+	}
+	for _, group := range rawGroups {
+		if rates, exists := group["supported_rates"]; exists {
+			decoded, err := model.DecodeSupportedRatesJSON(string(rates))
+			if err != nil {
+				return err
+			}
+			if len(decoded) == 0 {
+				return fmt.Errorf("已存接口组显式支持速率为空，不能自动扩展字典能力")
+			}
+		}
+	}
+	for _, group := range *groups {
+		if strings.TrimSpace(group.InterfaceSpecCode) == "" || group.Count <= 0 || group.Count > 512 {
+			return fmt.Errorf("接口规格或端口数量无效")
+		}
+	}
+	return nil
+}
+
+func decodeStoredChassisSlots(raw string, slots *model.ChassisSlotsSpec, required bool) error {
+	if !strings.HasPrefix(strings.TrimSpace(raw), "{") {
+		return fmt.Errorf("需要 JSON 槽位对象")
+	}
+	if err := json.Unmarshal([]byte(raw), slots); err != nil {
+		return err
+	}
+	return validateChassisSlots(*slots, required)
+}
+
+func validateChassisSlots(slots model.ChassisSlotsSpec, required bool) error {
+	if required && len(slots.LPUSlots) == 0 {
+		return fmt.Errorf("框式设备缺少业务板槽位")
+	}
+	seen := make(map[string]bool)
+	for _, slot := range append(append([]string(nil), slots.LPUSlots...), slots.MPUSlots...) {
+		key := strings.ToLower(strings.TrimSpace(slot))
+		if key == "" || seen[key] {
+			return fmt.Errorf("包含空白或重复槽位 %q", slot)
+		}
+		seen[key] = true
+	}
+	return nil
 }
 
 func scanDeviceTemplate(rows *sql.Rows) (model.DeviceTemplate, error) {
@@ -804,8 +893,12 @@ func scanDeviceTemplate(rows *sql.Rows) (model.DeviceTemplate, error) {
 		return t, err
 	}
 	t.IsBuiltin = isBuiltin == 1
-	_ = json.Unmarshal([]byte(pgJSON), &t.PortGroups)
-	_ = json.Unmarshal([]byte(csJSON), &t.ChassisSlots)
+	if err := decodeStoredPortGroups(pgJSON, &t.PortGroups, t.FormFactor == "chassis" || t.Category == "Accessory"); err != nil {
+		return t, fmt.Errorf("设备模板 [%s] 端口组数据损坏: %w", t.ID, err)
+	}
+	if err := decodeStoredChassisSlots(csJSON, &t.ChassisSlots, t.FormFactor == "chassis"); err != nil {
+		return t, fmt.Errorf("设备模板 [%s] 槽位数据损坏: %w", t.ID, err)
+	}
 	t.TotalPorts = countPortGroups(t.PortGroups)
 	return t, nil
 }
@@ -823,8 +916,12 @@ func scanDeviceTemplateRow(row *sql.Row) (model.DeviceTemplate, error) {
 		return t, err
 	}
 	t.IsBuiltin = isBuiltin == 1
-	_ = json.Unmarshal([]byte(pgJSON), &t.PortGroups)
-	_ = json.Unmarshal([]byte(csJSON), &t.ChassisSlots)
+	if err := decodeStoredPortGroups(pgJSON, &t.PortGroups, t.FormFactor == "chassis" || t.Category == "Accessory"); err != nil {
+		return t, fmt.Errorf("设备模板 [%s] 端口组数据损坏: %w", t.ID, err)
+	}
+	if err := decodeStoredChassisSlots(csJSON, &t.ChassisSlots, t.FormFactor == "chassis"); err != nil {
+		return t, fmt.Errorf("设备模板 [%s] 槽位数据损坏: %w", t.ID, err)
+	}
 	t.TotalPorts = countPortGroups(t.PortGroups)
 	return t, nil
 }
@@ -872,11 +969,18 @@ func (s *DeviceCenterService) SavePortAlias(req *model.PortAliasDict) (*model.Po
 	}
 
 	var existingBuiltin int
-	err := s.globalDB.QueryRow(`SELECT is_builtin FROM port_alias_dict WHERE LOWER(alias) = LOWER(?)`, req.Alias).Scan(&existingBuiltin)
+	var existingAlias string
+	err := s.globalDB.QueryRow(`SELECT alias, is_builtin FROM port_alias_dict WHERE LOWER(TRIM(alias)) = LOWER(TRIM(?)) ORDER BY is_builtin DESC, alias ASC LIMIT 1`, req.Alias).Scan(&existingAlias, &existingBuiltin)
+	if err != nil && err != sql.ErrNoRows {
+		return nil, err
+	}
 	if err == nil && existingBuiltin == 1 {
 		return nil, fmt.Errorf("系统预置接口别名 [%s] 不可直接修改", req.Alias)
 	}
 
+	if err == nil {
+		req.Alias = existingAlias
+	}
 	_, err = s.globalDB.Exec(`
 		INSERT INTO port_alias_dict (alias, canonical, vendor, is_builtin, remark)
 		VALUES (?, ?, ?, 0, ?)
@@ -982,6 +1086,9 @@ func (s *DeviceCenterService) ImportDeviceCenterPack(pack *model.DeviceCenterPac
 	if pack == nil {
 		return nil, fmt.Errorf("导入数据包不能为空")
 	}
+	if strings.TrimSpace(pack.FormatVersion) != "1.0" {
+		return nil, fmt.Errorf("不支持的设备中心数据包版本 %q，仅支持 1.0", pack.FormatVersion)
+	}
 
 	specMap, err := s.GetInterfaceTypeMap()
 	if err != nil {
@@ -1011,7 +1118,10 @@ func (s *DeviceCenterService) ImportDeviceCenterPack(pack *model.DeviceCenterPac
 
 		var existID string
 		var isBuiltin int
-		qErr := tx.QueryRow(`SELECT id, is_builtin FROM device_templates WHERE LOWER(TRIM(model)) = LOWER(TRIM(?)) LIMIT 1`, tpl.Model).Scan(&existID, &isBuiltin)
+		qErr := tx.QueryRow(`SELECT id, is_builtin FROM device_templates WHERE LOWER(TRIM(model)) = LOWER(TRIM(?)) ORDER BY is_builtin DESC, id ASC LIMIT 1`, tpl.Model).Scan(&existID, &isBuiltin)
+		if qErr != nil && qErr != sql.ErrNoRows {
+			return nil, qErr
+		}
 		pgJSON, _ := json.Marshal(tpl.PortGroups)
 		csJSON, _ := json.Marshal(tpl.ChassisSlots)
 
@@ -1066,7 +1176,10 @@ func (s *DeviceCenterService) ImportDeviceCenterPack(pack *model.DeviceCenterPac
 
 		var existID string
 		var isBuiltin int
-		qErr := tx.QueryRow(`SELECT id, is_builtin FROM linecard_templates WHERE LOWER(TRIM(card_model)) = LOWER(TRIM(?)) LIMIT 1`, card.CardModel).Scan(&existID, &isBuiltin)
+		qErr := tx.QueryRow(`SELECT id, is_builtin FROM linecard_templates WHERE LOWER(TRIM(card_model)) = LOWER(TRIM(?)) ORDER BY is_builtin DESC, id ASC LIMIT 1`, card.CardModel).Scan(&existID, &isBuiltin)
+		if qErr != nil && qErr != sql.ErrNoRows {
+			return nil, qErr
+		}
 		pgJSON, _ := json.Marshal(card.PortGroups)
 
 		switch {
@@ -1103,6 +1216,9 @@ func (s *DeviceCenterService) ImportDeviceCenterPack(pack *model.DeviceCenterPac
 		}
 		var isBuiltin int
 		qErr := tx.QueryRow(`SELECT is_builtin FROM optic_module_dict WHERE model = ?`, om.Model).Scan(&isBuiltin)
+		if qErr != nil && qErr != sql.ErrNoRows {
+			return nil, qErr
+		}
 		if qErr == nil && (isBuiltin == 1 || !overwrite) {
 			res.SkippedCount++
 			continue
@@ -1139,6 +1255,9 @@ func (s *DeviceCenterService) ImportDeviceCenterPack(pack *model.DeviceCenterPac
 		}
 		var isBuiltin int
 		qErr := tx.QueryRow(`SELECT is_builtin FROM fiber_type_dict WHERE name = ?`, ft.Name).Scan(&isBuiltin)
+		if qErr != nil && qErr != sql.ErrNoRows {
+			return nil, qErr
+		}
 		if qErr == nil && (isBuiltin == 1 || !overwrite) {
 			res.SkippedCount++
 			continue
@@ -1166,8 +1285,20 @@ func (s *DeviceCenterService) ImportDeviceCenterPack(pack *model.DeviceCenterPac
 			res.SkippedCount++
 			continue
 		}
+		if strings.ContainsAny(pa.Alias, " \t\r\n/") || strings.ContainsAny(pa.Canonical, " \t\r\n") {
+			res.Warnings = append(res.Warnings, fmt.Sprintf("跳过无效接口别名 [%s]", pa.Alias))
+			res.SkippedCount++
+			continue
+		}
 		var isBuiltin int
-		qErr := tx.QueryRow(`SELECT is_builtin FROM port_alias_dict WHERE alias = ?`, pa.Alias).Scan(&isBuiltin)
+		var existingAlias string
+		qErr := tx.QueryRow(`SELECT alias, is_builtin FROM port_alias_dict WHERE LOWER(TRIM(alias)) = LOWER(TRIM(?)) ORDER BY is_builtin DESC, alias ASC LIMIT 1`, pa.Alias).Scan(&existingAlias, &isBuiltin)
+		if qErr != nil && qErr != sql.ErrNoRows {
+			return nil, qErr
+		}
+		if qErr == nil {
+			pa.Alias = existingAlias
+		}
 		if qErr == nil && (isBuiltin == 1 || !overwrite) {
 			res.SkippedCount++
 			continue
@@ -1229,6 +1360,9 @@ func normalizeAndValidateTemplateWithSpecs(req *model.DeviceTemplate, isLinecard
 	}
 	if req.FormFactor == "chassis" && len(req.ChassisSlots.LPUSlots) == 0 {
 		return fmt.Errorf("框式设备至少需要定义 1 个业务板槽位")
+	}
+	if err := validateChassisSlots(req.ChassisSlots, req.FormFactor == "chassis"); err != nil {
+		return err
 	}
 	if len(req.PortGroups) > 0 {
 		if err := enrichAndValidatePortGroups(req.PortGroups, specMap, ""); err != nil {

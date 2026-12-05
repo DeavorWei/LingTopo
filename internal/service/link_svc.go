@@ -1,11 +1,15 @@
 package service
 
 import (
+	"crypto/sha256"
 	"database/sql"
+	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -41,6 +45,26 @@ type CreateLinkInput struct {
 	LinkUsage      string   `json:"link_usage"` // peer-link | dad | stack-link | normal | mgmt | console
 	Remark         string   `json:"remark"`
 	ForceOverride  bool     `json:"force_override"`
+	providedFields map[string]bool
+}
+
+// UnmarshalJSON records JSON field presence for partial updates; direct Go inputs retain their legacy string semantics.
+func (in *CreateLinkInput) UnmarshalJSON(data []byte) error {
+	type plain CreateLinkInput
+	var decoded plain
+	if err := json.Unmarshal(data, &decoded); err != nil {
+		return err
+	}
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(data, &fields); err != nil {
+		return err
+	}
+	*in = CreateLinkInput(decoded)
+	in.providedFields = make(map[string]bool, len(fields))
+	for key := range fields {
+		in.providedFields[strings.ToLower(key)] = true
+	}
+	return nil
 }
 
 // ComputeSpaceClassification implements the strictly mutually exclusive 3-tier cabling space rule:
@@ -48,18 +72,18 @@ type CreateLinkInput struct {
 // - cross_cabinet: cross_room="否", cross_cabinet="是"
 // - cross_room:    cross_room="是", cross_cabinet="否" (mutually exclusive!)
 func ComputeSpaceClassification(srcRegion, srcRoom, srcCab, dstRegion, dstRoom, dstCab string) (spaceType, isCrossRoom, isCrossCab string) {
-	sr := strings.TrimSpace(srcRegion)
+	sr := NormalizeRegion(srcRegion)
 	srm := strings.TrimSpace(srcRoom)
 	sc := strings.TrimSpace(srcCab)
-	dr := strings.TrimSpace(dstRegion)
+	dr := NormalizeRegion(dstRegion)
 	drm := strings.TrimSpace(dstRoom)
 	dc := strings.TrimSpace(dstCab)
 
+	if sr != dr || (srm != "" && drm != "" && srm != drm) {
+		return "cross_room", "是", "否"
+	}
 	if srm == "" || drm == "" || sc == "" || dc == "" {
 		return "unknown", "待定", "待定"
-	}
-	if (sr != "" && dr != "" && sr != dr) || srm != drm {
-		return "cross_room", "是", "否"
 	}
 	if sc != dc {
 		return "cross_cabinet", "否", "是"
@@ -116,6 +140,10 @@ func RecalculateDeviceLinksSpaceTx(tx *sql.Tx, deviceID string) ([]string, error
 		}
 		list = append(list, r)
 	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return nil, err
+	}
 	rows.Close()
 
 	now := time.Now().Format("2006-01-02 15:04:05")
@@ -167,6 +195,10 @@ func RecalculateAllLinksSpaceTx(tx *sql.Tx, now string) ([]string, error) {
 		}
 		list = append(list, it)
 	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return nil, err
+	}
 	rows.Close()
 
 	var warnings []string
@@ -195,16 +227,19 @@ func (s *LinkService) ListLinks(projectID string) ([]model.ProjectLink, error) {
 	return queryEnrichedLinks(pdb, "", nil)
 }
 
-func queryEnrichedLinks(pdb *sql.DB, extraWhere string, args []any) ([]model.ProjectLink, error) {
+func queryEnrichedLinks(pdb interface {
+	Query(string, ...any) (*sql.Rows, error)
+	QueryRow(string, ...any) *sql.Row
+}, extraWhere string, args []any) ([]model.ProjectLink, error) {
 	q := `
 		SELECT l.id, l.src_device_id, l.src_interface_id, l.dst_device_id, l.dst_interface_id,
 		       l.part_category, l.src_optic_type, l.dst_optic_type, l.fiber_type, l.cable_length,
 		       l.link_group, l.link_usage, l.space_type, l.is_cross_room, l.is_cross_cabinet,
 		       l.remark, l.created_at, l.updated_at,
 		       sd.hostname, sd.model, sd.region, sd.room, sd.cabinet, sd.u_start, sd.u_height,
-		       si.port_name, si.connector, si.port_rate, si.supported_rates_json,
+		       si.port_name, si.connector, si.port_rate, si.supported_rates_json, si.interface_spec_code, si.port_role,
 		       dd.hostname, dd.model, dd.region, dd.room, dd.cabinet, dd.u_start, dd.u_height,
-		       di.port_name, di.connector, di.port_rate, di.supported_rates_json
+		       di.port_name, di.connector, di.port_rate, di.supported_rates_json, di.interface_spec_code, di.port_role
 		FROM project_links l
 		JOIN project_devices sd ON l.src_device_id = sd.id
 		JOIN device_interfaces si ON l.src_interface_id = si.id
@@ -235,17 +270,25 @@ func queryEnrichedLinks(pdb *sql.DB, extraWhere string, args []any) ([]model.Pro
 			&l.LinkGroup, &l.LinkUsage, &l.SpaceType, &l.IsCrossRoom, &l.IsCrossCabinet,
 			&l.Remark, &l.CreatedAt, &l.UpdatedAt,
 			&l.SrcHostname, &l.SrcModel, &l.SrcRegion, &l.SrcRoom, &l.SrcCabinet, &suStart, &suHeight,
-			&l.SrcPortName, &l.SrcConnector, &l.SrcPortRate, &srcSuppJSON,
+			&l.SrcPortName, &l.SrcConnector, &l.SrcPortRate, &srcSuppJSON, &l.SrcInterfaceSpecCode, &l.SrcPortRole,
 			&l.DstHostname, &l.DstModel, &l.DstRegion, &l.DstRoom, &l.DstCabinet, &duStart, &duHeight,
-			&l.DstPortName, &l.DstConnector, &l.DstPortRate, &dstSuppJSON,
+			&l.DstPortName, &l.DstConnector, &l.DstPortRate, &dstSuppJSON, &l.DstInterfaceSpecCode, &l.DstPortRole,
 		); err != nil {
 			return nil, err
 		}
-		if srcSuppJSON != "" {
-			_ = json.Unmarshal([]byte(srcSuppJSON), &l.SrcSupportedRates)
+		l.SrcSupportedRates, err = model.DecodeSupportedRatesJSON(srcSuppJSON)
+		if err != nil {
+			return nil, fmt.Errorf("接口 [%s:%s] 能力损坏: %w", l.SrcHostname, l.SrcPortName, err)
 		}
-		if dstSuppJSON != "" {
-			_ = json.Unmarshal([]byte(dstSuppJSON), &l.DstSupportedRates)
+		l.DstSupportedRates, err = model.DecodeSupportedRatesJSON(dstSuppJSON)
+		if err != nil {
+			return nil, fmt.Errorf("接口 [%s:%s] 能力损坏: %w", l.DstHostname, l.DstPortName, err)
+		}
+		if err := model.ValidateStoredPortRates(l.SrcPortRate, l.SrcSupportedRates); err != nil {
+			return nil, fmt.Errorf("接口 [%s:%s]: %w", l.SrcHostname, l.SrcPortName, err)
+		}
+		if err := model.ValidateStoredPortRates(l.DstPortRate, l.DstSupportedRates); err != nil {
+			return nil, fmt.Errorf("接口 [%s:%s]: %w", l.DstHostname, l.DstPortName, err)
 		}
 		if cableLen.Valid {
 			v := cableLen.Float64
@@ -266,7 +309,19 @@ func queryEnrichedLinks(pdb *sql.DB, extraWhere string, args []any) ([]model.Pro
 		l.MediaWarning = DetectMediaWarning(l.SpaceType, l.PartCategory, l.SrcOpticType, l.DstOpticType, l.FiberType)
 		links = append(links, l)
 	}
-	return links, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	for i := range links {
+		links[i].MediaConfirmation, err = LoadLinkMediaConfirmation(pdb, links[i].ID)
+		if err != nil {
+			return nil, err
+		}
+	}
+	return links, nil
 }
 
 // CreateLinks atomically creates one or multiple physical port-to-port links.
@@ -308,7 +363,7 @@ func (s *LinkService) CreateLinks(projectID string, inputs []CreateLinkInput) ([
 		if in.SrcInterfaceID == in.DstInterfaceID {
 			return nil, fmt.Errorf("源端口与目的端口不能为同一个接口")
 		}
-		if in.CableLength != nil && *in.CableLength <= 0 {
+		if in.CableLength != nil && !isFinitePositive(*in.CableLength) {
 			return nil, fmt.Errorf("线缆长度必须大于 0 米（留空则暂不设置）")
 		}
 
@@ -353,34 +408,31 @@ func (s *LinkService) CreateLinks(projectID string, inputs []CreateLinkInput) ([
 		sp, cr, cc := ComputeSpaceClassification(srcInfo.region, srcInfo.room, srcInfo.cabinet, dstInfo.region, dstInfo.room, dstInfo.cabinet)
 
 		remark := strings.TrimSpace(in.Remark)
-		valRes := ValidateLinkMedia(LinkMediaContext{
-			SrcHostname:       srcInfo.hostname,
-			SrcPortName:       srcInfo.portName,
-			SrcConnector:      srcInfo.connector,
-			SrcPortRate:       effSrcRate,
-			SrcSupportedRates: srcInfo.supportedRates,
-			SrcPortRole:       srcInfo.portRole,
-			DstHostname:       dstInfo.hostname,
-			DstPortName:       dstInfo.portName,
-			DstConnector:      dstInfo.connector,
-			DstPortRate:       effDstRate,
-			DstSupportedRates: dstInfo.supportedRates,
-			DstPortRole:       dstInfo.portRole,
-			PartCategory:      partCat,
-			SrcOpticType:      srcOptic,
-			DstOpticType:      dstOptic,
-			FiberType:         fiber,
-			SpaceType:         sp,
-		}, opticMap, fiberMap)
+		mediaCtx := LinkMediaContext{
+			SrcHostname:          srcInfo.hostname,
+			SrcPortName:          srcInfo.portName,
+			SrcConnector:         srcInfo.connector,
+			SrcPortRate:          effSrcRate,
+			SrcSupportedRates:    srcInfo.supportedRates,
+			SrcPortRole:          srcInfo.portRole,
+			SrcInterfaceSpecCode: srcInfo.specCode,
+			DstHostname:          dstInfo.hostname,
+			DstPortName:          dstInfo.portName,
+			DstConnector:         dstInfo.connector,
+			DstPortRate:          effDstRate,
+			DstSupportedRates:    dstInfo.supportedRates,
+			DstPortRole:          dstInfo.portRole,
+			DstInterfaceSpecCode: dstInfo.specCode,
+			PartCategory:         partCat,
+			SrcOpticType:         srcOptic,
+			DstOpticType:         dstOptic,
+			FiberType:            fiber,
+			SpaceType:            sp,
+		}
+		valRes := ValidateLinkMedia(mediaCtx, opticMap, fiberMap)
 		if len(valRes.Errors) > 0 {
 			if !in.ForceOverride {
 				return nil, fmt.Errorf("第 %d 条连线介质/模块校验不通过：%s", idx+1, strings.Join(valRes.Errors, "；"))
-			}
-			if !strings.Contains(remark, "[人工确认]") {
-				if remark != "" {
-					remark += " | "
-				}
-				remark += "[人工确认] " + strings.Join(valRes.Errors, "；")
 			}
 		}
 
@@ -405,6 +457,16 @@ func (s *LinkService) CreateLinks(projectID string, inputs []CreateLinkInput) ([
 			return nil, err
 		}
 
+		if len(valRes.Errors) > 0 {
+			mediaLink := model.ProjectLink{ID: linkID, SrcDeviceID: srcInfo.devID, SrcInterfaceID: in.SrcInterfaceID, DstDeviceID: dstInfo.devID, DstInterfaceID: in.DstInterfaceID}
+			confirmation, err := NewLinkMediaConfirmation(mediaLink, mediaCtx, valRes, opticMap, fiberMap)
+			if err != nil {
+				return nil, err
+			}
+			if err := StoreLinkMediaConfirmationTx(tx, linkID, confirmation); err != nil {
+				return nil, err
+			}
+		}
 		createdIDs = append(createdIDs, linkID)
 		placeholders = append(placeholders, "?")
 		if rateWarn != "" {
@@ -433,7 +495,7 @@ func (s *LinkService) CreateLinks(projectID string, inputs []CreateLinkInput) ([
 
 // UpdateLink updates a single physical link (including optional port re-assignment, optics, cable_length, group, usage).
 func (s *LinkService) UpdateLink(projectID, linkID string, in CreateLinkInput) (*model.ProjectLink, error) {
-	if in.CableLength != nil && *in.CableLength <= 0 {
+	if in.CableLength != nil && !isFinitePositive(*in.CableLength) {
 		return nil, fmt.Errorf("线缆长度必须大于 0 米（留空则清除长度）")
 	}
 	pdb, err := s.projMgr.GetProjectDB(projectID)
@@ -457,14 +519,33 @@ func (s *LinkService) UpdateLink(projectID, linkID string, in CreateLinkInput) (
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	var oldSrcIf, oldDstIf, oldPartCat, oldSrcOpt, oldDstOpt, oldFiber, oldRemark string
-	err = tx.QueryRow(`SELECT src_interface_id, dst_interface_id, part_category, src_optic_type, dst_optic_type, fiber_type, remark FROM project_links WHERE id = ?`, linkID).
-		Scan(&oldSrcIf, &oldDstIf, &oldPartCat, &oldSrcOpt, &oldDstOpt, &oldFiber, &oldRemark)
+	var oldSrcIf, oldDstIf, oldPartCat, oldSrcOpt, oldDstOpt, oldFiber, oldRemark, oldGroup, oldUsage string
+	var oldLength sql.NullFloat64
+	err = tx.QueryRow(`SELECT src_interface_id, dst_interface_id, part_category, src_optic_type, dst_optic_type, fiber_type, remark, link_group, link_usage, cable_length FROM project_links WHERE id = ?`, linkID).
+		Scan(&oldSrcIf, &oldDstIf, &oldPartCat, &oldSrcOpt, &oldDstOpt, &oldFiber, &oldRemark, &oldGroup, &oldUsage, &oldLength)
 	if err == sql.ErrNoRows {
 		return nil, fmt.Errorf("连线不存在")
 	}
 	if err != nil {
 		return nil, err
+	}
+
+	if in.CableLength == nil && !in.providedFields["cable_length"] && oldLength.Valid {
+		in.CableLength = &oldLength.Float64
+	}
+	if in.providedFields != nil {
+		preserveOmitted := func(field string, value *string, stored string) {
+			if !in.providedFields[field] {
+				*value = stored
+			}
+		}
+		preserveOmitted("part_category", &in.PartCategory, oldPartCat)
+		preserveOmitted("src_optic_type", &in.SrcOpticType, oldSrcOpt)
+		preserveOmitted("dst_optic_type", &in.DstOpticType, oldDstOpt)
+		preserveOmitted("fiber_type", &in.FiberType, oldFiber)
+		preserveOmitted("link_group", &in.LinkGroup, oldGroup)
+		preserveOmitted("link_usage", &in.LinkUsage, oldUsage)
+		preserveOmitted("remark", &in.Remark, oldRemark)
 	}
 
 	newSrcIf := strings.TrimSpace(in.SrcInterfaceID)
@@ -517,37 +598,48 @@ func (s *LinkService) UpdateLink(projectID, linkID string, in CreateLinkInput) (
 	sp, cr, cc := ComputeSpaceClassification(srcInfo.region, srcInfo.room, srcInfo.cabinet, dstInfo.region, dstInfo.room, dstInfo.cabinet)
 	remark := strings.TrimSpace(in.Remark)
 
-	valRes := ValidateLinkMedia(LinkMediaContext{
-		SrcHostname:       srcInfo.hostname,
-		SrcPortName:       srcInfo.portName,
-		SrcConnector:      srcInfo.connector,
-		SrcPortRate:       effSrcRate,
-		SrcSupportedRates: srcInfo.supportedRates,
-		SrcPortRole:       srcInfo.portRole,
-		DstHostname:       dstInfo.hostname,
-		DstPortName:       dstInfo.portName,
-		DstConnector:      dstInfo.connector,
-		DstPortRate:       effDstRate,
-		DstSupportedRates: dstInfo.supportedRates,
-		DstPortRole:       dstInfo.portRole,
-		PartCategory:      partCat,
-		SrcOpticType:      srcOptic,
-		DstOpticType:      dstOptic,
-		FiberType:         fiber,
-		SpaceType:         sp,
-	}, opticMap, fiberMap)
+	mediaCtx := LinkMediaContext{
+		SrcHostname:          srcInfo.hostname,
+		SrcPortName:          srcInfo.portName,
+		SrcConnector:         srcInfo.connector,
+		SrcPortRate:          effSrcRate,
+		SrcSupportedRates:    srcInfo.supportedRates,
+		SrcPortRole:          srcInfo.portRole,
+		SrcInterfaceSpecCode: srcInfo.specCode,
+		DstHostname:          dstInfo.hostname,
+		DstPortName:          dstInfo.portName,
+		DstConnector:         dstInfo.connector,
+		DstPortRate:          effDstRate,
+		DstSupportedRates:    dstInfo.supportedRates,
+		DstPortRole:          dstInfo.portRole,
+		DstInterfaceSpecCode: dstInfo.specCode,
+		PartCategory:         partCat,
+		SrcOpticType:         srcOptic,
+		DstOpticType:         dstOptic,
+		FiberType:            fiber,
+		SpaceType:            sp,
+	}
+	valRes := ValidateLinkMedia(mediaCtx, opticMap, fiberMap)
+	mediaLink := model.ProjectLink{ID: linkID, SrcDeviceID: srcInfo.devID, SrcInterfaceID: newSrcIf, DstDeviceID: dstInfo.devID, DstInterfaceID: newDstIf}
+	var confirmation *model.LinkMediaConfirmation
 	if len(valRes.Errors) > 0 {
-		mediaUnchangedConfirmed := strings.Contains(oldRemark, "[人工确认]") &&
-			strings.Contains(remark, "[人工确认]") &&
-			oldPartCat == partCat && oldSrcOpt == srcOptic && oldDstOpt == dstOptic && oldFiber == fiber
-		if !in.ForceOverride && !mediaUnchangedConfirmed {
-			return nil, fmt.Errorf("介质/模块校验不通过：%s", strings.Join(valRes.Errors, "；"))
-		}
-		if !strings.Contains(remark, "[人工确认]") {
-			if remark != "" {
-				remark += " | "
+		if in.ForceOverride {
+			confirmation, err = NewLinkMediaConfirmation(mediaLink, mediaCtx, valRes, opticMap, fiberMap)
+			if err != nil {
+				return nil, err
 			}
-			remark += "[人工确认] " + strings.Join(valRes.Errors, "；")
+		} else {
+			confirmation, err = LoadLinkMediaConfirmation(tx, linkID)
+			if err != nil {
+				return nil, err
+			}
+			confirmed, err := MatchesLinkMediaConfirmation(confirmation, mediaLink, mediaCtx, valRes, opticMap, fiberMap)
+			if err != nil {
+				return nil, err
+			}
+			if !confirmed {
+				return nil, fmt.Errorf("介质/模块校验不通过：%s", strings.Join(valRes.Errors, "；"))
+			}
 		}
 	}
 
@@ -578,6 +670,9 @@ func (s *LinkService) UpdateLink(projectID, linkID string, in CreateLinkInput) (
 		return nil, err
 	}
 
+	if err := StoreLinkMediaConfirmationTx(tx, linkID, confirmation); err != nil {
+		return nil, err
+	}
 	if _, err := tx.Exec(`UPDATE device_interfaces SET occupied_link_id = ? WHERE id IN (?, ?)`,
 		linkID, newSrcIf, newDstIf); err != nil {
 		return nil, err
@@ -779,28 +874,124 @@ func (s *LinkService) BatchDeleteLinks(projectID string, linkIDs []string) (*mod
 	}, nil
 }
 
-// PreviewBatchLength returns all links matching the multi-dimensional filter (region pair / room pair / cabinet pair / space / IDs).
+// ErrBatchPreviewConflict means the preview dependencies changed before apply.
+var ErrBatchPreviewConflict = errors.New("批量预览已失效，请重新预览")
+
+// PreviewBatchLength retains the legacy Go API; HTTP callers use PreviewBatchLengthWithToken.
 func (s *LinkService) PreviewBatchLength(projectID string, filter model.BatchLengthFilter) ([]model.ProjectLink, error) {
-	all, err := s.ListLinks(projectID)
+	links, _, err := s.PreviewBatchLengthWithToken(projectID, filter)
+	return links, err
+}
+
+// PreviewBatchLengthWithToken binds the filter and complete target/dependency content in one snapshot.
+func (s *LinkService) PreviewBatchLengthWithToken(projectID string, filter model.BatchLengthFilter) ([]model.ProjectLink, string, error) {
+	pdb, err := s.projMgr.GetProjectDB(projectID)
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
-	return filterLinksForBatchLength(all, filter), nil
+	tx, err := pdb.Begin()
+	if err != nil {
+		return nil, "", err
+	}
+	defer func() { _ = tx.Rollback() }()
+	all, err := queryEnrichedLinks(tx, "", nil)
+	if err != nil {
+		return nil, "", err
+	}
+	token, err := batchPreviewDigest(tx, projectID, filter, all)
+	if err != nil {
+		return nil, "", err
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, "", err
+	}
+	return filterLinksForBatchLength(all, filter), token, nil
+}
+
+// batchPreviewDigest includes every link and endpoint dependency: excluded links may enter
+// the result when their location, usage, length, or media changes. It never trusts timestamps.
+func batchPreviewDigest(tx *sql.Tx, projectID string, filter model.BatchLengthFilter, all []model.ProjectLink) (string, error) {
+	filter.PreviewToken = ""
+	filter.TargetLength = nil // The preview describes the selection, independent of the chosen patch.
+	filter.LinkIDs = dedupNonEmptyIDs(filter.LinkIDs)
+	sort.Strings(filter.LinkIDs)
+	ordered := append([]model.ProjectLink(nil), all...)
+	sort.Slice(ordered, func(i, j int) bool { return ordered[i].ID < ordered[j].ID })
+	// Raw SQL rows retain fields absent from ProjectLink (roles, spec codes, slot, U values, occupancy).
+	var dependencies [][]any
+	for _, query := range []string{
+		`SELECT * FROM project_links ORDER BY id`,
+		`SELECT * FROM device_interfaces WHERE device_id IN (SELECT src_device_id FROM project_links UNION SELECT dst_device_id FROM project_links) ORDER BY id`,
+		`SELECT * FROM project_devices WHERE id IN (SELECT src_device_id FROM project_links UNION SELECT dst_device_id FROM project_links) ORDER BY id`,
+	} {
+		rows, err := tx.Query(query)
+		if err != nil {
+			return "", err
+		}
+		columns, err := rows.Columns()
+		if err != nil {
+			_ = rows.Close()
+			return "", err
+		}
+		dependencies = append(dependencies, []any{query, columns})
+		for rows.Next() {
+			values := make([]any, len(columns))
+			dest := make([]any, len(columns))
+			for i := range values {
+				dest[i] = &values[i]
+			}
+			if err := rows.Scan(dest...); err != nil {
+				_ = rows.Close()
+				return "", err
+			}
+			for i, value := range values {
+				if data, ok := value.([]byte); ok {
+					values[i] = string(data)
+				}
+			}
+			dependencies = append(dependencies, values)
+		}
+		if err := rows.Err(); err != nil {
+			_ = rows.Close()
+			return "", err
+		}
+		if err := rows.Close(); err != nil {
+			return "", err
+		}
+	}
+	payload, err := json.Marshal(struct {
+		Version      int
+		ProjectID    string
+		Filter       model.BatchLengthFilter
+		Links        []model.ProjectLink
+		Dependencies [][]any
+	}{1, projectID, filter, ordered, dependencies})
+	if err != nil {
+		return "", err
+	}
+	sum := sha256.Sum256(payload)
+	return hex.EncodeToString(sum[:]), nil
+}
+
+func verifyBatchPreviewTx(tx *sql.Tx, projectID string, filter model.BatchLengthFilter, all []model.ProjectLink) error {
+	if filter.PreviewToken == "" {
+		return nil
+	} // Compatibility for existing internal Go callers.
+	token, err := batchPreviewDigest(tx, projectID, filter, all)
+	if err != nil {
+		return err
+	}
+	if token != filter.PreviewToken {
+		return ErrBatchPreviewConflict
+	}
+	return nil
 }
 
 // ApplyBatchLength updates cable_length for all links matching the filter criteria in one transaction.
 func (s *LinkService) ApplyBatchLength(projectID string, filter model.BatchLengthFilter) (int, error) {
-	if filter.TargetLength != nil && *filter.TargetLength <= 0 {
+	if filter.TargetLength != nil && !isFinitePositive(*filter.TargetLength) {
 		return 0, fmt.Errorf("目标线缆长度必须大于 0 米（若需清空长度请传空值）")
 	}
-	matched, err := s.PreviewBatchLength(projectID, filter)
-	if err != nil {
-		return 0, err
-	}
-	if len(matched) == 0 {
-		return 0, nil
-	}
-
 	pdb, err := s.projMgr.GetProjectDB(projectID)
 	if err != nil {
 		return 0, err
@@ -811,6 +1002,17 @@ func (s *LinkService) ApplyBatchLength(projectID string, filter model.BatchLengt
 	}
 	defer func() { _ = tx.Rollback() }()
 
+	all, err := queryEnrichedLinks(tx, "", nil)
+	if err != nil {
+		return 0, err
+	}
+	if err := verifyBatchPreviewTx(tx, projectID, filter, all); err != nil {
+		return 0, err
+	}
+	matched := filterLinksForBatchLength(all, filter)
+	if len(matched) == 0 {
+		return 0, nil
+	}
 	now := time.Now().Format("2006-01-02 15:04:05")
 	stmt, err := tx.Prepare(`UPDATE project_links SET cable_length = ?, updated_at = ? WHERE id = ?`)
 	if err != nil {
@@ -819,8 +1021,12 @@ func (s *LinkService) ApplyBatchLength(projectID string, filter model.BatchLengt
 	defer stmt.Close()
 
 	for _, l := range matched {
-		if _, err := stmt.Exec(filter.TargetLength, now, l.ID); err != nil {
+		res, err := stmt.Exec(filter.TargetLength, now, l.ID)
+		if err != nil {
 			return 0, err
+		}
+		if n, err := res.RowsAffected(); err != nil || n != 1 {
+			return 0, fmt.Errorf("连线 [%s] 长度更新未完成，已取消批量更新", l.ID)
 		}
 	}
 	if err := tx.Commit(); err != nil {
@@ -833,19 +1039,11 @@ func (s *LinkService) ApplyBatchLength(projectID string, filter model.BatchLengt
 
 // ApplyBatchLinkUpdate updates length, usage, link_group, and/or media parts across filtered links with B1 validation (C3).
 func (s *LinkService) ApplyBatchLinkUpdate(projectID string, req model.BatchLinkUpdateRequest) (int, []string, error) {
-	if req.UpdateLength && req.TargetLength != nil && *req.TargetLength <= 0 {
+	if req.UpdateLength && req.TargetLength != nil && !isFinitePositive(*req.TargetLength) {
 		return 0, nil, fmt.Errorf("目标线缆长度必须大于 0 米（若需清空长度请传空值）")
 	}
 	if !req.UpdateLength && !req.UpdateUsage && !req.UpdateGroup && !req.UpdateMedia {
 		return 0, nil, fmt.Errorf("请至少勾选一项要批量修改的属性")
-	}
-
-	matched, err := s.PreviewBatchLength(projectID, req.BatchLengthFilter)
-	if err != nil {
-		return 0, nil, err
-	}
-	if len(matched) == 0 {
-		return 0, []string{}, nil
 	}
 
 	var opticMap map[string]model.OpticModuleDict
@@ -868,6 +1066,17 @@ func (s *LinkService) ApplyBatchLinkUpdate(projectID string, req model.BatchLink
 	}
 	defer func() { _ = tx.Rollback() }()
 
+	all, err := queryEnrichedLinks(tx, "", nil)
+	if err != nil {
+		return 0, nil, err
+	}
+	if err := verifyBatchPreviewTx(tx, projectID, req.BatchLengthFilter, all); err != nil {
+		return 0, nil, err
+	}
+	matched := filterLinksForBatchLength(all, req.BatchLengthFilter)
+	if len(matched) == 0 {
+		return 0, []string{}, nil
+	}
 	now := time.Now().Format("2006-01-02 15:04:05")
 	var warnings []string
 	warnSet := make(map[string]bool)
@@ -894,34 +1103,48 @@ func (s *LinkService) ApplyBatchLinkUpdate(projectID string, req model.BatchLink
 			}
 			partCat, srcOpt, dstOpt, fiber = normalizeLinkParts(catIn, req.TargetSrcOptic, req.TargetDstOptic, req.TargetFiberType)
 
-			valRes := ValidateLinkMedia(LinkMediaContext{
-				SrcHostname:       l.SrcHostname,
-				SrcPortName:       l.SrcPortName,
-				SrcConnector:      l.SrcConnector,
-				SrcPortRate:       l.SrcPortRate,
-				SrcSupportedRates: l.SrcSupportedRates,
-				DstHostname:       l.DstHostname,
-				DstPortName:       l.DstPortName,
-				DstConnector:      l.DstConnector,
-				DstPortRate:       l.DstPortRate,
-				DstSupportedRates: l.DstSupportedRates,
-				PartCategory:      partCat,
-				SrcOpticType:      srcOpt,
-				DstOpticType:      dstOpt,
-				FiberType:         fiber,
-				SpaceType:         l.SpaceType,
-			}, opticMap, fiberMap)
+			mediaCtx := LinkMediaContext{
+				SrcHostname:          l.SrcHostname,
+				SrcPortName:          l.SrcPortName,
+				SrcConnector:         l.SrcConnector,
+				SrcPortRate:          l.SrcPortRate,
+				SrcSupportedRates:    l.SrcSupportedRates,
+				SrcInterfaceSpecCode: l.SrcInterfaceSpecCode,
+				SrcPortRole:          l.SrcPortRole,
+				DstHostname:          l.DstHostname,
+				DstPortName:          l.DstPortName,
+				DstConnector:         l.DstConnector,
+				DstPortRate:          l.DstPortRate,
+				DstSupportedRates:    l.DstSupportedRates,
+				DstInterfaceSpecCode: l.DstInterfaceSpecCode,
+				DstPortRole:          l.DstPortRole,
+				PartCategory:         partCat,
+				SrcOpticType:         srcOpt,
+				DstOpticType:         dstOpt,
+				FiberType:            fiber,
+				SpaceType:            l.SpaceType,
+			}
+			valRes := ValidateLinkMedia(mediaCtx, opticMap, fiberMap)
+			var confirmation *model.LinkMediaConfirmation
 			if len(valRes.Errors) > 0 {
-				if !req.ForceOverride {
-					return 0, nil, fmt.Errorf("连线 [%s:%s ↔ %s:%s] 介质校验不通过：%s",
-						l.SrcHostname, l.SrcPortName, l.DstHostname, l.DstPortName, strings.Join(valRes.Errors, "；"))
-				}
-				if !strings.Contains(remark, "[人工确认]") {
-					if remark != "" {
-						remark += " | "
+				if req.ForceOverride {
+					confirmation, err = NewLinkMediaConfirmation(l, mediaCtx, valRes, opticMap, fiberMap)
+					if err != nil {
+						return 0, nil, err
 					}
-					remark += "[人工确认] " + strings.Join(valRes.Errors, "；")
+				} else {
+					confirmed, err := MatchesLinkMediaConfirmation(l.MediaConfirmation, l, mediaCtx, valRes, opticMap, fiberMap)
+					if err != nil {
+						return 0, nil, err
+					}
+					if !confirmed {
+						return 0, nil, fmt.Errorf("连线 [%s:%s ↔ %s:%s] 介质校验不通过：%s", l.SrcHostname, l.SrcPortName, l.DstHostname, l.DstPortName, strings.Join(valRes.Errors, "；"))
+					}
+					confirmation = l.MediaConfirmation
 				}
+			}
+			if err := StoreLinkMediaConfirmationTx(tx, l.ID, confirmation); err != nil {
+				return 0, nil, err
 			}
 			for _, w := range valRes.Warnings {
 				if !warnSet[w] {
@@ -931,13 +1154,17 @@ func (s *LinkService) ApplyBatchLinkUpdate(projectID string, req model.BatchLink
 			}
 		}
 
-		if _, err := tx.Exec(`
+		res, err := tx.Exec(`
 			UPDATE project_links SET
 				cable_length=?, link_usage=?, link_group=?, part_category=?,
 				src_optic_type=?, dst_optic_type=?, fiber_type=?, remark=?, updated_at=?
 			WHERE id=?
-		`, cableLen, usage, group, partCat, srcOpt, dstOpt, fiber, remark, now, l.ID); err != nil {
+		`, cableLen, usage, group, partCat, srcOpt, dstOpt, fiber, remark, now, l.ID)
+		if err != nil {
 			return 0, nil, err
+		}
+		if n, err := res.RowsAffected(); err != nil || n != 1 {
+			return 0, nil, fmt.Errorf("连线 [%s] 更新未完成，已取消批量更新", l.ID)
 		}
 	}
 
@@ -1093,16 +1320,30 @@ func (s *LinkService) GetBOMSummary(projectID string) (*model.BOMSummaryResponse
 	}
 	settings := &model.ProjectSettings{StandardCableLengths: DefaultStandardCableLengths()}
 	var rawAuto, rawStd string
-	_ = pdb.QueryRow(`SELECT value FROM project_meta WHERE key = 'settings_auto_round_cable_length'`).Scan(&rawAuto)
-	settings.AutoRoundCableLength = rawAuto == "1" || strings.EqualFold(rawAuto, "true")
-	if _ = pdb.QueryRow(`SELECT value FROM project_meta WHERE key = 'settings_standard_cable_lengths_json'`).Scan(&rawStd); strings.TrimSpace(rawStd) != "" {
+	err = pdb.QueryRow("SELECT value FROM project_meta WHERE key = 'settings_auto_round_cable_length'").Scan(&rawAuto)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return nil, fmt.Errorf("读取 settings_auto_round_cable_length 失败: %w", err)
+	}
+	if err == nil {
+		settings.AutoRoundCableLength, err = strconv.ParseBool(strings.TrimSpace(rawAuto))
+		if err != nil {
+			return nil, fmt.Errorf("settings_auto_round_cable_length 不是有效布尔值: %w", err)
+		}
+	}
+	err = pdb.QueryRow("SELECT value FROM project_meta WHERE key = 'settings_standard_cable_lengths_json'").Scan(&rawStd)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return nil, fmt.Errorf("读取 settings_standard_cable_lengths_json 失败: %w", err)
+	}
+	if err == nil {
 		var parsed map[string][]float64
-		if json.Unmarshal([]byte(rawStd), &parsed) == nil && len(parsed) > 0 {
-			for k, v := range parsed {
-				if len(v) > 0 {
-					settings.StandardCableLengths[k] = v
-				}
-			}
+		if err := decodeProjectSettingsJSON("settings_standard_cable_lengths_json", rawStd, &parsed, '{'); err != nil {
+			return nil, err
+		}
+		if err := validateProjectStandardCableLengths(parsed); err != nil {
+			return nil, err
+		}
+		for k, v := range parsed {
+			settings.StandardCableLengths[k] = v
 		}
 	}
 	return BuildBOMSummaryFromLinksWithSettings(links, settings), nil
@@ -1357,6 +1598,7 @@ type inspectedInterface struct {
 	room           string
 	cabinet        string
 	portName       string
+	specCode       string
 	connector      string
 	portRate       string
 	supportedRates []string
@@ -1370,13 +1612,13 @@ func inspectInterfaceTx(tx *sql.Tx, interfaceID string) (inspectedInterface, err
 	var ratesJSON string
 	err := tx.QueryRow(`
 		SELECT d.id, d.hostname, d.region, d.room, d.cabinet,
-		       i.port_name, i.connector, i.port_rate, i.supported_rates_json, i.port_role, i.occupied_link_id
+		       i.port_name, i.interface_spec_code, i.connector, i.port_rate, i.supported_rates_json, i.port_role, i.occupied_link_id
 		FROM device_interfaces i
 		JOIN project_devices d ON i.device_id = d.id
 		WHERE i.id = ?
 	`, interfaceID).Scan(
 		&info.devID, &info.hostname, &info.region, &info.room, &info.cabinet,
-		&info.portName, &info.connector, &info.portRate, &ratesJSON, &info.portRole, &occ,
+		&info.portName, &info.specCode, &info.connector, &info.portRate, &ratesJSON, &info.portRole, &occ,
 	)
 	if err == sql.ErrNoRows {
 		return info, fmt.Errorf("未找到指定物理接口 (%s)", interfaceID)
@@ -1384,7 +1626,13 @@ func inspectInterfaceTx(tx *sql.Tx, interfaceID string) (inspectedInterface, err
 	if err != nil {
 		return info, err
 	}
-	_ = json.Unmarshal([]byte(ratesJSON), &info.supportedRates)
+	info.supportedRates, err = model.DecodeSupportedRatesJSON(ratesJSON)
+	if err != nil {
+		return info, fmt.Errorf("接口 [%s:%s] 能力损坏: %w", info.hostname, info.portName, err)
+	}
+	if err := model.ValidateStoredPortRates(info.portRate, info.supportedRates); err != nil {
+		return info, fmt.Errorf("接口 [%s:%s]: %w", info.hostname, info.portName, err)
+	}
 	if occ.Valid {
 		info.occupiedBy = occ.String
 	}
@@ -1494,6 +1742,10 @@ func emptyFallback(s, fallback string) string {
 	return strings.TrimSpace(s)
 }
 
+func isFinitePositive(v float64) bool {
+	return v > 0 && !math.IsNaN(v) && !math.IsInf(v, 0)
+}
+
 func roundMeters(v float64) float64 {
 	return math.Round(v*100) / 100
 }
@@ -1515,11 +1767,18 @@ func BuildProcurementSummary(devices []model.ProjectDevice) (
 	accMap := make(map[string]*devAgg)
 
 	for _, d := range devices {
+		status := strings.ToLower(strings.TrimSpace(d.Status))
+		if status == "" {
+			status = "new" // Legacy devices predate explicit lifecycle status.
+		}
+		if status != "new" && status != "reused" && status != "relocated" && status != "retired" {
+			continue // Unknown lifecycle data must never create a purchase requirement.
+		}
 		targetMap := devMap
 		if strings.EqualFold(strings.TrimSpace(d.Category), "Accessory") {
 			targetMap = accMap
 		}
-		key := strings.Join([]string{d.Vendor, d.Category, d.FormFactor, d.Model}, "||")
+		key := strings.Join([]string{d.Vendor, d.Category, d.FormFactor, d.Model, fmt.Sprint(d.UHeight)}, "||")
 		agg, ok := targetMap[key]
 		if !ok {
 			agg = &devAgg{
@@ -1534,8 +1793,10 @@ func BuildProcurementSummary(devices []model.ProjectDevice) (
 			}
 			targetMap[key] = agg
 		}
-		agg.item.TotalCount++
-		switch strings.ToLower(strings.TrimSpace(d.Status)) {
+		if status != "retired" {
+			agg.item.TotalCount++
+		}
+		switch status {
 		case "reused":
 			agg.item.ReusedCount++
 		case "relocated":
@@ -1567,7 +1828,13 @@ func BuildProcurementSummary(devices []model.ProjectDevice) (
 			if byCategory && out[i].Category != out[j].Category {
 				return out[i].Category < out[j].Category
 			}
-			return out[i].Model < out[j].Model
+			if out[i].Model != out[j].Model {
+				return out[i].Model < out[j].Model
+			}
+			if out[i].UHeight != out[j].UHeight {
+				return out[i].UHeight < out[j].UHeight
+			}
+			return strings.Join([]string{out[i].Vendor, out[i].Category, out[i].FormFactor}, "||") < strings.Join([]string{out[j].Vendor, out[j].Category, out[j].FormFactor}, "||")
 		})
 		return out, sum
 	}
@@ -1581,15 +1848,26 @@ func BuildProcurementSummary(devices []model.ProjectDevice) (
 	}
 	cardMap := make(map[string]*cardAgg)
 	for _, d := range devices {
-		isOld := strings.EqualFold(d.Status, "reused") || strings.EqualFold(d.Status, "relocated")
+		status := strings.ToLower(strings.TrimSpace(d.Status))
+		if status == "" {
+			status = "new"
+		}
+		if status != "new" && status != "reused" && status != "relocated" && status != "retired" {
+			continue
+		}
+		isOld := status == "reused" || status == "relocated"
 		for _, cc := range d.ChassisCards {
 			agg, ok := cardMap[cc.CardModel]
 			if !ok {
 				agg = &cardAgg{item: model.LinecardPurchaseBOMItem{CardModel: cc.CardModel}}
 				cardMap[cc.CardModel] = agg
 			}
-			agg.item.TotalCount++
-			if isOld {
+			if status != "retired" {
+				agg.item.TotalCount++
+			}
+			if status == "retired" {
+				agg.item.RetiredCount++
+			} else if isOld {
 				agg.item.OldCount++
 			} else {
 				agg.item.NewCount++

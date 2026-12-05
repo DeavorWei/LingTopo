@@ -27,6 +27,7 @@ export interface CanvasPreferences {
   showMiniMap: boolean
   neighborHighlight: boolean
   frameGroupMode: CanvasGroupMode
+  aggregateLinksMode?: boolean
 }
 
 export const CANVAS_PREFS_STORAGE_KEY = 'lingtopo_canvas_prefs_v1'
@@ -53,12 +54,12 @@ export const DEFAULT_CANVAS_PREFS: CanvasPreferences = {
   frameGroupMode: 'room'
 }
 
-export function loadCanvasPreferences(): CanvasPreferences {
+export function loadCanvasPreferences(projectId?: string): CanvasPreferences {
   if (typeof window === 'undefined') {
     return structuredClone(DEFAULT_CANVAS_PREFS)
   }
   try {
-    const raw = window.localStorage.getItem(CANVAS_PREFS_STORAGE_KEY)
+    const raw = window.localStorage.getItem(projectId ? `${CANVAS_PREFS_STORAGE_KEY}:${projectId}` : CANVAS_PREFS_STORAGE_KEY)
     if (!raw) return structuredClone(DEFAULT_CANVAS_PREFS)
     const parsed = JSON.parse(raw)
     return {
@@ -74,10 +75,10 @@ export function loadCanvasPreferences(): CanvasPreferences {
   }
 }
 
-export function saveCanvasPreferences(prefs: CanvasPreferences) {
+export function saveCanvasPreferences(prefs: CanvasPreferences, projectId?: string) {
   if (typeof window === 'undefined') return
   try {
-    window.localStorage.setItem(CANVAS_PREFS_STORAGE_KEY, JSON.stringify(prefs))
+    window.localStorage.setItem(projectId ? `${CANVAS_PREFS_STORAGE_KEY}:${projectId}` : CANVAS_PREFS_STORAGE_KEY, JSON.stringify(prefs))
   } catch {
     // ignore storage quota errors
   }

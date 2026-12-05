@@ -3,8 +3,12 @@ package service
 import (
 	"archive/zip"
 	"bytes"
+	"crypto/sha256"
 	"encoding/json"
+	"encoding/xml"
+	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"sort"
@@ -61,8 +65,30 @@ func (s *ExportCenterService) historyIndexPath(projectID string) string {
 	return filepath.Join(s.projectHistoryDir(projectID), "history.json")
 }
 
+// ExportMaintenanceWarning reports incomplete optional delivery content or history
+// maintenance after the requested artifact has already been generated in full.
+// Callers may deliver the returned bytes/name and surface this warning separately.
+// It must never be used for failure to generate required artifact content.
+type ExportMaintenanceWarning struct {
+	Err error
+}
+
+func (w *ExportMaintenanceWarning) Error() string {
+	return "导出文件已生成，但交付/历史维护未完成: " + w.Err.Error()
+}
+
+func (w *ExportMaintenanceWarning) Unwrap() error { return w.Err }
+
+func exportMaintenanceWarning(err error) error {
+	if err == nil {
+		return nil
+	}
+	return &ExportMaintenanceWarning{Err: err}
+}
+
 // RecordFileExport saves a copy of an exported artifact under exports/history/<projectID>/ and updates history.json (capped at 20).
-func (s *ExportCenterService) RecordFileExport(projectID, kind, filename string, data []byte) (*model.ExportHistoryItem, error) {
+func (s *ExportCenterService) RecordFileExport(projectID, kind, filename string, data []byte) (recorded *model.ExportHistoryItem, err error) {
+	defer func() { err = exportMaintenanceWarning(err) }()
 	if len(data) == 0 || strings.TrimSpace(projectID) == "" {
 		return nil, nil
 	}
@@ -74,6 +100,11 @@ func (s *ExportCenterService) RecordFileExport(projectID, kind, filename string,
 		return nil, err
 	}
 
+	pendingCleanupErr := s.resumeHistoryDeletionsLocked(projectID)
+	items, err := s.loadHistoryLocked(projectID)
+	if err != nil {
+		return nil, errors.Join(pendingCleanupErr, err)
+	}
 	id := "exp_" + strings.ReplaceAll(uuid.NewString()[:10], "-", "")
 	safeName := sanitizeFilename(filepath.Base(filename))
 	if safeName == "" {
@@ -82,6 +113,7 @@ func (s *ExportCenterService) RecordFileExport(projectID, kind, filename string,
 	diskName := id + "_" + safeName
 	fullPath := filepath.Join(dir, diskName)
 	if err := os.WriteFile(fullPath, data, 0644); err != nil {
+		_ = os.Remove(fullPath)
 		return nil, err
 	}
 
@@ -95,30 +127,34 @@ func (s *ExportCenterService) RecordFileExport(projectID, kind, filename string,
 		CreatedAt: time.Now().Format("2006-01-02 15:04:05"),
 	}
 
-	items, _ := s.loadHistoryLocked(projectID)
 	items = append([]model.ExportHistoryItem{item}, items...)
-	if len(items) > 20 {
-		for _, old := range items[20:] {
-			if old.DiskName != "" {
-				_ = os.Remove(filepath.Join(dir, old.DiskName))
-			}
-		}
-		items = items[:20]
-	}
+	// Publish all records before deleting old artifacts. A failed index write
+	// must not destroy previous exports or leave the new artifact untracked.
 	if err := s.saveHistoryLocked(projectID, items); err != nil {
+		if removeErr := os.Remove(fullPath); removeErr != nil && !os.IsNotExist(removeErr) {
+			err = errors.Join(err, fmt.Errorf("清理未登记导出文件失败: %w", removeErr))
+		}
 		return nil, err
 	}
-	return &item, nil
+	if len(items) > 20 {
+		for _, old := range items[20:] {
+			pendingCleanupErr = errors.Join(pendingCleanupErr, s.deleteHistoryItemLocked(projectID, old.ID))
+		}
+	}
+	return &item, pendingCleanupErr
 }
 
 func (s *ExportCenterService) loadHistoryLocked(projectID string) ([]model.ExportHistoryItem, error) {
 	raw, err := os.ReadFile(s.historyIndexPath(projectID))
-	if err != nil {
+	if os.IsNotExist(err) {
 		return []model.ExportHistoryItem{}, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("读取导出历史失败: %w", err)
 	}
 	var items []model.ExportHistoryItem
 	if err := json.Unmarshal(raw, &items); err != nil {
-		return []model.ExportHistoryItem{}, nil
+		return nil, fmt.Errorf("解析导出历史失败: %w", err)
 	}
 	if items == nil {
 		return []model.ExportHistoryItem{}, nil
@@ -131,7 +167,22 @@ func (s *ExportCenterService) saveHistoryLocked(projectID string, items []model.
 	if err != nil {
 		return err
 	}
-	return os.WriteFile(s.historyIndexPath(projectID), b, 0644)
+	tmp, err := os.CreateTemp(s.projectHistoryDir(projectID), ".history-*.tmp")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(tmp.Name())
+	n, writeErr := tmp.Write(b)
+	if writeErr == nil && n != len(b) {
+		writeErr = io.ErrShortWrite
+	}
+	if writeErr == nil {
+		writeErr = tmp.Sync()
+	}
+	if err := errors.Join(writeErr, tmp.Close()); err != nil {
+		return err
+	}
+	return os.Rename(tmp.Name(), s.historyIndexPath(projectID))
 }
 
 // ListExportHistory lists recent export history entries (newest first).
@@ -142,27 +193,50 @@ func (s *ExportCenterService) ListExportHistory(projectID string) ([]model.Expor
 	if err != nil {
 		return nil, err
 	}
-	sort.SliceStable(items, func(i, j int) bool {
-		return items[i].CreatedAt > items[j].CreatedAt
+	deletions, err := s.loadHistoryDeletionsLocked(projectID)
+	if err != nil {
+		return nil, err
+	}
+	visible := make([]model.ExportHistoryItem, 0, len(items))
+	for _, item := range items {
+		if _, deleting := deletions[item.ID]; !deleting && s.historyArtifactAvailable(projectID, item) {
+			visible = append(visible, item)
+		}
+	}
+	sort.SliceStable(visible, func(i, j int) bool {
+		return visible[i].CreatedAt > visible[j].CreatedAt
 	})
-	return items, nil
+	return visible, nil
 }
 
 // ReadExportHistoryFile reads the stored artifact bytes for download.
 func (s *ExportCenterService) ReadExportHistoryFile(projectID, historyID string) ([]byte, string, error) {
 	s.mu.Lock()
-	items, _ := s.loadHistoryLocked(projectID)
-	s.mu.Unlock()
+	defer s.mu.Unlock()
+	items, err := s.loadHistoryLocked(projectID)
+	if err != nil {
+		return nil, "", err
+	}
 
+	deletions, err := s.loadHistoryDeletionsLocked(projectID)
+	if err != nil {
+		return nil, "", err
+	}
+	if _, deleting := deletions[historyID]; deleting {
+		return nil, "", fmt.Errorf("导出记录正在删除，可重试删除以完成清理")
+	}
 	for _, it := range items {
 		if it.ID == historyID {
-			if it.DiskName == "" || strings.Contains(it.DiskName, "..") {
-				return nil, "", fmt.Errorf("无效的历史文件名")
+			if !s.historyArtifactAvailable(projectID, it) {
+				return nil, "", fmt.Errorf("历史导出文件已丢失或损坏")
 			}
 			full := filepath.Join(s.projectHistoryDir(projectID), filepath.Base(it.DiskName))
 			data, err := os.ReadFile(full)
 			if err != nil {
 				return nil, "", fmt.Errorf("历史导出文件已丢失: %w", err)
+			}
+			if int64(len(data)) != it.SizeBytes {
+				return nil, "", fmt.Errorf("历史导出文件大小与登记不一致")
 			}
 			return data, it.Filename, nil
 		}
@@ -170,31 +244,284 @@ func (s *ExportCenterService) ReadExportHistoryFile(projectID, historyID string)
 	return nil, "", fmt.Errorf("未找到指定的导出记录")
 }
 
-// DeleteExportHistoryItem deletes a stored export history record and its artifact file.
+// Export deletion intent is durably saved before touching the artifact. Keeping the
+// complete item allows a later process to finish even after the index was updated.
+type exportHistoryDeletion struct {
+	Version   int                     `json:"version"`
+	ProjectID string                  `json:"project_id"`
+	Item      model.ExportHistoryItem `json:"item"`
+}
+
+func historyDeletionKey(historyID string) string {
+	return fmt.Sprintf("%x", sha256.Sum256([]byte(historyID)))
+}
+
+func (s *ExportCenterService) historyDeletionPath(projectID, historyID string) string {
+	return filepath.Join(s.projectHistoryDir(projectID), ".deleting-"+historyDeletionKey(historyID)+".json")
+}
+
+func validHistoryDiskName(name string) bool {
+	return name != "" && name != "." && !strings.Contains(name, "..") &&
+		!strings.ContainsAny(name, "/\\:") && filepath.Base(name) == name && !strings.HasPrefix(name, ".")
+}
+
+func (s *ExportCenterService) historyArtifactAvailable(projectID string, item model.ExportHistoryItem) bool {
+	if item.ID == "" || item.ProjectID != projectID || strings.TrimSpace(item.Filename) == "" ||
+		item.SizeBytes <= 0 || !validHistoryDiskName(item.DiskName) {
+		return false
+	}
+	path := filepath.Join(s.projectHistoryDir(projectID), item.DiskName)
+	info, err := os.Lstat(path)
+	if err != nil || !info.Mode().IsRegular() || info.Size() != item.SizeBytes {
+		return false
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return false
+	}
+	return f.Close() == nil
+}
+
+func (s *ExportCenterService) loadHistoryDeletionsLocked(projectID string) (map[string]exportHistoryDeletion, error) {
+	pending := make(map[string]exportHistoryDeletion)
+	entries, err := os.ReadDir(s.projectHistoryDir(projectID))
+	if os.IsNotExist(err) {
+		return pending, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("读取导出删除墓碑失败: %w", err)
+	}
+	for _, entry := range entries {
+		if !strings.HasPrefix(entry.Name(), ".deleting-") || !strings.HasSuffix(entry.Name(), ".json") {
+			continue
+		}
+		path := filepath.Join(s.projectHistoryDir(projectID), entry.Name())
+		raw, err := os.ReadFile(path)
+		if err != nil {
+			return nil, fmt.Errorf("读取导出删除墓碑 %q 失败: %w", path, err)
+		}
+		var deletion exportHistoryDeletion
+		if err := json.Unmarshal(raw, &deletion); err != nil {
+			return nil, fmt.Errorf("解析导出删除墓碑 %q 失败: %w", path, err)
+		}
+		if deletion.Version != 1 || deletion.ProjectID != projectID || deletion.Item.ProjectID != projectID ||
+			deletion.Item.ID == "" || !validHistoryDiskName(deletion.Item.DiskName) ||
+			path != s.historyDeletionPath(projectID, deletion.Item.ID) {
+			return nil, fmt.Errorf("无效的导出删除墓碑 %q，已保留以便恢复", path)
+		}
+		pending[deletion.Item.ID] = deletion
+	}
+	return pending, nil
+}
+
+func (s *ExportCenterService) prepareHistoryDeletionLocked(projectID string, item model.ExportHistoryItem) (exportHistoryDeletion, error) {
+	deletion := exportHistoryDeletion{Version: 1, ProjectID: projectID, Item: item}
+	if item.ID == "" || item.ProjectID != projectID || !validHistoryDiskName(item.DiskName) {
+		return deletion, fmt.Errorf("无效的导出删除记录")
+	}
+	raw, err := json.Marshal(deletion)
+	if err != nil {
+		return deletion, err
+	}
+	tmp, err := os.CreateTemp(s.projectHistoryDir(projectID), ".deletion-*.tmp")
+	if err != nil {
+		return deletion, err
+	}
+	defer os.Remove(tmp.Name())
+	n, writeErr := tmp.Write(raw)
+	if writeErr == nil && n != len(raw) {
+		writeErr = io.ErrShortWrite
+	}
+	if writeErr == nil {
+		writeErr = tmp.Sync()
+	}
+	if err := errors.Join(writeErr, tmp.Close()); err != nil {
+		return deletion, fmt.Errorf("持久保存导出删除墓碑失败: %w", err)
+	}
+	if err := os.Rename(tmp.Name(), s.historyDeletionPath(projectID, item.ID)); err != nil {
+		return deletion, fmt.Errorf("发布导出删除墓碑失败: %w", err)
+	}
+	return deletion, nil
+}
+
+// finishHistoryDeletionLocked is restartable at every boundary: isolate, index,
+// remove quarantine, remove tombstone. No failure discards its recovery intent.
+func (s *ExportCenterService) finishHistoryDeletionLocked(projectID string, deletion exportHistoryDeletion, items []model.ExportHistoryItem) error {
+	dir := s.projectHistoryDir(projectID)
+	original := filepath.Join(dir, deletion.Item.DiskName)
+	quarantine := filepath.Join(dir, ".deleted-"+historyDeletionKey(deletion.Item.ID)+".bin")
+	info, err := os.Lstat(original)
+	if err == nil {
+		if !info.Mode().IsRegular() {
+			return fmt.Errorf("隔离历史导出文件 %q 失败: 不是普通文件，墓碑已保留", original)
+		}
+		if _, qErr := os.Lstat(quarantine); qErr == nil {
+			return fmt.Errorf("隔离历史导出文件失败: 原文件与隔离文件同时存在，墓碑已保留")
+		} else if !os.IsNotExist(qErr) {
+			return qErr
+		}
+		if err := os.Rename(original, quarantine); err != nil {
+			return fmt.Errorf("隔离历史导出文件 %q 失败，墓碑已保留: %w", original, err)
+		}
+	} else if !os.IsNotExist(err) {
+		return fmt.Errorf("检查历史导出文件失败，墓碑已保留: %w", err)
+	}
+	kept := make([]model.ExportHistoryItem, 0, len(items))
+	for _, item := range items {
+		if item.ID != deletion.Item.ID {
+			kept = append(kept, item)
+		}
+	}
+	if err := s.saveHistoryLocked(projectID, kept); err != nil {
+		return fmt.Errorf("收尾导出历史索引失败，隔离文件与墓碑已保留: %w", err)
+	}
+	if err := os.Remove(quarantine); err != nil && !os.IsNotExist(err) {
+		return fmt.Errorf("清理隔离导出文件失败，墓碑已保留: %w", err)
+	}
+	if err := os.Remove(s.historyDeletionPath(projectID, deletion.Item.ID)); err != nil && !os.IsNotExist(err) {
+		return fmt.Errorf("清理导出删除墓碑失败，可重试: %w", err)
+	}
+	return nil
+}
+
+func (s *ExportCenterService) deleteHistoryItemLocked(projectID, historyID string) error {
+	items, err := s.loadHistoryLocked(projectID)
+	if err != nil {
+		return err
+	}
+	pending, err := s.loadHistoryDeletionsLocked(projectID)
+	if err != nil {
+		return err
+	}
+	if deletion, ok := pending[historyID]; ok {
+		return s.finishHistoryDeletionLocked(projectID, deletion, items)
+	}
+	for _, item := range items {
+		if item.ID == historyID {
+			deletion, err := s.prepareHistoryDeletionLocked(projectID, item)
+			if err != nil {
+				return err
+			}
+			return s.finishHistoryDeletionLocked(projectID, deletion, items)
+		}
+	}
+	return fmt.Errorf("未找到指定的导出记录")
+}
+
+func (s *ExportCenterService) resumeHistoryDeletionsLocked(projectID string) error {
+	pending, err := s.loadHistoryDeletionsLocked(projectID)
+	if err != nil {
+		return err
+	}
+	var cleanupErr error
+	for id := range pending {
+		cleanupErr = errors.Join(cleanupErr, s.deleteHistoryItemLocked(projectID, id))
+	}
+	return cleanupErr
+}
+
+// DeleteExportHistoryItem first saves durable deletion intent, then isolates the
+// artifact and updates the index. Calling it again resumes a failed deletion.
 func (s *ExportCenterService) DeleteExportHistoryItem(projectID, historyID string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	return s.deleteHistoryItemLocked(projectID, historyID)
+}
 
-	items, _ := s.loadHistoryLocked(projectID)
-	var kept []model.ExportHistoryItem
-	found := false
-	for _, it := range items {
-		if it.ID == historyID {
-			found = true
-			if it.DiskName != "" && !strings.Contains(it.DiskName, "..") {
-				_ = os.Remove(filepath.Join(s.projectHistoryDir(projectID), filepath.Base(it.DiskName)))
+func (s *ExportCenterService) removeHistoryArtifactLocked(projectID, diskName string) error {
+	if diskName == "" {
+		return nil
+	}
+	if strings.Contains(diskName, "..") || strings.ContainsAny(diskName, "/\\") || filepath.Base(diskName) != diskName {
+		return fmt.Errorf("无效的历史文件名 %q", diskName)
+	}
+	if err := os.Remove(filepath.Join(s.projectHistoryDir(projectID), diskName)); err != nil && !os.IsNotExist(err) {
+		return fmt.Errorf("清理历史导出文件 %q 失败: %w", diskName, err)
+	}
+	return nil
+}
+
+type deliveryZIPWriter interface {
+	Create(string) (io.Writer, error)
+	Close() error
+}
+
+type deliveryArchiveEntry struct {
+	name        string
+	payload     []byte
+	description string
+	required    bool
+}
+
+func writeDeliveryEntry(zw deliveryZIPWriter, name string, payload []byte) error {
+	w, err := zw.Create(name)
+	if err != nil {
+		return fmt.Errorf("创建交付压缩包条目 %q 失败: %w", name, err)
+	}
+	n, err := w.Write(payload)
+	if err != nil {
+		return fmt.Errorf("写入交付压缩包条目 %q 失败: %w", name, err)
+	}
+	if n != len(payload) {
+		return fmt.Errorf("写入交付压缩包条目 %q 不完整 (%d/%d): %w", name, n, len(payload), io.ErrShortWrite)
+	}
+	return nil
+}
+
+// writeDeliveryArchive only lists fully written artifacts and never returns success
+// before the ZIP central directory and all compressed entries have been finalized.
+func writeDeliveryArchive(zw deliveryZIPWriter, manifestLines []string, entries []deliveryArchiveEntry, omissions []string) (err error) {
+	defer func() {
+		if closeErr := zw.Close(); closeErr != nil {
+			err = errors.Join(err, fmt.Errorf("关闭交付压缩包失败: %w", closeErr))
+		}
+	}()
+	for _, entry := range entries {
+		if len(entry.payload) == 0 {
+			if entry.required {
+				return fmt.Errorf("交付文件 %q 内容为空", entry.name)
 			}
 			continue
 		}
-		kept = append(kept, it)
+		if err := writeDeliveryEntry(zw, entry.name, entry.payload); err != nil {
+			return err
+		}
+		manifestLines = append(manifestLines, fmt.Sprintf("- %s (%s)", entry.name, entry.description))
 	}
-	if !found {
-		return fmt.Errorf("未找到指定的导出记录")
+	if len(omissions) > 0 {
+		manifestLines = append(manifestLines, "", "未包含的可选交付物:")
+		for _, omission := range omissions {
+			manifestLines = append(manifestLines, "- "+omission)
+		}
 	}
-	if kept == nil {
-		kept = []model.ExportHistoryItem{}
+	return writeDeliveryEntry(zw, "交付清单_MANIFEST.txt", []byte(strings.Join(manifestLines, "\r\n")+"\r\n"))
+}
+
+func deliverySVGBytes(markup string) ([]byte, error) {
+	payload := []byte(sanitizeSVGMarkup(markup))
+	d := xml.NewDecoder(bytes.NewReader(payload))
+	var root struct {
+		XMLName xml.Name
 	}
-	return s.saveHistoryLocked(projectID, kept)
+	if err := d.Decode(&root); err != nil {
+		return nil, fmt.Errorf("矢量图数据无效: %w", err)
+	}
+	if root.XMLName.Local != "svg" {
+		return nil, fmt.Errorf("矢量图根元素必须为 svg")
+	}
+	for {
+		token, err := d.Token()
+		if err == io.EOF {
+			return payload, nil
+		}
+		if err != nil {
+			return nil, fmt.Errorf("矢量图数据无效: %w", err)
+		}
+		if text, ok := token.(xml.CharData); ok && strings.TrimSpace(string(text)) == "" {
+			continue
+		}
+		return nil, fmt.Errorf("矢量图包含根元素之外的数据")
+	}
 }
 
 // BuildDeliveryPackage generates a single-click ZIP delivery bundle (A10).
@@ -219,42 +546,116 @@ func (s *ExportCenterService) BuildDeliveryPackage(projectID string, opts model.
 	if err != nil {
 		return nil, "", fmt.Errorf("打包生成 LLD 台账失败: %w", err)
 	}
-
-	var labelsBytes []byte
-	var labelsName string
+	lldSheets := []string{"7 个基础工作表"}
+	if incHealth {
+		lldSheets = append(lldSheets, "自检报告")
+	}
+	if incPorts {
+		lldSheets = append(lldSheets, "全量端口表")
+	}
 	if incLabels {
-		labelsBytes, labelsName, err = s.lldSvc.ExportCableLabelsXLSX(projectID)
+		lldSheets = append(lldSheets, "跳线标签表")
+	}
+	entries := []deliveryArchiveEntry{{"01_" + lldName, lldBytes, "LLD 台账，含" + strings.Join(lldSheets, "/"), true}}
+	if incLabels {
+		labelsBytes, labelsName, err := s.lldSvc.ExportCableLabelsXLSX(projectID)
 		if err != nil {
 			return nil, "", fmt.Errorf("打包生成跳线标签表失败: %w", err)
 		}
+		entries = append(entries, deliveryArchiveEntry{"02_" + labelsName, labelsBytes, "施工跳线标签打印专表", true})
 	}
 
-	rackSVGBytes, rackSVGName, _ := s.pdfSvc.ExportRackElevationSVG(projectID, "")
-	ltopoPath, ltopoName, _ := s.projSvc.ExportProjectFile(projectID)
-	var ltopoBytes []byte
-	if strings.TrimSpace(ltopoPath) != "" {
-		ltopoBytes, _ = os.ReadFile(ltopoPath)
+	var omissions []string
+	if pngBytes := decodeDataURLPNG(opts.TopologyPNGDataURL); len(pngBytes) > 0 {
+		pngFile := fmt.Sprintf("03_%s_物理拓扑图.png", sanitizeFilename(proj.Name))
+		entries = append(entries, deliveryArchiveEntry{pngFile, pngBytes, "高清拓扑架构图", true})
+	} else if strings.TrimSpace(opts.TopologyPNGDataURL) != "" {
+		omissions = append(omissions, "高清拓扑架构图 PNG：图像数据无效")
 	}
-	devices, _ := s.devSvc.ListDevices(projectID)
-	links, _ := s.linkSvc.ListLinks(projectID)
-	racks, _ := s.rackSvc.ListRacks(projectID)
-
-	var zipBuf bytes.Buffer
-	zw := zip.NewWriter(&zipBuf)
-
-	addEntry := func(name string, payload []byte) {
-		if len(payload) == 0 {
-			return
+	if strings.TrimSpace(opts.TopologySVGMarkup) != "" {
+		svgBytes, svgErr := deliverySVGBytes(opts.TopologySVGMarkup)
+		if svgErr != nil {
+			omissions = append(omissions, "拓扑矢量图 SVG："+svgErr.Error())
+		} else {
+			svgFile := fmt.Sprintf("04_%s_物理拓扑矢量图.svg", sanitizeFilename(proj.Name))
+			entries = append(entries, deliveryArchiveEntry{svgFile, svgBytes, "可缩放矢量拓扑图", true})
 		}
-		w, wErr := zw.Create(name)
-		if wErr != nil {
-			return
+	}
+	if s.pdfSvc != nil {
+		rackSVGBytes, rackSVGName, err := s.pdfSvc.ExportRackElevationSVG(projectID, "")
+		if err != nil {
+			omissions = append(omissions, "机柜立面 SVG："+err.Error())
+		} else if len(rackSVGBytes) == 0 || strings.TrimSpace(rackSVGName) == "" {
+			omissions = append(omissions, "机柜立面 SVG：产物为空")
+		} else {
+			entries = append(entries, deliveryArchiveEntry{"05_" + rackSVGName, rackSVGBytes, "全项目机柜立面布置矢量图", true})
 		}
-		_, _ = w.Write(payload)
+	} else {
+		omissions = append(omissions, "机柜立面 SVG：导出服务未初始化")
 	}
 
-	var manifestLines []string
-	manifestLines = append(manifestLines,
+	if opts.IncludePDF {
+		_, hasBrowser := DetectHeadlessBrowser()
+		if s.pdfSvc == nil || !hasBrowser {
+			omissions = append(omissions, "PDF：未初始化导出服务或未检测到本机 Chrome/Edge 浏览器")
+		} else {
+			paper := opts.PaperSize
+			if strings.TrimSpace(paper) == "" {
+				paper = "A3"
+			}
+			if strings.Contains(opts.TopologySVGMarkup, "<svg") || len(opts.TopologyPNGDataURL) > 0 {
+				pdfBytes, pdfName, err := s.pdfSvc.RenderTopologyPDF(projectID, PDFExportRequest{
+					ImageDataURL: opts.TopologyPNGDataURL,
+					SVGMarkup:    opts.TopologySVGMarkup,
+					PaperSize:    paper,
+				})
+				if err != nil {
+					omissions = append(omissions, "拓扑 PDF："+err.Error())
+				} else if len(pdfBytes) == 0 || strings.TrimSpace(pdfName) == "" {
+					omissions = append(omissions, "拓扑 PDF：产物为空")
+				} else {
+					entries = append(entries, deliveryArchiveEntry{"06_" + pdfName, pdfBytes, "工程图框拓扑 PDF", true})
+				}
+			} else {
+				omissions = append(omissions, "拓扑 PDF：未提供拓扑图像")
+			}
+			rackPDF, rackPDFName, err := s.pdfSvc.RenderRackElevationPDF(projectID, "", paper)
+			if err != nil {
+				omissions = append(omissions, "机柜立面 PDF："+err.Error())
+			} else if len(rackPDF) == 0 || strings.TrimSpace(rackPDFName) == "" {
+				omissions = append(omissions, "机柜立面 PDF：产物为空")
+			} else {
+				entries = append(entries, deliveryArchiveEntry{"07_" + rackPDFName, rackPDF, "工程图框机柜立面 PDF", true})
+			}
+		}
+	}
+
+	ltopoPath, ltopoName, err := s.projSvc.ExportProjectFile(projectID)
+	if err != nil {
+		return nil, "", fmt.Errorf("打包导出工程源文件失败: %w", err)
+	}
+	defer os.Remove(ltopoPath)
+	ltopoBytes, err := os.ReadFile(ltopoPath)
+	if err != nil {
+		return nil, "", fmt.Errorf("打包读取工程源文件失败: %w", err)
+	}
+	if ltopoName == "" {
+		ltopoName = sanitizeFilename(proj.Name) + ".ltopo"
+	}
+	entries = append(entries, deliveryArchiveEntry{"08_工程源文件_" + ltopoName, ltopoBytes, "LingTopo 工程存档文件", true})
+	devices, err := s.devSvc.ListDevices(projectID)
+	if err != nil {
+		return nil, "", fmt.Errorf("读取交付清单设备数量失败: %w", err)
+	}
+	links, err := s.linkSvc.ListLinks(projectID)
+	if err != nil {
+		return nil, "", fmt.Errorf("读取交付清单链路数量失败: %w", err)
+	}
+	racks, err := s.rackSvc.ListRacks(projectID)
+	if err != nil {
+		return nil, "", fmt.Errorf("读取交付清单机柜数量失败: %w", err)
+	}
+	manifestLines := []string{
 		fmt.Sprintf("工程名称: %s", proj.Name),
 		fmt.Sprintf("项目编号: %s | 版本: %s", emptyFallback(proj.ProjectCode, "-"), emptyFallback(proj.Version, "v1.0")),
 		fmt.Sprintf("建设单位: %s | 设计人: %s", emptyFallback(proj.Customer, "-"), emptyFallback(proj.Author, "-")),
@@ -262,68 +663,10 @@ func (s *ExportCenterService) BuildDeliveryPackage(projectID string, opts model.
 		fmt.Sprintf("工程规模: 设备 %d 台 / 物理链路 %d 条 / 机柜 %d 个", len(devices), len(links), len(racks)),
 		"",
 		"交付物文件清单:",
-	)
-
-	addEntry("01_"+lldName, lldBytes)
-	manifestLines = append(manifestLines, fmt.Sprintf("- 01_%s (完整 LLD 台账，含自检报告/全量端口表/跳线标签表)", lldName))
-
-	if len(labelsBytes) > 0 {
-		addEntry("02_"+labelsName, labelsBytes)
-		manifestLines = append(manifestLines, fmt.Sprintf("- 02_%s (施工跳线标签打印专表)", labelsName))
 	}
-
-	if pngBytes := decodeDataURLPNG(opts.TopologyPNGDataURL); len(pngBytes) > 0 {
-		pngFile := fmt.Sprintf("03_%s_物理拓扑图.png", sanitizeFilename(proj.Name))
-		addEntry(pngFile, pngBytes)
-		manifestLines = append(manifestLines, fmt.Sprintf("- %s (高清拓扑架构图)", pngFile))
-	}
-
-	if strings.Contains(opts.TopologySVGMarkup, "<svg") {
-		svgFile := fmt.Sprintf("04_%s_物理拓扑矢量图.svg", sanitizeFilename(proj.Name))
-		addEntry(svgFile, []byte(sanitizeSVGMarkup(opts.TopologySVGMarkup)))
-		manifestLines = append(manifestLines, fmt.Sprintf("- %s (可缩放矢量拓扑图)", svgFile))
-	}
-
-	if len(rackSVGBytes) > 0 {
-		addEntry("05_"+rackSVGName, rackSVGBytes)
-		manifestLines = append(manifestLines, fmt.Sprintf("- 05_%s (全项目机柜立面布置矢量图)", rackSVGName))
-	}
-
-	if opts.IncludePDF && s.pdfSvc != nil {
-		if _, hasBrowser := DetectHeadlessBrowser(); hasBrowser {
-			paper := opts.PaperSize
-			if strings.TrimSpace(paper) == "" {
-				paper = "A3"
-			}
-			if strings.Contains(opts.TopologySVGMarkup, "<svg") || len(opts.TopologyPNGDataURL) > 0 {
-				if pdfBytes, pdfName, pErr := s.pdfSvc.RenderTopologyPDF(projectID, PDFExportRequest{
-					ImageDataURL: opts.TopologyPNGDataURL,
-					SVGMarkup:    opts.TopologySVGMarkup,
-					PaperSize:    paper,
-				}); pErr == nil && len(pdfBytes) > 0 {
-					addEntry("06_"+pdfName, pdfBytes)
-					manifestLines = append(manifestLines, fmt.Sprintf("- 06_%s (工程图框拓扑 PDF)", pdfName))
-				}
-			}
-			if rackPDF, rackPDFName, rErr := s.pdfSvc.RenderRackElevationPDF(projectID, "", paper); rErr == nil && len(rackPDF) > 0 {
-				addEntry("07_"+rackPDFName, rackPDF)
-				manifestLines = append(manifestLines, fmt.Sprintf("- 07_%s (工程图框机柜立面 PDF)", rackPDFName))
-			}
-		}
-	}
-
-	if len(ltopoBytes) > 0 {
-		if ltopoName == "" {
-			ltopoName = sanitizeFilename(proj.Name) + ".ltopo"
-		}
-		addEntry("08_工程源文件_"+ltopoName, ltopoBytes)
-		manifestLines = append(manifestLines, fmt.Sprintf("- 08_工程源文件_%s (LingTopo 工程存档文件)", ltopoName))
-	}
-
-	addEntry("交付清单_MANIFEST.txt", []byte(strings.Join(manifestLines, "\r\n")+"\r\n"))
-
-	if err := zw.Close(); err != nil {
-		return nil, "", fmt.Errorf("关闭交付压缩包失败: %w", err)
+	var zipBuf bytes.Buffer
+	if err := writeDeliveryArchive(zip.NewWriter(&zipBuf), manifestLines, entries, omissions); err != nil {
+		return nil, "", err
 	}
 
 	safeName := sanitizeFilename(proj.Name)
@@ -331,7 +674,14 @@ func (s *ExportCenterService) BuildDeliveryPackage(projectID string, opts model.
 		safeName = projectID
 	}
 	zipName := fmt.Sprintf("%s_完整交付包_%s.zip", safeName, time.Now().Format("20060102_1504"))
-	_, _ = s.RecordFileExport(projectID, "delivery_zip", zipName, zipBuf.Bytes())
+	var maintenanceErr error
+	for _, omission := range omissions {
+		maintenanceErr = errors.Join(maintenanceErr, fmt.Errorf("可选交付物未包含: %s", omission))
+	}
+	if _, err := s.RecordFileExport(projectID, "delivery_zip", zipName, zipBuf.Bytes()); err != nil {
+		maintenanceErr = errors.Join(maintenanceErr, err)
+		logger.Warn("export_center", "Record delivery package history failed proj=%s: %v", projectID, err)
+	}
 	logger.Info("export_center", "Built delivery package proj=%s file=%s size=%dB", projectID, zipName, zipBuf.Len())
-	return zipBuf.Bytes(), zipName, nil
+	return zipBuf.Bytes(), zipName, exportMaintenanceWarning(maintenanceErr)
 }

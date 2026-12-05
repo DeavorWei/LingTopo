@@ -1,13 +1,13 @@
 <template>
   <n-modal
-    :show="modelValue"
+    :show="modelValue && !!batchSession"
     preset="card"
     title="批量修改连线属性与线缆长度"
     style="width: min(1080px, 94vw)"
     :mask-closable="false"
     @update:show="$emit('update:modelValue', $event)"
   >
-    <n-form :model="filter" label-placement="top" size="small" @submit.prevent>
+    <n-form :disabled="applying" :model="filter" label-placement="top" size="small" @submit.prevent>
       <n-form-item label="1. 批量筛选范围">
         <n-radio-group v-model:value="filter.dimension" @update:value="runPreview">
           <n-radio-button value="room_pair">按机房对</n-radio-button>
@@ -147,6 +147,8 @@
 
     <div class="preview-title">
       命中预览：共 <strong class="tabular-nums">{{ previewLinks.length }}</strong> 条物理连线
+      <n-button size="tiny" :loading="previewing" :disabled="applying" @click="runPreview">重新预览</n-button>
+      <span v-if="previewStale" role="status" style="margin-left: 8px; color: #b45309">筛选或连线内容已变化，请重新预览并确认后应用。</span>
     </div>
     <n-data-table
       :columns="previewColumns"
@@ -164,7 +166,7 @@
         <n-button
           type="primary"
           :loading="applying"
-          :disabled="previewLinks.length === 0 || !hasAnyPatch"
+          :disabled="previewing || !previewToken || previewStale || previewLinks.length === 0 || !hasAnyPatch"
           @click="applyBatchChanges(false)"
         >
           应用批量修改 ({{ previewLinks.length }} 条)
@@ -175,7 +177,7 @@
 </template>
 
 <script setup lang="ts">
-import { ref, reactive, computed, watch, h } from 'vue'
+import { ref, shallowRef, reactive, computed, watch, h } from 'vue'
 import {
   NModal,
   NForm,
@@ -196,7 +198,7 @@ import {
   useNotification,
   type DataTableColumns
 } from 'naive-ui'
-import { useWorkspaceStore } from '@/stores/workspace'
+import { useWorkspaceStore, type WorkspaceProjectContext } from '@/stores/workspace'
 import { api } from '@/api/client'
 import type { BatchLengthFilter, ProjectLink } from '@/types/models'
 
@@ -216,7 +218,26 @@ const dialog = useDialog()
 const notification = useNotification()
 
 const applying = ref(false)
+const batchSession = shallowRef<WorkspaceProjectContext | null>(null)
+const previewing = ref(false)
+const previewToken = ref('')
+const previewStale = ref(false)
+let previewFilterSignature = ''
 let previewSeq = 0
+const ownsSession = (session: WorkspaceProjectContext) => batchSession.value === session && store.isProjectContextCurrent(session)
+function invalidatePreview() {
+  ++previewSeq
+  previewToken.value = ''
+  previewFilterSignature = ''
+  previewLinks.value = []
+  previewing.value = false
+}
+function closeSession() {
+  batchSession.value = null
+  applying.value = false
+  invalidatePreview()
+  emit('update:modelValue', false)
+}
 const targetLenStr = ref('')
 const previewLinks = ref<ProjectLink[]>([])
 
@@ -319,10 +340,24 @@ const previewColumns: DataTableColumns<ProjectLink> = [
   }
 ]
 
+watch(filter, () => {
+  invalidatePreview()
+  previewStale.value = true
+}, { deep: true, flush: 'sync' })
+
+watch([() => store.projectEpoch, () => store.currentProject?.id, () => store.loadingProject], () => {
+  const session = batchSession.value
+  if (session && !store.isProjectContextCurrent(session)) closeSession()
+}, { flush: 'sync' })
+
 watch(
   () => props.modelValue,
   (visible) => {
-    if (!visible) return
+    if (!visible) { batchSession.value = null; invalidatePreview(); applying.value = false; return }
+    const session = store.captureProjectContext()
+    if (!session) { closeSession(); return }
+    batchSession.value = session
+    invalidatePreview()
     targetLenStr.value = ''
     patch.update_length = true
     patch.update_usage = false
@@ -338,33 +373,51 @@ watch(
       filter.space_type = ''
     }
     void runPreview()
-  }
+  },
+  { immediate: true, flush: 'sync' }
 )
 
+function currentFilter() {
+  return { ...filter, link_ids: [...(filter.link_ids || [])], usage_filter: filter.usage_filter || '' }
+}
+
 async function runPreview() {
-  if (!store.currentProject) return
+  const session = batchSession.value
+  if (!session || !ownsSession(session) || applying.value) return
   if (filter.dimension !== 'space_type') {
     filter.space_type = ''
   } else if (!filter.space_type) {
     filter.space_type = 'intra_cabinet'
   }
-  const seq = ++previewSeq
+  invalidatePreview()
+  const seq = previewSeq
+  const request = currentFilter()
+  const signature = JSON.stringify(request)
+  previewing.value = true
   try {
-    const res = await api.previewBatchLinkUpdate(store.currentProject.id, {
-      ...filter,
-      usage_filter: filter.usage_filter || ''
-    })
-    if (seq !== previewSeq) return
+    const res = await api.previewBatchLinkUpdate(session.projectId, request)
+    if (seq !== previewSeq || !ownsSession(session) || signature !== JSON.stringify(currentFilter())) return
     previewLinks.value = res.links || []
+    previewToken.value = res.preview_token || ''
+    previewFilterSignature = signature
+    previewStale.value = !previewToken.value
   } catch (e: any) {
-    if (seq !== previewSeq) return
-    previewLinks.value = []
+    if (seq !== previewSeq || !ownsSession(session)) return
+    previewStale.value = true
     message.error(e?.message || '预览筛选连线失败')
+  } finally {
+    if (seq === previewSeq && ownsSession(session)) previewing.value = false
   }
 }
 
 async function applyBatchChanges(forceOverride: boolean) {
-  if (!store.currentProject) return
+  const session = batchSession.value
+  if (!session || !ownsSession(session) || applying.value) return
+  const token = previewToken.value
+  if (!token || previewStale.value || previewing.value || previewFilterSignature !== JSON.stringify(currentFilter())) {
+    message.warning('请先重新预览并确认筛选结果')
+    return
+  }
   let targetLen: number | null = null
   if (patch.update_length && targetLenStr.value.trim() !== '') {
     const n = Number(targetLenStr.value.trim())
@@ -377,9 +430,9 @@ async function applyBatchChanges(forceOverride: boolean) {
 
   applying.value = true
   try {
-    const res = await api.applyBatchLinkUpdate(store.currentProject.id, {
-      ...filter,
-      usage_filter: filter.usage_filter || '',
+    const res = await api.applyBatchLinkUpdate(session.projectId, {
+      ...currentFilter(),
+      preview_token: token,
       target_length: targetLen,
       update_length: patch.update_length,
       update_usage: patch.update_usage,
@@ -393,7 +446,9 @@ async function applyBatchChanges(forceOverride: boolean) {
       target_fiber_type: patch.target_fiber_type || '',
       force_override: forceOverride
     })
-    await store.reloadProjectAll()
+    if (!ownsSession(session)) return
+    await store.reloadProjectAll(session.projectId)
+    if (!ownsSession(session)) return
     message.success(`成功批量修改 ${res.affected_count} 条连线`)
     emit('applied')
     if (res.media_warnings?.length) {
@@ -403,8 +458,15 @@ async function applyBatchChanges(forceOverride: boolean) {
         duration: 8000
       })
     }
-    emit('update:modelValue', false)
+    closeSession()
   } catch (e: any) {
+    if (!ownsSession(session)) return
+    if (e?.status === 409 || e?.response?.status === 409) {
+      invalidatePreview()
+      previewStale.value = true
+      message.warning('连线内容已变化，请重新预览并确认后再应用')
+      return
+    }
     const errText = e?.message || '批量修改失败'
     if (!forceOverride && errText.includes('介质校验不通过')) {
       dialog.warning({
@@ -413,14 +475,14 @@ async function applyBatchChanges(forceOverride: boolean) {
         positiveText: '强制应用并备注',
         negativeText: '返回调整',
         onPositiveClick: () => {
-          void applyBatchChanges(true)
+          if (ownsSession(session) && previewToken.value === token) void applyBatchChanges(true)
         }
       })
     } else {
       message.error(errText)
     }
   } finally {
-    applying.value = false
+    if (batchSession.value === session) applying.value = false
   }
 }
 </script>

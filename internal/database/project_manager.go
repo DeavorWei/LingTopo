@@ -2,9 +2,12 @@ package database
 
 import (
 	"database/sql"
+	"errors"
 	"fmt"
+	"net/url"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 )
 
@@ -182,6 +185,9 @@ func (m *ProjectDBManager) GetProjectDB(projectID string) (*sql.DB, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
+	if err := m.ensureProjectFileReady(projectID); err != nil {
+		return nil, err
+	}
 	if db, ok := m.conns[projectID]; ok {
 		return db, nil
 	}
@@ -196,11 +202,15 @@ func (m *ProjectDBManager) GetProjectDB(projectID string) (*sql.DB, error) {
 	}
 
 	fullPath := filepath.Join(m.projectsDir, filepath.Base(dbFilename))
-	if _, statErr := os.Stat(fullPath); os.IsNotExist(statErr) {
-		return nil, fmt.Errorf("项目数据库文件缺失: %s", dbFilename)
+	// mode=rw makes the existence check part of SQLite open: a concurrent
+	// deletion must never recreate a registered project as an empty database.
+	db, err := OpenExistingSQLite(fullPath, false)
+	if err == nil {
+		err = MigrateProjectDB(db, fullPath)
+		if err != nil {
+			_ = db.Close()
+		}
 	}
-
-	db, err := OpenAndMigrateProjectFile(fullPath)
 	if err != nil {
 		return nil, err
 	}
@@ -235,6 +245,9 @@ func (m *ProjectDBManager) GetOpenProjectIDs() []string {
 
 // ResolveProjectDBPath looks up the absolute path to a project's .ltopo file.
 func (m *ProjectDBManager) ResolveProjectDBPath(projectID string) (string, error) {
+	if err := m.ensureProjectFileReady(projectID); err != nil {
+		return "", err
+	}
 	var dbFilename string
 	err := m.globalDB.QueryRow(`SELECT db_filename FROM projects_registry WHERE id = ?`, projectID).Scan(&dbFilename)
 	if err == sql.ErrNoRows {
@@ -246,54 +259,223 @@ func (m *ProjectDBManager) ResolveProjectDBPath(projectID string) (string, error
 	return filepath.Join(m.projectsDir, filepath.Base(dbFilename)), nil
 }
 
-// CloseProject closes and evicts a single project's DB handle (used before deleting/exporting/overwriting a project).
+// ensureProjectFileReady refuses new consumers while a previous operation still
+// needs recovery, including cached opens. The caller holds the manager lock when
+// opening or swapping; startup recovery bypasses this guard under that lock.
+func (m *ProjectDBManager) ensureProjectFileReady(projectID string) error {
+	var exists int
+	if err := m.globalDB.QueryRow("SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='project_file_operations'").Scan(&exists); err != nil {
+		return err
+	}
+	if exists == 0 {
+		return nil
+	}
+	var live, evidence string
+	err := m.globalDB.QueryRow("SELECT live_path,evidence_dir FROM project_file_operations WHERE project_id=?", projectID).Scan(&live, &evidence)
+	if err == sql.ErrNoRows {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("检查工程文件待恢复日志失败: %w", err)
+	}
+	return fmt.Errorf("工程文件操作尚待恢复，禁止访问 live=%s、证据=%s", live, evidence)
+}
+
+// WithProjectDBFile keeps restore/delete from replacing a registered file while
+// apply uses its path. The callback must not call back into this manager.
+func (m *ProjectDBManager) WithProjectDBFile(projectID string, apply func(string) error) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	path, err := m.ResolveProjectDBPath(projectID)
+	if err != nil {
+		return err
+	}
+	return apply(path)
+}
+
+// CloseProject checkpoints and closes a project, including files not cached by this manager.
 func (m *ProjectDBManager) CloseProject(projectID string) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	return m.closeProjectLocked(projectID)
+}
+
+func (m *ProjectDBManager) closeProjectLocked(projectID string) error {
 	if db, ok := m.conns[projectID]; ok {
-		_, _ = db.Exec(`PRAGMA wal_checkpoint(TRUNCATE);`)
+		if err := CheckpointDB(db); err != nil {
+			return err
+		}
 		err := db.Close()
 		delete(m.conns, projectID)
 		return err
 	}
-	return nil
+	path, err := m.ResolveProjectDBPath(projectID)
+	if err != nil {
+		return err
+	}
+	db, err := OpenExistingSQLite(path, false)
+	if err != nil {
+		return err
+	}
+	return errors.Join(CheckpointDB(db), db.Close())
 }
 
-// SwapProjectFile atomically closes the cached project handle and invokes swap() while holding
-// the manager lock, so no other goroutine can re-open the .ltopo file between the close and
-// the on-disk replacement (critical on Windows where an open handle makes os.Rename fail).
-// The project stays evicted afterwards; callers re-open it via GetProjectDB.
-// If swap() fails the project also remains evicted and the (old) file untouched.
+// WithFileOperations serializes registration and startup recovery with project file swaps.
+// The callback must not call this manager. Recovery runs before serving requests.
+func (m *ProjectDBManager) WithFileOperations(apply func() error) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return apply()
+}
+
+// SwapProjectFile flushes and evicts the project while holding the manager lock.
+// Failed checkpoints or closes abort before swap; callers must roll back their own
+// file changes if the callback fails after it has started replacing files.
 func (m *ProjectDBManager) SwapProjectFile(projectID string, swap func() error) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if db, ok := m.conns[projectID]; ok {
-		_, _ = db.Exec(`PRAGMA wal_checkpoint(TRUNCATE);`)
-		_ = db.Close()
-		delete(m.conns, projectID)
+	if err := m.ensureProjectFileReady(projectID); err != nil {
+		return err
+	}
+	if err := m.closeProjectLocked(projectID); err != nil {
+		return err
 	}
 	return swap()
 }
 
-// CheckpointProject flushes WAL changes into the main .ltopo file so single-file download/copy is 100% consistent.
+// CheckpointProject flushes WAL even when the project has no cached connection.
 func (m *ProjectDBManager) CheckpointProject(projectID string) error {
 	m.mu.Lock()
-	db, ok := m.conns[projectID]
-	m.mu.Unlock()
-	if !ok {
-		return nil
+	defer m.mu.Unlock()
+	if err := m.ensureProjectFileReady(projectID); err != nil {
+		return err
 	}
-	_, err := db.Exec(`PRAGMA wal_checkpoint(TRUNCATE);`)
-	return err
+	if db, ok := m.conns[projectID]; ok {
+		return CheckpointDB(db)
+	}
+	path, err := m.ResolveProjectDBPath(projectID)
+	if err != nil {
+		return err
+	}
+	db, err := OpenExistingSQLite(path, false)
+	if err != nil {
+		return err
+	}
+	return errors.Join(CheckpointDB(db), db.Close())
 }
 
-// CloseAll safely checkpoints and closes all open project DB connections.
-func (m *ProjectDBManager) CloseAll() {
+// CheckpointDB checks SQLite's result row; Exec alone silently accepts SQLITE_BUSY.
+func CheckpointDB(db *sql.DB) error {
+	var busy, logFrames, checkpointed int
+	if err := db.QueryRow(`PRAGMA wal_checkpoint(TRUNCATE);`).Scan(&busy, &logFrames, &checkpointed); err != nil {
+		return fmt.Errorf("WAL checkpoint 失败: %w", err)
+	}
+	if busy != 0 || (logFrames >= 0 && checkpointed < logFrames) {
+		return fmt.Errorf("WAL checkpoint 未完成 (busy=%d, log=%d, checkpointed=%d)，请稍后重试", busy, logFrames, checkpointed)
+	}
+	return nil
+}
+
+// OpenExistingSQLite opens a file without CREATE, preventing stat/open races.
+// Read-only consumers cannot modify the source or create a missing database.
+func OpenExistingSQLite(filePath string, readOnly bool) (*sql.DB, error) {
+	abs, err := filepath.Abs(filePath)
+	if err != nil {
+		return nil, err
+	}
+	path := filepath.ToSlash(abs)
+	if !strings.HasPrefix(path, "/") {
+		path = "/" + path
+	}
+	uri := url.URL{Scheme: "file", Path: path}
+	q := url.Values{"mode": {"rw"}, "_pragma": {"busy_timeout(5000)", "foreign_keys(1)"}}
+	if readOnly {
+		q.Set("mode", "ro")
+	}
+	uri.RawQuery = q.Encode()
+	db, err := sql.Open("sqlite", uri.String())
+	if err != nil {
+		return nil, err
+	}
+	db.SetMaxOpenConns(1)
+	if err := db.Ping(); err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("打开已有 SQLite 文件 %s 失败: %w", filePath, err)
+	}
+	return db, nil
+}
+
+// SnapshotSQLite produces a consistent, synced single-file snapshot, even if
+// another connection writes after a checkpoint. An interrupted snapshot never
+// replaces dstPath with a partial database.
+func SnapshotSQLite(db *sql.DB, dstPath string) error {
+	tmp, err := os.CreateTemp(filepath.Dir(dstPath), ".snapshot-*.tmp")
+	if err != nil {
+		return err
+	}
+	tmpPath := tmp.Name()
+	defer os.Remove(tmpPath)
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	if _, err := db.Exec(`VACUUM main INTO ?`, tmpPath); err != nil {
+		return fmt.Errorf("创建 SQLite 一致性快照失败: %w", err)
+	}
+	out, err := os.OpenFile(tmpPath, os.O_RDWR, 0)
+	if err != nil {
+		return err
+	}
+	if err := errors.Join(out.Sync(), out.Close()); err != nil {
+		return err
+	}
+	return os.Rename(tmpPath, dstPath)
+}
+
+// SnapshotSQLiteFile never creates or migrates the source database.
+func SnapshotSQLiteFile(srcPath, dstPath string) error {
+	db, err := OpenExistingSQLite(srcPath, true)
+	if err != nil {
+		return err
+	}
+	return errors.Join(SnapshotSQLite(db, dstPath), db.Close())
+}
+
+// SnapshotProject holds the manager lock through checkpoint and SQLite snapshot
+// creation so a restore/delete cannot replace the file between these operations.
+func (m *ProjectDBManager) SnapshotProject(projectID, dstPath string) (err error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if err := m.ensureProjectFileReady(projectID); err != nil {
+		return err
+	}
+	db, cached := m.conns[projectID]
+	if !cached {
+		path, err := m.ResolveProjectDBPath(projectID)
+		if err != nil {
+			return err
+		}
+		db, err = OpenExistingSQLite(path, false)
+		if err != nil {
+			return err
+		}
+		defer func() { err = errors.Join(err, db.Close()) }()
+	}
+	if err := CheckpointDB(db); err != nil {
+		return err
+	}
+	return SnapshotSQLite(db, dstPath)
+}
+
+// CloseAll attempts every close and reports checkpoint and close failures.
+func (m *ProjectDBManager) CloseAll() error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	var errs []error
 	for id, db := range m.conns {
-		_, _ = db.Exec(`PRAGMA wal_checkpoint(TRUNCATE);`)
-		_ = db.Close()
+		if err := errors.Join(CheckpointDB(db), db.Close()); err != nil {
+			errs = append(errs, fmt.Errorf("关闭工程 %s 失败: %w", id, err))
+		}
 		delete(m.conns, id)
 	}
+	return errors.Join(errs...)
 }

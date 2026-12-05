@@ -3,6 +3,7 @@ package database
 import (
 	"database/sql"
 	"encoding/json"
+	"fmt"
 	"time"
 
 	"lingtopo/internal/model"
@@ -19,6 +20,13 @@ func SeedBuiltinData(db *sql.DB) error {
 	defer func() { _ = tx.Rollback() }()
 
 	specs := builtinInterfaceSpecs()
+	specMap := make(map[string]model.InterfaceTypeDict, len(specs))
+	for _, spec := range specs {
+		if err := model.ValidateInterfaceTypeSpec(spec); err != nil {
+			return fmt.Errorf("内置接口规格: %w", err)
+		}
+		specMap[spec.Code] = spec
+	}
 	stmtSpec, err := tx.Prepare(`
 		INSERT INTO interface_type_dict (
 			code, name, connector, default_rate, supported_rates_json, port_role, default_prefix, description, allowed_parts_json, sort_order
@@ -50,6 +58,9 @@ func SeedBuiltinData(db *sql.DB) error {
 	}
 
 	templates := builtinDeviceTemplates(now)
+	if err := ensureUniqueTemplateModels(tx, templates); err != nil {
+		return err
+	}
 	stmtTpl, err := tx.Prepare(`
 		INSERT INTO device_templates (
 			id, vendor, category, form_factor, model, display_name, u_height, power_w, weight_kg, icon_type,
@@ -77,6 +88,11 @@ func SeedBuiltinData(db *sql.DB) error {
 	defer stmtTpl.Close()
 
 	for _, t := range templates {
+		for i := range t.PortGroups {
+			if err := model.NormalizePortGroupSpec(&t.PortGroups[i], specMap); err != nil {
+				return fmt.Errorf("内置设备 %s: %w", t.Model, err)
+			}
+		}
 		pw, wk := resolveTemplatePowerWeight(t)
 		pgJSON, _ := json.Marshal(t.PortGroups)
 		csJSON, _ := json.Marshal(t.ChassisSlots)
@@ -106,6 +122,11 @@ func SeedBuiltinData(db *sql.DB) error {
 	defer stmtCard.Close()
 
 	for _, c := range cards {
+		for i := range c.PortGroups {
+			if err := model.NormalizePortGroupSpec(&c.PortGroups[i], specMap); err != nil {
+				return fmt.Errorf("内置板卡 %s: %w", c.CardModel, err)
+			}
+		}
 		pgJSON, _ := json.Marshal(c.PortGroups)
 		if _, err := stmtCard.Exec(c.ID, c.Vendor, c.CardModel, c.CardDesc, string(pgJSON), now); err != nil {
 			return err
@@ -187,6 +208,9 @@ func SeedBuiltinData(db *sql.DB) error {
 		}
 	}
 
+	if _, err := tx.Exec(`INSERT INTO global_meta(key, value) VALUES ('builtin_data_version', ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value`, builtinDataVersion); err != nil {
+		return err
+	}
 	return tx.Commit()
 }
 
@@ -405,7 +429,7 @@ func builtinInterfaceSpecs() []model.InterfaceTypeDict {
 			Name:           "25GE SFP28 以太网光接口",
 			Connector:      "SFP28",
 			DefaultRate:    "25G",
-			SupportedRates: []string{"10G", "25G"},
+			SupportedRates: []string{"1G", "2.5G", "10G", "25G"},
 			PortRole:       "service",
 			DefaultPrefix:  "25GE1/0/",
 			Description:    "支持25GE SFP28光模块、向下兼容10GE SFP+光模块，以及SFP28高速电缆(DAC)、AOC与专用堆叠线缆。",
@@ -535,7 +559,7 @@ func builtinInterfaceSpecs() []model.InterfaceTypeDict {
 			Name:           "200GE/400GE QSFP-DD 以太网光接口",
 			Connector:      "QSFP-DD",
 			DefaultRate:    "400G",
-			SupportedRates: []string{"100G", "200G", "400G"},
+			SupportedRates: []string{"40G", "100G", "200G", "400G"},
 			PortRole:       "uplink",
 			DefaultPrefix:  "400GE1/0/",
 			Description:    "超高速数据中心核心互联接口，支持QSFP-DD光模块、DAC及AOC线缆。",
@@ -746,6 +770,20 @@ func builtinInterfaceSpecs() []model.InterfaceTypeDict {
 			SortOrder:      90,
 			AllowedParts: []model.AllowedPartOption{
 				{PartCategory: "rj45_cable", Label: "ETH管理电口 + 网线", Rate: "1G", OpticModels: nil, CableTypes: ethCables},
+			},
+		},
+		{
+			Code:           "CONSOLE_USB",
+			Name:           "USB Console 管理接口",
+			Connector:      "USB",
+			DefaultRate:    "Console",
+			SupportedRates: []string{"Console"},
+			PortRole:       "console",
+			DefaultPrefix:  "Console",
+			Description:    "采用USB连接器的Console接口，使用USB Console线缆连接管理终端。",
+			SortOrder:      101,
+			AllowedParts: []model.AllowedPartOption{
+				{PartCategory: "console_cable", Label: "USB Console线缆", Rate: "Console", CableTypes: []string{"USB Console线缆"}},
 			},
 		},
 		{
@@ -1106,7 +1144,8 @@ func builtinLinecardTemplates(now string) []model.LinecardTemplate {
 			CardModel: "S7X08000 (8×10GE SFP+插卡)",
 			CardDesc:  "8接口10GE SFP+或2接口25GE SFP28光接口后插卡(仅1/2口支持25GE)",
 			PortGroups: []model.PortGroupDef{
-				{GroupName: "8口10GE SFP+光口", InterfaceSpecCode: "OPTIC_SFP_PLUS_10G", Connector: "SFP+", DefaultRate: "10G", SupportedRates: []string{"1G", "10G", "25G"}, Prefix: "10GE{slot}/0/", StartIndex: 1, Count: 8, PortRole: "service"},
+				{GroupName: "1~2口10/25GE光口", InterfaceSpecCode: "OPTIC_SFP28_25G", Connector: "SFP28", DefaultRate: "10G", SupportedRates: []string{"1G", "10G", "25G"}, Prefix: "10GE{slot}/0/", StartIndex: 1, Count: 2, PortRole: "service"},
+				{GroupName: "3~8口10GE SFP+光口", InterfaceSpecCode: "OPTIC_SFP_PLUS_10G", Connector: "SFP+", DefaultRate: "10G", SupportedRates: []string{"1G", "10G"}, Prefix: "10GE{slot}/0/", StartIndex: 3, Count: 6, PortRole: "service"},
 			},
 		},
 		{
@@ -1124,7 +1163,8 @@ func builtinLinecardTemplates(now string) []model.LinecardTemplate {
 			CardModel: "HSIC-X08S000 (8×10GE SFP+插卡)",
 			CardDesc:  "8个万兆SFP+或4个25GE SFP28光接口插卡(仅1/2/3/4口支持25GE, 02314VYH)",
 			PortGroups: []model.PortGroupDef{
-				{GroupName: "8口10GE SFP+光口", InterfaceSpecCode: "OPTIC_SFP_PLUS_10G", Connector: "SFP+", DefaultRate: "10G", SupportedRates: []string{"1G", "10G", "25G"}, Prefix: "10GE{slot}/0/", StartIndex: 1, Count: 8, PortRole: "service"},
+				{GroupName: "1~4口10/25GE光口", InterfaceSpecCode: "OPTIC_SFP28_25G", Connector: "SFP28", DefaultRate: "10G", SupportedRates: []string{"1G", "10G", "25G"}, Prefix: "10GE{slot}/0/", StartIndex: 1, Count: 4, PortRole: "service"},
+				{GroupName: "5~8口10GE SFP+光口", InterfaceSpecCode: "OPTIC_SFP_PLUS_10G", Connector: "SFP+", DefaultRate: "10G", SupportedRates: []string{"1G", "10G"}, Prefix: "10GE{slot}/0/", StartIndex: 5, Count: 4, PortRole: "service"},
 			},
 		},
 		{

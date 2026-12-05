@@ -1,8 +1,8 @@
 <template>
   <n-modal
-    :show="modelValue"
+    :show="modelValue && !!annotationSession"
     preset="card"
-    :title="editAnnotation ? '编辑画布标注 / 外部示意节点' : '新增画布标注 / 外部示意节点'"
+    :title="annotationSession?.annotation ? '编辑画布标注 / 外部示意节点' : '新增画布标注 / 外部示意节点'"
     style="width: min(560px, 94vw)"
     @update:show="(v: boolean) => $emit('update:modelValue', v)"
   >
@@ -76,7 +76,7 @@
     <template #footer>
       <div class="modal-footer-split">
         <div>
-          <n-button v-if="editAnnotation" type="error" quaternary size="small" :loading="saving" @click="handleDelete">
+          <n-button v-if="annotationSession?.annotation" type="error" quaternary size="small" :loading="saving" @click="handleDelete">
             删除此标注
           </n-button>
         </div>
@@ -90,7 +90,7 @@
 </template>
 
 <script setup lang="ts">
-import { reactive, ref, computed, watch } from 'vue'
+import { reactive, ref, shallowRef, watch } from 'vue'
 import {
   NModal,
   NForm,
@@ -104,7 +104,7 @@ import {
   useMessage
 } from 'naive-ui'
 import { api } from '@/api/client'
-import { useWorkspaceStore } from '@/stores/workspace'
+import { useWorkspaceStore, type WorkspaceProjectContext } from '@/stores/workspace'
 import type { CanvasAnnotation, CanvasAnnotationKind } from '@/types/models'
 
 const props = defineProps<{
@@ -141,11 +141,24 @@ const colorPresets = [
   { label: '尊贵紫罗兰', bg: '#f5f3ff', border: '#8b5cf6', text: '#5b21b6' }
 ]
 
-const canvasDeviceOptions = computed(() =>
-  store.devices
-    .filter((d) => d.on_canvas)
-    .map((d) => ({ label: `${d.hostname} (${d.model})`, value: d.id }))
-)
+interface AnnotationSession {
+  context: WorkspaceProjectContext
+  annotation: CanvasAnnotation | null
+  x: number
+  y: number
+}
+const annotationSession = shallowRef<AnnotationSession | null>(null)
+const canvasDeviceOptions = ref<{ label: string; value: string }[]>([])
+
+function ownsSession(session: AnnotationSession): boolean {
+  return annotationSession.value === session && props.modelValue && store.isProjectContextCurrent(session.context)
+}
+
+function closeSession() {
+  annotationSession.value = null
+  saving.value = false
+  emit('update:modelValue', false)
+}
 
 const form = reactive<{
   kind: CanvasAnnotationKind
@@ -197,9 +210,19 @@ function defaultTitleForKind(kind: CanvasAnnotationKind): string {
 watch(
   () => props.modelValue,
   (open) => {
-    if (!open) return
-    if (props.editAnnotation) {
-      const a = props.editAnnotation
+    if (!open) {
+      annotationSession.value = null
+      saving.value = false
+      return
+    }
+    const context = store.captureProjectContext()
+    if (!context) { closeSession(); return }
+    const annotation = props.editAnnotation ? { ...props.editAnnotation } : null
+    annotationSession.value = { context, annotation, x: props.initialX ?? 160, y: props.initialY ?? 120 }
+    canvasDeviceOptions.value = store.devices.filter((d) => d.on_canvas)
+      .map((d) => ({ label: `${d.hostname} (${d.model})`, value: d.id }))
+    if (annotation) {
+      const a = annotation
       form.kind = a.kind
       form.title = a.title
       form.content = a.content
@@ -223,11 +246,22 @@ watch(
       form.linked_device_id = null
       form.link_label = ''
     }
-  }
+  },
+  { immediate: true, flush: 'sync' }
+)
+
+watch(
+  [() => store.projectEpoch, () => store.currentProject?.id, () => store.loadingProject],
+  () => {
+    const session = annotationSession.value
+    if (session && !store.isProjectContextCurrent(session.context)) closeSession()
+  },
+  { flush: 'sync' }
 )
 
 async function handleSubmit() {
-  if (!store.currentProject) return
+  const session = annotationSession.value
+  if (!session || !ownsSession(session) || saving.value) return
   if (!form.title.trim() && !form.content.trim()) {
     message.warning('请填写标题或说明内容')
     return
@@ -246,44 +280,43 @@ async function handleSubmit() {
       linked_device_id: form.linked_device_id || '',
       link_label: form.link_label.trim()
     }
-    if (props.editAnnotation) {
-      await api.updateAnnotation(store.currentProject.id, props.editAnnotation.id, {
-        ...payload,
-        x: props.editAnnotation.x,
-        y: props.editAnnotation.y
-      })
-      message.success('已更新画布标注')
+    const pid = session.context.projectId
+    if (session.annotation) {
+      // Content edits are a partial patch. Coordinate writes belong to the
+      // canvas queue and may have advanced since this session was opened.
+      await api.updateAnnotation(pid, session.annotation.id, payload)
     } else {
-      await api.createAnnotation(store.currentProject.id, {
-        ...payload,
-        x: props.initialX ?? 160,
-        y: props.initialY ?? 120
-      })
-      message.success('已添加画布标注')
+      await api.createAnnotation(pid, { ...payload, x: session.x, y: session.y })
     }
-    await store.reloadProjectAll()
+    if (!ownsSession(session)) return
+    await store.reloadProjectAll(pid)
+    if (!ownsSession(session)) return
+    message.success(session.annotation ? '已更新画布标注' : '已添加画布标注')
     emit('saved')
-    emit('update:modelValue', false)
+    closeSession()
   } catch (e: any) {
-    message.error(e.message)
+    if (ownsSession(session)) message.error(e.message)
   } finally {
-    saving.value = false
+    if (annotationSession.value === session) saving.value = false
   }
 }
 
 async function handleDelete() {
-  if (!store.currentProject || !props.editAnnotation) return
+  const session = annotationSession.value
+  if (!session?.annotation || !ownsSession(session) || saving.value) return
   saving.value = true
   try {
-    await api.deleteAnnotation(store.currentProject.id, props.editAnnotation.id)
-    await store.reloadProjectAll()
+    await api.deleteAnnotation(session.context.projectId, session.annotation.id)
+    if (!ownsSession(session)) return
+    await store.reloadProjectAll(session.context.projectId)
+    if (!ownsSession(session)) return
     emit('saved')
-    emit('update:modelValue', false)
     message.success('已删除标注')
+    closeSession()
   } catch (e: any) {
-    message.error(e.message)
+    if (ownsSession(session)) message.error(e.message)
   } finally {
-    saving.value = false
+    if (annotationSession.value === session) saving.value = false
   }
 }
 </script>

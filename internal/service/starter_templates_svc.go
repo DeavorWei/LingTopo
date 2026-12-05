@@ -1,6 +1,7 @@
 package service
 
 import (
+	"errors"
 	"fmt"
 	"strings"
 
@@ -83,7 +84,7 @@ type starterLinkSpec struct {
 }
 
 // CreateProjectFromStarter initializes a new project populated with devices, U slots, and physical links from a C7 starter template.
-func (s *StarterTemplateService) CreateProjectFromStarter(starterID string, req *model.ProjectRegistry) (*model.ProjectRegistry, error) {
+func (s *StarterTemplateService) CreateProjectFromStarter(starterID string, req *model.ProjectRegistry) (result *model.ProjectRegistry, resultErr error) {
 	if req == nil {
 		req = &model.ProjectRegistry{}
 	}
@@ -113,7 +114,9 @@ func (s *StarterTemplateService) CreateProjectFromStarter(starterID string, req 
 	rollbackOnErr := true
 	defer func() {
 		if rollbackOnErr && proj != nil {
-			_ = s.projSvc.DeleteProject(proj.ID)
+			if cleanupErr := s.projSvc.DeleteProject(proj.ID); cleanupErr != nil {
+				resultErr = errors.Join(resultErr, fmt.Errorf("清理未完成示例工程 %s 失败，请保留工程并重试清理: %w", proj.ID, cleanupErr))
+			}
 		}
 	}()
 
@@ -235,7 +238,10 @@ func (s *StarterTemplateService) CreateProjectFromStarter(starterID string, req 
 			dev = updatedDev
 		}
 		createdDevs[ds.hostname] = dev
-		ifaces, _ := s.devSvc.ListDeviceInterfaces(proj.ID, dev.ID)
+		ifaces, ifaceErr := s.devSvc.ListDeviceInterfaces(proj.ID, dev.ID)
+		if ifaceErr != nil {
+			return nil, fmt.Errorf("读取示例设备 %s 接口失败: %w", ds.hostname, ifaceErr)
+		}
 		devIfaces[ds.hostname] = ifaces
 	}
 
@@ -254,13 +260,12 @@ func (s *StarterTemplateService) CreateProjectFromStarter(starterID string, req 
 		srcDev := createdDevs[ls.srcHost]
 		dstDev := createdDevs[ls.dstHost]
 		if srcDev == nil || dstDev == nil {
-			continue
+			return nil, fmt.Errorf("初始化示例连线失败：设备不存在 %s -> %s", ls.srcHost, ls.dstHost)
 		}
 		srcIface := findIface(ls.srcHost, ls.srcPort)
 		dstIface := findIface(ls.dstHost, ls.dstPort)
 		if srcIface == nil || dstIface == nil {
-			logger.Warn("starter_tpl", "Skipping starter link %s:%s -> %s:%s (interface not found)", ls.srcHost, ls.srcPort, ls.dstHost, ls.dstPort)
-			continue
+			return nil, fmt.Errorf("初始化示例连线失败：接口不存在 %s:%s -> %s:%s，请检查设备模板端口名称", ls.srcHost, ls.srcPort, ls.dstHost, ls.dstPort)
 		}
 		lenVal := ls.lengthM
 		linkInputs = append(linkInputs, CreateLinkInput{

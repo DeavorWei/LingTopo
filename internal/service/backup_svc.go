@@ -3,10 +3,12 @@ package service
 import (
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
 	"path/filepath"
+	"reflect"
 	"sort"
 	"strings"
 	"sync"
@@ -23,10 +25,12 @@ const maxBackupsPerProject = 20
 
 // BackupService handles automatic & manual .ltopo backups and per-project soft-delete recycle bin recovery.
 type BackupService struct {
-	mu         sync.Mutex
-	globalDB   *sql.DB
-	projMgr    *database.ProjectDBManager
-	backupsDir string
+	mu                sync.Mutex
+	globalDB          *sql.DB
+	projMgr           *database.ProjectDBManager
+	backupsDir        string
+	prune             func(string, int, ...string) error
+	fileOperationHook projectFileOperationHook
 }
 
 func NewBackupService(globalDB *sql.DB, projMgr *database.ProjectDBManager, backupsDir string) *BackupService {
@@ -34,10 +38,27 @@ func NewBackupService(globalDB *sql.DB, projMgr *database.ProjectDBManager, back
 		globalDB:   globalDB,
 		projMgr:    projMgr,
 		backupsDir: backupsDir,
+		prune:      pruneProjectBackups,
 	}
 }
 
+// BackupPruneWarning means Backup is complete and usable, but retention cleanup
+// failed. CreateBackup returns the same non-nil item alongside this warning.
+// Callers may proceed using the snapshot and must surface the maintenance warning.
+type BackupPruneWarning struct {
+	Backup *model.BackupItem
+	Err    error
+}
+
+func (w *BackupPruneWarning) Error() string {
+	return fmt.Sprintf("安全快照 %s 已完整创建，但历史快照清理失败: %v", w.Backup.Filename, w.Err)
+}
+
+func (w *BackupPruneWarning) Unwrap() error { return w.Err }
+
 // CreateBackup checkpoints WAL and creates a point-in-time .ltopo backup in backups/<projectID>/.
+// A non-nil BackupPruneWarning is returned WITH a usable item; other errors
+// return a nil item and must block operations requiring a safety snapshot.
 func (s *BackupService) CreateBackup(projectID, reason string) (*model.BackupItem, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -48,17 +69,6 @@ func (s *BackupService) createBackupLocked(projectID, reason string) (*model.Bac
 	if s.backupsDir == "" {
 		return nil, fmt.Errorf("未配置备份目录")
 	}
-	srcPath, err := s.projMgr.ResolveProjectDBPath(projectID)
-	if err != nil {
-		return nil, err
-	}
-	if _, err := os.Stat(srcPath); err != nil {
-		return nil, fmt.Errorf("工程文件不存在: %w", err)
-	}
-	if err := s.projMgr.CheckpointProject(projectID); err != nil {
-		return nil, fmt.Errorf("工程 WAL 落盘失败，已中止备份（原工程数据不受影响）: %w", err)
-	}
-
 	projDir := filepath.Join(s.backupsDir, filepath.Base(projectID))
 	if err := os.MkdirAll(projDir, 0755); err != nil {
 		return nil, err
@@ -71,49 +81,63 @@ func (s *BackupService) createBackupLocked(projectID, reason string) (*model.Bac
 	for seq := 1; ; seq++ {
 		if _, err := os.Stat(dstPath); os.IsNotExist(err) {
 			break
+		} else if err != nil {
+			return nil, fmt.Errorf("检查备份文件路径失败: %w", err)
 		}
 		filename = fmt.Sprintf("%s_%03d_%s.ltopo", ts, seq, reasonClean)
 		dstPath = filepath.Join(projDir, filename)
 	}
 
-	if err := copyFileAtomic(srcPath, dstPath); err != nil {
-		return nil, fmt.Errorf("写入备份文件失败: %w", err)
+	if err := s.projMgr.SnapshotProject(projectID, dstPath); err != nil {
+		return nil, fmt.Errorf("创建工程安全快照失败，已中止备份: %w", err)
 	}
-	pruneProjectBackups(projDir, maxBackupsPerProject)
-
-	info, _ := os.Stat(dstPath)
-	var sz int64
-	if info != nil {
-		sz = info.Size()
+	info, err := os.Stat(dstPath)
+	if err != nil {
+		return nil, fmt.Errorf("验证新快照文件失败: %w", err)
+	}
+	if !info.Mode().IsRegular() || info.Size() == 0 {
+		return nil, fmt.Errorf("新快照文件不可用: %s", dstPath)
 	}
 	logger.Info("backup_svc", "Created backup proj=%s file=%s reason=%s", projectID, filename, reasonClean)
-	return &model.BackupItem{
+	item := &model.BackupItem{
 		ID:        filename,
 		ProjectID: projectID,
 		Filename:  filename,
 		Reason:    reasonClean,
-		SizeBytes: sz,
+		SizeBytes: info.Size(),
 		CreatedAt: time.Now().Format("2006-01-02 15:04:05"),
-	}, nil
+	}
+	prune := s.prune
+	if prune == nil {
+		prune = pruneProjectBackups
+	}
+	if err := prune(projDir, maxBackupsPerProject, filename); err != nil {
+		return item, &BackupPruneWarning{Backup: item, Err: err}
+	}
+	return item, nil
 }
 
-// ArchiveDeletedProject saves a final snapshot to backups/_deleted_projects/ before deleting a project.
-func (s *BackupService) ArchiveDeletedProject(projectID, srcPath string) {
-	if s.backupsDir == "" || srcPath == "" {
-		return
-	}
-	if _, err := os.Stat(srcPath); err != nil {
-		return
+// ArchiveDeletedProject saves a final snapshot and retains the project's existing
+// backup history. Failure must abort deletion instead of silently losing recovery data.
+func (s *BackupService) ArchiveDeletedProject(projectID, srcPath string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.archiveDeletedProjectLocked(projectID, srcPath)
+}
+
+func (s *BackupService) archiveDeletedProjectLocked(projectID, srcPath string) error {
+	if s.backupsDir == "" {
+		return fmt.Errorf("未配置备份目录，已中止删除工程")
 	}
 	dir := filepath.Join(s.backupsDir, "_deleted_projects")
 	if err := os.MkdirAll(dir, 0755); err != nil {
-		return
+		return err
 	}
-	dst := filepath.Join(dir, fmt.Sprintf("%s_%s.ltopo", filepath.Base(projectID), time.Now().Format("20060102_150405")))
-	if err := copyFileAtomic(srcPath, dst); err != nil {
-		logger.Warn("backup_svc", "Archive deleted project %s failed: %v", projectID, err)
+	dst := filepath.Join(dir, fmt.Sprintf("%s_%s.ltopo", filepath.Base(projectID), time.Now().Format("20060102_150405.000000000")))
+	if err := database.SnapshotSQLiteFile(srcPath, dst); err != nil {
+		return fmt.Errorf("归档已删除工程失败: %w", err)
 	}
-	_ = os.RemoveAll(filepath.Join(s.backupsDir, filepath.Base(projectID)))
+	return nil
 }
 
 // BackupAllOpenProjects creates backups for every currently active/open project (used on graceful shutdown).
@@ -167,70 +191,85 @@ func (s *BackupService) ListBackups(projectID string) ([]model.BackupItem, error
 	return items, nil
 }
 
-// RestoreBackup saves a pre_restore snapshot, safely closes the live DB, replaces the .ltopo file, and reloads it.
+// RestoreBackup stages and validates a backup before touching the live project.
+// The original file is retained until the registry transaction commits, allowing
+// any SQL failure to restore the original project and registry together.
 func (s *BackupService) RestoreBackup(projectID, backupID string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	safeID := filepath.Base(strings.TrimSpace(backupID))
-	if safeID == "" || safeID == "." || safeID == ".." || safeID != backupID || !strings.HasSuffix(safeID, ".ltopo") {
-		return fmt.Errorf("无效的备份文件名")
+	backupPath, err := s.ResolveBackupPath(projectID, backupID)
+	if err != nil {
+		return err
 	}
-
 	livePath, err := s.projMgr.ResolveProjectDBPath(projectID)
 	if err != nil {
 		return err
 	}
-	backupPath := filepath.Join(s.backupsDir, filepath.Base(projectID), safeID)
-	if err := validateBackupSQLiteIntegrity(backupPath); err != nil {
+	stageDir, err := os.MkdirTemp(filepath.Dir(livePath), ".restore-*")
+	if err != nil {
 		return err
 	}
-
-	// Stage backup into sibling temp file first so interrupted copies never corrupt the live .ltopo
-	tmpPath := livePath + ".restore.tmp"
-	if err := copyFileAtomic(backupPath, tmpPath); err != nil {
-		_ = os.Remove(tmpPath)
+	defer os.RemoveAll(stageDir)
+	tmpPath := filepath.Join(stageDir, "staged.ltopo")
+	if err := database.SnapshotSQLiteFile(backupPath, tmpPath); err != nil {
 		return fmt.Errorf("暂存待恢复备份文件失败: %w", err)
 	}
-
-	// Save safety snapshot before overwriting live project DB (fail fast if snapshot cannot be taken)
-	if _, err := s.createBackupLocked(projectID, "pre_restore"); err != nil {
-		_ = os.Remove(tmpPath)
-		return fmt.Errorf("恢复前创建安全保护快照失败，已中止覆盖: %w", err)
-	}
-
-	// Close the live handle and replace the file while holding the project manager lock,
-	// so a concurrent GetProjectDB cannot re-open the .ltopo between close and rename
-	// (open handles make os.Rename fail on Windows and leave the project closed with the old DB).
-	if err := s.projMgr.SwapProjectFile(projectID, func() error {
-		for _, suffix := range []string{"-wal", "-shm"} {
-			_ = os.Remove(livePath + suffix)
-		}
-		if err := os.Rename(tmpPath, livePath); err != nil {
-			return fmt.Errorf("原子替换工程文件失败: %w", err)
-		}
-		return nil
-	}); err != nil {
-		_ = os.Remove(tmpPath)
+	if err := validateBackupSQLiteIntegrity(tmpPath); err != nil {
 		return err
 	}
-
-	pdb, err := s.projMgr.GetProjectDB(projectID)
+	staged, err := database.OpenAndMigrateProjectFile(tmpPath)
 	if err != nil {
-		return fmt.Errorf("重新加载已恢复的项目失败: %w", err)
+		return fmt.Errorf("迁移待恢复备份失败: %w", err)
 	}
-	meta := readProjectMeta(pdb)
-	if meta.Name != "" {
-		now := time.Now().Format("2006-01-02 15:04:05")
-		if _, regErr := s.globalDB.Exec(`
-			UPDATE projects_registry SET name=?, project_code=?, customer=?, author=?, version=?, description=?, updated_at=?
-			WHERE id=?
-		`, meta.Name, meta.ProjectCode, meta.Customer, meta.Author, emptyFallback(meta.Version, "v1.0"), meta.Description, now, projectID); regErr != nil {
-			logger.Warn("backup_svc", "Restore proj=%s succeeded but registry metadata sync failed: %v", projectID, regErr)
-			return fmt.Errorf("工程文件已恢复，但同步工程注册表元数据失败，项目列表显示的名称/编号可能滞后: %w", regErr)
+	meta, metaErr := readProjectMetaChecked(staged)
+	if metaErr == nil && meta.Name == "" {
+		metaErr = s.globalDB.QueryRow(`SELECT name, project_code, customer, author, version, description FROM projects_registry WHERE id = ?`, projectID).
+			Scan(&meta.Name, &meta.ProjectCode, &meta.Customer, &meta.Author, &meta.Version, &meta.Description)
+	}
+	meta.ID = projectID
+	meta.Version = emptyFallback(meta.Version, "v1.0")
+	if metaErr == nil {
+		metaErr = writeProjectMeta(staged, &meta)
+	}
+	if err := errors.Join(metaErr, database.CheckpointDB(staged), staged.Close()); err != nil {
+		return fmt.Errorf("读取或初始化待恢复工程元数据失败: %w", err)
+	}
+	var maintenanceWarning error
+	if item, err := s.createBackupLocked(projectID, "pre_restore"); err != nil {
+		var warning *BackupPruneWarning
+		if item == nil || !errors.As(err, &warning) {
+			return fmt.Errorf("恢复前创建安全保护快照失败，已中止覆盖: %w", err)
+		}
+		maintenanceWarning = err
+	}
+
+	err = s.projMgr.SwapProjectFile(projectID, func() error {
+		return runProjectFileOperation(s.globalDB, projectID, "replace", livePath, tmpPath, s.fileOperationHook, func(tx *sql.Tx) error {
+			result, err := tx.Exec("UPDATE projects_registry SET name=?, project_code=?, customer=?, author=?, version=?, description=?, updated_at=? WHERE id=?",
+				meta.Name, meta.ProjectCode, meta.Customer, meta.Author, meta.Version, meta.Description, time.Now().Format("2006-01-02 15:04:05"), projectID)
+			if err != nil {
+				return fmt.Errorf("同步工程注册表失败: %w", err)
+			}
+			if n, err := result.RowsAffected(); err != nil || n != 1 {
+				return errors.Join(err, fmt.Errorf("同步工程注册表失败 (更新行数=%d)", n))
+			}
+			return nil
+		})
+	})
+	if err != nil {
+		return err
+	}
+	logger.Info("backup_svc", "Restored backup proj=%s from=%s", projectID, backupID)
+	return maintenanceWarning
+}
+
+func removeSQLiteSidecars(path string) error {
+	for _, suffix := range []string{"-wal", "-shm"} {
+		if err := os.Remove(path + suffix); err != nil && !os.IsNotExist(err) {
+			return fmt.Errorf("清理工程 SQLite 附属文件失败: %w", err)
 		}
 	}
-	logger.Info("backup_svc", "Restored backup proj=%s from=%s", projectID, safeID)
 	return nil
 }
 
@@ -303,35 +342,53 @@ type recycleInterfaceRow struct {
 }
 
 type recycleLinkSnapshot struct {
-	ID             string   `json:"id"`
-	SrcDeviceID    string   `json:"src_device_id"`
-	SrcInterfaceID string   `json:"src_interface_id"`
-	DstDeviceID    string   `json:"dst_device_id"`
-	DstInterfaceID string   `json:"dst_interface_id"`
-	PartCategory   string   `json:"part_category"`
-	SrcOpticType   string   `json:"src_optic_type"`
-	DstOpticType   string   `json:"dst_optic_type"`
-	FiberType      string   `json:"fiber_type"`
-	CableLength    *float64 `json:"cable_length"`
-	LinkGroup      string   `json:"link_group"`
-	LinkUsage      string   `json:"link_usage"`
-	SpaceType      string   `json:"space_type"`
-	IsCrossRoom    string   `json:"is_cross_room"`
-	IsCrossCabinet string   `json:"is_cross_cabinet"`
-	Remark         string   `json:"remark"`
-	CreatedAt      string   `json:"created_at"`
-	UpdatedAt      string   `json:"updated_at"`
-	SrcHostname    string   `json:"src_hostname"`
-	SrcPortName    string   `json:"src_port_name"`
-	DstHostname    string   `json:"dst_hostname"`
-	DstPortName    string   `json:"dst_port_name"`
+	ID                string                       `json:"id"`
+	SrcDeviceID       string                       `json:"src_device_id"`
+	SrcInterfaceID    string                       `json:"src_interface_id"`
+	DstDeviceID       string                       `json:"dst_device_id"`
+	DstInterfaceID    string                       `json:"dst_interface_id"`
+	PartCategory      string                       `json:"part_category"`
+	SrcOpticType      string                       `json:"src_optic_type"`
+	DstOpticType      string                       `json:"dst_optic_type"`
+	FiberType         string                       `json:"fiber_type"`
+	CableLength       *float64                     `json:"cable_length"`
+	LinkGroup         string                       `json:"link_group"`
+	LinkUsage         string                       `json:"link_usage"`
+	SpaceType         string                       `json:"space_type"`
+	IsCrossRoom       string                       `json:"is_cross_room"`
+	IsCrossCabinet    string                       `json:"is_cross_cabinet"`
+	Remark            string                       `json:"remark"`
+	CreatedAt         string                       `json:"created_at"`
+	UpdatedAt         string                       `json:"updated_at"`
+	SrcHostname       string                       `json:"src_hostname"`
+	SrcPortName       string                       `json:"src_port_name"`
+	DstHostname       string                       `json:"dst_hostname"`
+	DstPortName       string                       `json:"dst_port_name"`
+	MediaConfirmation *model.LinkMediaConfirmation `json:"media_confirmation,omitempty"`
 }
 
 type recycleDeviceSnapshot struct {
-	Device     recycleDeviceRow        `json:"device"`
-	Cards      []recycleChassisCardRow `json:"cards"`
-	Interfaces []recycleInterfaceRow   `json:"interfaces"`
-	Links      []recycleLinkSnapshot   `json:"links"`
+	Device     recycleDeviceRow         `json:"device"`
+	Cards      []recycleChassisCardRow  `json:"cards"`
+	Interfaces []recycleInterfaceRow    `json:"interfaces"`
+	Links      []recycleLinkSnapshot    `json:"links"`
+	VisualRefs *recycleDeviceVisualRefs `json:"visual_refs,omitempty"`
+}
+
+// enrichRecycleLinkSnapshotTx captures current placement and explicit evidence;
+// cached derived columns and a remark alone are never restoration authority.
+func enrichRecycleLinkSnapshotTx(tx *sql.Tx, lk *recycleLinkSnapshot) error {
+	var sr, sm, sc, dr, dm, dc string
+	if err := tx.QueryRow("SELECT s.region,s.room,s.cabinet,d.region,d.room,d.cabinet FROM project_devices s JOIN project_devices d ON d.id=? WHERE s.id=?", lk.DstDeviceID, lk.SrcDeviceID).Scan(&sr, &sm, &sc, &dr, &dm, &dc); err != nil {
+		return fmt.Errorf("读取连线 [%s] 实时位置失败: %w", lk.ID, err)
+	}
+	lk.SpaceType, lk.IsCrossRoom, lk.IsCrossCabinet = ComputeSpaceClassification(sr, sm, sc, dr, dm, dc)
+	var err error
+	lk.MediaConfirmation, err = LoadLinkMediaConfirmation(tx, lk.ID)
+	if err != nil {
+		return fmt.Errorf("保存连线 [%s] 人工确认证据失败: %w", lk.ID, err)
+	}
+	return nil
 }
 
 // SnapshotDeviceToRecycleBinTx captures full device + cards + interfaces + attached links before deletion.
@@ -370,7 +427,11 @@ func SnapshotDeviceToRecycleBinDetailTx(tx *sql.Tx, deviceID, batchID string) (s
 		d.UStart = &v
 	}
 
-	snap := recycleDeviceSnapshot{Device: d}
+	visualRefs, err := captureRecycleVisualRefsTx(tx, deviceID)
+	if err != nil {
+		return "", "", 0, fmt.Errorf("保存设备视觉引用快照失败: %w", err)
+	}
+	snap := recycleDeviceSnapshot{Device: d, VisualRefs: visualRefs}
 
 	cRows, err := tx.Query(`SELECT id, device_id, slot_no, card_template_id, card_model, port_groups_json FROM device_chassis_cards WHERE device_id = ?`, deviceID)
 	if err != nil {
@@ -383,6 +444,10 @@ func SnapshotDeviceToRecycleBinDetailTx(tx *sql.Tx, deviceID, batchID string) (s
 			return "", "", 0, err
 		}
 		snap.Cards = append(snap.Cards, c)
+	}
+	if err := cRows.Err(); err != nil {
+		cRows.Close()
+		return "", "", 0, err
 	}
 	cRows.Close()
 
@@ -404,6 +469,10 @@ func SnapshotDeviceToRecycleBinDetailTx(tx *sql.Tx, deviceID, batchID string) (s
 			return "", "", 0, err
 		}
 		snap.Interfaces = append(snap.Interfaces, it)
+	}
+	if err := iRows.Err(); err != nil {
+		iRows.Close()
+		return "", "", 0, err
 	}
 	iRows.Close()
 
@@ -442,9 +511,19 @@ func SnapshotDeviceToRecycleBinDetailTx(tx *sql.Tx, deviceID, batchID string) (s
 		}
 		snap.Links = append(snap.Links, lk)
 	}
+	if err := lRows.Err(); err != nil {
+		lRows.Close()
+		return "", "", 0, err
+	}
 	lRows.Close()
+	for i := range snap.Links {
+		if err := enrichRecycleLinkSnapshotTx(tx, &snap.Links[i]); err != nil { return "", "", 0, err }
+	}
 
-	payload, _ := json.Marshal(snap)
+	payload, err := json.Marshal(snap)
+	if err != nil {
+		return "", "", 0, err
+	}
 	recID := "rb_" + strings.ReplaceAll(uuid.NewString()[:12], "-", "")
 	now := time.Now().Format("2006-01-02 15:04:05")
 	summary := fmt.Sprintf("%s | %d 个端口 | 关联 %d 条连线", d.Model, len(snap.Interfaces), len(snap.Links))
@@ -502,8 +581,12 @@ func SnapshotLinkToRecycleBinDetailTx(tx *sql.Tx, linkID, batchID string) (strin
 		v := cl.Float64
 		lk.CableLength = &v
 	}
+	if err := enrichRecycleLinkSnapshotTx(tx, &lk); err != nil { return "", "", err }
 
-	payload, _ := json.Marshal(lk)
+	payload, err := json.Marshal(lk)
+	if err != nil {
+		return "", "", err
+	}
 	recID := "rb_" + strings.ReplaceAll(uuid.NewString()[:12], "-", "")
 	now := time.Now().Format("2006-01-02 15:04:05")
 	title := fmt.Sprintf("%s(%s) ↔ %s(%s)", lk.SrcHostname, lk.SrcPortName, lk.DstHostname, lk.DstPortName)
@@ -646,6 +729,8 @@ func (s *BackupService) ListRecycleBin(projectID string) ([]model.RecycleBinItem
 
 // RestoreRecycleBinItem restores a deleted device (and any still-free links) or a deleted link.
 func (s *BackupService) RestoreRecycleBinItem(projectID, itemID string) (*model.RestoreRecycleResult, error) {
+	opticMap, fiberMap, err := NewDeviceCenterService(s.globalDB).GetMediaDicts()
+	if err != nil { return nil,fmt.Errorf("读取回收恢复介质字典失败: %w",err) }
 	pdb, err := s.projMgr.GetProjectDB(projectID)
 	if err != nil {
 		return nil, err
@@ -718,12 +803,22 @@ func (s *BackupService) RestoreRecycleBinItem(projectID, itemID string) (*model.
 				return nil, err
 			}
 		}
+		if err := restoreRecycleVisualRefsTx(tx, d.ID, snap.VisualRefs); err != nil {
+			return nil, fmt.Errorf("恢复设备视觉引用失败: %w", err)
+		}
 		for _, lk := range snap.Links {
-			ok, reason := tryRestoreLinkTx(tx, lk, now)
-			if ok {
-				res.RestoredLinks++
-				_, _ = tx.Exec(`DELETE FROM recycle_bin_items WHERE item_type = 'link' AND entity_id = ?`, lk.ID)
-			} else if reason != "" {
+			restored, reason, err := tryRestoreLinkTx(tx, lk, now, opticMap, fiberMap)
+			if err != nil {
+				return nil, err
+			}
+			if reason == "" {
+				if restored {
+					res.RestoredLinks++
+				}
+				if err := clearMatchingRecycleLinksTx(tx, lk); err != nil {
+					return nil, err
+				}
+			} else {
 				res.SkippedLinks = append(res.SkippedLinks, reason)
 				skippedSnaps = append(skippedSnaps, lk)
 			}
@@ -741,12 +836,22 @@ func (s *BackupService) RestoreRecycleBinItem(projectID, itemID string) (*model.
 			return nil, fmt.Errorf("解析连线回收站快照失败: %w", err)
 		}
 		now := time.Now().Format("2006-01-02 15:04:05")
-		ok, reason := tryRestoreLinkTx(tx, lk, now)
-		if !ok {
+		restored, reason, err := tryRestoreLinkTx(tx, lk, now, opticMap, fiberMap)
+		if err != nil {
+			return nil, err
+		}
+		if reason != "" {
 			return nil, fmt.Errorf("无法恢复连线：%s", reason)
 		}
-		res.RestoredLinks = 1
-		res.Message = fmt.Sprintf("已恢复连线 %s(%s) ↔ %s(%s)", lk.SrcHostname, lk.SrcPortName, lk.DstHostname, lk.DstPortName)
+		if restored {
+			res.RestoredLinks = 1
+			res.Message = fmt.Sprintf("已恢复连线 %s(%s) ↔ %s(%s)", lk.SrcHostname, lk.SrcPortName, lk.DstHostname, lk.DstPortName)
+		} else {
+			res.Message = "连线已存在，已清理重复的回收站快照"
+		}
+		if err := clearMatchingRecycleLinksTx(tx, lk); err != nil {
+			return nil, err
+		}
 
 	default:
 		return nil, fmt.Errorf("不支持的回收站类型: %s", itemType)
@@ -758,19 +863,16 @@ func (s *BackupService) RestoreRecycleBinItem(projectID, itemID string) (*model.
 	if len(skippedSnaps) > 0 {
 		nowStr := time.Now().Format("2006-01-02 15:04:05")
 		for _, sk := range skippedSnaps {
-			skJSON, _ := json.Marshal(sk)
-			rbID := "rb_" + strings.ReplaceAll(uuid.NewString()[:12], "-", "")
-			title := fmt.Sprintf("%s:%s ↔ %s:%s", sk.SrcHostname, sk.SrcPortName, sk.DstHostname, sk.DstPortName)
-			summary := fmt.Sprintf("%s | %s (恢复设备时端口冲突保留)", UsageDisplayLabel(sk.LinkUsage), emptyFallback(sk.FiberType, sk.PartCategory))
-			if _, err := tx.Exec(`
-				INSERT INTO recycle_bin_items (id, item_type, entity_id, batch_id, title, summary, payload_json, deleted_at)
-				VALUES (?, 'link', ?, '', ?, ?, ?, ?)
-			`, rbID, sk.ID, title, summary, string(skJSON), nowStr); err != nil {
+			if err := preserveRecycleLinkTx(tx, sk, nowStr); err != nil {
 				return nil, err
 			}
 		}
 	}
-	if err := EnsureProjectCabinetsMaterializedTx(tx, GetProjectDefaultRackU(tx)); err != nil {
+	defaultRackU, err := GetProjectDefaultRackU(tx)
+	if err != nil {
+		return nil, err
+	}
+	if err := EnsureProjectCabinetsMaterializedTx(tx, defaultRackU); err != nil {
 		return nil, err
 	}
 	if _, err := RecalculateAllLinksSpaceTx(tx, time.Now().Format("2006-01-02 15:04:05")); err != nil {
@@ -786,6 +888,8 @@ func (s *BackupService) RestoreRecycleBinItem(projectID, itemID string) (*model.
 // RestoreRecycleBatch performs two-phase transactional restoration for a recycle bin batch:
 // Phase A restores all devices/cards/interfaces first; Phase B deduplicates and restores all links.
 func (s *BackupService) RestoreRecycleBatch(projectID, batchID string) (*model.RestoreRecycleResult, error) {
+	opticMap, fiberMap, err := NewDeviceCenterService(s.globalDB).GetMediaDicts()
+	if err != nil { return nil,fmt.Errorf("读取回收恢复介质字典失败: %w",err) }
 	cleanBatch := strings.TrimSpace(batchID)
 	if cleanBatch == "" {
 		return nil, fmt.Errorf("批次编号不能为空")
@@ -838,17 +942,22 @@ func (s *BackupService) RestoreRecycleBatch(projectID, batchID string) (*model.R
 	}
 
 	var pendingLinks []recycleLinkSnapshot
-	seenLinkKeys := make(map[string]bool)
-	appendUniqueLink := func(lk recycleLinkSnapshot) {
+	var pendingVisualRefs []recycleDeviceSnapshot
+	seenLinkKeys := make(map[string]recycleLinkSnapshot)
+	appendUniqueLink := func(lk recycleLinkSnapshot) error {
 		key := lk.ID
 		if key == "" {
-			key = lk.SrcInterfaceID + "::" + lk.DstInterfaceID
+			return fmt.Errorf("连线回收站快照缺少编号")
 		}
-		if seenLinkKeys[key] {
-			return
+		if prior, exists := seenLinkKeys[key]; exists {
+			if !reflect.DeepEqual(prior, lk) {
+				return fmt.Errorf("批次包含相同编号且端点不同或内容/证据不同的连线快照: %s", key)
+			}
+			return nil
 		}
-		seenLinkKeys[key] = true
+		seenLinkKeys[key] = lk
 		pendingLinks = append(pendingLinks, lk)
+		return nil
 	}
 
 	// Phase A: Restore all devices, chassis linecards, and interfaces first
@@ -897,35 +1006,57 @@ func (s *BackupService) RestoreRecycleBatch(projectID, batchID string) (*model.R
 					return nil, err
 				}
 			}
+			pendingVisualRefs = append(pendingVisualRefs, snap)
 			res.RestoredDevices++
 			for _, lk := range snap.Links {
-				appendUniqueLink(lk)
+				if err := appendUniqueLink(lk); err != nil {
+					return nil, err
+				}
 			}
 		case "link":
 			var lk recycleLinkSnapshot
 			if err := json.Unmarshal([]byte(ent.payloadJSON), &lk); err != nil {
 				return nil, fmt.Errorf("解析连线回收站快照失败: %w", err)
 			}
-			appendUniqueLink(lk)
+			if err := appendUniqueLink(lk); err != nil {
+				return nil, err
+			}
 		default:
 			return nil, fmt.Errorf("不支持的回收站类型: %s", ent.itemType)
 		}
 	}
 
+	// Restore visual references only after every device exists again; the helper
+	// compares current visual state before filling references removed by deletion.
+	for _, snap := range pendingVisualRefs {
+		if err := restoreRecycleVisualRefsTx(tx, snap.Device.ID, snap.VisualRefs); err != nil {
+			return nil, fmt.Errorf("恢复设备 [%s] 视觉引用失败: %w", snap.Device.Hostname, err)
+		}
+	}
+
 	// Phase B: Deduplicated restoration of all attached links across the batch
 	var skippedSnaps []recycleLinkSnapshot
+	handledLinks := 0
 	for _, lk := range pendingLinks {
-		ok, reason := tryRestoreLinkTx(tx, lk, now)
-		if ok {
-			res.RestoredLinks++
-			_, _ = tx.Exec(`DELETE FROM recycle_bin_items WHERE item_type = 'link' AND entity_id = ?`, lk.ID)
-		} else if reason != "" {
+		restored, reason, err := tryRestoreLinkTx(tx, lk, now, opticMap, fiberMap)
+		if err != nil {
+			return nil, err
+		}
+		if reason == "" {
+			handledLinks++
+			if restored {
+				res.RestoredLinks++
+			}
+			if err := clearMatchingRecycleLinksTx(tx, lk); err != nil {
+				return nil, err
+			}
+		} else {
 			res.SkippedLinks = append(res.SkippedLinks, reason)
 			skippedSnaps = append(skippedSnaps, lk)
 		}
 	}
 
-	if res.RestoredDevices == 0 && len(pendingLinks) > 0 && res.RestoredLinks == 0 {
+	if res.RestoredDevices == 0 && len(pendingLinks) > 0 && handledLinks == 0 {
 		return nil, fmt.Errorf("整批连线恢复失败：%s", strings.Join(res.SkippedLinks, "；"))
 	}
 
@@ -933,19 +1064,16 @@ func (s *BackupService) RestoreRecycleBatch(projectID, batchID string) (*model.R
 		return nil, err
 	}
 	for _, sk := range skippedSnaps {
-		skJSON, _ := json.Marshal(sk)
-		rbID := "rb_" + strings.ReplaceAll(uuid.NewString()[:12], "-", "")
-		title := fmt.Sprintf("%s:%s ↔ %s:%s", sk.SrcHostname, sk.SrcPortName, sk.DstHostname, sk.DstPortName)
-		summary := fmt.Sprintf("%s | %s (整批恢复时端口冲突保留)", UsageDisplayLabel(sk.LinkUsage), emptyFallback(sk.FiberType, sk.PartCategory))
-		if _, err := tx.Exec(`
-			INSERT INTO recycle_bin_items (id, item_type, entity_id, batch_id, title, summary, payload_json, deleted_at)
-			VALUES (?, 'link', ?, '', ?, ?, ?, ?)
-		`, rbID, sk.ID, title, summary, string(skJSON), now); err != nil {
+		if err := preserveRecycleLinkTx(tx, sk, now); err != nil {
 			return nil, err
 		}
 	}
 
-	if err := EnsureProjectCabinetsMaterializedTx(tx, GetProjectDefaultRackU(tx)); err != nil {
+	defaultRackU, err := GetProjectDefaultRackU(tx)
+	if err != nil {
+		return nil, err
+	}
+	if err := EnsureProjectCabinetsMaterializedTx(tx, defaultRackU); err != nil {
 		return nil, err
 	}
 	if _, err := RecalculateAllLinksSpaceTx(tx, now); err != nil {
@@ -1002,94 +1130,256 @@ func (s *BackupService) EmptyRecycleBin(projectID string) error {
 	if err := pdb.QueryRow(`SELECT COUNT(*) FROM recycle_bin_items`).Scan(&cnt); err != nil {
 		return err
 	}
+	var maintenanceWarning error
 	if cnt > 0 && s.backupsDir != "" {
-		if _, bErr := s.CreateBackup(projectID, "before_empty_recycle"); bErr != nil {
-			return fmt.Errorf("清空回收站前创建保护备份失败: %w", bErr)
+		if item, bErr := s.CreateBackup(projectID, "before_empty_recycle"); bErr != nil {
+			var warning *BackupPruneWarning
+			if item == nil || !errors.As(bErr, &warning) {
+				return fmt.Errorf("清空回收站前创建保护备份失败: %w", bErr)
+			}
+			maintenanceWarning = bErr
 		}
 	}
-	_, err = pdb.Exec(`DELETE FROM recycle_bin_items`)
+	if _, err = pdb.Exec(`DELETE FROM recycle_bin_items`); err != nil { return err }
+	return maintenanceWarning
+}
+
+// matchingRecycleLinksTx refuses to discard a conflicting historical snapshot
+// merely because its entity ID matches the one being restored.
+func matchingRecycleLinksTx(tx *sql.Tx, lk recycleLinkSnapshot) (bool, error) {
+	rows, err := tx.Query(`SELECT payload_json FROM recycle_bin_items WHERE item_type='link' AND entity_id=?`, lk.ID)
+	if err != nil {
+		return false, err
+	}
+	defer rows.Close()
+	exists := false
+	for rows.Next() {
+		var payload string
+		if err := rows.Scan(&payload); err != nil {
+			return false, err
+		}
+		var prior recycleLinkSnapshot
+		if err := json.Unmarshal([]byte(payload), &prior); err != nil {
+			return false, fmt.Errorf("读取已有连线回收站快照失败: %w", err)
+		}
+		if !reflect.DeepEqual(prior, lk) {
+			return false, fmt.Errorf("回收站包含相同编号且端点不同或内容/证据不同的连线快照: %s", lk.ID)
+		}
+		exists = true
+	}
+	return exists, rows.Err()
+}
+
+func clearMatchingRecycleLinksTx(tx *sql.Tx, lk recycleLinkSnapshot) error {
+	if _, err := matchingRecycleLinksTx(tx, lk); err != nil {
+		return err
+	}
+	_, err := tx.Exec(`DELETE FROM recycle_bin_items WHERE item_type='link' AND entity_id=?`, lk.ID)
 	return err
 }
 
-func tryRestoreLinkTx(tx *sql.Tx, lk recycleLinkSnapshot, now string) (bool, string) {
-	var srcOcc, dstOcc sql.NullString
-	err1 := tx.QueryRow(`SELECT occupied_link_id FROM device_interfaces WHERE id = ? AND device_id = ?`, lk.SrcInterfaceID, lk.SrcDeviceID).Scan(&srcOcc)
-	if err1 != nil {
-		return false, fmt.Sprintf("%s:%s 接口已不存在", lk.SrcHostname, lk.SrcPortName)
+// preserveRecycleLinkTx avoids creating another independent snapshot when the
+// same link is already retained by a different device's deletion.
+func preserveRecycleLinkTx(tx *sql.Tx, lk recycleLinkSnapshot, now string) error {
+	exists, err := matchingRecycleLinksTx(tx, lk)
+	if err != nil {
+		return err
 	}
-	err2 := tx.QueryRow(`SELECT occupied_link_id FROM device_interfaces WHERE id = ? AND device_id = ?`, lk.DstInterfaceID, lk.DstDeviceID).Scan(&dstOcc)
-	if err2 != nil {
-		return false, fmt.Sprintf("%s:%s 接口已不存在", lk.DstHostname, lk.DstPortName)
+	if exists {
+		return nil
 	}
-	if srcOcc.Valid && srcOcc.String != "" {
-		return false, fmt.Sprintf("%s:%s 已被其他连线占用", lk.SrcHostname, lk.SrcPortName)
+	payload, err := json.Marshal(lk)
+	if err != nil {
+		return err
 	}
-	if dstOcc.Valid && dstOcc.String != "" {
-		return false, fmt.Sprintf("%s:%s 已被其他连线占用", lk.DstHostname, lk.DstPortName)
-	}
-
-	var existingID int
-	_ = tx.QueryRow(`SELECT COUNT(*) FROM project_links WHERE id = ?`, lk.ID).Scan(&existingID)
-	linkID := lk.ID
-	if existingID > 0 {
-		linkID = "lnk_" + strings.ReplaceAll(uuid.NewString()[:12], "-", "")
-	}
-
-	if _, err := tx.Exec(`
-		INSERT INTO project_links (
-			id, src_device_id, src_interface_id, dst_device_id, dst_interface_id,
-			part_category, src_optic_type, dst_optic_type, fiber_type, cable_length,
-			link_group, link_usage, space_type, is_cross_room, is_cross_cabinet,
-			remark, created_at, updated_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-	`, linkID, lk.SrcDeviceID, lk.SrcInterfaceID, lk.DstDeviceID, lk.DstInterfaceID,
-		lk.PartCategory, lk.SrcOpticType, lk.DstOpticType, lk.FiberType, lk.CableLength,
-		lk.LinkGroup, lk.LinkUsage, lk.SpaceType, lk.IsCrossRoom, lk.IsCrossCabinet,
-		lk.Remark, lk.CreatedAt, now); err != nil {
-		return false, err.Error()
-	}
-	if _, err := tx.Exec(`UPDATE device_interfaces SET occupied_link_id = ? WHERE id IN (?, ?)`,
-		linkID, lk.SrcInterfaceID, lk.DstInterfaceID); err != nil {
-		return false, err.Error()
-	}
-	return true, ""
+	rbID := "rb_" + strings.ReplaceAll(uuid.NewString()[:12], "-", "")
+	title := fmt.Sprintf("%s:%s ↔ %s:%s", lk.SrcHostname, lk.SrcPortName, lk.DstHostname, lk.DstPortName)
+	summary := fmt.Sprintf("%s | %s (端口冲突保留)", UsageDisplayLabel(lk.LinkUsage), emptyFallback(lk.FiberType, lk.PartCategory))
+	_, err = tx.Exec(`INSERT INTO recycle_bin_items (id, item_type, entity_id, batch_id, title, summary, payload_json, deleted_at)
+		VALUES (?, 'link', ?, '', ?, ?, ?, ?)`, rbID, lk.ID, title, summary, string(payload), now)
+	return err
 }
 
-func pruneProjectBackups(projDir string, keep int) {
-	if keep <= 0 {
-		return
+func sameRecycleLinkEndpoints(a, b recycleLinkSnapshot) bool {
+	// Confirmation fingerprints are directional. A reverse link is not the
+	// same persisted identity for idempotent restoration.
+	return a.SrcDeviceID == b.SrcDeviceID && a.SrcInterfaceID == b.SrcInterfaceID && a.DstDeviceID == b.DstDeviceID && a.DstInterfaceID == b.DstInterfaceID
+}
+
+// tryRestoreLinkTx distinguishes expected conflicts from SQL failures. A false
+// restored result with no reason means the same link already exists (idempotent).
+func tryRestoreLinkTx(tx *sql.Tx, lk recycleLinkSnapshot, now string, opticMap map[string]model.OpticModuleDict, fiberMap map[string]model.FiberTypeDict) (restored bool, reason string, err error) {
+	if lk.ID == "" || lk.SrcInterfaceID == lk.DstInterfaceID {
+		return false, "连线快照缺少编号或两端使用同一端口", nil
 	}
-	entries, err := os.ReadDir(projDir)
+	var srcDevice, srcInterface, dstDevice, dstInterface string
+	err = tx.QueryRow(`SELECT src_device_id, src_interface_id, dst_device_id, dst_interface_id FROM project_links WHERE id = ?`, lk.ID).
+		Scan(&srcDevice, &srcInterface, &dstDevice, &dstInterface)
+	exists := err == nil
+	if err != nil && err != sql.ErrNoRows {
+		return false, "", fmt.Errorf("检查已恢复连线失败: %w", err)
+	}
+	if exists && !sameRecycleLinkEndpoints(recycleLinkSnapshot{SrcDeviceID: srcDevice, SrcInterfaceID: srcInterface, DstDeviceID: dstDevice, DstInterfaceID: dstInterface}, lk) {
+		return false, "相同编号的连线已存在且端点不同", nil
+	}
+	var srcOcc, dstOcc sql.NullString
+	if err := tx.QueryRow(`SELECT occupied_link_id FROM device_interfaces WHERE id = ? AND device_id = ?`, lk.SrcInterfaceID, lk.SrcDeviceID).Scan(&srcOcc); err != nil {
+		if err == sql.ErrNoRows {
+			return false, fmt.Sprintf("%s:%s 接口已不存在", lk.SrcHostname, lk.SrcPortName), nil
+		}
+		return false, "", fmt.Errorf("读取源接口占用失败: %w", err)
+	}
+	if err := tx.QueryRow(`SELECT occupied_link_id FROM device_interfaces WHERE id = ? AND device_id = ?`, lk.DstInterfaceID, lk.DstDeviceID).Scan(&dstOcc); err != nil {
+		if err == sql.ErrNoRows {
+			return false, fmt.Sprintf("%s:%s 接口已不存在", lk.DstHostname, lk.DstPortName), nil
+		}
+		return false, "", fmt.Errorf("读取目标接口占用失败: %w", err)
+	}
+	if srcOcc.Valid && srcOcc.String != "" && srcOcc.String != lk.ID {
+		return false, fmt.Sprintf("%s:%s 已被其他连线占用", lk.SrcHostname, lk.SrcPortName), nil
+	}
+	if dstOcc.Valid && dstOcc.String != "" && dstOcc.String != lk.ID {
+		return false, fmt.Sprintf("%s:%s 已被其他连线占用", lk.DstHostname, lk.DstPortName), nil
+	}
+	// Check both endpoint columns; old/stale occupied_link_id markers must not
+	// allow an interface already used as the opposite endpoint to be reused.
+	var conflicts int
+	if err := tx.QueryRow(`SELECT COUNT(*) FROM project_links WHERE id != ? AND
+		(src_interface_id IN (?, ?) OR dst_interface_id IN (?, ?))`,
+		lk.ID, lk.SrcInterfaceID, lk.DstInterfaceID, lk.SrcInterfaceID, lk.DstInterfaceID).Scan(&conflicts); err != nil {
+		return false, "", fmt.Errorf("检查连线端口冲突失败: %w", err)
+	}
+	if conflicts > 0 {
+		return false, "端口已被其他连线使用", nil
+	}
+	// Re-read both endpoints and current dictionaries. Only identical complete
+	// saved evidence can authorize the original blocking media issue set.
+	src, err := inspectInterfaceTx(tx, lk.SrcInterfaceID)
 	if err != nil {
-		return
+		return false, "", fmt.Errorf("读取源接口能力失败: %w", err)
+	}
+	dst, err := inspectInterfaceTx(tx, lk.DstInterfaceID)
+	if err != nil {
+		return false, "", fmt.Errorf("读取目标接口能力失败: %w", err)
+	}
+	if src.devID != lk.SrcDeviceID || dst.devID != lk.DstDeviceID {
+		return false, "快照端口所属设备已改变", nil
+	}
+	lk.SpaceType, lk.IsCrossRoom, lk.IsCrossCabinet = ComputeSpaceClassification(src.region, src.room, src.cabinet, dst.region, dst.room, dst.cabinet)
+	ctx := LinkMediaContext{
+		SrcInterfaceSpecCode: src.specCode, DstInterfaceSpecCode: dst.specCode,
+		SrcHostname: src.hostname, SrcPortName: src.portName, SrcConnector: src.connector, SrcPortRate: src.portRate, SrcSupportedRates: src.supportedRates, SrcPortRole: src.portRole,
+		DstHostname: dst.hostname, DstPortName: dst.portName, DstConnector: dst.connector, DstPortRate: dst.portRate, DstSupportedRates: dst.supportedRates, DstPortRole: dst.portRole,
+		PartCategory: lk.PartCategory, SrcOpticType: lk.SrcOpticType, DstOpticType: lk.DstOpticType, FiberType: lk.FiberType, SpaceType: lk.SpaceType,
+	}
+	_, _, _, _, _, rateErr := NegotiatePortRates(src.hostname, src.portName, src.portRate, src.supportedRates, dst.hostname, dst.portName, dst.portRate, dst.supportedRates)
+	if rateErr != "" {
+		return false, "连线速率不兼容：" + rateErr, nil
+	}
+	media := ValidateLinkMedia(ctx, opticMap, fiberMap)
+	var evidence *model.LinkMediaConfirmation
+	if len(media.Errors) > 0 {
+		link := model.ProjectLink{ID: lk.ID, SrcDeviceID: lk.SrcDeviceID, SrcInterfaceID: lk.SrcInterfaceID, DstDeviceID: lk.DstDeviceID, DstInterfaceID: lk.DstInterfaceID}
+		matched, err := MatchesLinkMediaConfirmation(lk.MediaConfirmation, link, ctx, media, opticMap, fiberMap)
+		if err != nil {
+			return false, "", err
+		}
+		if !matched {
+			return false, "介质校验失败或原人工确认证据已失效：" + strings.Join(media.Errors, "；"), nil
+		}
+		evidence = lk.MediaConfirmation
+	}
+	if exists {
+		var part, srcOpt, dstOpt, fiber string
+		if err := tx.QueryRow("SELECT part_category,src_optic_type,dst_optic_type,fiber_type FROM project_links WHERE id=?", lk.ID).Scan(&part, &srcOpt, &dstOpt, &fiber); err != nil {
+			return false, "", err
+		}
+		if part != lk.PartCategory || srcOpt != lk.SrcOpticType || dstOpt != lk.DstOpticType || fiber != lk.FiberType {
+			return false, "相同编号的连线已存在且介质配置不同", nil
+		}
+	}
+	if !exists {
+		if _, err := tx.Exec(`
+			INSERT INTO project_links (
+				id, src_device_id, src_interface_id, dst_device_id, dst_interface_id,
+				part_category, src_optic_type, dst_optic_type, fiber_type, cable_length,
+				link_group, link_usage, space_type, is_cross_room, is_cross_cabinet,
+				remark, created_at, updated_at
+			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		`, lk.ID, lk.SrcDeviceID, lk.SrcInterfaceID, lk.DstDeviceID, lk.DstInterfaceID,
+			lk.PartCategory, lk.SrcOpticType, lk.DstOpticType, lk.FiberType, lk.CableLength,
+			lk.LinkGroup, lk.LinkUsage, lk.SpaceType, lk.IsCrossRoom, lk.IsCrossCabinet,
+			lk.Remark, lk.CreatedAt, now); err != nil {
+			return false, "", fmt.Errorf("恢复连线记录失败: %w", err)
+		}
+	}
+	result, err := tx.Exec(`UPDATE device_interfaces SET occupied_link_id = ? WHERE id IN (?, ?)
+		AND (occupied_link_id IS NULL OR occupied_link_id = '' OR occupied_link_id = ?)`,
+		lk.ID, lk.SrcInterfaceID, lk.DstInterfaceID, lk.ID)
+	if err != nil {
+		return false, "", fmt.Errorf("恢复接口占用失败: %w", err)
+	}
+	n, err := result.RowsAffected()
+	if err != nil {
+		return false, "", err
+	}
+	if n != 2 {
+		return false, "", fmt.Errorf("恢复接口占用失败：预期更新 2 个接口，实际 %d", n)
+	}
+	if err := StoreLinkMediaConfirmationTx(tx, lk.ID, evidence); err != nil {
+		return false, "", fmt.Errorf("恢复连线人工确认证据失败: %w", err)
+	}
+	return !exists, "", nil
+}
+
+func pruneProjectBackups(projDir string, keep int, protected ...string) error {
+	return pruneProjectBackupsWithFS(projDir, keep, os.ReadDir, os.Remove, protected...)
+}
+
+// Read/Info failures abort before pruning: an unknown timestamp must not make a
+// valid backup appear oldest. Individual removal failures are collected so the
+// remaining excess files can still be cleaned and the operation can be retried.
+func pruneProjectBackupsWithFS(projDir string, keep int, readDir func(string) ([]os.DirEntry, error), remove func(string) error, protected ...string) error {
+	if keep <= 0 {
+		return nil
+	}
+	entries, err := readDir(projDir)
+	if err != nil {
+		return fmt.Errorf("读取快照保留目录 %s 失败: %w", projDir, err)
 	}
 	type bkFile struct {
-		name    string
+		name string
 		modTime time.Time
+		protected bool
 	}
 	var files []bkFile
+	var infoErrors []error
 	for _, ent := range entries {
-		if !ent.IsDir() && strings.HasSuffix(ent.Name(), ".ltopo") {
-			info, iErr := ent.Info()
-			mt := time.Time{}
-			if iErr == nil {
-				mt = info.ModTime()
-			}
-			files = append(files, bkFile{name: ent.Name(), modTime: mt})
+		if ent.IsDir() || !strings.HasSuffix(ent.Name(), ".ltopo") { continue }
+		info, err := ent.Info()
+		if err != nil {
+			infoErrors = append(infoErrors, fmt.Errorf("读取快照 %s 信息失败: %w", ent.Name(), err))
+			continue
 		}
+		isProtected := false
+		for _, name := range protected { if ent.Name() == name { isProtected = true; break } }
+		files = append(files, bkFile{name: ent.Name(), modTime: info.ModTime(), protected: isProtected})
 	}
-	if len(files) <= keep {
-		return
-	}
+	if err := errors.Join(infoErrors...); err != nil { return err }
+	if len(files) <= keep { return nil }
 	sort.Slice(files, func(i, j int) bool {
-		if !files[i].modTime.Equal(files[j].modTime) {
-			return files[i].modTime.After(files[j].modTime)
-		}
+		if files[i].protected != files[j].protected { return files[i].protected }
+		if !files[i].modTime.Equal(files[j].modTime) { return files[i].modTime.After(files[j].modTime) }
 		return files[i].name > files[j].name
 	})
+	var removeErrors []error
 	for _, f := range files[keep:] {
-		_ = os.Remove(filepath.Join(projDir, f.name))
+		if f.protected { continue }
+		if err := remove(filepath.Join(projDir, f.name)); err != nil && !os.IsNotExist(err) {
+			removeErrors = append(removeErrors, fmt.Errorf("删除过期快照 %s 失败: %w", f.name, err))
+		}
 	}
+	return errors.Join(removeErrors...)
 }
 
 func sanitizeBackupReason(reason string) string {
@@ -1154,12 +1444,11 @@ func validateBackupSQLiteIntegrity(path string) error {
 	if !isValidSQLiteFile(path) {
 		return fmt.Errorf("备份文件不存在或非有效 SQLite 文件")
 	}
-	db, err := sql.Open("sqlite", path)
+	db, err := database.OpenExistingSQLite(path, true)
 	if err != nil {
 		return fmt.Errorf("无法打开备份数据库: %w", err)
 	}
 	defer db.Close()
-	_, _ = db.Exec(`PRAGMA query_only = ON;`)
 
 	var qc string
 	if err := db.QueryRow(`PRAGMA quick_check`).Scan(&qc); err != nil || !strings.EqualFold(strings.TrimSpace(qc), "ok") {
@@ -1206,12 +1495,12 @@ func (s *BackupService) ResolveBackupPath(projectID, backupID string) (string, e
 		return "", err
 	}
 	safeName := filepath.Base(strings.TrimSpace(backupID))
-	if safeName == "" || safeName == "." || safeName == ".." || !strings.HasSuffix(safeName, ".ltopo") || strings.Contains(safeName, "..") {
+	if safeName == "" || safeName == "." || safeName == ".." || safeName != backupID || !strings.HasSuffix(safeName, ".ltopo") || strings.Contains(safeName, "..") {
 		return "", fmt.Errorf("无效的快照文件名: %s", backupID)
 	}
 	full := filepath.Join(s.backupsDir, filepath.Base(projectID), safeName)
 	if _, err := os.Stat(full); err != nil {
-		return "", fmt.Errorf("快照文件不存在: %s", safeName)
+		return "", fmt.Errorf("读取快照文件 %s 失败: %w", safeName, err)
 	}
 	return full, nil
 }

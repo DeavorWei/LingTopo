@@ -151,34 +151,43 @@ type DeviceInterface struct {
 	PeerSummary       string   `json:"peer_summary"`
 }
 
+// LinkMediaConfirmation is server-created evidence for one complete validation
+// snapshot. Request remarks and deserialized client fields never authorize it.
+type LinkMediaConfirmation struct {
+	Version int `json:"version"`
+	Fingerprint string `json:"fingerprint"`
+	Errors []string `json:"errors"`
+	ConfirmedAt string `json:"confirmed_at"`
+}
+
 // ProjectLink represents a point-to-point physical connection in project_links.
 type ProjectLink struct {
-	ID              string   `json:"id"`
-	SrcDeviceID     string   `json:"src_device_id"`
-	SrcInterfaceID  string   `json:"src_interface_id"`
-	DstDeviceID     string   `json:"dst_device_id"`
-	DstInterfaceID  string   `json:"dst_interface_id"`
-	PartCategory    string   `json:"part_category"`
-	SrcOpticType    string   `json:"src_optic_type"`
-	DstOpticType    string   `json:"dst_optic_type"`
-	FiberType       string   `json:"fiber_type"`
-	CableLength     *float64 `json:"cable_length"` // Strictly nil by default, NEVER auto-populated!
-	LinkGroup       string   `json:"link_group"`
-	LinkUsage       string   `json:"link_usage"` // peer-link | dad | stack-link | normal | mgmt | console
-	SpaceType       string   `json:"space_type"` // intra_cabinet | cross_cabinet | cross_room | unknown
-	IsCrossRoom     string   `json:"is_cross_room"`
-	IsCrossCabinet  string   `json:"is_cross_cabinet"`
-	Remark          string   `json:"remark"`
-	CreatedAt       string   `json:"created_at"`
-	UpdatedAt       string   `json:"updated_at"`
+	ID             string   `json:"id"`
+	SrcDeviceID    string   `json:"src_device_id"`
+	SrcInterfaceID string   `json:"src_interface_id"`
+	DstDeviceID    string   `json:"dst_device_id"`
+	DstInterfaceID string   `json:"dst_interface_id"`
+	PartCategory   string   `json:"part_category"`
+	SrcOpticType   string   `json:"src_optic_type"`
+	DstOpticType   string   `json:"dst_optic_type"`
+	FiberType      string   `json:"fiber_type"`
+	CableLength    *float64 `json:"cable_length"` // Strictly nil by default, NEVER auto-populated!
+	LinkGroup      string   `json:"link_group"`
+	LinkUsage      string   `json:"link_usage"` // peer-link | dad | stack-link | normal | mgmt | console
+	SpaceType      string   `json:"space_type"` // intra_cabinet | cross_cabinet | cross_room | unknown
+	IsCrossRoom    string   `json:"is_cross_room"`
+	IsCrossCabinet string   `json:"is_cross_cabinet"`
+	Remark         string   `json:"remark"`
+	CreatedAt      string   `json:"created_at"`
+	UpdatedAt      string   `json:"updated_at"`
 
 	// Enriched real-time SSoT display fields
-	SrcHostname  string `json:"src_hostname"`
-	SrcModel     string `json:"src_model"`
-	SrcRegion    string `json:"src_region"`
-	SrcRoom      string `json:"src_room"`
-	SrcCabinet   string `json:"src_cabinet"`
-	SrcUText     string `json:"src_u_text"`
+	SrcHostname       string   `json:"src_hostname"`
+	SrcModel          string   `json:"src_model"`
+	SrcRegion         string   `json:"src_region"`
+	SrcRoom           string   `json:"src_room"`
+	SrcCabinet        string   `json:"src_cabinet"`
+	SrcUText          string   `json:"src_u_text"`
 	SrcPortName       string   `json:"src_port_name"`
 	SrcConnector      string   `json:"src_connector"`
 	SrcPortRate       string   `json:"src_port_rate"`
@@ -195,6 +204,11 @@ type ProjectLink struct {
 	DstPortRate       string   `json:"dst_port_rate"`
 	DstSupportedRates []string `json:"dst_supported_rates,omitempty"`
 
+	SrcInterfaceSpecCode string `json:"src_interface_spec_code"`
+	DstInterfaceSpecCode string `json:"dst_interface_spec_code"`
+	SrcPortRole string `json:"src_port_role"`
+	DstPortRole string `json:"dst_port_role"`
+	MediaConfirmation *LinkMediaConfirmation `json:"media_confirmation,omitempty"`
 	MediaWarning string `json:"media_warning"`
 }
 
@@ -204,40 +218,67 @@ type DevicePositionPatch struct {
 	OnCanvas bool    `json:"on_canvas"`
 	CanvasX  float64 `json:"canvas_x"`
 	CanvasY  float64 `json:"canvas_y"`
+	present  map[string]json.RawMessage
+}
+
+// UnmarshalJSON preserves omitted visual fields in coordinate patches.
+// Struct literals retain their original full-position semantics for Go callers.
+func (p *DevicePositionPatch) UnmarshalJSON(data []byte) error {
+	type plain DevicePositionPatch
+	var decoded plain
+	if err := json.Unmarshal(data, &decoded); err != nil {
+		return err
+	}
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(data, &fields); err != nil {
+		return err
+	}
+	*p = DevicePositionPatch(decoded)
+	p.present = fields
+	return nil
+}
+
+func (p DevicePositionPatch) HasField(name string) bool {
+	if p.present == nil {
+		return true
+	}
+	_, ok := p.present[name]
+	return ok
 }
 
 // BatchLengthFilter defines multi-dimensional filter criteria for batch modifying cable_length.
 type BatchLengthFilter struct {
-	Dimension      string   `json:"dimension"`       // region_pair | room_pair | cabinet_pair | space_type | link_ids
-	EndpointA      string   `json:"endpoint_a"`      // Region A, Room A, or "RoomA::CabinetA"
-	EndpointB      string   `json:"endpoint_b"`      // Region B, Room B, or "RoomB::CabinetB"
-	Bidirectional  bool     `json:"bidirectional"`   // True matches A<->B in both directions
-	RoomScope      string   `json:"room_scope"`      // Optional room filter for cabinet_pair or space_type
-	SpaceType      string   `json:"space_type"`      // Optional: intra_cabinet | cross_cabinet | cross_room
-	FiberType      string   `json:"fiber_type"`      // Optional cable type filter
-	UsageFilter    string   `json:"usage_filter"`    // Optional link_usage filter
-	OnlyEmpty      bool     `json:"only_empty"`      // Only update links whose cable_length is currently NULL
-	LinkIDs        []string `json:"link_ids"`        // Direct table selection IDs
-	TargetLength   *float64 `json:"target_length"`   // Target cable length in meters (nil to clear length)
+	Dimension     string   `json:"dimension"`     // region_pair | room_pair | cabinet_pair | space_type | link_ids
+	EndpointA     string   `json:"endpoint_a"`    // Region A, Room A, or "RoomA::CabinetA"
+	EndpointB     string   `json:"endpoint_b"`    // Region B, Room B, or "RoomB::CabinetB"
+	Bidirectional bool     `json:"bidirectional"` // True matches A<->B in both directions
+	RoomScope     string   `json:"room_scope"`    // Optional room filter for cabinet_pair or space_type
+	SpaceType     string   `json:"space_type"`    // Optional: intra_cabinet | cross_cabinet | cross_room
+	FiberType     string   `json:"fiber_type"`    // Optional cable type filter
+	UsageFilter   string   `json:"usage_filter"`  // Optional link_usage filter
+	OnlyEmpty     bool     `json:"only_empty"`    // Only update links whose cable_length is currently NULL
+	LinkIDs       []string `json:"link_ids"`      // Direct table selection IDs
+	TargetLength  *float64 `json:"target_length"` // Target cable length in meters (nil to clear length)
+	PreviewToken  string   `json:"preview_token"` // Content digest returned by the latest preview
 }
 
 // OpticsBOMItem is an aggregated transceiver item for Sheet 4.
 type OpticsBOMItem struct {
-	OpticType     string `json:"optic_type"`
-	ModuleClass   string `json:"module_class"` // 光模块 | 光电模块
-	Rate          string `json:"rate"`
-	Connector     string `json:"connector"`
-	TotalCount    int    `json:"total_count"`
-	RoomsSummary  string `json:"rooms_summary"`
+	OpticType    string `json:"optic_type"`
+	ModuleClass  string `json:"module_class"` // 光模块 | 光电模块
+	Rate         string `json:"rate"`
+	Connector    string `json:"connector"`
+	TotalCount   int    `json:"total_count"`
+	RoomsSummary string `json:"rooms_summary"`
 }
 
 // OpticsDeviceDetailItem is per-room/device transceiver breakdown for Sheet 4-2.
 type OpticsDeviceDetailItem struct {
-	Room       string `json:"room"`
-	Hostname   string `json:"hostname"`
-	Model      string `json:"model"`
-	OpticType  string `json:"optic_type"`
-	Count      int    `json:"count"`
+	Room      string `json:"room"`
+	Hostname  string `json:"hostname"`
+	Model     string `json:"model"`
+	OpticType string `json:"optic_type"`
+	Count     int    `json:"count"`
 }
 
 // CablePurchaseBOMItem is Sheet 5-1 aggregated by cable_type + length + space_type.
@@ -294,6 +335,7 @@ type LinecardPurchaseBOMItem struct {
 	TotalCount        int    `json:"total_count"`
 	NewCount          int    `json:"new_count"`
 	OldCount          int    `json:"old_count"`
+	RetiredCount      int    `json:"retired_count"`
 	PlacementsSummary string `json:"placements_summary"`
 }
 
@@ -326,6 +368,9 @@ type ProjectRoomItem struct {
 type ProjectSettings struct {
 	Regions              []string             `json:"regions"`
 	Rooms                []ProjectRoomItem    `json:"rooms"`
+	// Suggestions include observed locations for UI choices; they are not registration.
+	SuggestedRegions     []string             `json:"suggested_regions"`
+	SuggestedRooms       []ProjectRoomItem    `json:"suggested_rooms"`
 	DefaultRegion        string               `json:"default_region"`
 	DefaultRoom          string               `json:"default_room"`
 	DefaultRackU         int                  `json:"default_rack_u"`
@@ -445,6 +490,7 @@ type TopologyRestoreResult struct {
 	LayoutDevices     int                         `json:"layout_devices"`
 	RateAdjustedPorts int                         `json:"rate_adjusted_ports"`
 	SummaryMessage    string                      `json:"summary_message"`
+	MaintenanceWarnings []string                    `json:"maintenance_warnings,omitempty"`
 }
 
 // BackupItem represents a stored .ltopo snapshot in backups/.
@@ -512,6 +558,7 @@ type BatchDeleteDevicesResult struct {
 	DeletedLinkCount   int    `json:"deleted_link_count"`
 	BatchID            string `json:"batch_id"`
 	Summary            string `json:"summary"`
+	MaintenanceWarnings []string `json:"maintenance_warnings,omitempty"`
 }
 
 // BatchDeleteLinksRequest specifies a set of links to soft-delete together into a single recycle batch.
@@ -856,17 +903,17 @@ type AllocateMgmtIPResult struct {
 
 // ChangeTemplatePortMapping represents one occupied port mapping candidate when changing device template (B9).
 type ChangeTemplatePortMapping struct {
-	LinkID          string `json:"link_id"`
-	LinkSide        string `json:"link_side"` // src | dst
-	PeerSummary     string `json:"peer_summary"`
-	OldInterfaceID  string `json:"old_interface_id"`
-	OldPortName     string `json:"old_port_name"`
-	OldPortRate     string `json:"old_port_rate"`
-	OldConnector    string `json:"old_connector"`
-	NewPortName     string `json:"new_port_name"`
-	NewPortRate     string `json:"new_port_rate"`
-	NewConnector    string `json:"new_connector"`
-	MatchReason     string `json:"match_reason"` // exact | alias | role_index | manual
+	LinkID         string `json:"link_id"`
+	LinkSide       string `json:"link_side"` // src | dst
+	PeerSummary    string `json:"peer_summary"`
+	OldInterfaceID string `json:"old_interface_id"`
+	OldPortName    string `json:"old_port_name"`
+	OldPortRate    string `json:"old_port_rate"`
+	OldConnector   string `json:"old_connector"`
+	NewPortName    string `json:"new_port_name"`
+	NewPortRate    string `json:"new_port_rate"`
+	NewConnector   string `json:"new_connector"`
+	MatchReason    string `json:"match_reason"` // exact | alias | role_index | manual
 }
 
 // ChangeTemplateUnmatchedLink describes an occupied link that has no automatic port match in the target template (B9).

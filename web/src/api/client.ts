@@ -1,8 +1,10 @@
-import axios from 'axios'
+import axios, { type AxiosRequestConfig, type AxiosResponse } from 'axios'
 import { feLogger } from '@/utils/fe_logger'
+import { requireAuthentication, sessionWriteHeaders, setAuthSession, type AuthStatus } from './auth_session'
 import type {
   BackupItem,
   BatchLengthFilter,
+  BatchLinkPreviewResult,
   BOMSummaryResponse,
   DeliveryPackageOptions,
   DeviceInterface,
@@ -38,36 +40,103 @@ import type {
 
 export const CLIENT_ID = 'tab_' + Math.random().toString(36).slice(2, 10)
 
-const http = axios.create({
+export const http = axios.create({
   baseURL: '/api/v1',
   timeout: 30000,
-  headers: {
-    'X-Client-ID': CLIENT_ID
-  }
+  headers: { 'X-Client-ID': CLIENT_ID, 'X-LingTopo-Client': '1' }
 })
 
+// Reuse for native keepalive saves, which do not pass through axios interceptors.
+export function getWriteHeaders(): Record<string, string> {
+  return { 'Content-Type': 'application/json', 'X-Client-ID': CLIENT_ID, 'X-LingTopo-Client': '1', ...sessionWriteHeaders() }
+}
+
+http.interceptors.request.use((config) => {
+  const base = new URL(config.baseURL || '/', window.location.href)
+  const target = new URL(config.url || '', base.href.endsWith('/') ? base : new URL(base.href + '/'))
+  if (target.origin === window.location.origin && !['get', 'head', 'options'].includes(config.method || 'get')) {
+    for (const [name, value] of Object.entries(sessionWriteHeaders())) config.headers.set(name, value)
+  }
+  return config
+})
+
+export const auth = {
+  async session() {
+    const status = await http.get<any, AuthStatus>('/auth/session')
+    setAuthSession(status)
+    return status
+  },
+  async login(token: string) {
+    const status = await http.post<any, AuthStatus>('/auth/login', { token })
+    setAuthSession(status)
+    return status
+  },
+  async logout() {
+    await http.post('/auth/logout')
+    setAuthSession({ enabled: true, authenticated: false })
+  }
+}
+
+async function responseBody(data: unknown, contentType = '', force = false): Promise<any> {
+  if (!(data instanceof Blob)) return data
+  // Device-center packs are valid JSON files. Only an API envelope is an error.
+  const prefix = await data.slice(0, 256).text()
+  if (!force && !/json/i.test(contentType || data.type) && !prefix.trimStart().startsWith('{')) return data
+  try { return JSON.parse(await data.text()) } catch { return data }
+}
+
+function reportMaintenanceWarnings(resp: AxiosResponse, body: any) {
+  const warnings = new Set<string>()
+  const rawWarning = String(resp.headers['x-lingtopo-warning'] || '')
+  if (rawWarning) {
+    let warning = rawWarning
+    try { warning = decodeURIComponent(rawWarning) } catch { /* Keep malformed text visible. */ }
+    warnings.add(warning)
+  }
+  if (Array.isArray(body?.data?.maintenance_warnings)) {
+    for (const warning of body.data.maintenance_warnings) {
+      if (typeof warning === 'string' && warning) warnings.add(warning)
+    }
+  }
+  for (const warning of warnings) {
+    window.dispatchEvent(new CustomEvent('lingtopo:download-warning', { detail: warning }))
+  }
+}
+
+function apiError(message: string, status?: number, body?: any) {
+  return Object.assign(new Error(message), { status, code: body?.code, data: body?.data })
+}
+
 http.interceptors.response.use(
-  (resp) => {
-    const body = resp.data
+  async (resp) => {
+    const body = await responseBody(resp.data, String(resp.headers['content-type'] || ''))
     if (body && typeof body === 'object' && 'code' in body) {
-      if (body.code !== 0) {
-        const msg = body.message || '操作失败'
+      if (body.code !== 0 || resp.config.responseType === 'blob') {
+        const msg = body.code !== 0 ? body.message || '操作失败' : '下载接口未返回文件'
         feLogger.warn('api_client', `Business error on ${resp.config.url}: ${msg}`)
-        return Promise.reject(new Error(msg))
+        throw apiError(msg, resp.status, body)
       }
+      reportMaintenanceWarnings(resp, body)
       return body.data
     }
-    return resp.data
+    reportMaintenanceWarnings(resp, body)
+    return resp.config.responseType === 'blob' ? resp : resp.data
   },
-  (err) => {
-    const msg = err?.response?.data?.message || err?.message || '网络请求异常'
-    feLogger.error('api_client', `HTTP error on ${err?.config?.url}: ${msg}`)
-    const wrapped: any = new Error(msg)
-    wrapped.status = err?.response?.status
-    wrapped.data = err?.response?.data?.data
-    return Promise.reject(wrapped)
+  async (err) => {
+    const body = await responseBody(err?.response?.data, '', true)
+    const msg = body?.message || err?.message || '网络请求异常'
+    const isAuthRequest = /^\/auth\//.test(String(err?.config?.url || ''))
+    if (err?.response?.status === 401 && err?.config?.url !== '/auth/login') requireAuthentication()
+    if (!isAuthRequest) feLogger.error('api_client', `HTTP error on ${err?.config?.url}: ${msg}`)
+    throw apiError(msg, err?.response?.status, body)
   }
 )
+
+async function downloadFile(url: string, fallback: string, config: AxiosRequestConfig = {}) {
+  const resp = await http.request<Blob, AxiosResponse<Blob>>({ ...config, url, responseType: 'blob' })
+  triggerBlobDownload(resp.data, parseContentDispositionFilename(resp.headers['content-disposition'], fallback))
+
+}
 
 function parseContentDispositionFilename(disposition: string | undefined, fallback: string): string {
   if (!disposition) return fallback
@@ -122,9 +191,7 @@ export const api = {
     fd.append('sync_custom', syncCustom ? 'true' : 'false')
     return http.post<any, { project: ProjectRegistry; synced_custom_templates: number }>('/projects/import-file', fd)
   },
-  downloadProjectFile: (pid: string) => {
-    window.open(`/api/v1/projects/${encodeURIComponent(pid)}/export-file`, '_blank')
-  },
+  downloadProjectFile: (pid: string) => downloadFile(`/projects/${encodeURIComponent(pid)}/export-file`, 'LingTopo.ltopo'),
 
   // Global Device Center
   listInterfaceTypes: () => http.get<any, InterfaceTypeDict[]>('/device-center/interface-types'),
@@ -163,14 +230,9 @@ export const api = {
     http.post<any, import('@/types/models').PortAliasDict>('/device-center/port-aliases', payload),
   deletePortAlias: (alias: string) =>
     http.delete<any, { deleted: boolean }>('/device-center/port-aliases', { params: { alias } }),
-  exportDeviceCenterPack: async (includeBuiltin = false) => {
-    const resp = await axios.get('/api/v1/device-center/export-pack', {
-      params: { include_builtin: includeBuiltin ? '1' : '0' },
-      responseType: 'blob'
-    })
-    const name = parseContentDispositionFilename(resp.headers['content-disposition'], 'LingTopo_DeviceCenter_Pack.json')
-    triggerBlobDownload(resp.data, name)
-  },
+  exportDeviceCenterPack: (includeBuiltin = false) => downloadFile('/device-center/export-pack', 'LingTopo_DeviceCenter_Pack.json', {
+    params: { include_builtin: includeBuiltin ? '1' : '0' }
+  }),
   importDeviceCenterPack: (file: File, overwrite = false) => {
     const fd = new FormData()
     fd.append('file', file)
@@ -333,11 +395,11 @@ export const api = {
       link_ids: linkIds
     }),
   previewBatchLength: (pid: string, filter: BatchLengthFilter) =>
-    http.post<any, { count: number; links: ProjectLink[] }>(`/projects/${pid}/links/batch-length/preview`, filter),
+    http.post<any, BatchLinkPreviewResult>(`/projects/${pid}/links/batch-length/preview`, filter),
   applyBatchLength: (pid: string, filter: BatchLengthFilter) =>
     http.patch<any, { affected_count: number }>(`/projects/${pid}/links/batch-length`, filter),
   previewBatchLinkUpdate: (pid: string, filter: BatchLengthFilter) =>
-    http.post<any, { count: number; links: ProjectLink[] }>(`/projects/${pid}/links/batch-update/preview`, filter),
+    http.post<any, BatchLinkPreviewResult>(`/projects/${pid}/links/batch-update/preview`, filter),
   applyBatchLinkUpdate: (pid: string, payload: import('@/types/models').BatchLinkUpdateRequest) =>
     http.patch<any, { affected_count: number; media_warnings: string[] }>(`/projects/${pid}/links/batch-update`, payload),
 
@@ -359,11 +421,7 @@ export const api = {
   getBOMSummary: (pid: string) => http.get<any, BOMSummaryResponse>(`/projects/${pid}/stats/bom`),
 
   // Excel & LLD / PDF Downloads
-  downloadExcelTemplate: async (pid: string) => {
-    const resp = await axios.get(`/api/v1/projects/${pid}/excel/template`, { responseType: 'blob' })
-    const name = parseContentDispositionFilename(resp.headers['content-disposition'], 'LingTopo_设备导入模板.xlsx')
-    triggerBlobDownload(resp.data, name)
-  },
+  downloadExcelTemplate: (pid: string) => downloadFile(`/projects/${pid}/excel/template`, 'LingTopo_设备导入模板.xlsx'),
   importDevicesExcel: (pid: string, file: File) => {
     const fd = new FormData()
     fd.append('file', file)
@@ -387,21 +445,9 @@ export const api = {
         }
       }
     }
-    const resp = await axios.get(`/api/v1/projects/${pid}/export/table`, {
-      params,
-      responseType: 'blob'
-    })
-    const name = parseContentDispositionFilename(resp.headers['content-disposition'], `LingTopo_${tab}.xlsx`)
-    triggerBlobDownload(resp.data, name)
+    await downloadFile(`/projects/${pid}/export/table`, `LingTopo_${tab}.xlsx`, { params })
   },
-  downloadTopologyPlanTemplate: async (pid: string) => {
-    const resp = await axios.get(`/api/v1/projects/${pid}/topology-plan/template`, { responseType: 'blob' })
-    const name = parseContentDispositionFilename(
-      resp.headers['content-disposition'],
-      'LingTopo_连线表还原拓扑模板.xlsx'
-    )
-    triggerBlobDownload(resp.data, name)
-  },
+  downloadTopologyPlanTemplate: (pid: string) => downloadFile(`/projects/${pid}/topology-plan/template`, 'LingTopo_连线表还原拓扑模板.xlsx'),
   previewTopologyPlan: (pid: string, file: File, opts: TopologyRestoreOptions) => {
     const fd = new FormData()
     fd.append('file', file)
@@ -416,18 +462,13 @@ export const api = {
     fd.append('replace_existing_links', opts.replace_existing_links ? 'true' : 'false')
     return http.post<any, TopologyRestoreResult>(`/projects/${pid}/topology-plan/restore`, fd)
   },
-  exportLLDWorkbook: async (pid: string, opts: string | LLDExportOptions = '') => {
-    const payload: LLDExportOptions =
-      typeof opts === 'string' ? { topology_png_data_url: opts } : opts
-    const resp = await axios.post(`/api/v1/projects/${pid}/export/lld`, payload, { responseType: 'blob' })
-    const name = parseContentDispositionFilename(resp.headers['content-disposition'], 'LingTopo_LLD台账.xlsx')
-    triggerBlobDownload(resp.data, name)
-  },
-  exportTopologyPDF: async (pid: string, payload: { image_data_url: string; svg_markup: string; paper_size: string }) => {
-    const resp = await axios.post(`/api/v1/projects/${pid}/export/pdf`, payload, { responseType: 'blob' })
-    const name = parseContentDispositionFilename(resp.headers['content-disposition'], 'LingTopo_物理拓扑图.pdf')
-    triggerBlobDownload(resp.data, name)
-  },
+  exportLLDWorkbook: (pid: string, opts: string | LLDExportOptions = '') => downloadFile(
+    `/projects/${pid}/export/lld`, 'LingTopo_LLD台账.xlsx', {
+      method: 'POST', data: typeof opts === 'string' ? { topology_png_data_url: opts } : opts
+    }
+  ),
+  exportTopologyPDF: (pid: string, payload: { image_data_url: string; svg_markup: string; paper_size: string }) =>
+    downloadFile(`/projects/${pid}/export/pdf`, 'LingTopo_物理拓扑图.pdf', { method: 'POST', data: payload }),
 
   // Health Check (A1) & Backups / Recycle Bin (F1)
   runHealthCheck: (pid: string) => http.get<any, HealthCheckSummary>(`/projects/${pid}/health-check`),
@@ -497,42 +538,16 @@ export const api = {
     http.patch<any, ProjectDevice>(`/projects/${pid}/devices/${deviceId}/rack-slot`, payload),
   updateRackCapacities: (pid: string, rackId: string, payload: { max_power_w: number; max_weight_kg: number }) =>
     http.patch<any, { updated: boolean }>(`/projects/${pid}/racks/${rackId}/capacities`, payload),
-  exportPortAllocationXLSX: async (pid: string) => {
-    const resp = await axios.get(`/api/v1/projects/${pid}/export/port-allocation`, { responseType: 'blob' })
-    const name = parseContentDispositionFilename(resp.headers['content-disposition'], 'LingTopo_全量端口分配表.xlsx')
-    triggerBlobDownload(resp.data, name)
-  },
-  exportCableLabelsXLSX: async (pid: string) => {
-    const resp = await axios.get(`/api/v1/projects/${pid}/export/cable-labels`, { responseType: 'blob' })
-    const name = parseContentDispositionFilename(resp.headers['content-disposition'], 'LingTopo_跳线标签打印表.xlsx')
-    triggerBlobDownload(resp.data, name)
-  },
-  exportRackElevationSVG: async (pid: string, room = '') => {
-    const resp = await axios.get(`/api/v1/projects/${pid}/export/racks/svg`, {
-      params: room ? { room } : undefined,
-      responseType: 'blob'
-    })
-    const name = parseContentDispositionFilename(resp.headers['content-disposition'], 'LingTopo_机柜立面布置图.svg')
-    triggerBlobDownload(resp.data, name)
-  },
-  exportRackElevationPDF: async (pid: string, payload: { room_filter?: string; paper_size?: string }) => {
-    const resp = await axios.post(`/api/v1/projects/${pid}/export/racks/pdf`, payload, { responseType: 'blob' })
-    const name = parseContentDispositionFilename(resp.headers['content-disposition'], 'LingTopo_机柜立面布置图.pdf')
-    triggerBlobDownload(resp.data, name)
-  },
-  exportDeliveryPackage: async (pid: string, payload: DeliveryPackageOptions) => {
-    const resp = await axios.post(`/api/v1/projects/${pid}/export/delivery-package`, payload, { responseType: 'blob' })
-    const name = parseContentDispositionFilename(resp.headers['content-disposition'], 'LingTopo_完整交付包.zip')
-    triggerBlobDownload(resp.data, name)
-  },
+  exportPortAllocationXLSX: (pid: string) => downloadFile(`/projects/${pid}/export/port-allocation`, 'LingTopo_全量端口分配表.xlsx'),
+  exportCableLabelsXLSX: (pid: string) => downloadFile(`/projects/${pid}/export/cable-labels`, 'LingTopo_跳线标签打印表.xlsx'),
+  exportRackElevationSVG: (pid: string, room = '') => downloadFile(`/projects/${pid}/export/racks/svg`, 'LingTopo_机柜立面布置图.svg', { params: room ? { room } : undefined }),
+  exportRackElevationPDF: (pid: string, payload: { room_filter?: string; paper_size?: string }) =>
+    downloadFile(`/projects/${pid}/export/racks/pdf`, 'LingTopo_机柜立面布置图.pdf', { method: 'POST', data: payload }),
+  exportDeliveryPackage: (pid: string, payload: DeliveryPackageOptions) =>
+    downloadFile(`/projects/${pid}/export/delivery-package`, 'LingTopo_完整交付包.zip', { method: 'POST', data: payload }),
   listExportHistory: (pid: string) => http.get<any, ExportHistoryItem[]>(`/projects/${pid}/exports/history`),
-  downloadExportHistory: async (pid: string, hid: string, fallbackName = 'export.bin') => {
-    const resp = await axios.get(`/api/v1/projects/${pid}/exports/history/${encodeURIComponent(hid)}/download`, {
-      responseType: 'blob'
-    })
-    const name = parseContentDispositionFilename(resp.headers['content-disposition'], fallbackName)
-    triggerBlobDownload(resp.data, name)
-  },
+  downloadExportHistory: (pid: string, hid: string, fallbackName = 'export.bin') =>
+    downloadFile(`/projects/${pid}/exports/history/${encodeURIComponent(hid)}/download`, fallbackName),
   deleteExportHistory: (pid: string, hid: string) =>
     http.delete<any, { deleted: boolean }>(`/projects/${pid}/exports/history/${encodeURIComponent(hid)}`),
 
@@ -542,12 +557,8 @@ export const api = {
     http.get<any, DesignDiffReport>(`/projects/${pid}/backups/diff`, {
       params: { base: baseId, target: targetId }
     }),
-  exportDesignDiffXLSX: async (pid: string, baseId: string, targetId: string) => {
-    const resp = await axios.get(`/api/v1/projects/${pid}/backups/diff/export`, {
-      params: { base: baseId, target: targetId },
-      responseType: 'blob'
+  exportDesignDiffXLSX: (pid: string, baseId: string, targetId: string) =>
+    downloadFile(`/projects/${pid}/backups/diff/export`, 'LingTopo_设计变更说明表.xlsx', {
+      params: { base: baseId, target: targetId }
     })
-    const name = parseContentDispositionFilename(resp.headers['content-disposition'], 'LingTopo_设计变更说明表.xlsx')
-    triggerBlobDownload(resp.data, name)
-  }
 }

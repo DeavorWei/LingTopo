@@ -3,7 +3,7 @@ package service
 import (
 	"bytes"
 	"database/sql"
-	"encoding/json"
+	"errors"
 	"fmt"
 	"math"
 	"regexp"
@@ -42,6 +42,7 @@ func (s *TopologyPlanService) SetBackupService(b *BackupService) {
 
 type dbQuerier interface {
 	Query(query string, args ...any) (*sql.Rows, error)
+	QueryRow(query string, args ...any) *sql.Row
 }
 
 type planDeviceRecord struct {
@@ -80,6 +81,11 @@ type planExistingLinkRecord struct {
 	SrcInterfaceID string
 	DstDeviceID    string
 	DstInterfaceID string
+	PartCategory   string
+	SrcOpticType   string
+	DstOpticType   string
+	FiberType      string
+	Remark         string
 }
 
 // GenerateLinkPlanTemplate creates a two-sheet .xlsx template for restoring topology from a link table.
@@ -303,7 +309,12 @@ func (s *TopologyPlanService) PreviewTopologyFromExcel(
 	if aliasErr != nil {
 		return nil, fmt.Errorf("读取端口别名规则失败，已中止拓扑预检: %w", aliasErr)
 	}
-	return buildAndValidateTopologyPlan(pdb, fileBytes, opts, specMap, opticMap, fiberMap, portAliases)
+	tx, err := pdb.Begin()
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = tx.Rollback() }()
+	return buildAndValidateTopologyPlan(tx, fileBytes, opts, specMap, opticMap, fiberMap, portAliases)
 }
 
 // RestoreTopologyFromExcel atomically validates the link table against project devices/interfaces,
@@ -335,9 +346,22 @@ func (s *TopologyPlanService) RestoreTopologyFromExcel(
 		return nil, fmt.Errorf("读取端口别名规则失败，已中止拓扑还原: %w", aliasErr)
 	}
 
-	if opts.ReplaceExistingLinks && s.backupSvc != nil {
-		if _, bErr := s.backupSvc.CreateBackup(projectID, "before_topology_replace"); bErr != nil {
-			logger.Warn("topo_plan", "Pre-replace backup warning proj=%s: %v", projectID, bErr)
+	var maintenanceWarnings []string
+	if opts.ReplaceExistingLinks {
+		if s.backupSvc == nil {
+			return nil, fmt.Errorf("替换拓扑前未配置保护备份服务，已中止还原")
+		}
+		backup, backupErr := s.backupSvc.CreateBackup(projectID, "before_topology_replace")
+		var pruneWarning *BackupPruneWarning
+		if backupErr != nil && !(backup != nil && errors.As(backupErr, &pruneWarning)) {
+			return nil, fmt.Errorf("替换拓扑前创建保护备份失败，已中止还原: %w", backupErr)
+		}
+		if backup == nil || strings.TrimSpace(backup.ID) == "" || backup.SizeBytes <= 0 {
+			return nil, fmt.Errorf("替换拓扑前未取得可用保护备份，已中止还原")
+		}
+		if backupErr != nil {
+			maintenanceWarnings = append(maintenanceWarnings, backupErr.Error())
+			logger.Warn("topo_plan", "Pre-replace backup retention warning proj=%s: %v", projectID, backupErr)
 		}
 	}
 
@@ -365,7 +389,21 @@ func (s *TopologyPlanService) RestoreTopologyFromExcel(
 		if _, err := tx.Exec(`UPDATE device_interfaces SET occupied_link_id = NULL WHERE occupied_link_id IS NOT NULL`); err != nil {
 			return nil, err
 		}
-		if _, err := tx.Exec(`DELETE FROM project_links`); err != nil {
+		// Retain matching physical pairs so repeated replacements preserve link IDs,
+		// creation timestamps and explanation text. Remove only omitted pairs.
+		keepIDs := make([]any, 0, len(plan.Items))
+		placeholders := make([]string, 0, len(plan.Items))
+		for _, item := range plan.Items {
+			if item.ExistingLinkID != "" {
+				keepIDs = append(keepIDs, item.ExistingLinkID)
+				placeholders = append(placeholders, "?")
+			}
+		}
+		deleteSQL := `DELETE FROM project_links`
+		if len(keepIDs) > 0 {
+			deleteSQL += ` WHERE id NOT IN (` + strings.Join(placeholders, ",") + `)`
+		}
+		if _, err := tx.Exec(deleteSQL, keepIDs...); err != nil {
 			return nil, err
 		}
 	}
@@ -395,7 +433,7 @@ func (s *TopologyPlanService) RestoreTopologyFromExcel(
 		involvedDevSet[it.SrcDeviceID] = true
 		involvedDevSet[it.DstDeviceID] = true
 
-		if it.Action == "update" && it.ExistingLinkID != "" && !opts.ReplaceExistingLinks {
+		if it.Action == "update" && it.ExistingLinkID != "" {
 			_, err := tx.Exec(`
 				UPDATE project_links SET
 					src_device_id=?, src_interface_id=?, dst_device_id=?, dst_interface_id=?,
@@ -409,6 +447,9 @@ func (s *TopologyPlanService) RestoreTopologyFromExcel(
 				it.Remark, now, it.ExistingLinkID)
 			if err != nil {
 				return nil, fmt.Errorf("更新第 %d 行连线失败: %w", it.RowNo, err)
+			}
+			if err := reconcileTopologyConfirmationTx(tx, it, it.ExistingLinkID, opticMap, fiberMap); err != nil {
+				return nil, fmt.Errorf("复核第 %d 行连线确认证据失败: %w", it.RowNo, err)
 			}
 			if _, err := tx.Exec(`UPDATE device_interfaces SET occupied_link_id = ? WHERE id IN (?, ?)`,
 				it.ExistingLinkID, it.SrcInterfaceID, it.DstInterfaceID); err != nil {
@@ -433,6 +474,9 @@ func (s *TopologyPlanService) RestoreTopologyFromExcel(
 		if err != nil {
 			return nil, fmt.Errorf("写入第 %d 行连线失败: %w", it.RowNo, err)
 		}
+		if err := reconcileTopologyConfirmationTx(tx, it, linkID, opticMap, fiberMap); err != nil {
+			return nil, fmt.Errorf("复核第 %d 行连线确认证据失败: %w", it.RowNo, err)
+		}
 		if _, err := tx.Exec(`UPDATE device_interfaces SET occupied_link_id = ? WHERE id IN (?, ?)`,
 			linkID, it.SrcInterfaceID, it.DstInterfaceID); err != nil {
 			return nil, err
@@ -456,14 +500,92 @@ func (s *TopologyPlanService) RestoreTopologyFromExcel(
 		projectID, createdLinks, updatedLinks, placedCount, layoutCount, opts.LayoutMode, opts.ReplaceExistingLinks)
 
 	return &model.TopologyRestoreResult{
-		Preview:           *plan,
-		CreatedLinks:      createdLinks,
-		UpdatedLinks:      updatedLinks,
-		PlacedDevices:     placedCount,
-		LayoutDevices:     layoutCount,
-		RateAdjustedPorts: len(rateAdjusted),
-		SummaryMessage:    summary,
+		Preview:             *plan,
+		CreatedLinks:        createdLinks,
+		UpdatedLinks:        updatedLinks,
+		PlacedDevices:       placedCount,
+		LayoutDevices:       layoutCount,
+		RateAdjustedPorts:   len(rateAdjusted),
+		SummaryMessage:      summary,
+		MaintenanceWarnings: maintenanceWarnings,
 	}, nil
+}
+
+// loadTopologyLinkMediaContext reads the final live endpoint values. Restore calls
+// this after negotiated rates are written, within its existing transaction.
+func loadTopologyLinkMediaContext(q dbQuerier, link model.ProjectLink) (LinkMediaContext, error) {
+	type endpoint struct {
+		hostname, spec, port, connector, rate, role string
+		rates                                     []string
+	}
+	load := func(deviceID, interfaceID string) (endpoint, error) {
+		var e endpoint
+		var ratesJSON string
+		err := q.QueryRow(`SELECT d.hostname, i.interface_spec_code, i.port_name, i.connector,
+			i.port_rate, i.port_role, i.supported_rates_json
+			FROM device_interfaces i JOIN project_devices d ON d.id=i.device_id
+			WHERE i.id=? AND d.id=?`, interfaceID, deviceID).Scan(
+			&e.hostname, &e.spec, &e.port, &e.connector, &e.rate, &e.role, &ratesJSON)
+		if err != nil {
+			return e, fmt.Errorf("读取连线端口 [%s] 能力失败: %w", interfaceID, err)
+		}
+		e.rates, err = model.DecodeSupportedRatesJSON(ratesJSON)
+		if err != nil {
+			return e, fmt.Errorf("端口 [%s] supported_rates_json 损坏: %w", interfaceID, err)
+		}
+		if err := model.ValidateStoredPortRates(e.rate, e.rates); err != nil {
+			return e, fmt.Errorf("端口 [%s] 速率能力无效: %w", interfaceID, err)
+		}
+		return e, nil
+	}
+	src, err := load(link.SrcDeviceID, link.SrcInterfaceID)
+	if err != nil {
+		return LinkMediaContext{}, err
+	}
+	dst, err := load(link.DstDeviceID, link.DstInterfaceID)
+	if err != nil {
+		return LinkMediaContext{}, err
+	}
+	return LinkMediaContext{
+		SrcInterfaceSpecCode: src.spec, DstInterfaceSpecCode: dst.spec,
+		SrcHostname: src.hostname, SrcPortName: src.port, SrcConnector: src.connector,
+		SrcPortRate: src.rate, SrcSupportedRates: src.rates, SrcPortRole: src.role,
+		DstHostname: dst.hostname, DstPortName: dst.port, DstConnector: dst.connector,
+		DstPortRate: dst.rate, DstSupportedRates: dst.rates, DstPortRole: dst.role,
+		PartCategory: link.PartCategory, SrcOpticType: link.SrcOpticType,
+		DstOpticType: link.DstOpticType, FiberType: link.FiberType, SpaceType: link.SpaceType,
+	}, nil
+}
+
+// A valid restore can retain exact evidence or clear evidence after a clean
+// validation. It never creates a new confirmation on behalf of an import.
+func reconcileTopologyConfirmationTx(tx *sql.Tx, item model.LinkPlanPreviewItem, linkID string, opticMap map[string]model.OpticModuleDict, fiberMap map[string]model.FiberTypeDict) error {
+	link := model.ProjectLink{
+		ID: linkID, SrcDeviceID: item.SrcDeviceID, SrcInterfaceID: item.SrcInterfaceID,
+		DstDeviceID: item.DstDeviceID, DstInterfaceID: item.DstInterfaceID,
+		PartCategory: item.PartCategory, SrcOpticType: item.SrcOpticType,
+		DstOpticType: item.DstOpticType, FiberType: item.FiberType, SpaceType: item.SpaceType,
+	}
+	ctx, err := loadTopologyLinkMediaContext(tx, link)
+	if err != nil {
+		return err
+	}
+	result := ValidateLinkMedia(ctx, opticMap, fiberMap)
+	if len(result.Errors) == 0 {
+		return StoreLinkMediaConfirmationTx(tx, linkID, nil)
+	}
+	evidence, err := LoadLinkMediaConfirmation(tx, linkID)
+	if err != nil {
+		return err
+	}
+	matches, err := MatchesLinkMediaConfirmation(evidence, link, ctx, result, opticMap, fiberMap)
+	if err != nil {
+		return err
+	}
+	if !matches {
+		return fmt.Errorf("最终连线配置未获人工确认: %s", strings.Join(result.Errors, "；"))
+	}
+	return StoreLinkMediaConfirmationTx(tx, linkID, evidence)
 }
 
 func buildAndValidateTopologyPlan(
@@ -475,6 +597,9 @@ func buildAndValidateTopologyPlan(
 	fiberMap map[string]model.FiberTypeDict,
 	portAliases []model.PortAliasDict,
 ) (*model.TopologyPlanPreviewResponse, error) {
+	if err := validateExcelFileSize(fileBytes); err != nil {
+		return nil, err
+	}
 	f, err := excelize.OpenReader(bytes.NewReader(fileBytes))
 	if err != nil {
 		return nil, fmt.Errorf("解析 Excel 文件失败: %w", err)
@@ -524,13 +649,11 @@ func buildAndValidateTopologyPlan(
 
 	existingByPair := make(map[string]*planExistingLinkRecord)
 	occupiedByLink := make(map[string]*planExistingLinkRecord)
-	if !opts.ReplaceExistingLinks {
-		for i := range existingLinks {
-			l := &existingLinks[i]
-			existingByPair[canonicalPairKey(l.SrcInterfaceID, l.DstInterfaceID)] = l
-			occupiedByLink[l.SrcInterfaceID] = l
-			occupiedByLink[l.DstInterfaceID] = l
-		}
+	for i := range existingLinks {
+		l := &existingLinks[i]
+		existingByPair[canonicalPairKey(l.SrcInterfaceID, l.DstInterfaceID)] = l
+		occupiedByLink[l.SrcInterfaceID] = l
+		occupiedByLink[l.DstInterfaceID] = l
 	}
 
 	// Track aggregated issues
@@ -719,12 +842,13 @@ func buildAndValidateTopologyPlan(
 		// Check existing project links occupation unless ReplaceExistingLinks is true
 		action := "create"
 		existingLinkID := ""
-		if !opts.ReplaceExistingLinks {
-			pairKey := canonicalPairKey(srcIf.ID, dstIf.ID)
-			if ex, isSamePair := existingByPair[pairKey]; isSamePair {
-				action = "update"
-				existingLinkID = ex.ID
-			} else {
+		pairKey := canonicalPairKey(srcIf.ID, dstIf.ID)
+		existingPair := existingByPair[pairKey]
+		if existingPair != nil {
+			action = "update"
+			existingLinkID = existingPair.ID
+		} else {
+			if !opts.ReplaceExistingLinks {
 				occErr := false
 				if ex, busy := occupiedByLink[srcIf.ID]; busy {
 					peerDesc := formatExistingLinkPeer(ex, srcIf.ID, devs, ifByID)
@@ -791,27 +915,70 @@ func buildAndValidateTopologyPlan(
 			linkUsage, spaceType, srcIf, dstIf, effSrcRate, specMap, opticMap, fiberMap,
 		)
 
-		valRes := ValidateLinkMedia(LinkMediaContext{
-			SrcHostname:       srcDev.Hostname,
-			SrcPortName:       srcIf.PortName,
-			SrcConnector:      srcIf.Connector,
-			SrcPortRate:       effSrcRate,
-			SrcSupportedRates: srcIf.SupportedRates,
-			SrcPortRole:       srcIf.PortRole,
-			DstHostname:       dstDev.Hostname,
-			DstPortName:       dstIf.PortName,
-			DstConnector:      dstIf.Connector,
-			DstPortRate:       effDstRate,
-			DstSupportedRates: dstIf.SupportedRates,
-			DstPortRole:       dstIf.PortRole,
-			PartCategory:      partCat,
-			SrcOpticType:      srcOptic,
-			DstOpticType:      dstOptic,
-			FiberType:         fiberType,
-			SpaceType:         spaceType,
-		}, opticMap, fiberMap)
+		mediaCtx := LinkMediaContext{
+			SrcInterfaceSpecCode: srcIf.InterfaceSpecCode,
+			DstInterfaceSpecCode: dstIf.InterfaceSpecCode,
+			SrcHostname:          srcDev.Hostname,
+			SrcPortName:          srcIf.PortName,
+			SrcConnector:         srcIf.Connector,
+			SrcPortRate:          effSrcRate,
+			SrcSupportedRates:    srcIf.SupportedRates,
+			SrcPortRole:          srcIf.PortRole,
+			DstHostname:          dstDev.Hostname,
+			DstPortName:          dstIf.PortName,
+			DstConnector:         dstIf.Connector,
+			DstPortRate:          effDstRate,
+			DstSupportedRates:    dstIf.SupportedRates,
+			DstPortRole:          dstIf.PortRole,
+			PartCategory:         partCat,
+			SrcOpticType:         srcOptic,
+			DstOpticType:         dstOptic,
+			FiberType:            fiberType,
+			SpaceType:            spaceType,
+		}
+		valRes := ValidateLinkMedia(mediaCtx, opticMap, fiberMap)
+		// Topology imports cannot mint authorization. Only complete structured
+		// evidence matching the final endpoints, capabilities and issue set can pass.
+		confirmed := false
+		if existingPair != nil {
+			remarkRaw = preserveTopologyRemark(remarkRaw, existingPair.Remark)
+			evidence, err := LoadLinkMediaConfirmation(q, existingPair.ID)
+			if err != nil {
+				return nil, fmt.Errorf("读取第 %d 行连线确认证据失败: %w", excelRowNo, err)
+			}
+			confirmed, err = MatchesLinkMediaConfirmation(evidence, model.ProjectLink{
+				SrcDeviceID: srcDev.ID, SrcInterfaceID: srcIf.ID,
+				DstDeviceID: dstDev.ID, DstInterfaceID: dstIf.ID,
+			}, mediaCtx, valRes, opticMap, fiberMap)
+			if err != nil {
+				return nil, err
+			}
+			oldSrcOptic, oldDstOptic := existingPair.SrcOpticType, existingPair.DstOpticType
+			if existingPair.SrcInterfaceID != srcIf.ID {
+				oldSrcOptic, oldDstOptic = oldDstOptic, oldSrcOptic
+			}
+			sameMedia := existingPair.PartCategory == partCat && oldSrcOptic == srcOptic && oldDstOptic == dstOptic && existingPair.FiberType == fiberType
+			if !confirmed && (!sameMedia || len(valRes.Errors) > 0) {
+				remarkRaw = strings.ReplaceAll(remarkRaw, "[人工确认]", "[原人工确认]")
+			}
+		} else {
+			remarkRaw = preserveTopologyRemark(remarkRaw, "")
+		}
+		mediaBlocked := false
 		for _, eMsg := range valRes.Errors {
-			addWarn(fmt.Sprintf("第 %d 行 [%s <-> %s] 介质核查异常: %s", excelRowNo, srcDev.Hostname, dstDev.Hostname, eMsg))
+			if confirmed {
+				addWarn(fmt.Sprintf("第 %d 行 [已人工确认]: %s", excelRowNo, eMsg))
+				continue
+			}
+			resp.RowIssues = append(resp.RowIssues, model.LinkPlanRowIssue{
+				RowNo: excelRowNo, IssueType: "media_incompatible",
+				EndpointDesc: fmt.Sprintf("%s:%s ↔ %s:%s", srcDev.Hostname, srcIf.PortName, dstDev.Hostname, dstIf.PortName),
+				Message:      eMsg,
+			})
+			mediaBlocked = true
+		}
+		if mediaBlocked {
+			continue
 		}
 		for _, wMsg := range valRes.Warnings {
 			addWarn(fmt.Sprintf("第 %d 行 [%s <-> %s]: %s", excelRowNo, srcDev.Hostname, dstDev.Hostname, wMsg))
@@ -936,6 +1103,7 @@ func loadProjectPlanSnapshot(q dbQuerier) (
 	if err != nil {
 		return nil, nil, nil, err
 	}
+	deviceHostnameByID := make(map[string]string)
 	for dRows.Next() {
 		var d planDeviceRecord
 		var cr, oc int
@@ -948,7 +1116,12 @@ func loadProjectPlanSnapshot(q dbQuerier) (
 		}
 		d.ChassisReady = cr == 1
 		d.OnCanvas = oc == 1
+		deviceHostnameByID[d.ID] = d.Hostname
 		devs = append(devs, d)
+	}
+	if err := dRows.Err(); err != nil {
+		dRows.Close()
+		return nil, nil, nil, err
 	}
 	if err := dRows.Close(); err != nil {
 		return nil, nil, nil, err
@@ -975,15 +1148,30 @@ func loadProjectPlanSnapshot(q dbQuerier) (
 			iRows.Close()
 			return nil, nil, nil, err
 		}
-		_ = json.Unmarshal([]byte(ratesJSON), &it.SupportedRates)
+		it.SupportedRates, err = model.DecodeSupportedRatesJSON(ratesJSON)
+		if err != nil {
+			iRows.Close()
+			return nil, nil, nil, fmt.Errorf("设备 [%s] (id=%s) 接口 [%s] (id=%s) supported_rates_json 损坏: %w",
+				deviceHostnameByID[it.DeviceID], it.DeviceID, it.PortName, it.ID, err)
+		}
+		if err := model.ValidateStoredPortRates(it.PortRate, it.SupportedRates); err != nil {
+			iRows.Close()
+			return nil, nil, nil, fmt.Errorf("设备 [%s] (id=%s) 接口 [%s] (id=%s) 速率能力无效: %w",
+				deviceHostnameByID[it.DeviceID], it.DeviceID, it.PortName, it.ID, err)
+		}
 		ifsByDev[it.DeviceID] = append(ifsByDev[it.DeviceID], &it)
+	}
+	if err := iRows.Err(); err != nil {
+		iRows.Close()
+		return nil, nil, nil, err
 	}
 	if err := iRows.Close(); err != nil {
 		return nil, nil, nil, err
 	}
 
 	lRows, err := q.Query(`
-		SELECT id, src_device_id, src_interface_id, dst_device_id, dst_interface_id
+		SELECT id, src_device_id, src_interface_id, dst_device_id, dst_interface_id,
+		       part_category, src_optic_type, dst_optic_type, fiber_type, remark
 		FROM project_links
 	`)
 	if err != nil {
@@ -991,13 +1179,20 @@ func loadProjectPlanSnapshot(q dbQuerier) (
 	}
 	for lRows.Next() {
 		var l planExistingLinkRecord
-		if err := lRows.Scan(&l.ID, &l.SrcDeviceID, &l.SrcInterfaceID, &l.DstDeviceID, &l.DstInterfaceID); err != nil {
+		if err := lRows.Scan(&l.ID, &l.SrcDeviceID, &l.SrcInterfaceID, &l.DstDeviceID, &l.DstInterfaceID,
+			&l.PartCategory, &l.SrcOpticType, &l.DstOpticType, &l.FiberType, &l.Remark); err != nil {
 			lRows.Close()
 			return nil, nil, nil, err
 		}
 		links = append(links, l)
 	}
-	_ = lRows.Close()
+	if err := lRows.Err(); err != nil {
+		lRows.Close()
+		return nil, nil, nil, err
+	}
+	if err := lRows.Close(); err != nil {
+		return nil, nil, nil, err
+	}
 	return devs, ifsByDev, links, nil
 }
 
@@ -1558,6 +1753,59 @@ func cleanDash(s string) string {
 	return t
 }
 
+func preserveTopologyRemark(imported, existing string) string {
+	if strings.TrimSpace(imported) == "" {
+		return existing
+	}
+	imported = sanitizeTopologyConfirmations(imported, parseManualConfirmedNotes(existing))
+	for _, notes := range parseManualConfirmedNotes(existing) {
+		for _, note := range strings.Split(notes, "；") {
+			note = strings.TrimSpace(note)
+			if note != "" && !matchManualConfirm(parseManualConfirmedNotes(imported), note) {
+				imported = strings.TrimSpace(imported) + " | [人工确认] " + note
+			}
+		}
+	}
+	return imported
+}
+
+// Uploaded notes retain their text. Existing markers are preserved only as human
+// explanation; authorization is exclusively checked against structured evidence.
+func sanitizeTopologyConfirmations(imported string, trusted []string) string {
+	const marker = "[人工确认]"
+	var out strings.Builder
+	for {
+		idx := strings.Index(imported, marker)
+		if idx < 0 {
+			out.WriteString(imported)
+			return out.String()
+		}
+		out.WriteString(imported[:idx])
+		imported = imported[idx+len(marker):]
+		end := len(imported)
+		if idx := strings.Index(imported, " | "); idx >= 0 {
+			end = idx
+		}
+		if idx := strings.Index(imported, marker); idx >= 0 && idx < end {
+			end = idx
+		}
+		approved := true
+		for _, note := range strings.Split(strings.TrimSpace(imported[:end]), "；") {
+			if !matchManualConfirm(trusted, note) {
+				approved = false
+				break
+			}
+		}
+		if approved {
+			out.WriteString(marker)
+		} else {
+			out.WriteString("[导入确认说明]")
+		}
+		out.WriteString(imported[:end])
+		imported = imported[end:]
+	}
+}
+
 func cleanExportedRemark(s string) string {
 	t := strings.TrimSpace(s)
 	if idx := strings.Index(t, " | [提示]"); idx >= 0 {
@@ -1747,13 +1995,13 @@ func applyRestoredCanvasLayoutTx(
 		sort.Strings(bucketKeys)
 
 		const (
-			nodeW         = 190.0
-			colStep       = 250.0
-			rowStep       = 155.0
-			maxPerSubRow  = 5
-			roomGapX      = 140.0
-			roomGapY      = 140.0
-			maxRoomCols   = 3
+			nodeW        = 190.0
+			colStep      = 250.0
+			rowStep      = 155.0
+			maxPerSubRow = 5
+			roomGapX     = 140.0
+			roomGapY     = 140.0
+			maxRoomCols  = 3
 		)
 
 		buckets := make([]*roomBucket, 0, len(bucketKeys))

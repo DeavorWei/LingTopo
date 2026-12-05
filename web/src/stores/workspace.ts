@@ -1,5 +1,5 @@
 import { defineStore } from 'pinia'
-import { ref, computed, watch } from 'vue'
+import { ref, computed } from 'vue'
 import { api, CLIENT_ID } from '@/api/client'
 import { feLogger } from '@/utils/fe_logger'
 import type {
@@ -26,6 +26,11 @@ import type {
 export type WorkspaceViewKey = 'topology' | 'devices' | 'links' | 'racks' | 'bom' | 'settings'
 export type InspectorTabKey = 'info' | 'chassis' | 'ports'
 
+export interface WorkspaceProjectContext {
+  projectId: string
+  epoch: number
+}
+
 export interface WorkspaceViewIntent {
   focusDeviceId?: string
   openInspectorDeviceId?: string
@@ -42,6 +47,20 @@ export interface WorkspaceViewIntent {
   rackRoom?: string
   highlightCabinetId?: string
   settingsTab?: 'meta' | 'space' | 'rules' | 'health'
+}
+
+function emptyBOM(): BOMSummaryResponse {
+  return {
+    optics_totals: [], optics_by_device: [], cable_purchase: [], cross_room_routes: [],
+    cross_cabinet_routes: [], device_purchase: [], accessory_purchase: [], linecard_purchase: [],
+    total_devices_count: 0, total_linecards_count: 0, total_optics_count: 0,
+    total_cables_count: 0, missing_length_count: 0, media_warning_count: 0
+  }
+}
+
+function emptyProjectSettings(): ProjectSettings {
+  return { regions: [], rooms: [], default_region: '', default_room: '', default_rack_u: 42,
+    setup_completed: true, health_disabled_rules: [], hostname_regex: '' }
 }
 
 export const useWorkspaceStore = defineStore('workspace', () => {
@@ -106,9 +125,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
   const healthCursorActive = ref<boolean>(false)
   let inspectorLeaveGuard: (() => Promise<boolean>) | null = null
 
-  const savedAggMode =
-    typeof window !== 'undefined' ? window.localStorage.getItem('lingtopo_agg_links') === '1' : false
-  const aggregateLinksMode = ref<boolean>(savedAggMode)
+  const aggregateLinksMode = ref<boolean>(false)
   const globalLoading = ref<boolean>(true)
   const globalLoaded = ref<boolean>(false)
   const globalLoadError = ref<string>('')
@@ -307,7 +324,9 @@ export const useWorkspaceStore = defineStore('workspace', () => {
       out.push(v)
     }
     for (const r of projectSettings.value.regions || []) add(r)
+    for (const r of projectSettings.value.suggested_regions || []) add(r)
     for (const rm of projectSettings.value.rooms || []) add(rm.region)
+    for (const rm of projectSettings.value.suggested_rooms || []) add(rm.region)
     for (const d of devices.value) add(d.region)
     for (const rk of racks.value) add(rk.region)
     return out
@@ -323,6 +342,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
       out.push(v)
     }
     for (const rm of projectSettings.value.rooms || []) add(rm.name)
+    for (const rm of projectSettings.value.suggested_rooms || []) add(rm.name)
     for (const d of devices.value) add(d.room)
     for (const rk of racks.value) add(rk.room)
     return out
@@ -330,7 +350,8 @@ export const useWorkspaceStore = defineStore('workspace', () => {
 
   const roomRegionMap = computed(() => {
     const m: Record<string, string> = {}
-    for (const rm of projectSettings.value.rooms || []) {
+    // Registered directory entries win when a usage suggestion has the same name.
+    for (const rm of [...(projectSettings.value.suggested_rooms || []), ...(projectSettings.value.rooms || [])]) {
       if (rm.name?.trim() && rm.region?.trim()) {
         m[rm.name.trim()] = rm.region.trim()
       }
@@ -346,28 +367,61 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     return Array.from(s).sort()
   })
 
+  let projectSequence = 0
+  const projectEpoch = ref(0)
+  const pendingProjectScopes = new Map<string, Set<string>>()
+  const projectUpdateDrains = new Map<string, { epoch: number; promise: Promise<void> }>()
+  let socketSequence = 0
+  let socketProjectEpoch = -1
+  let projectsSequence = 0
+  let catalogSequence = 0
+  const resourceSequences = new Map<string, number>()
+  const projectResources = ['project', 'devices', 'links', 'racks', 'bom', 'health', 'canvas']
+  let canvasPersistence: {
+    flush: (pid: string) => Promise<void>
+    mergeDevices: (pid: string, rows: ProjectDevice[]) => ProjectDevice[]
+    mergeAnnotations: (pid: string, rows: CanvasAnnotation[]) => CanvasAnnotation[]
+  } | null = null
+
+  function registerCanvasPersistence(handler: typeof canvasPersistence) {
+    canvasPersistence = handler
+  }
+
+  function captureProjectContext(): WorkspaceProjectContext | null {
+    const projectId = currentProject.value?.id
+    return projectId && !loadingProject.value ? { projectId, epoch: projectSequence } : null
+  }
+
+  function isProjectContextCurrent(context: WorkspaceProjectContext): boolean {
+    return currentProject.value?.id === context.projectId && projectSequence === context.epoch && !loadingProject.value
+  }
+
+  function invalidateProjectResources(pid: string, resources: string[]) {
+    if (currentProject.value?.id !== pid) return
+    for (const resource of resources) resourceSequences.set(resource, (resourceSequences.get(resource) || 0) + 1)
+  }
+
+  function projectGuard(pid: string, resources: string[]) {
+    const epoch = projectSequence
+    invalidateProjectResources(pid, resources)
+    const versions = resources.map((key) => resourceSequences.get(key))
+    return () => currentProject.value?.id === pid && !loadingProject.value && epoch === projectSequence &&
+      resources.every((key, index) => resourceSequences.get(key) === versions[index])
+  }
+
+  function checkInspectorDevice() {
+    if (inspectorDeviceId.value && !devices.value.some((d) => d.id === inspectorDeviceId.value)) {
+      inspectorVisible.value = false
+      inspectorDeviceId.value = null
+    }
+  }
+
   async function initGlobalData() {
     globalLoading.value = true
     globalLoadError.value = ''
     try {
-      const [sys, projs, ifSpecs, tpls, cards, optics, fibers, aliases] = await Promise.all([
-        api.getSystemInfo(),
-        api.listProjects(),
-        api.listInterfaceTypes(),
-        api.listTemplates(),
-        api.listLinecards(),
-        api.listOpticModules(),
-        api.listFiberTypes(),
-        api.listPortAliases()
-      ])
+      const [sys] = await Promise.all([api.getSystemInfo(), refreshProjects(), refreshDeviceCenter()])
       systemInfo.value = sys
-      projects.value = projs || []
-      interfaceTypes.value = ifSpecs || []
-      templates.value = tpls || []
-      linecards.value = cards || []
-      opticModules.value = optics || []
-      fiberTypes.value = fibers || []
-      portAliases.value = aliases || []
       globalLoaded.value = true
       connectWebSocket()
     } catch (e: any) {
@@ -379,18 +433,18 @@ export const useWorkspaceStore = defineStore('workspace', () => {
   }
 
   async function refreshProjects() {
-    projects.value = (await api.listProjects()) || []
+    const seq = ++projectsSequence
+    const rows = await api.listProjects()
+    if (seq === projectsSequence) projects.value = rows || []
   }
 
   async function refreshDeviceCenter() {
+    const seq = ++catalogSequence
     const [ifSpecs, tpls, cards, optics, fibers, aliases] = await Promise.all([
-      api.listInterfaceTypes(),
-      api.listTemplates(),
-      api.listLinecards(),
-      api.listOpticModules(),
-      api.listFiberTypes(),
-      api.listPortAliases()
+      api.listInterfaceTypes(), api.listTemplates(), api.listLinecards(),
+      api.listOpticModules(), api.listFiberTypes(), api.listPortAliases()
     ])
+    if (seq !== catalogSequence) return
     interfaceTypes.value = ifSpecs || []
     templates.value = tpls || []
     linecards.value = cards || []
@@ -399,43 +453,57 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     portAliases.value = aliases || []
   }
 
-  function applyProjectSnapshot(snap: import('@/types/models').ProjectSnapshot, fallbackProj?: ProjectRegistry | null) {
-    if (snap.project) currentProject.value = snap.project
-    else if (fallbackProj) currentProject.value = fallbackProj
-    devices.value = snap.devices || []
-    if (inspectorVisible.value && inspectorDeviceId.value && !devices.value.some((d) => d.id === inspectorDeviceId.value)) {
-      inspectorVisible.value = false
-      inspectorDeviceId.value = null
-    }
-    links.value = snap.links || []
-    racks.value = snap.racks || []
-    bom.value = snap.bom || null
-    healthReport.value = snap.health || null
-    annotations.value = snap.canvas?.annotations || []
-    savedViewport.value = snap.canvas?.viewport || null
-    savedCanvasPrefs.value = snap.canvas?.prefs || null
-    canvasLayouts.value = snap.canvas?.layouts || []
-    activeCanvasLayoutId.value = snap.canvas?.active_layout_id || ''
-    projectSettings.value = snap.settings || {
-      regions: [],
-      rooms: [],
-      default_region: '',
-      default_room: '',
-      default_rack_u: 42,
-      setup_completed: true,
-      health_disabled_rules: [],
-      hostname_regex: ''
-    }
+  function applyCanvasState(pid: string, canvas: import('@/types/models').CanvasState | null | undefined) {
+    const rows = canvas?.annotations || []
+    annotations.value = canvasPersistence?.mergeAnnotations(pid, rows) || rows
+    savedViewport.value = canvas?.viewport || null
+    savedCanvasPrefs.value = canvas?.prefs || null
+    canvasLayouts.value = canvas?.layouts || []
+    activeCanvasLayoutId.value = canvas?.active_layout_id || ''
   }
 
-  async function openProject(projectId: string) {
+  function applyProjectSnapshot(
+    snap: import('@/types/models').ProjectSnapshot,
+    fallbackProj?: ProjectRegistry | null,
+    accepts: (resource: string) => boolean = () => true
+  ) {
+    if (accepts('project')) {
+      if (snap.project) currentProject.value = snap.project
+      else if (fallbackProj) currentProject.value = fallbackProj
+      projectSettings.value = snap.settings || emptyProjectSettings()
+    }
+    const pid = currentProject.value!.id
+    if (accepts('devices')) {
+      const rows = snap.devices || []
+      devices.value = canvasPersistence?.mergeDevices(pid, rows) || rows
+      checkInspectorDevice()
+    }
+    if (accepts('links')) links.value = snap.links || []
+    if (accepts('racks')) racks.value = snap.racks || []
+    if (accepts('bom')) bom.value = snap.bom || emptyBOM()
+    if (accepts('health')) healthReport.value = snap.health || null
+    if (accepts('canvas')) applyCanvasState(pid, snap.canvas)
+  }
+
+  async function openProject(projectId: string): Promise<boolean> {
+    const seq = ++projectSequence
+    projectEpoch.value = seq
+    const previousId = currentProject.value?.id
     loadingProject.value = true
     openingProjectId.value = projectId
     try {
+      if (previousId) await canvasPersistence?.flush(previousId)
+      if (seq !== projectSequence) return false
+      const versions = new Map(resourceSequences)
       const [proj, snap] = await Promise.all([
-        api.getProject(projectId, true),
-        api.getProjectSnapshot(projectId)
+        api.getProject(projectId, true), api.getProjectSnapshot(projectId)
       ])
+      if (seq !== projectSequence || openingProjectId.value !== projectId) return false
+      if (proj.id !== projectId || (snap.project && snap.project.id !== projectId)) throw new Error('工程响应与请求不匹配')
+      // The previous canvas remains interactive while the target is loading.
+      // Save any edits made during that request before replacing its graph/state.
+      if (previousId) await canvasPersistence?.flush(previousId)
+      if (seq !== projectSequence || openingProjectId.value !== projectId) return false
       selectedDeviceId.value = null
       selectedDeviceIds.value = []
       activeView.value = 'topology'
@@ -443,159 +511,228 @@ export const useWorkspaceStore = defineStore('workspace', () => {
       inspectorVisible.value = false
       inspectorDeviceId.value = null
       inspectorTab.value = 'info'
-      applyProjectSnapshot(snap, proj)
-      sendWSSubscribe(projectId)
+      applyProjectSnapshot(snap, proj, (resource) => previousId !== projectId || resourceSequences.get(resource) === versions.get(resource))
+      disconnectWebSocket()
+      connectWebSocket()
       feLogger.info('workspace', `Entered project ${proj.name} (${proj.id})`)
+      return true
+    } catch (e) {
+      if (seq !== projectSequence) return false
+      feLogger.error('workspace', `Open project ${projectId} failed: ${String(e)}`)
+      throw e
     } finally {
-      loadingProject.value = false
-      openingProjectId.value = null
+      if (seq === projectSequence) {
+        loadingProject.value = false
+        openingProjectId.value = null
+        settleProjectUpdates()
+      }
     }
   }
 
-  function closeCurrentProject() {
-    currentProject.value = null
-    selectedDeviceId.value = null
-    selectedDeviceIds.value = []
-    activeView.value = 'topology'
-    pendingIntent.value = null
-    inspectorVisible.value = false
-    inspectorDeviceId.value = null
-    inspectorTab.value = 'info'
-    devices.value = []
-    links.value = []
-    racks.value = []
-    annotations.value = []
-    savedViewport.value = null
-    savedCanvasPrefs.value = null
-    canvasLayouts.value = []
-    activeCanvasLayoutId.value = ''
-    healthReport.value = null
-    projectSettings.value = {
-      regions: [],
-      rooms: [],
-      default_region: '',
-      default_room: '',
-      default_rack_u: 42,
-      setup_completed: true,
-      health_disabled_rules: [],
-      hostname_regex: ''
+  async function closeCurrentProject(): Promise<boolean> {
+    const seq = ++projectSequence
+    projectEpoch.value = seq
+    const pid = currentProject.value?.id
+    loadingProject.value = true
+    openingProjectId.value = null
+    try {
+      if (pid) await canvasPersistence?.flush(pid)
+      if (seq !== projectSequence || currentProject.value?.id !== pid) return false
+      disconnectWebSocket()
+      currentProject.value = null
+      selectedDeviceId.value = null
+      selectedDeviceIds.value = []
+      activeView.value = 'topology'
+      pendingIntent.value = null
+      inspectorVisible.value = false
+      inspectorDeviceId.value = null
+      inspectorTab.value = 'info'
+      devices.value = []
+      links.value = []
+      racks.value = []
+      annotations.value = []
+      savedViewport.value = null
+      savedCanvasPrefs.value = null
+      canvasLayouts.value = []
+      activeCanvasLayoutId.value = ''
+      healthReport.value = null
+      bom.value = emptyBOM()
+      projectSettings.value = emptyProjectSettings()
+      aggregateLinksMode.value = false
+      void refreshProjects().catch(logBackgroundError)
+      return true
+    } catch (e) {
+      if (seq !== projectSequence) return false
+      throw e
+    } finally {
+      if (seq === projectSequence) {
+        loadingProject.value = false
+        openingProjectId.value = null
+        settleProjectUpdates()
+      }
     }
-    sendWSSubscribe('')
-    void refreshProjects()
   }
 
   async function refreshCurrentProjectMeta() {
-    if (!currentProject.value) return
-    const proj = await api.getProject(currentProject.value.id, false)
-    currentProject.value = proj
+    const pid = currentProject.value?.id
+    if (!pid) return
+    await reloadByScopes(pid, ['project'])
     await refreshProjects()
   }
 
   async function reloadProjectAll(pid?: string) {
     const targetId = pid || currentProject.value?.id
-    if (!targetId) return
+    const epoch = projectSequence
+    if (!targetId || targetId !== currentProject.value?.id || loadingProject.value) return
+    await canvasPersistence?.flush(targetId)
+    if (epoch !== projectSequence || targetId !== currentProject.value?.id || loadingProject.value) return
+    const isCurrent = projectGuard(targetId, [])
+    // A newer request for one scope must not discard unrelated snapshot resources.
+    const guards = new Map(projectResources.map((resource) => [resource, projectGuard(targetId, [resource])]))
     const snap = await api.getProjectSnapshot(targetId)
-    applyProjectSnapshot(snap)
+    if (!isCurrent() || (snap.project && snap.project.id !== targetId)) return
+    applyProjectSnapshot(snap, null, (resource) => guards.get(resource)!())
   }
 
   async function reloadByScopes(pid: string, scopes: string[]) {
-    if (!scopes || scopes.length === 0) {
-      await reloadProjectAll(pid)
-      return
-    }
-    const onlyCanvas = scopes.every((s) => s === 'canvas')
-    const onlyPositions = scopes.every((s) => s === 'positions')
-    const onlyProject = scopes.every((s) => s === 'project')
-    if (onlyCanvas) {
-      const canvasRes = await api.getCanvasState(pid).catch(() => null)
-      if (canvasRes) {
-        annotations.value = canvasRes.annotations || []
-        savedViewport.value = canvasRes.viewport || null
-        savedCanvasPrefs.value = canvasRes.prefs || null
-        canvasLayouts.value = canvasRes.layouts || []
-        activeCanvasLayoutId.value = canvasRes.active_layout_id || ''
+    if (pid !== currentProject.value?.id || loadingProject.value) return
+    if (!scopes.length) return reloadProjectAll(pid)
+    const requested = new Set(scopes.filter((s) => projectResources.includes(s) || s === 'positions'))
+    if (requested.has('positions')) requested.add('devices')
+    requested.delete('positions')
+    if (requested.size === 0) return reloadProjectAll(pid)
+    const epoch = projectSequence
+    if (requested.has('devices') || requested.has('canvas')) await canvasPersistence?.flush(pid)
+    if (epoch !== projectSequence || pid !== currentProject.value?.id || loadingProject.value) return
+    await Promise.all([...requested].map(async (scope) => {
+      const isCurrent = projectGuard(pid, [scope])
+      switch (scope) {
+        case 'project': {
+          const [proj, settings] = await Promise.all([api.getProject(pid, false), api.getProjectSettings(pid)])
+          if (isCurrent() && proj.id === pid) { currentProject.value = proj; projectSettings.value = settings || emptyProjectSettings() }
+          break
+        }
+        case 'devices': {
+          const rows = (await api.listDevices(pid)) || []
+          if (isCurrent()) { devices.value = canvasPersistence?.mergeDevices(pid, rows) || rows; checkInspectorDevice() }
+          break
+        }
+        case 'links': { const rows = await api.listLinks(pid); if (isCurrent()) links.value = rows || []; break }
+        case 'racks': { const rows = await api.listRacks(pid); if (isCurrent()) racks.value = rows || []; break }
+        case 'bom': { const value = await api.getBOMSummary(pid); if (isCurrent()) bom.value = value || emptyBOM(); break }
+        case 'health': { const value = await api.runHealthCheck(pid); if (isCurrent()) healthReport.value = value || null; break }
+        case 'canvas': { const value = await api.getCanvasState(pid); if (isCurrent()) applyCanvasState(pid, value); break }
       }
-      return
-    }
-    if (onlyPositions) {
-      devices.value = (await api.listDevices(pid)) || []
-      if (inspectorVisible.value && inspectorDeviceId.value && !devices.value.some((d) => d.id === inspectorDeviceId.value)) {
-        inspectorVisible.value = false
-        inspectorDeviceId.value = null
-      }
-      return
-    }
-    if (onlyProject) {
-      await refreshCurrentProjectMeta()
-      projectSettings.value = (await api.getProjectSettings(pid)) || projectSettings.value
-      return
-    }
-    await reloadProjectAll(pid)
+    }))
   }
 
-  watch(aggregateLinksMode, (val) => {
-    if (typeof window !== 'undefined') {
-      try {
-        window.localStorage.setItem('lingtopo_agg_links', val ? '1' : '0')
-      } catch {
-        // ignore storage errors
+  function logBackgroundError(error: unknown) {
+    feLogger.error('workspace', `Background refresh failed: ${String(error)}`)
+  }
+
+  function queueProjectScopes(pid: string, scopes: string[]) {
+    const dirty = pendingProjectScopes.get(pid) || new Set<string>()
+    const known = scopes.filter((scope) => projectResources.includes(scope) || scope === 'positions')
+    for (const scope of known.length ? known : ['*']) dirty.add(scope)
+    pendingProjectScopes.set(pid, dirty)
+  }
+
+  function drainProjectUpdates(pid: string): Promise<void> {
+    if (loadingProject.value || currentProject.value?.id !== pid) return Promise.resolve()
+    const epoch = projectSequence
+    const active = projectUpdateDrains.get(pid)
+    if (active?.epoch === epoch) return active.promise
+    const drain = async () => {
+      while (currentProject.value?.id === pid && epoch === projectSequence && !loadingProject.value) {
+        const dirty = pendingProjectScopes.get(pid)
+        if (!dirty?.size) return
+        pendingProjectScopes.delete(pid)
+        try {
+          if (dirty.has('*')) await reloadProjectAll(pid)
+          else await reloadByScopes(pid, [...dirty])
+        } catch (error) {
+          // Keep dirty work for the next event/handshake. Retrying immediately on
+          // persistent HTTP or save errors would create an unbounded refresh loop.
+          if (currentProject.value?.id === pid && epoch === projectSequence) queueProjectScopes(pid, [...dirty])
+          throw error
+        }
       }
     }
-  })
+    const state = { epoch, promise: Promise.resolve() as Promise<void> }
+    state.promise = drain().finally(() => {
+      if (projectUpdateDrains.get(pid) === state) projectUpdateDrains.delete(pid)
+    })
+    projectUpdateDrains.set(pid, state)
+    return state.promise
+  }
+
+  function settleProjectUpdates() {
+    const pid = currentProject.value?.id
+    for (const dirtyPid of pendingProjectScopes.keys()) if (dirtyPid !== pid) pendingProjectScopes.delete(dirtyPid)
+    if (pid && ws && socketProjectEpoch !== projectSequence) {
+      disconnectWebSocket()
+      connectWebSocket()
+    }
+    if (pid) void drainProjectUpdates(pid).catch(logBackgroundError)
+  }
+
+  function disconnectWebSocket() {
+    ++socketSequence
+    if (reconnectTimer) clearTimeout(reconnectTimer)
+    reconnectTimer = null
+    const socket = ws
+    ws = null
+    if (socket) { socket.onclose = null; socket.onmessage = null; socket.onopen = null; socket.close() }
+  }
 
   function connectWebSocket() {
-    if (typeof window === 'undefined') return
-    if (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)) {
-      return
-    }
+    const pid = currentProject.value?.id
+    if (typeof window === 'undefined' || !pid) return
+    if (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)) return
     const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:'
-    const pid = currentProject.value?.id || ''
-    const url = `${proto}//${window.location.host}/api/v1/ws?projectId=${encodeURIComponent(pid)}&clientId=${encodeURIComponent(CLIENT_ID)}`
-    ws = new WebSocket(url)
-
-    ws.onopen = () => {
-      if (currentProject.value?.id) {
-        sendWSSubscribe(currentProject.value.id)
+    const epoch = projectSequence
+    const connection = ++socketSequence
+    const socket = new WebSocket(`${proto}//${window.location.host}/api/v1/ws?projectId=${encodeURIComponent(pid)}&clientId=${encodeURIComponent(CLIENT_ID)}`)
+    ws = socket
+    socketProjectEpoch = epoch
+    let synchronized = false
+    const ownsSocket = () => ws === socket && socketSequence === connection
+    socket.onopen = () => {
+      if (synchronized || !ownsSocket() || epoch !== projectSequence || currentProject.value?.id !== pid) return
+      synchronized = true
+      // The subscription now exists: compensate for changes between the initial
+      // snapshot and this handshake, and for every disconnected interval.
+      queueProjectScopes(pid, [])
+      void drainProjectUpdates(pid).catch(logBackgroundError)
+    }
+    socket.onmessage = (ev) => {
+      if (!ownsSocket() || (!loadingProject.value && epoch !== projectSequence)) return
+      let msg: any
+      try { msg = JSON.parse(ev.data) } catch { return }
+      if (msg.type !== 'EVENT_PROJECT_UPDATED') return
+      const scopes: string[] = Array.isArray(msg.scope) ? msg.scope.filter((s: unknown): s is string => typeof s === 'string') : []
+      const globalProjectChange = msg.project_id === '' && scopes.some((scope) => projectResources.includes(scope) || scope === 'positions')
+      if (msg.source_client_id === CLIENT_ID && !globalProjectChange) return
+      if (scopes.includes('device_center')) void refreshDeviceCenter().catch(logBackgroundError)
+      if (scopes.includes('projects')) void refreshProjects().catch(logBackgroundError)
+      const openedPid = openingProjectId.value || currentProject.value?.id
+      const projectScoped = msg.project_id === pid && (pid === currentProject.value?.id || pid === openingProjectId.value)
+      const globalProjectScopes = msg.project_id === ''
+        ? scopes.filter((scope) => projectResources.includes(scope) || scope === 'positions')
+        : []
+      const globalScoped = msg.project_id === '' && Boolean(openedPid) && globalProjectScopes.length > 0
+      if (projectScoped || globalScoped) {
+        const targetPid = projectScoped ? pid : openedPid!
+        queueProjectScopes(targetPid, projectScoped ? scopes : globalProjectScopes)
+        void drainProjectUpdates(targetPid).catch(logBackgroundError)
       }
     }
-
-    ws.onmessage = (ev) => {
-      try {
-        const msg = JSON.parse(ev.data)
-        if (msg.type !== 'EVENT_PROJECT_UPDATED') return
-        const scopes: string[] = msg.scope || []
-        if (scopes.includes('device_center')) {
-          void refreshDeviceCenter()
-        }
-        if (scopes.includes('projects')) {
-          void refreshProjects()
-        }
-        if (
-          currentProject.value &&
-          (!msg.project_id || msg.project_id === currentProject.value.id) &&
-          msg.source_client_id !== CLIENT_ID
-        ) {
-          void reloadByScopes(currentProject.value.id, scopes)
-        }
-      } catch {
-        // ignore malformed message
-      }
-    }
-
-    ws.onclose = () => {
+    socket.onclose = () => {
+      if (!ownsSocket()) return
       ws = null
-      if (!reconnectTimer) {
-        reconnectTimer = setTimeout(() => {
-          reconnectTimer = null
-          connectWebSocket()
-        }, 2500)
+      if (currentProject.value?.id && !reconnectTimer) {
+        reconnectTimer = setTimeout(() => { reconnectTimer = null; connectWebSocket() }, 2500)
       }
-    }
-  }
-
-  function sendWSSubscribe(projectId: string) {
-    if (ws && ws.readyState === WebSocket.OPEN) {
-      ws.send(JSON.stringify({ action: 'subscribe', project_id: projectId }))
     }
   }
 
@@ -603,6 +740,9 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     systemInfo,
     projects,
     currentProject,
+    projectEpoch: computed(() => projectEpoch.value),
+    captureProjectContext,
+    isProjectContextCurrent,
     interfaceTypes,
     interfaceSpecMap,
     opticModules,
@@ -660,6 +800,10 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     closeCurrentProject,
     refreshCurrentProjectMeta,
     reloadProjectAll,
+    reloadByScopes,
+    registerCanvasPersistence,
+    invalidateProjectResources,
+    guardProjectResources: projectGuard,
     registerInspectorLeaveGuard,
     openHealthPanel,
     closeHealthPanel,

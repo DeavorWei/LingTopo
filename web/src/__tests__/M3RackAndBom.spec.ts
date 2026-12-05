@@ -237,6 +237,7 @@ describe('M3 RackStudioView & BomCenterView', () => {
           total_count: 4,
           new_count: 4,
           old_count: 0,
+          retired_count: 0,
           placements_summary: 'CORE-01(Slot1)'
         }
       ],

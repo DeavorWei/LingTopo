@@ -15,7 +15,7 @@ LingTopo 将「拓扑画布、设备台账、端口连线、机柜 U 位、光�
 - **AntV X6 拓扑画布**：支持图标外显示独立可配文字标签（compact）与详细卡片双模式、节点底色与深/浅/蓝图主题切换、设备拖拽落位、撤销/重做（Ctrl+Z/Y）、框选对齐/等距分布、右键菜单、右下角缩略小地图、区域/机房框线分组、堆叠域包络框、外部云/互联网/专线示意节点，以及 PNG/SVG 导出。
 - **规则引擎与自检**：框式设备先配板卡再入画布（拔卡占用保护）、互斥三级空间分类（柜内 / 同机房跨柜 / 跨机房）、光模块/光纤/DAC/BiDi 介质字典兼容性校验（含人工确认特例标注）、40G↔100G 多速率端口切换、U 位越界与重叠冲突检测（支持立面图越界拖拽归位）、设备利旧/搬迁状态与采购汇总统计，以及工程健康自检报告。
 - **Excel 与出图闭环**：设备清单 Upsert 导入（预检阻断 U 冲突，保留坐标/板卡/连线，行级错误报告）、连线表预检与拓扑还原（双向端口别名、速率协商、自动布局）、7~10 Sheet LLD 导出、全量端口分配表、A/B 端跳线标签打印表、可配置工程图签与 A4~A0 大幅面 PDF/SVG 出图。
-- **实时协作感**：WebSocket 按工程订阅（同源/本机回环校验保护），变更以 `scope` 事件推送，其他标签页自动刷新。
+- **实时协作感**：WebSocket 按有效工程订阅，严格校验 Host 与页面来源；变更按 `scope` 刷新对应资源，发起标签页跳过自身广播。
 - **统一日志**：前端异常/操作日志经 `POST /api/v1/logs` 上报，后端单写者日志器串行落盘，支持启动强归档与按大小轮转。
 
 ---
@@ -27,7 +27,7 @@ LingTopo 将「拓扑画布、设备台账、端口连线、机柜 U 位、光�
 | 后端 | Go 1.27.4、Gin 1.12.0、gorilla/websocket 1.5.3、glebarez/go-sqlite 1.23（纯 Go，CGO_ENABLED=0）、google/uuid 1.6 |
 | 前端 | Vue 3.5.13、TypeScript 5.6.3、Vite 6、Pinia 2.3、Naive UI 2.45、AntV X6 2.18、axios 1.7、lucide-vue-next |
 | 文件处理 | xuri/excelize/v2 2.11（Excel）、本机 Edge/Chrome `--headless --print-to-pdf`（PDF，A4~A0） |
-| 测试 | Go `testing`（20 个 `_test.go`）、Vitest + happy-dom（6 个 spec）；构建期 `go vet ./...` + `vue-tsc -b` |
+| 测试 | Go `testing`、Vitest + happy-dom；构建期 `go vet ./...` + `vue-tsc -b`；含并发与失败注入回归 |
 | 交付形态 | `lingtopo.exe` 单文件，`//go:embed all:web/dist` 内嵌前端，SPA fallback |
 
 ---
@@ -53,7 +53,7 @@ powershell -File build.ps1
 
 ```powershell
 # 终端 1：后端固定 18080
-go run ./cmd/lingtopo --port 18080 --no-browser
+go run ./cmd/lingtopo --port 18080 --no-browser --allow-origin=http://localhost:5173
 
 # 终端 2：前端 dev server 5173，/api 与 /ws 自动代理到 18080
 cd web
@@ -65,11 +65,25 @@ npm run dev
 
 一键构建脚本有 `build.ps1`（PowerShell）与 `build.bat`（CMD）两份，流程等价：`npm run build` → `go vet ./...` → `CGO_ENABLED=0 go build -o lingtopo.exe ./cmd/lingtopo`。脚本不会自动执行 `npm install`，首次开发需手动安装前端依赖（建议 Node 20+ / npm 10+）。`web/dist/.gitkeep` 不可删除，否则全新克隆后 `go:embed all:web/dist` 会因目录不存在而编译失败。
 
+### 远程访问
+
+远程访问采用与服务同源的 HTTPS 页面。将至少 32 字节的随机管理员凭据安全注入当前进程环境变量 `LINGTOPO_AUTH_TOKEN`，使用浏览器信任的证书启动：
+
+```powershell
+# 凭据由受控的秘密管理流程注入环境，勿写在 URL、启动参数或仓库中。
+.\lingtopo.exe --host 0.0.0.0 --allow-remote --tls-cert D:\certs\lingtopo.pem --tls-key D:\certs\lingtopo-key.pem
+```
+
+浏览器打开实际服务地址后输入凭据登录。安全退出服务和退出登录分别保留在应用界面中；会话失效会清空内存中的工作区并回到登录入口。管理员凭据更换后需重启服务，现有内存会话随进程结束失效。
+
 ### 命令行参数
 
 | 参数 | 默认值 | 说明 |
 | :--- | :--- | :--- |
-| `--host` | `127.0.0.1` | 监听地址，仅建议本地使用 |
+| `--host` | `127.0.0.1` | 监听地址；非回环地址还需远程授权、随机访问凭据与 TLS |
+| `--allow-remote` | `false` | 显式允许远程监听；还必须设置 `LINGTOPO_AUTH_TOKEN` 并提供 TLS 证书/私钥 |
+| `--tls-cert` / `--tls-key` | 空 | PEM 证书与配对私钥路径，必须成对提供；最低 TLS 1.2 |
+| `--allow-origin` | 空 | 允许一个本机开发页面来源；启用身份认证时禁止此参数，使用同源页面 |
 | `--port` | `31943` | 默认端口；冲突时自动 +1 重试，最多 5 次冲突；`0` 表示随机空闲端口 |
 | `--no-browser` | `false` | 不自动打开系统浏览器 |
 | `--log-max-mb` | `10` | 活动日志轮转阈值（MB） |
@@ -128,7 +142,7 @@ web/src/
   stores/workspace.ts             唯一 Pinia store：状态、WS 订阅、按 scope 刷新
   api/client.ts                   axios 封装、响应解包、Blob 下载
   types/models.ts                 后端 JSON DTO 的 TS 定义
-  __tests__/                      6 个 Vitest spec
+  __tests__/                      组件、工程切换竞态与 API 下载错误回归
 docs/                             详细规划与架构设计文档
 build.ps1 / build.bat             Windows 一键构建脚本
 ```
@@ -137,7 +151,7 @@ build.ps1 / build.bat             Windows 一键构建脚本
 
 ## API 概览
 
-所有接口前缀为 `/api/v1`，统一响应包络 `{code, message, data}`（`code=0` 为成功）；当前共注册 **122 条方法路由 + 1 条 SPA 兜底**。
+所有接口前缀为 `/api/v1`，统一响应包络 `{code, message, data}`（`code=0` 为成功）。启用鉴权时，先 `GET /auth/session` 查询状态，再 `POST /auth/login` 以 JSON `{token}` 登录；`POST /auth/logout` 需要会话与 CSRF。完整路由以源码为准。
 
 - **系统/全局**：`POST /logs`、`GET /system/info`、`POST /system/shutdown`、`GET|PUT /system/title-block`、`GET /starter-templates`、`POST /projects/from-starter`、`GET /ws`、`GET|POST /projects`、`POST /projects/import-file`。
 - **设备中心**：`interface-types`（含排序）、`templates`（含克隆）、`cards`、`optic-modules`、`fiber-types`、`port-aliases` 的 CRUD，以及 `preview-ports`、`parse-spec-text`、`export-pack`、`import-pack`。
@@ -158,14 +172,17 @@ npm ci
 npm test        # Vitest run
 ```
 
-测试资产：20 个 Go 测试文件（5 个端到端审计、phase3~6/API 回归、m1~m4 批量/联动/机柜 BOM/规模压测、备份回收站、健康自检、画布、介质校验、迁移与种子数据、代码卫生）与 6 个 Vitest spec（拓扑画布生命周期、设备检查面板、机柜 BOM、设置与导出、项目中心加载、单槽健康规则）。仓库未配置 CI 或 ESLint/Prettier，静态检查以 `go vet` 与 `vue-tsc -b` 为主。
+测试覆盖端到端工程隔离、批量联动、机柜 BOM、规模压测、备份回收站、健康自检、画布、介质、迁移、全量种子数据，以及 WS 来源/隔离、关闭排空、SQL 故障回滚、ZIP/PDF 失败、工程切换竞态与 Blob 下载错误。审计核实与验证明细见 [第三方审计核实与修复记录](docs/第三方审计核实与修复记录.md)。仓库未配置 CI 或 ESLint/Prettier，静态检查以 `go vet` 与 `vue-tsc -b` 为主。
 
 ---
 
 ## 已知边界
 
-- 面向本机或可信内网工作站使用：未实现用户登录鉴权；WebSocket `CheckOrigin` 仅放行同 Host 或本机回环地址连接，仍不建议直接暴露至公网。
-- 前端状态以内存为主，画布偏好设置（图标模式、外部标签字段、画布底色主题等）存储于浏览器 `localStorage`，工程数据刷新后由后端 SQLite 重建。
+- 默认仅监听回环地址，兼容无需登录的本机使用。远程监听必须同时具备 `--allow-remote`、`LINGTOPO_AUTH_TOKEN`（32～1024 字节随机秘密，无首尾空白）和 `--tls-cert`/`--tls-key`；原生 HTTP 客户端也必须登录，转发的 HTTPS 标记不能替代直接 TLS。
+- 登录使用 HttpOnly、SameSite=Strict 的会话 Cookie；HTTPS 下带 Secure 和 __Host- 前缀。会话固定 8 小时、不因访问续期，最多同时 64 个；登录按真实对端 IP 与全局窗口限速。API、文件下载、WebSocket 与安全退出均要求会话，写请求还需本会话的 `X-LingTopo-CSRF`。退出、重登录轮换或到期会撤销旧会话并关闭关联 WebSocket。凭据不进入 URL、浏览器持久存储或日志。
+- HTTP 同时校验 Host、页面 Origin 与 Fetch Metadata，WebSocket 拒绝空 Origin。共享管理员凭据不提供用户分级授权或多用户编辑锁。
+- 原生客户端无 Origin 的写请求需发送 `Content-Type: application/json` 或 `X-LingTopo-Client: 1`；开发代理页面需使用上面的 `--allow-origin` 参数。
+- 前端状态以内存为主，画布偏好和聚合线设置随工程保存在 SQLite；本机缓存按工程隔离并以保存成功的数据为准。切工程与刷新前会等待待保存坐标、标注和偏好，保存失败会明确提示。
 - PDF 导出依赖本机 Edge/Chrome；缺失时前端自动禁用 PDF 按钮，可改用矢量 SVG 或高清 PNG 导出。
 - 数据库通过 `PRAGMA user_version` 渐进迁移：全局库当前 **v4**、工程库当前 **v6**（见 `internal/config/version.go`）；升级前自动在 `backups/_migrations/` 留快照，高版本库会被旧版程序拒绝打开，且不支持降级（例如 v2.0.0 生成的文件不能用 v1.3.0 打开）。
 - 当前无 SNMP/Telemetry 主动采集后端，“导入”指 Excel/`.ltopo` 文件导入与人工录入；WebSocket 仅广播 `EVENT_PROJECT_UPDATED`，不提供多用户协同编辑、OT/CRDT 或编辑锁。

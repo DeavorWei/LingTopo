@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net"
 	"net/http"
@@ -21,7 +22,7 @@ import (
 )
 
 func main() {
-	cfg, err := config.ParseFlags(os.Args[1:])
+	cfg, security, err := parseStartupFlags(os.Args[1:])
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "解析启动参数失败: %v\n", err)
 		os.Exit(1)
@@ -32,7 +33,11 @@ func main() {
 		fmt.Fprintf(os.Stderr, "初始化日志系统失败: %v\n", err)
 		os.Exit(1)
 	}
-	defer func() { _ = rotLog.Close() }()
+	defer func() {
+		if err := rotLog.Close(); err != nil {
+			fmt.Fprintf(os.Stderr, "关闭日志系统失败: %v\n", err)
+		}
+	}()
 
 	logger.Info("main", "Starting LingTopo %s (OS=%s/%s DataRoot=%s)", config.AppVersion, runtime.GOOS, runtime.GOARCH, cfg.DataRoot)
 
@@ -41,14 +46,27 @@ func main() {
 		logger.Error("main", "Failed to initialize global.db: %v", err)
 		os.Exit(1)
 	}
-	defer func() { _ = globalDB.Close() }()
+	defer func() {
+		if err := globalDB.Close(); err != nil {
+			logger.Error("main", "Closing global database failed: %v", err)
+		}
+	}()
 
 	projMgr := database.NewProjectDBManager(globalDB, cfg.ProjectsDir)
-	defer projMgr.CloseAll()
+	defer func() {
+		if err := projMgr.CloseAll(); err != nil {
+			logger.Error("main", "Closing project databases failed: %v", err)
+		}
+	}()
 
 	devCenter := service.NewDeviceCenterService(globalDB)
 	backupSvc := service.NewBackupService(globalDB, projMgr, cfg.BackupsDir)
 	projSvc := service.NewProjectService(globalDB, projMgr, devCenter, cfg.ProjectsDir)
+	if err := projSvc.RecoverPendingProjectFileOperations(); err != nil {
+		logger.Error("main", "Pending project file operation recovery failed: %v", err)
+		fmt.Fprintf(os.Stderr, "恢复未完成的工程文件操作失败: %v\n", err)
+		os.Exit(1)
+	}
 	projSvc.SetBackupService(backupSvc)
 	projSvc.SetExportsDir(cfg.ExportsDir)
 	devSvc := service.NewDeviceService(projMgr, devCenter)
@@ -75,6 +93,8 @@ func main() {
 
 	quitCh := make(chan os.Signal, 1)
 	signal.Notify(quitCh, syscall.SIGINT, syscall.SIGTERM)
+	defer signal.Stop(quitCh)
+	lifecycle := api.NewRequestLifecycle()
 
 	deps := &api.ServerDeps{
 		Config:          cfg,
@@ -95,6 +115,9 @@ func main() {
 		StarterSvc:      starterSvc,
 		DiffSvc:         diffSvc,
 		WSHub:           wsHub,
+		Lifecycle:       lifecycle,
+		AllowedOrigins:  security.AllowedOrigins,
+		Auth:            security.Auth,
 		WebDistFS:       webFS,
 		ShutdownFn: func() {
 			time.Sleep(150 * time.Millisecond)
@@ -105,7 +128,6 @@ func main() {
 		},
 	}
 
-	router := api.NewRouter(deps)
 	ln, err := listenWithPortFallback(cfg.Host, cfg.Port, net.Listen)
 	if err != nil {
 		logger.Error("main", "Failed to start HTTP server: %v", err)
@@ -114,32 +136,53 @@ func main() {
 	}
 
 	actualAddr := ln.Addr().(*net.TCPAddr)
-	url := fmt.Sprintf("http://%s:%d", cfg.Host, actualAddr.Port)
+	cfg.Port = actualAddr.Port
+	router := api.NewRouter(deps)
+	browserHost := cfg.Host
+	if ip := net.ParseIP(browserHost); browserHost == "" || (ip != nil && ip.IsUnspecified()) {
+		browserHost = "127.0.0.1"
+		if ip != nil && ip.To4() == nil {
+			browserHost = "::1"
+		}
+	}
+	scheme := "http"
+	if security.TLSConfig != nil {
+		scheme = "https"
+	}
+	url := scheme + "://" + net.JoinHostPort(browserHost, fmt.Sprint(actualAddr.Port))
 	logger.Info("main", "LingTopo Web Server listening on %s", url)
 
 	isNonLoopback := !config.IsLoopbackHost(cfg.Host)
 	if isNonLoopback {
-		logger.Warn("security", "Server bound to non-loopback host %s without authentication — do not expose to untrusted networks", cfg.Host)
+		logger.Info("security", "Remote listener %s requires HTTPS and administrator session authentication", cfg.Host)
 	}
 
 	fmt.Println("======================================================================")
 	fmt.Printf("  LingTopo 网络拓扑与 LLD 自动化设计系统 已启动!\n")
 	fmt.Printf("  本地访问地址: %s\n", url)
 	if isNonLoopback {
-		fmt.Printf("  [安全警告] 当前监听在非回环地址 (%s) 且无内置鉴权，请勿直接暴露至公网或不可信局域网!\n", cfg.Host)
+		fmt.Printf("  远程监听 (%s) 已启用 HTTPS 与管理员会话认证；请仅向可信用户提供登录凭据。\n", cfg.Host)
 	}
 	fmt.Printf("  运行数据目录: %s\n", cfg.DataRoot)
 	fmt.Printf("  提示: 请保持本窗口运行，可在网页右上角点击 [安全退出] 关闭服务\n")
 	fmt.Println("======================================================================")
 
-	srv := &http.Server{
-		Handler:           router,
-		ReadHeaderTimeout: 10 * time.Second,
-	}
+	srv := newHTTPServer(router)
+	srv.TLSConfig = security.TLSConfig
 
 	go func() {
-		if err := srv.Serve(ln); err != nil && err != http.ErrServerClosed {
+		var serveErr error
+		if security.TLSConfig != nil {
+			serveErr = srv.ServeTLS(ln, "", "")
+		} else {
+			serveErr = srv.Serve(ln)
+		}
+		if err := serveErr; err != nil && err != http.ErrServerClosed {
 			logger.Error("main", "HTTP server stopped unexpectedly: %v", err)
+			select {
+			case quitCh <- syscall.SIGTERM:
+			default:
+			}
 		}
 	}()
 
@@ -154,10 +197,16 @@ func main() {
 	logger.Info("main", "Shutting down LingTopo server...")
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	_ = srv.Shutdown(ctx)
-	backupSvc.BackupAllOpenProjects("shutdown")
-	projMgr.CloseAll()
-	logger.Info("main", "LingTopo exited cleanly.")
+	var storageErr error
+	drainErr := shutdownRuntime(ctx, srv, lifecycle, wsHub, func() {
+		backupSvc.BackupAllOpenProjects("shutdown")
+		storageErr = errors.Join(projMgr.CloseAll(), database.CheckpointDB(globalDB))
+	})
+	if err := errors.Join(drainErr, storageErr); err != nil {
+		logger.Error("main", "LingTopo stopped with shutdown warnings: %v", err)
+	} else {
+		logger.Info("main", "LingTopo requests drained and databases checkpointed; backup failures, if any, are logged separately.")
+	}
 }
 
 func openDefaultBrowser(url string) {

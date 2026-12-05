@@ -1,54 +1,16 @@
 package api
 
 import (
+	"context"
 	"encoding/json"
-	"net"
 	"net/http"
-	"net/url"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/gin-gonic/gin"
 	"github.com/gorilla/websocket"
-	"lingtopo/internal/logger"
 )
-
-func isLoopbackHostname(h string) bool {
-	clean := strings.TrimPrefix(strings.TrimSuffix(strings.TrimSpace(h), "]"), "[")
-	if strings.EqualFold(clean, "localhost") {
-		return true
-	}
-	if ip := net.ParseIP(clean); ip != nil {
-		return ip.IsLoopback()
-	}
-	return false
-}
-
-var wsUpgrader = websocket.Upgrader{
-	CheckOrigin: func(r *http.Request) bool {
-		origin := strings.TrimSpace(r.Header.Get("Origin"))
-		if origin == "" {
-			return true
-		}
-		u, err := url.Parse(origin)
-		if err != nil {
-			return false
-		}
-		if strings.EqualFold(u.Host, r.Host) {
-			return true
-		}
-		reqHost := r.Host
-		if hostOnly, _, err := net.SplitHostPort(r.Host); err == nil {
-			reqHost = hostOnly
-		}
-		if isLoopbackHostname(u.Hostname()) && isLoopbackHostname(reqHost) {
-			return true
-		}
-		logger.Warn("security", "Rejected cross-origin WebSocket connection from origin=%s host=%s", origin, r.Host)
-		return false
-	},
-}
 
 // WSEvent represents a server-to-client real-time state sync broadcast message.
 type WSEvent struct {
@@ -65,124 +27,228 @@ type wsClient struct {
 	projectID string
 	clientID  string
 	writeMu   sync.Mutex
+	done      chan struct{}
+	closeOnce sync.Once
+	session   *authSession
 }
 
-// WSHub manages WebSocket clients strictly for server-to-frontend real-time state synchronization.
-// (Frontend logs never use WebSocket; they exclusively call POST /api/v1/logs).
+func (cl *wsClient) close() {
+	cl.closeOnce.Do(func() { close(cl.done); _ = cl.conn.Close() })
+}
+
+func (cl *wsClient) closeAuth() {
+	_ = cl.conn.WriteControl(websocket.CloseMessage, websocket.FormatCloseMessage(websocket.ClosePolicyViolation, "登录会话已结束"), time.Now().Add(time.Second))
+	cl.close()
+}
+
+// WSHub owns upgraded sockets and their goroutines, which http.Server.Shutdown
+// deliberately does not close or wait for.
 type WSHub struct {
-	mu      sync.RWMutex
-	clients map[*wsClient]struct{}
+	mu             sync.RWMutex
+	clients        map[*wsClient]struct{}
+	closing        bool
+	workers        sync.WaitGroup
+	closed         chan struct{}
+	closeOnce      sync.Once
+	projectExists  func(string) bool
+	allowedOrigins []string
 }
 
 func NewWSHub() *WSHub {
-	return &WSHub{
-		clients: make(map[*wsClient]struct{}),
+	return &WSHub{clients: make(map[*wsClient]struct{}), closed: make(chan struct{})}
+}
+
+func (h *WSHub) configure(projectExists func(string) bool, origins []string) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.projectExists = projectExists
+	h.allowedOrigins = append([]string(nil), origins...)
+}
+
+func (h *WSHub) validProject(id string) bool {
+	if id == "" || strings.TrimSpace(id) != id {
+		return false
 	}
+	h.mu.RLock()
+	exists, closing := h.projectExists, h.closing
+	h.mu.RUnlock()
+	return !closing && exists != nil && exists(id)
 }
 
 func (h *WSHub) HandleWS(c *gin.Context) {
 	projectID := c.Query("projectId")
-	clientID := c.Query("clientId")
-
-	conn, err := wsUpgrader.Upgrade(c.Writer, c.Request, nil)
+	if !h.validProject(projectID) {
+		c.AbortWithStatusJSON(http.StatusNotFound, gin.H{"code": -1, "message": "订阅工程不存在"})
+		return
+	}
+	h.mu.RLock()
+	origins := append([]string(nil), h.allowedOrigins...)
+	h.mu.RUnlock()
+	upgrader := websocket.Upgrader{CheckOrigin: func(r *http.Request) bool {
+		// The router checks Host independently, before this exact-origin comparison.
+		return validOrigin(r, &ServerDeps{AllowedOrigins: origins}, true)
+	}}
+	conn, err := upgrader.Upgrade(c.Writer, c.Request, nil)
 	if err != nil {
 		return
 	}
-
-	cl := &wsClient{
-		conn:      conn,
-		projectID: projectID,
-		clientID:  clientID,
-	}
-
+	cl := &wsClient{conn: conn, projectID: projectID, clientID: c.Query("clientId"), done: make(chan struct{}), session: authSessionFromContext(c)}
 	h.mu.Lock()
+	if h.closing {
+		h.mu.Unlock()
+		cl.close()
+		return
+	}
 	h.clients[cl] = struct{}{}
+	h.workers.Add(2)
 	h.mu.Unlock()
-
-	go func() {
-		defer func() {
-			h.mu.Lock()
-			delete(h.clients, cl)
-			h.mu.Unlock()
-			_ = conn.Close()
-		}()
-		conn.SetReadLimit(4096)
-		_ = conn.SetReadDeadline(time.Now().Add(90 * time.Second))
-		conn.SetPongHandler(func(string) error {
-			_ = conn.SetReadDeadline(time.Now().Add(90 * time.Second))
-			return nil
-		})
-		for {
-			// Drain keepalive / project switch messages if any
-			_, msg, err := conn.ReadMessage()
-			if err != nil {
-				break
-			}
-			var sub struct {
-				Action    string `json:"action"`
-				ProjectID string `json:"project_id"`
-			}
-			if json.Unmarshal(msg, &sub) == nil && sub.Action == "subscribe" {
-				h.mu.Lock()
-				cl.projectID = sub.ProjectID
-				h.mu.Unlock()
-			}
-		}
-	}()
-
-	// Periodic ping loop
-	go func() {
-		ticker := time.NewTicker(30 * time.Second)
-		defer ticker.Stop()
-		for range ticker.C {
-			h.mu.RLock()
-			_, alive := h.clients[cl]
-			h.mu.RUnlock()
-			if !alive {
-				return
-			}
-			cl.writeMu.Lock()
-			err := cl.conn.WriteControl(websocket.PingMessage, []byte("ping"), time.Now().Add(5*time.Second))
-			cl.writeMu.Unlock()
-			if err != nil {
-				_ = cl.conn.Close()
-				return
-			}
-		}
-	}()
+	go h.readLoop(cl)
+	go h.pingLoop(cl)
 }
 
-// BroadcastProjectUpdate pushes an update notification to all clients viewing projectID (or global if projectID == "").
-func (h *WSHub) BroadcastProjectUpdate(projectID, sourceClientID, reason string, scope ...string) {
-	ev := WSEvent{
-		Type:           "EVENT_PROJECT_UPDATED",
-		ProjectID:      projectID,
-		Timestamp:      time.Now().Format(time.RFC3339Nano),
-		SourceClientID: sourceClientID,
-		Scope:          scope,
-		Reason:         reason,
+func (h *WSHub) readLoop(cl *wsClient) {
+	defer h.workers.Done()
+	defer func() {
+		cl.close()
+		h.mu.Lock()
+		delete(h.clients, cl)
+		h.mu.Unlock()
+	}()
+	conn := cl.conn
+	conn.SetReadLimit(4096)
+	_ = conn.SetReadDeadline(time.Now().Add(90 * time.Second))
+	conn.SetPongHandler(func(string) error { return conn.SetReadDeadline(time.Now().Add(90 * time.Second)) })
+	for {
+		_, msg, err := conn.ReadMessage()
+		if err != nil {
+			return
+		}
+		if cl.session != nil && !cl.session.active(time.Now()) {
+			cl.close()
+			return
+		}
+		var sub struct {
+			Action    string `json:"action"`
+			ProjectID string `json:"project_id"`
+		}
+		if json.Unmarshal(msg, &sub) != nil || sub.Action != "subscribe" {
+			continue
+		}
+		if !h.validProject(sub.ProjectID) {
+			_ = conn.WriteControl(websocket.CloseMessage, websocket.FormatCloseMessage(websocket.ClosePolicyViolation, "订阅工程不存在"), time.Now().Add(time.Second))
+			return
+		}
+		h.mu.Lock()
+		if h.closing {
+			h.mu.Unlock()
+			return
+		}
+		cl.projectID = sub.ProjectID
+		h.mu.Unlock()
 	}
+}
+
+func (h *WSHub) pingLoop(cl *wsClient) {
+	defer h.workers.Done()
+	ticker := time.NewTicker(30 * time.Second)
+	defer ticker.Stop()
+	var expired <-chan time.Time
+	var revoked <-chan struct{}
+	if cl.session != nil {
+		timer := time.NewTimer(time.Until(cl.session.expires))
+		defer timer.Stop()
+		expired, revoked = timer.C, cl.session.revoked
+	}
+	for {
+		select {
+		case <-cl.done:
+			return
+		case <-expired:
+			cl.closeAuth()
+			return
+		case <-revoked:
+			cl.closeAuth()
+			return
+		case <-ticker.C:
+			if err := cl.conn.WriteControl(websocket.PingMessage, []byte("ping"), time.Now().Add(5*time.Second)); err != nil {
+				cl.close()
+				return
+			}
+		}
+	}
+}
+
+// Close prevents further upgrades, closes every socket, and waits for readers
+// (including subscription lookups) and ping goroutines to finish.
+func (h *WSHub) Close(ctx context.Context) error {
+	h.closeOnce.Do(func() {
+		h.mu.Lock()
+		h.closing = true
+		clients := make([]*wsClient, 0, len(h.clients))
+		for cl := range h.clients {
+			clients = append(clients, cl)
+		}
+		h.mu.Unlock()
+		for _, cl := range clients {
+			if ctx.Err() == nil {
+				deadline := time.Now().Add(100 * time.Millisecond)
+				if limit, ok := ctx.Deadline(); ok && limit.Before(deadline) {
+					deadline = limit
+				}
+				_ = cl.conn.WriteControl(websocket.CloseMessage, websocket.FormatCloseMessage(websocket.CloseGoingAway, "server shutting down"), deadline)
+			}
+			cl.close()
+		}
+		go func() { h.workers.Wait(); close(h.closed) }()
+	})
+	select {
+	case <-h.closed:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+// BroadcastProjectUpdate only sends to the exact, nonempty project. Global
+// device-center notifications use the deliberately separate broadcast method.
+func (h *WSHub) BroadcastProjectUpdate(projectID, sourceClientID, reason string, scope ...string) {
+	if strings.TrimSpace(projectID) == "" {
+		return
+	}
+	h.broadcast(projectID, sourceClientID, reason, false, scope...)
+}
+
+func (h *WSHub) BroadcastGlobalUpdate(sourceClientID, reason string, scope ...string) {
+	h.broadcast("", sourceClientID, reason, true, scope...)
+}
+
+func (h *WSHub) broadcast(projectID, sourceClientID, reason string, global bool, scope ...string) {
+	ev := WSEvent{Type: "EVENT_PROJECT_UPDATED", ProjectID: projectID, Timestamp: time.Now().Format(time.RFC3339Nano), SourceClientID: sourceClientID, Scope: scope, Reason: reason}
 	payload, err := json.Marshal(ev)
 	if err != nil {
 		return
 	}
-
 	h.mu.RLock()
 	targets := make([]*wsClient, 0, len(h.clients))
-	for cl := range h.clients {
-		if projectID == "" || cl.projectID == "" || cl.projectID == projectID {
-			targets = append(targets, cl)
+	if !h.closing {
+		for cl := range h.clients {
+			if cl.projectID != "" && (global || cl.projectID == projectID) {
+				targets = append(targets, cl)
+			}
 		}
 	}
 	h.mu.RUnlock()
-
 	for _, cl := range targets {
+		if cl.session != nil && !cl.session.active(time.Now()) {
+			cl.closeAuth()
+			continue
+		}
 		cl.writeMu.Lock()
 		_ = cl.conn.SetWriteDeadline(time.Now().Add(5 * time.Second))
 		err := cl.conn.WriteMessage(websocket.TextMessage, payload)
 		cl.writeMu.Unlock()
 		if err != nil {
-			_ = cl.conn.Close()
+			cl.close()
 		}
 	}
 }

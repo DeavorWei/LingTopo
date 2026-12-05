@@ -17,7 +17,7 @@ func TestPhase6_F5_IsLoopbackHost(t *testing.T) {
 		host string
 		want bool
 	}{
-		{"", true},
+		{"", false}, // an empty bind address listens on all interfaces
 		{"localhost", true},
 		{"LOCALHOST", true},
 		{"127.0.0.1", true},

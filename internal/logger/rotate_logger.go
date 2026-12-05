@@ -1,7 +1,9 @@
 package logger
 
 import (
+	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -10,6 +12,12 @@ import (
 )
 
 const maxFrontendMsgLen = 8192
+
+type logFile interface {
+	Write([]byte) (int, error)
+	Sync() error
+	Close() error
+}
 
 // RotateLogger is a thread-safe single-writer logger that:
 // 1) Force-archives any non-empty ./lingTopoData/logs/log.log on startup to log_YYYYMMDD_HHMMSS.log;
@@ -21,7 +29,8 @@ type RotateLogger struct {
 	activePath  string
 	maxBytes    int64
 	currentSize int64
-	file        *os.File
+	file        logFile
+	dirLock     *logDirLock
 	echoStdout  bool
 }
 
@@ -39,40 +48,55 @@ func NewRotateLogger(logsDir string, maxBytes int64, echoStdout bool) (*RotateLo
 		maxBytes = 10 * 1024 * 1024
 	}
 
+	lock, err := acquireLogDirectory(logsDir)
+	if err != nil {
+		return nil, fmt.Errorf("acquire logs directory lock: %w", err)
+	}
+
 	activePath := filepath.Join(logsDir, "log.log")
 	l := &RotateLogger{
 		logsDir:    logsDir,
 		activePath: activePath,
 		maxBytes:   maxBytes,
+		dirLock:    lock,
 		echoStdout: echoStdout,
 	}
+	fail := func(err error) (*RotateLogger, error) {
+		return nil, errors.Join(err, lock.close())
+	}
 
-	// Step 1: On-Startup Rotate if log.log exists and size > 0
-	if info, err := os.Stat(activePath); err == nil && info.Size() > 0 {
+	// Hold the process lock across startup archive and fresh-file creation.
+	info, statErr := os.Stat(activePath)
+	if statErr != nil && !os.IsNotExist(statErr) {
+		return fail(fmt.Errorf("stat active log %s: %w", activePath, statErr))
+	}
+	if statErr == nil && info.Size() > 0 {
 		archivePath := l.nextArchivePath(time.Now())
 		if err := os.Rename(activePath, archivePath); err != nil {
-			return nil, fmt.Errorf("startup rotate rename %s -> %s: %w", activePath, archivePath, err)
+			return fail(fmt.Errorf("startup rotate rename %s -> %s: %w", activePath, archivePath, err))
 		}
 	}
 
 	if err := l.openFreshLocked(); err != nil {
-		return nil, err
+		return fail(err)
 	}
 	return l, nil
 }
 
 // InitGlobal initializes the singleton default logger.
 func InitGlobal(logsDir string, maxBytes int64, echoStdout bool) (*RotateLogger, error) {
+	defaultMu.Lock()
+	defer defaultMu.Unlock()
+	if defaultLogger != nil {
+		if err := defaultLogger.Close(); err != nil {
+			return nil, fmt.Errorf("close existing global logger: %w", err)
+		}
+	}
 	l, err := NewRotateLogger(logsDir, maxBytes, echoStdout)
 	if err != nil {
 		return nil, err
 	}
-	defaultMu.Lock()
-	if defaultLogger != nil {
-		_ = defaultLogger.Close()
-	}
 	defaultLogger = l
-	defaultMu.Unlock()
 	return l, nil
 }
 
@@ -108,23 +132,64 @@ func (l *RotateLogger) openFreshLocked() error {
 	return nil
 }
 
+func (l *RotateLogger) openAppendLocked() error {
+	f, err := os.OpenFile(l.activePath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0644)
+	if err != nil {
+		return fmt.Errorf("reopen active log: %w", err)
+	}
+	info, err := f.Stat()
+	if err != nil {
+		_ = f.Close()
+		return fmt.Errorf("stat active log: %w", err)
+	}
+	l.file = f
+	l.currentSize = info.Size()
+	return nil
+}
+
 func (l *RotateLogger) rotateLocked() error {
 	if l.file != nil {
-		_ = l.file.Sync()
-		_ = l.file.Close()
+		if err := l.file.Sync(); err != nil {
+			return fmt.Errorf("sync before size rotation: %w", err)
+		}
+		if err := l.file.Close(); err != nil {
+			l.file = nil
+			reopenErr := l.openAppendLocked()
+			return errors.Join(fmt.Errorf("close before size rotation: %w", err), reopenErr)
+		}
 		l.file = nil
 	}
+
 	archivePath := l.nextArchivePath(time.Now())
-	if err := os.Rename(l.activePath, archivePath); err != nil && !os.IsNotExist(err) {
-		return fmt.Errorf("size rotate rename: %w", err)
+	if renameErr := os.Rename(l.activePath, archivePath); renameErr != nil {
+		_, activeStatErr := os.Stat(l.activePath)
+		if !os.IsNotExist(renameErr) || activeStatErr == nil || !os.IsNotExist(activeStatErr) {
+			reopenErr := l.openAppendLocked()
+			return errors.Join(fmt.Errorf("size rotate rename: %w", renameErr), reopenErr)
+		}
 	}
-	return l.openFreshLocked()
+	if err := l.openFreshLocked(); err != nil {
+		rollbackErr := os.Rename(archivePath, l.activePath)
+		if rollbackErr == nil {
+			rollbackErr = l.openAppendLocked()
+		}
+		return errors.Join(fmt.Errorf("open fresh log after rotation: %w", err), rollbackErr)
+	}
+	return nil
 }
 
 // WriteEntry writes a formatted single-line log record under exclusive mutex protection.
+// It keeps the existing no-return API; I/O failures are reported to stderr.
 func (l *RotateLogger) WriteEntry(level, origin, module, message string) {
+	if err := l.WriteEntryErr(level, origin, module, message); err != nil {
+		fmt.Fprintf(os.Stderr, "write log entry failed: %v\n", err)
+	}
+}
+
+// WriteEntryErr writes one record and returns rotation or I/O errors to callers that need them.
+func (l *RotateLogger) WriteEntryErr(level, origin, module, message string) error {
 	if l == nil {
-		return
+		return nil
 	}
 	normLevel := normalizeLevel(level)
 	normOrigin := "BE"
@@ -135,42 +200,85 @@ func (l *RotateLogger) WriteEntry(level, origin, module, message string) {
 	cleanMsg := sanitizeMessage(message)
 
 	ts := time.Now().Format("2006-01-02 15:04:05.000")
-	line := fmt.Sprintf("%s [%-5s] [%s] [%s] %s\n", ts, normLevel, normOrigin, cleanMod, cleanMsg)
-	lineBytes := []byte(line)
+	lineBytes := []byte(fmt.Sprintf("%s [%-5s] [%s] [%s] %s\n", ts, normLevel, normOrigin, cleanMod, cleanMsg))
 
 	l.mu.Lock()
 	defer l.mu.Unlock()
-
 	if l.file == nil {
-		return
+		return fmt.Errorf("active log file is not open")
 	}
+
+	var rotationErr error
 	if l.currentSize > 0 && l.currentSize+int64(len(lineBytes)) > l.maxBytes {
-		if err := l.rotateLocked(); err != nil {
-			if l.echoStdout {
-				fmt.Fprintf(os.Stderr, "rotate log failed: %v\n", err)
-			}
-			return
+		rotationErr = l.rotateLocked()
+	}
+	if l.file == nil {
+		return errors.Join(rotationErr, fmt.Errorf("active log file unavailable; record was not written"))
+	}
+
+	n, writeErr := writeLogRecord(l.file, lineBytes)
+	l.currentSize += int64(n)
+	if writeErr != nil {
+		writeErr = fmt.Errorf("write log record (%d/%d bytes): %w", n, len(lineBytes), writeErr)
+	}
+
+	var stdoutErr error
+	if l.echoStdout {
+		written, err := writeLogRecord(os.Stdout, lineBytes)
+		if err != nil {
+			stdoutErr = fmt.Errorf("echo log record to stdout (%d/%d bytes): %w", written, len(lineBytes), err)
 		}
 	}
+	if rotationErr != nil {
+		rotationErr = fmt.Errorf("rotate log before writing record: %w", rotationErr)
+	}
+	return errors.Join(rotationErr, writeErr, stdoutErr)
+}
 
-	n, err := l.file.Write(lineBytes)
-	if err == nil {
-		l.currentSize += int64(n)
+// writeLogRecord retries only the unwritten suffix. Progress bounds retries even
+// when a writer reports both bytes and an error; retain every reported failure.
+// A zero-byte write stops immediately, avoiding a spin on a broken writer.
+func writeLogRecord(w io.Writer, record []byte) (int, error) {
+	written := 0
+	var errs []error
+	for written < len(record) {
+		n, err := w.Write(record[written:])
+		if n < 0 || n > len(record)-written {
+			return written, errors.Join(append(errs, err, io.ErrShortWrite)...)
+		}
+		written += n
+		if err != nil {
+			errs = append(errs, err)
+		}
+		if n == 0 {
+			if err == nil {
+				errs = append(errs, io.ErrShortWrite)
+			}
+			break
+		}
 	}
-	if l.echoStdout {
-		_, _ = os.Stdout.Write(lineBytes)
-	}
+	return written, errors.Join(errs...)
 }
 
 // WriteFrontend writes a frontend log entry received via POST /api/v1/logs.
 func (l *RotateLogger) WriteFrontend(level, module, message, clientTime string) {
+	if err := l.WriteFrontendErr(level, module, message, clientTime); err != nil {
+		fmt.Fprintf(os.Stderr, "write frontend log entry failed: %v\n", err)
+	}
+}
+
+// WriteFrontendErr writes a frontend entry and returns rotation or I/O errors.
+func (l *RotateLogger) WriteFrontendErr(level, module, message, clientTime string) error {
+	if l == nil {
+		return fmt.Errorf("frontend log writer is not initialized")
+	}
 	if len(message) > maxFrontendMsgLen {
 		message = message[:maxFrontendMsgLen] + "...(truncated)"
 	}
 	if clientTime != "" {
 		message = fmt.Sprintf("(client_ts=%s) %s", sanitizeToken(clientTime, ""), message)
 	}
-	l.WriteEntry(level, "FE", module, message)
+	return l.WriteEntryErr(level, "FE", module, message)
 }
 
 // Close flushes and closes the active file handle.
@@ -180,13 +288,15 @@ func (l *RotateLogger) Close() error {
 	}
 	l.mu.Lock()
 	defer l.mu.Unlock()
+	var syncErr, closeErr error
 	if l.file != nil {
-		_ = l.file.Sync()
-		err := l.file.Close()
+		syncErr = l.file.Sync()
+		closeErr = l.file.Close()
 		l.file = nil
-		return err
 	}
-	return nil
+	lockErr := l.dirLock.close()
+	l.dirLock = nil
+	return errors.Join(syncErr, closeErr, lockErr)
 }
 
 // Convenience functions targeting Global()

@@ -224,7 +224,7 @@ func TestM2_ListProjectInterfaces_15kPerformance(t *testing.T) {
 		INSERT INTO device_interfaces (
 			id, device_id, slot_no, interface_spec_code, port_name, port_index,
 			connector, port_rate, supported_rates_json, port_role, occupied_link_id
-		) VALUES (?, ?, '', '', ?, ?, ?, ?, '["25G","10G"]', ?, ?)
+		) VALUES (?, ?, '', '', ?, ?, ?, ?, ?, ?, ?)
 	`)
 	if err != nil {
 		t.Fatal(err)
@@ -252,10 +252,12 @@ func TestM2_ListProjectInterfaces_15kPerformance(t *testing.T) {
 			ifID := fmt.Sprintf("if_%04d_%02d", d, p)
 			portName := fmt.Sprintf("25GE1/0/%d", p+1)
 			rate := "25G"
+			ratesJSON := `["25G","10G"]`
 			conn := "SFP28"
 			role := "service"
 			if p >= 28 {
 				rate = "100G"
+				ratesJSON = `["100G","40G"]`
 				conn = "QSFP28"
 				role = "uplink"
 			}
@@ -265,7 +267,7 @@ func TestM2_ListProjectInterfaces_15kPerformance(t *testing.T) {
 			} else if p == 0 && d%2 == 0 {
 				occ = fmt.Sprintf("lnk_%04d", d/2)
 			}
-			if _, err := ifStmt.Exec(ifID, devID, portName, p+1, conn, rate, role, occ); err != nil {
+			if _, err := ifStmt.Exec(ifID, devID, portName, p+1, conn, rate, ratesJSON, role, occ); err != nil {
 				t.Fatal(err)
 			}
 		}

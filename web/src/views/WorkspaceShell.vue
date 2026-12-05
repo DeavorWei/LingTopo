@@ -551,8 +551,7 @@ async function handleExitToHub() {
     const ok = await store.closeInspector()
     if (!ok) return
   }
-  await topoStudioRef.value?.flushPendingSaves?.()
-  store.closeCurrentProject()
+  try { await store.closeCurrentProject() } catch (e: any) { message.error(e?.message || '关闭工程失败') }
 }
 
 async function handleSwitchProject(pid: string) {
@@ -562,7 +561,7 @@ async function handleSwitchProject(pid: string) {
     if (!ok) return
   }
   await topoStudioRef.value?.flushPendingSaves?.()
-  await store.openProject(pid)
+  try { await store.openProject(pid) } catch (e: any) { message.error(e?.message || '切换工程失败') }
 }
 
 // --- Offscreen Canvas Screenshot Fallback for Export Center ---

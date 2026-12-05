@@ -109,12 +109,12 @@ func TestPhase3EfficiencyFeatures(t *testing.T) {
 
 	// Invalid media batch replacement should be blocked
 	if _, _, err := linkSvc.ApplyBatchLinkUpdate(proj.ID, model.BatchLinkUpdateRequest{
-		BatchLengthFilter: model.BatchLengthFilter{Dimension: "link_ids", LinkIDs: []string{links[0].ID}},
-		UpdateMedia:       true,
+		BatchLengthFilter:  model.BatchLengthFilter{Dimension: "link_ids", LinkIDs: []string{links[0].ID}},
+		UpdateMedia:        true,
 		TargetPartCategory: "optic_fiber",
-		TargetSrcOptic:    "10G-SFP+-LR (单模10km)",
-		TargetDstOptic:    "10G-SFP+-LR (单模10km)",
-		TargetFiberType:   "LC-LC OM3多模双芯光纤", // mismatch!
+		TargetSrcOptic:     "10G-SFP+-LR (单模10km)",
+		TargetDstOptic:     "10G-SFP+-LR (单模10km)",
+		TargetFiberType:    "LC-LC OM3多模双芯光纤", // mismatch!
 	}); err == nil {
 		t.Fatalf("expected ApplyBatchLinkUpdate to block SM optic + MM fiber")
 	}
@@ -122,7 +122,7 @@ func TestPhase3EfficiencyFeatures(t *testing.T) {
 	// Valid SM replacement + length + group + usage update
 	tLen := 45.0
 	affected, _, err := linkSvc.ApplyBatchLinkUpdate(proj.ID, model.BatchLinkUpdateRequest{
-		BatchLengthFilter: model.BatchLengthFilter{Dimension: "link_ids", LinkIDs: []string{links[0].ID}, TargetLength: &tLen},
+		BatchLengthFilter:  model.BatchLengthFilter{Dimension: "link_ids", LinkIDs: []string{links[0].ID}, TargetLength: &tLen},
 		UpdateLength:       true,
 		UpdateUsage:        true,
 		TargetUsage:        "mgmt",
@@ -172,8 +172,8 @@ func TestPhase3EfficiencyFeatures(t *testing.T) {
 	f := excelize.NewFile()
 	f.SetSheetName("Sheet1", "设备清单")
 	_ = f.SetSheetRow("设备清单", "A1", &[]any{"序号", "区域", "机房", "机柜", "起始U位", "占用U高", "设备名称", "设备角色", "设备型号"})
-	_ = f.SetSheetRow("设备清单", "A2", &[]any{1, "接入区", "1F机房", "C01", 2, 1, "ACC-SW-01", "接入交换机", validModel}) // update existing
-	_ = f.SetSheetRow("设备清单", "A3", &[]any{2, "接入区", "1F机房", "C01", 2, 1, "NEW-CONFLICT", "接入交换机", validModel}) // create + U conflict with C01 U2
+	_ = f.SetSheetRow("设备清单", "A2", &[]any{1, "接入区", "1F机房", "C01", 2, 1, "ACC-SW-01", "接入交换机", validModel})           // update existing
+	_ = f.SetSheetRow("设备清单", "A3", &[]any{2, "接入区", "1F机房", "C01", 2, 1, "NEW-CONFLICT", "接入交换机", validModel})        // create + U conflict with C01 U2
 	_ = f.SetSheetRow("设备清单", "A4", &[]any{3, "接入区", "1F机房", "C03", 10, 1, "BAD-MODEL", "接入交换机", "NONEXISTENT-MODEL"}) // missing model
 	var buf bytes.Buffer
 	_ = f.Write(&buf)
@@ -183,11 +183,31 @@ func TestPhase3EfficiencyFeatures(t *testing.T) {
 	if err != nil {
 		t.Fatalf("PreviewDevicesExcel failed: %v", err)
 	}
-	if prev.UpdateCount != 1 || prev.CreateCount != 1 || prev.ErrorCount != 1 || prev.UConflictCount != 1 {
+	// 预计新增/更新只计通过共享验证的行，U 冲突单独计数且阻断导入。
+	if prev.UpdateCount != 1 || prev.CreateCount != 0 || prev.ErrorCount != 1 || prev.UConflictCount != 1 || prev.CanImport {
 		t.Fatalf("unexpected PreviewDevicesExcel counts: %+v", prev)
+	}
+	conflictRows := 0
+	for _, row := range prev.Rows {
+		if row.UConflict {
+			conflictRows++
+			if row.Hostname != "NEW-CONFLICT" || row.Action != "error" {
+				t.Fatalf("unexpected U conflict row: %+v", row)
+			}
+		}
+	}
+	if conflictRows != prev.UConflictCount {
+		t.Fatalf("U conflict count does not match row details: %+v", prev)
 	}
 	devsAfter, _ := devSvc.ListDevices(proj.ID)
 	if len(devsAfter) != 12 {
 		t.Fatalf("PreviewDevicesExcel mutated DB! expected 12 devices, got %d", len(devsAfter))
+	}
+	report, err := excelSvc.ImportDevicesExcel(proj.ID, buf.Bytes())
+	if err != nil {
+		t.Fatalf("ImportDevicesExcel failed: %v", err)
+	}
+	if report.CreatedCount != prev.CreateCount || report.UpdatedCount != prev.UpdateCount || report.UConflictCount != prev.UConflictCount || len(report.RowErrors) != prev.ErrorCount+prev.UConflictCount {
+		t.Fatalf("preview/commit result mismatch: preview=%+v report=%+v", prev, report)
 	}
 }

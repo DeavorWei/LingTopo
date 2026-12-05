@@ -201,7 +201,7 @@ func TestAuditFixes_ExcelUConflictBlocks_And_BatchMoveUCheck(t *testing.T) {
 }
 
 func TestAuditFixes_DeliverySheetToggles_BOMPlannedMeters_Aliases_ManualConfirm(t *testing.T) {
-	_, _, _, projSvc, devSvc, _, linkSvc, healthSvc, lldSvc, _, expCenter, _ := setupPhase5Env(t)
+	_, projMgr, _, projSvc, devSvc, _, linkSvc, healthSvc, lldSvc, _, expCenter, _ := setupPhase5Env(t)
 
 	proj, err := projSvc.CreateProject(&model.ProjectRegistry{Name: "MediumFixesAudit"})
 	if err != nil {
@@ -263,8 +263,16 @@ func TestAuditFixes_DeliverySheetToggles_BOMPlannedMeters_Aliases_ManualConfirm(
 		CableLength:   &lenPlanned,
 		ForceOverride: true,
 	}})
-	if err != nil || len(created) != 1 || !strings.Contains(created[0].Remark, "[人工确认]") {
-		t.Fatalf("expected forced mismatched SM/MM link created with [人工确认], got %+v err=%v", created, err)
+	if err != nil || len(created) != 1 {
+		t.Fatalf("expected forced mismatched SM/MM link to be created, got %+v err=%v", created, err)
+	}
+	pdb, err := projMgr.GetProjectDB(proj.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	confirmation, err := LoadLinkMediaConfirmation(pdb, created[0].ID)
+	if err != nil || confirmation == nil {
+		t.Fatalf("expected a structured media confirmation for the forced mismatch, got confirmation=%+v err=%v", confirmation, err)
 	}
 
 	// Health check downgrades the SPECIFIC confirmed errors to info instead of error
@@ -285,21 +293,12 @@ func TestAuditFixes_DeliverySheetToggles_BOMPlannedMeters_Aliases_ManualConfirm(
 		t.Fatalf("expected an R-08 issue downgraded to info with [已人工确认] marker, got %+v", hc.Issues)
 	}
 
-	// Hand-written bare "[人工确认]" remark NOT bound to the concrete error must NOT downgrade it
-	if _, err := linkSvc.UpdateLink(proj.ID, created[0].ID, CreateLinkInput{
-		SrcDeviceID:    d1.ID,
-		SrcInterfaceID: p1.ID,
-		DstDeviceID:    d2.ID,
-		DstInterfaceID: p2.ID,
-		PartCategory:   "optic_fiber",
-		SrcOpticType:   "10G-SFP+-LR (单模)",
-		DstOpticType:   "10G-SFP+-SR (多模)",
-		FiberType:      "LC-LC OM3多模双芯光纤",
-		CableLength:    &lenPlanned,
-		Remark:         "备注里随手写了 [人工确认]",
-		ForceOverride:  true,
-	}); err != nil {
-		t.Fatalf("expected forced update with unrelated manual-confirm remark to succeed, got: %v", err)
+	// A bare remark without structured evidence must NOT downgrade the concrete error.
+	if _, err := pdb.Exec("UPDATE project_links SET remark=? WHERE id=?", "备注里随手写了 [人工确认]", created[0].ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pdb.Exec("DELETE FROM link_media_confirmations WHERE link_id=?", created[0].ID); err != nil {
+		t.Fatal(err)
 	}
 	hc2, err := healthSvc.RunHealthCheck(proj.ID)
 	if err != nil {
@@ -318,7 +317,20 @@ func TestAuditFixes_DeliverySheetToggles_BOMPlannedMeters_Aliases_ManualConfirm(
 		t.Fatalf("expected R-08 severity=error after replacing remark with unbound [人工确认], got %+v", hc2.Issues)
 	}
 
-	// Update non-media field (cable_length) without ForceOverride must succeed on [人工确认] link
+	// Re-establish the exact current confirmation explicitly; a request note alone cannot upgrade the stored bare marker.
+	if _, err := linkSvc.UpdateLink(proj.ID, created[0].ID, CreateLinkInput{
+		PartCategory:  created[0].PartCategory,
+		SrcOpticType:  created[0].SrcOpticType,
+		DstOpticType:  created[0].DstOpticType,
+		FiberType:     created[0].FiberType,
+		CableLength:   &lenPlanned,
+		Remark:        created[0].Remark,
+		ForceOverride: true,
+	}); err != nil {
+		t.Fatalf("expected explicit force to establish the current stored confirmation, got: %v", err)
+	}
+
+	// Update non-media field (cable_length) without ForceOverride must succeed after explicit confirmation.
 	newLen := 18.0
 	if _, err := linkSvc.UpdateLink(proj.ID, created[0].ID, CreateLinkInput{
 		SrcDeviceID:    d1.ID,

@@ -30,7 +30,7 @@ func listenWithPortFallback(host string, port int, listen tcpListenFunc) (net.Li
 			return nil, fmt.Errorf("监听端口 %d 超出有效范围", candidate)
 		}
 
-		addr := fmt.Sprintf("%s:%d", host, candidate)
+		addr := net.JoinHostPort(host, fmt.Sprint(candidate))
 		ln, err := listen("tcp", addr)
 		if err == nil {
 			if attempt > 0 {

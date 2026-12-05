@@ -28,25 +28,32 @@ func ValidateRackU(totalU int) error {
 	return nil
 }
 
-// GetProjectDefaultRackU reads the project-level default rack U height from project_meta, defaulting to 42.
-func GetProjectDefaultRackU(q interface{ QueryRow(string, ...any) *sql.Row }) int {
+// GetProjectDefaultRackU defaults to 42 only when the setting is absent.
+// Query, Scan, malformed values and out-of-range capacities are errors.
+func GetProjectDefaultRackU(q interface{ QueryRow(string, ...any) *sql.Row }) (int, error) {
 	var raw string
 	if err := q.QueryRow(`SELECT value FROM project_meta WHERE key = 'settings_default_rack_u'`).Scan(&raw); err != nil {
-		return DefaultRackU
+		if err == sql.ErrNoRows {
+			return DefaultRackU, nil
+		}
+		return 0, fmt.Errorf("读取项目默认机柜 U 高失败: %w", err)
 	}
 	v, err := strconv.Atoi(strings.TrimSpace(raw))
-	if err != nil || ValidateRackU(v) != nil {
-		return DefaultRackU
+	if err != nil {
+		return 0, fmt.Errorf("项目默认机柜 U 高 %q 不是有效整数: %w", raw, err)
 	}
-	return v
+	if err := ValidateRackU(v); err != nil {
+		return 0, fmt.Errorf("项目默认机柜 U 高 %q 无效: %w", raw, err)
+	}
+	return v, nil
 }
 
 // EnsureProjectCabinetsMaterializedTx creates missing project_cabinets rows for devices using defaultU.
 func EnsureProjectCabinetsMaterializedTx(q interface {
 	Exec(string, ...any) (sql.Result, error)
 }, defaultU int) error {
-	if ValidateRackU(defaultU) != nil {
-		defaultU = DefaultRackU
+	if err := ValidateRackU(defaultU); err != nil {
+		return fmt.Errorf("无法使用无效默认 U 高创建机柜: %w", err)
 	}
 	_, err := q.Exec(`
 		INSERT OR IGNORE INTO project_cabinets (id, region, room, cabinet, total_u, sort_order, remark)
@@ -73,8 +80,43 @@ func BatchUpdateProjectRackUSmartTx(tx *sql.Tx, oldDefaultU, targetU int, applyT
 	if err := ValidateRackU(targetU); err != nil {
 		return 0, err
 	}
-	if err := EnsureProjectCabinetsMaterializedTx(tx, targetU); err != nil {
+	currentDefault, err := GetProjectDefaultRackU(tx)
+	if err != nil {
 		return 0, err
+	}
+	if err := EnsureProjectCabinetsMaterializedTx(tx, currentDefault); err != nil {
+		return 0, err
+	}
+	// Check every selected cabinet before changing either the default or any row.
+	rows, err := tx.Query(`
+		SELECT d.hostname, d.u_start, d.u_height, c.room, c.cabinet
+		FROM project_devices d
+		JOIN project_cabinets c ON COALESCE(NULLIF(TRIM(d.region), ''), '默认区域') = COALESCE(NULLIF(TRIM(c.region), ''), '默认区域')
+		 AND TRIM(d.room) = TRIM(c.room) AND TRIM(d.cabinet) = TRIM(c.cabinet)
+		WHERE d.u_start IS NOT NULL AND c.total_u > ? AND (? OR c.total_u = ?)
+		 AND d.u_start + MAX(d.u_height, 1) - 1 > ?
+		ORDER BY d.hostname
+	`, targetU, applyToAll || oldDefaultU <= 0, oldDefaultU, targetU)
+	if err != nil {
+		return 0, err
+	}
+	var overflows []string
+	for rows.Next() {
+		var host, room, cabinet string
+		var start, height int
+		if err := rows.Scan(&host, &start, &height, &room, &cabinet); err != nil {
+			rows.Close()
+			return 0, err
+		}
+		overflows = append(overflows, fmt.Sprintf("%s/%s: %s(%s)", room, cabinet, host, model.FormatURange(&start, height)))
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return 0, err
+	}
+	rows.Close()
+	if len(overflows) > 0 {
+		return 0, &ErrDeviceUConflict{Message: fmt.Sprintf("缩容保护：目标 %dU 无法容纳设备：%s", targetU, strings.Join(overflows, "、"))}
 	}
 	if _, err := tx.Exec(
 		`INSERT INTO project_meta(key, value) VALUES('settings_default_rack_u', ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value`,
@@ -83,7 +125,6 @@ func BatchUpdateProjectRackUSmartTx(tx *sql.Tx, oldDefaultU, targetU int, applyT
 		return 0, err
 	}
 	var res sql.Result
-	var err error
 	if applyToAll || oldDefaultU <= 0 {
 		res, err = tx.Exec(`UPDATE project_cabinets SET total_u = ?`, targetU)
 	} else {
@@ -107,6 +148,7 @@ func NewRackService(projMgr *database.ProjectDBManager) *RackService {
 
 // EnsureCabinetAndValidateUTx ensures (region, room, cabinet) is registered in project_cabinets
 // and validates that [uStart, uStart+uHeight-1] fits within total_u and does not overlap other devices.
+// Invalid placement returns an ordinary error; hasConflict is reserved for actual U-slot overlaps.
 func EnsureCabinetAndValidateUTx(
 	tx *sql.Tx,
 	excludeDeviceID string,
@@ -115,7 +157,10 @@ func EnsureCabinetAndValidateUTx(
 	uHeight int,
 ) (hasConflict bool, conflictDetail string, err error) {
 	if uHeight < 1 {
-		uHeight = 1
+		return false, "", fmt.Errorf("设备 U 高必须大于 0")
+	}
+	if uStart != nil && *uStart < 1 {
+		return false, "", fmt.Errorf("U位越界：起始 U 位必须大于等于 1")
 	}
 	room = strings.TrimSpace(room)
 	cabinet = strings.TrimSpace(cabinet)
@@ -125,8 +170,8 @@ func EnsureCabinetAndValidateUTx(
 	}
 
 	if room == "" || cabinet == "" {
-		if uStart != nil && *uStart > 0 {
-			return true, "填写起始 U 位前请先填写所属机房和机柜编号", nil
+		if uStart != nil {
+			return false, "", fmt.Errorf("填写起始 U 位前请先填写所属机房和机柜编号")
 		}
 		return false, "", nil
 	}
@@ -139,7 +184,10 @@ func EnsureCabinetAndValidateUTx(
 	`, region, room, cabinet).Scan(&cabID, &totalU)
 	if qErr == sql.ErrNoRows {
 		cabID = "cab_" + strings.ReplaceAll(uuid.NewString()[:12], "-", "")
-		totalU = GetProjectDefaultRackU(tx)
+		totalU, err = GetProjectDefaultRackU(tx)
+		if err != nil {
+			return false, "", err
+		}
 		if _, insErr := tx.Exec(`
 			INSERT INTO project_cabinets (id, region, room, cabinet, total_u, sort_order, remark)
 			VALUES (?, ?, ?, ?, ?, 0, '')
@@ -154,11 +202,12 @@ func EnsureCabinetAndValidateUTx(
 		return false, "", nil
 	}
 	startA := *uStart
-	endA := startA + uHeight - 1
-	if startA < 1 || endA > totalU {
-		return true, fmt.Sprintf("U位越界：机柜 [%s-%s] 总高度为 %dU，无法在 U%d 放置 %dU 设备（占用 U%d-U%d）",
-			room, cabinet, totalU, startA, uHeight, startA, endA), nil
+	// Compare remaining capacity before addition so large inputs cannot overflow.
+	if startA > totalU || uHeight > totalU-startA+1 {
+		return false, "", fmt.Errorf("U位越界：机柜 [%s-%s] 总高度为 %dU，无法在 U%d 放置 %dU 设备",
+			room, cabinet, totalU, startA, uHeight)
 	}
+	endA := startA + uHeight - 1
 
 	rows, err := tx.Query(`
 		SELECT hostname, u_start, u_height FROM project_devices
@@ -188,6 +237,9 @@ func EnsureCabinetAndValidateUTx(
 			overlaps = append(overlaps, fmt.Sprintf("%s (%s)", otherHost, model.FormatURange(&otherStart, otherHeight)))
 		}
 	}
+	if err := rows.Err(); err != nil {
+		return false, "", err
+	}
 	if len(overlaps) > 0 {
 		return true, fmt.Sprintf("同机柜 U 位重叠冲突：%s 与同机柜 [%s-%s] 设备 %s 重叠",
 			model.FormatURange(uStart, uHeight), room, cabinet, strings.Join(overlaps, "、")), nil
@@ -198,18 +250,29 @@ func EnsureCabinetAndValidateUTx(
 
 // ComputeDeviceUConflicts computes live U-slot conflicts for all devices in a project DB.
 func ComputeDeviceUConflicts(pdb *sql.DB) (map[string]string, error) {
+	defaultU, err := GetProjectDefaultRackU(pdb)
+	if err != nil {
+		return nil, err
+	}
 	cabTotals := make(map[string]int)
 	cRows, err := pdb.Query(`SELECT region, room, cabinet, total_u FROM project_cabinets`)
-	if err == nil {
-		for cRows.Next() {
-			var reg, rm, cab string
-			var tu int
-			if cRows.Scan(&reg, &rm, &cab, &tu) == nil {
-				cabTotals[rackKey(reg, rm, cab)] = tu
-			}
-		}
-		cRows.Close()
+	if err != nil {
+		return nil, err
 	}
+	for cRows.Next() {
+		var reg, rm, cab string
+		var tu int
+		if err := cRows.Scan(&reg, &rm, &cab, &tu); err != nil {
+			cRows.Close()
+			return nil, err
+		}
+		cabTotals[rackKey(reg, rm, cab)] = tu
+	}
+	if err := cRows.Err(); err != nil {
+		cRows.Close()
+		return nil, err
+	}
+	cRows.Close()
 
 	type devSlot struct {
 		id      string
@@ -244,12 +307,15 @@ func ComputeDeviceUConflicts(pdb *sql.DB) (map[string]string, error) {
 		k := rackKey(d.reg, d.room, d.cab)
 		byRack[k] = append(byRack[k], d)
 	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
 
 	conflicts := make(map[string]string)
 	for k, devs := range byRack {
 		totalU := cabTotals[k]
 		if totalU <= 0 {
-			totalU = 42
+			totalU = defaultU
 		}
 		for i, a := range devs {
 			var reasons []string
@@ -280,10 +346,15 @@ func (s *RackService) ListRacks(projectID string) ([]model.ProjectCabinet, error
 		return nil, err
 	}
 
-	defaultU := GetProjectDefaultRackU(pdb)
+	defaultU, err := GetProjectDefaultRackU(pdb)
+	if err != nil {
+		return nil, err
+	}
 
 	// Ensure any (region, room, cabinet) referenced by project_devices is materialized in project_cabinets
-	_ = EnsureProjectCabinetsMaterializedTx(pdb, defaultU)
+	if err := EnsureProjectCabinetsMaterializedTx(pdb, defaultU); err != nil {
+		return nil, err
+	}
 
 	conflictMap, err := ComputeDeviceUConflicts(pdb)
 	if err != nil {
@@ -320,6 +391,9 @@ func (s *RackService) ListRacks(projectID string) ([]model.ProjectCabinet, error
 		c.Conflicts = []string{}
 		cabIdx[rackKey(c.Region, c.Room, c.Cabinet)] = len(cabinets)
 		cabinets = append(cabinets, c)
+	}
+	if err := cRows.Err(); err != nil {
+		return nil, err
 	}
 
 	dRows, err := pdb.Query(`
@@ -360,6 +434,10 @@ func (s *RackService) ListRacks(projectID string) ([]model.ProjectCabinet, error
 			cabinets[idx].TotalPowerW = math.Round((cabinets[idx].TotalPowerW+slot.PowerW)*10) / 10
 			cabinets[idx].TotalWeightKg = math.Round((cabinets[idx].TotalWeightKg+slot.WeightKg)*10) / 10
 		}
+	}
+
+	if err := dRows.Err(); err != nil {
+		return nil, err
 	}
 
 	// Calculate UsedU accurately by bitset/map (even if overlapping)
@@ -552,8 +630,11 @@ func (s *RackService) CreateCabinet(projectID string, req model.CreateCabinetReq
 		return nil, err
 	}
 	totalU := req.TotalU
-	if totalU <= 0 {
-		totalU = GetProjectDefaultRackU(pdb)
+	if totalU == 0 {
+		totalU, err = GetProjectDefaultRackU(pdb)
+		if err != nil {
+			return nil, err
+		}
 	}
 	if err := ValidateRackU(totalU); err != nil {
 		return nil, err
@@ -630,13 +711,16 @@ func (s *RackService) UpdateCabinetDetailed(projectID, cabinetID string, req mod
 	}
 
 	targetTotalU := oldTotalU
-	if req.TotalU > 0 {
+	if req.TotalU != 0 {
 		if err := ValidateRackU(req.TotalU); err != nil {
 			return nil, err
 		}
 		targetTotalU = req.TotalU
 	} else if targetTotalU <= 0 {
-		targetTotalU = DefaultRackU
+		targetTotalU, err = GetProjectDefaultRackU(tx)
+		if err != nil {
+			return nil, err
+		}
 	}
 
 	oldRegNorm := NormalizeRegion(oldRegion)
@@ -657,23 +741,29 @@ func (s *RackService) UpdateCabinetDetailed(projectID, cabinetID string, req mod
 		for dRows.Next() {
 			var host string
 			var us, uh int
-			if dRows.Scan(&host, &us, &uh) == nil {
-				if uh < 1 {
-					uh = 1
-				}
-				uEnd := us + uh - 1
-				if uEnd > targetTotalU {
-					if uEnd > highestU {
-						highestU = uEnd
-					}
-					overflows = append(overflows, fmt.Sprintf("%s(%s)", host, model.FormatURange(&us, uh)))
-				}
+			if err := dRows.Scan(&host, &us, &uh); err != nil {
+				dRows.Close()
+				return nil, err
 			}
+			if uh < 1 {
+				uh = 1
+			}
+			uEnd := us + uh - 1
+			if uEnd > targetTotalU {
+				if uEnd > highestU {
+					highestU = uEnd
+				}
+				overflows = append(overflows, fmt.Sprintf("%s(%s)", host, model.FormatURange(&us, uh)))
+			}
+		}
+		if err := dRows.Err(); err != nil {
+			dRows.Close()
+			return nil, err
 		}
 		dRows.Close()
 		if len(overflows) > 0 {
-			return nil, fmt.Errorf("缩容保护：机柜 [%s-%s] 当前最高已占至 U%d（超出目标 %dU），涉及设备：%s。请先调整设备 U 位或开启强制缩小",
-				oldRoom, oldCab, highestU, targetTotalU, strings.Join(overflows, "、"))
+			return nil, &ErrDeviceUConflict{Message: fmt.Sprintf("缩容保护：机柜 [%s-%s] 当前最高已占至 U%d（超出目标 %dU），涉及设备：%s。请先调整设备 U 位或开启强制缩小",
+				oldRoom, oldCab, highestU, targetTotalU, strings.Join(overflows, "、"))}
 		}
 	}
 
@@ -845,7 +935,10 @@ func (s *RackService) BatchUpdateTotalU(projectID string, totalU int, onlyDefaul
 	defer func() { _ = tx.Rollback() }()
 
 	onlyDef := len(onlyDefault) > 0 && onlyDefault[0]
-	oldDef := GetProjectDefaultRackU(tx)
+	oldDef, err := GetProjectDefaultRackU(tx)
+	if err != nil {
+		return 0, err
+	}
 	affected, err := BatchUpdateProjectRackUSmartTx(tx, oldDef, totalU, !onlyDef)
 	if err != nil {
 		return 0, err

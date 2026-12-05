@@ -2,6 +2,7 @@ package api_test
 
 import (
 	"bytes"
+	"context"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
@@ -107,6 +108,7 @@ func setupTestServer(t *testing.T, logMaxBytes int64) *testEnv {
 		projMgr:  projMgr,
 		server:   srv,
 		cleanup: func() {
+			_ = wsHub.Close(context.Background())
 			srv.Close()
 			projMgr.CloseAll()
 			_ = globalDB.Close()
@@ -129,6 +131,7 @@ func (e *testEnv) doJSON(method, path string, reqBody any, outData any) int {
 	if err != nil {
 		e.t.Fatalf("new request: %v", err)
 	}
+	req.Header.Set("X-LingTopo-Client", "1")
 	if reqBody != nil {
 		req.Header.Set("Content-Type", "application/json")
 	}
@@ -321,8 +324,8 @@ func TestEndToEndMultiProjectTopologyAndLLD(t *testing.T) {
 		"cabinet":     "A01",
 		"u_start":     u40,
 	}, nil)
-	if badCode != http.StatusBadRequest {
-		t.Fatalf("expected 400 BadRequest on overlapping U40 in A01, got %d", badCode)
+	if badCode != http.StatusConflict {
+		t.Fatalf("expected 409 Conflict on overlapping U40 in A01, got %d", badCode)
 	}
 
 	env.doJSON(http.MethodPost, fmt.Sprintf("/api/v1/projects/%s/devices", projA.ID), map[string]any{
@@ -535,25 +538,38 @@ func TestEndToEndMultiProjectTopologyAndLLD(t *testing.T) {
 	var batchRes1 struct {
 		AffectedCount int `json:"affected_count"`
 	}
-	env.doJSON(http.MethodPatch, fmt.Sprintf("/api/v1/projects/%s/links/batch-length", projA.ID), model.BatchLengthFilter{
+	applyLengthWithPreview := func(filter model.BatchLengthFilter) {
+		t.Helper()
+		var preview struct {
+			PreviewToken string `json:"preview_token"`
+		}
+		if code := env.doJSON(http.MethodPost, fmt.Sprintf("/api/v1/projects/%s/links/batch-length/preview", projA.ID), filter, &preview); code != http.StatusOK || preview.PreviewToken == "" {
+			t.Fatalf("batch preview code=%d token=%q", code, preview.PreviewToken)
+		}
+		filter.PreviewToken = preview.PreviewToken
+		if code := env.doJSON(http.MethodPatch, fmt.Sprintf("/api/v1/projects/%s/links/batch-length", projA.ID), filter, &batchRes1); code != http.StatusOK {
+			t.Fatalf("batch apply code=%d", code)
+		}
+	}
+	applyLengthWithPreview(model.BatchLengthFilter{
 		Dimension:     "region_pair",
 		EndpointA:     "生产核心区",
 		EndpointB:     "灾备区",
 		Bidirectional: true,
 		TargetLength:  &len180,
-	}, &batchRes1)
+	})
 	if batchRes1.AffectedCount != 2 {
 		t.Fatalf("expected 2 cross-region links updated to 180m, got %d", batchRes1.AffectedCount)
 	}
 
 	len12 := 12.0
-	env.doJSON(http.MethodPatch, fmt.Sprintf("/api/v1/projects/%s/links/batch-length", projA.ID), model.BatchLengthFilter{
+	applyLengthWithPreview(model.BatchLengthFilter{
 		Dimension:     "room_pair",
 		EndpointA:     "3F-A机房",
 		EndpointB:     "3F-A机房",
 		Bidirectional: true,
 		TargetLength:  &len12,
-	}, &batchRes1)
+	})
 	if batchRes1.AffectedCount != 3 {
 		t.Fatalf("expected 3 intra-room links in 3F-A机房 updated to 12m, got %d", batchRes1.AffectedCount)
 	}
@@ -646,7 +662,13 @@ func TestEndToEndMultiProjectTopologyAndLLD(t *testing.T) {
 	_, _ = fw.Write(modifiedExcel.Bytes())
 	_ = mw.Close()
 
-	impResp, err := http.Post(fmt.Sprintf("%s/api/v1/projects/%s/excel/import", env.server.URL, projA.ID), mw.FormDataContentType(), &bodyBuf)
+	impReq, err := http.NewRequest(http.MethodPost, fmt.Sprintf("%s/api/v1/projects/%s/excel/import", env.server.URL, projA.ID), &bodyBuf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	impReq.Header.Set("Content-Type", mw.FormDataContentType())
+	impReq.Header.Set("X-LingTopo-Client", "1")
+	impResp, err := http.DefaultClient.Do(impReq)
 	if err != nil || impResp.StatusCode != http.StatusOK {
 		t.Fatalf("re-import modified LLD failed: err=%v status=%d", err, impResp.StatusCode)
 	}
@@ -1022,7 +1044,13 @@ func TestTopologyRestoreFromLinkTableE2E(t *testing.T) {
 			_ = mw.WriteField(k, v)
 		}
 		_ = mw.Close()
-		resp, err := http.Post(fmt.Sprintf("%s/api/v1/projects/%s/topology-plan/%s", env.server.URL, proj.ID, endpoint), mw.FormDataContentType(), &body)
+		req, err := http.NewRequest(http.MethodPost, fmt.Sprintf("%s/api/v1/projects/%s/topology-plan/%s", env.server.URL, proj.ID, endpoint), &body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("Content-Type", mw.FormDataContentType())
+		req.Header.Set("X-LingTopo-Client", "1")
+		resp, err := http.DefaultClient.Do(req)
 		if err != nil {
 			t.Fatalf("post %s failed: %v", endpoint, err)
 		}
@@ -1302,21 +1330,24 @@ func TestProjectRackUBatchAdjustAndSettingsSync(t *testing.T) {
 		}
 	}
 
-	// 5. Batch adjust to 36U -> R01 (U40) and R03 (U45) should flag conflicts
+	// 5. Unsafe batch shrink must fail atomically, retaining rack heights and default.
 	if code := env.doJSON(http.MethodPatch, fmt.Sprintf("/api/v1/projects/%s/racks/batch-u", proj.ID), map[string]any{
 		"total_u": 36,
-	}, nil); code != http.StatusOK {
-		t.Fatalf("batch-u 36U failed: %d", code)
+	}, nil); code != http.StatusConflict {
+		t.Fatalf("expected 409 blocking unsafe batch-u 36U shrink, got %d", code)
 	}
-	var racks36 []model.ProjectCabinet
-	env.doJSON(http.MethodGet, fmt.Sprintf("/api/v1/projects/%s/racks", proj.ID), nil, &racks36)
-	for _, rk := range racks36 {
-		if rk.TotalU != 36 {
-			t.Fatalf("expected rack %s at 36U, got %d", rk.Cabinet, rk.TotalU)
+	var racksAfterBlockedShrink []model.ProjectCabinet
+	if code := env.doJSON(http.MethodGet, fmt.Sprintf("/api/v1/projects/%s/racks", proj.ID), nil, &racksAfterBlockedShrink); code != http.StatusOK || len(racksAfterBlockedShrink) != 3 {
+		t.Fatalf("unsafe batch shrink lost racks: status=%d racks=%+v", code, racksAfterBlockedShrink)
+	}
+	for _, rk := range racksAfterBlockedShrink {
+		if rk.TotalU != 47 || rk.HasConflict {
+			t.Fatalf("unsafe batch shrink changed rack %s: total_u=%d conflict=%v", rk.Cabinet, rk.TotalU, rk.HasConflict)
 		}
-		if (rk.Cabinet == "R01" || rk.Cabinet == "R03") && !rk.HasConflict {
-			t.Fatalf("expected rack %s to have conflict at 36U", rk.Cabinet)
-		}
+	}
+	var settingsAfterBlockedShrink model.ProjectSettings
+	if code := env.doJSON(http.MethodGet, fmt.Sprintf("/api/v1/projects/%s/settings", proj.ID), nil, &settingsAfterBlockedShrink); code != http.StatusOK || settingsAfterBlockedShrink.DefaultRackU != 47 {
+		t.Fatalf("unsafe batch shrink changed default rack U: status=%d settings=%+v", code, settingsAfterBlockedShrink)
 	}
 
 	// 6. Batch adjust via PATCH /racks/batch-u with manual value 50U -> updates all 3 racks, clears conflicts, and syncs settings.default_rack_u

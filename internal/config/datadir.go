@@ -12,7 +12,7 @@ import (
 // IsLoopbackHost returns true if host binds exclusively to local loopback (localhost / 127.0.0.1 / ::1).
 func IsLoopbackHost(host string) bool {
 	h := strings.TrimSpace(host)
-	if h == "" || strings.EqualFold(h, "localhost") {
+	if strings.EqualFold(h, "localhost") {
 		return true
 	}
 	h = strings.TrimPrefix(strings.TrimSuffix(h, "]"), "[")

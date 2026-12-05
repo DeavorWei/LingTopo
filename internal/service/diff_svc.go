@@ -61,55 +61,85 @@ type diffLinkSnap struct {
 	Remark       string
 }
 
+// Every comparison reads a private SQLite snapshot, so file replacement and live
+// writes cannot change either side while the report is being assembled.
 func (s *DesignDiffService) resolveSnapshotDB(projectID, snapshotID string) (path string, label string, err error) {
+	tmp, err := os.CreateTemp("", "lingtopo-diff-*.ltopo")
+	if err != nil {
+		return "", "", err
+	}
+	path = tmp.Name()
+	if err := tmp.Close(); err != nil {
+		_ = os.Remove(path)
+		return "", "", err
+	}
 	id := strings.TrimSpace(snapshotID)
 	if id == "" || strings.EqualFold(id, "current") {
-		p, pErr := s.projMgr.ResolveProjectDBPath(projectID)
-		if pErr != nil {
-			return "", "", pErr
+		err = s.projMgr.SnapshotProject(projectID, path)
+		label = "当前实时工程 (current)"
+	} else if s.backupSvc == nil {
+		err = fmt.Errorf("未配置备份服务")
+	} else {
+		s.backupSvc.mu.Lock()
+		var source string
+		source, err = s.backupSvc.ResolveBackupPath(projectID, id)
+		if err == nil {
+			err = database.SnapshotSQLiteFile(source, path)
 		}
-		_ = s.projMgr.CheckpointProject(projectID)
-		return p, "当前实时工程 (current)", nil
+		s.backupSvc.mu.Unlock()
+		label = id
 	}
-	p, bErr := s.backupSvc.ResolveBackupPath(projectID, id)
-	if bErr != nil {
-		return "", "", bErr
+	if err != nil {
+		_ = os.Remove(path)
+		return "", "", err
 	}
-	return p, id, nil
+	return path, label, nil
 }
 
 func loadSnapshotState(dbPath string) (map[string]diffDeviceSnap, map[string]diffLinkSnap, error) {
-	if _, err := os.Stat(dbPath); err != nil {
-		return nil, nil, err
-	}
-	db, err := sql.Open("sqlite", dbPath)
+	db, err := database.OpenExistingSQLite(dbPath, true)
 	if err != nil {
 		return nil, nil, err
 	}
 	defer db.Close()
-	_, _ = db.Exec(`PRAGMA query_only = ON;`)
-	_, _ = db.Exec(`PRAGMA busy_timeout = 3000;`)
+	tx, err := db.Begin()
+	if err != nil {
+		return nil, nil, err
+	}
+	defer tx.Rollback()
 
-	// Check optional power_w/weight_kg columns for backward compatibility with pre-v4 backups
-	hasPW := false
-	colRows, err := db.Query(`PRAGMA table_info(project_devices)`)
-	if err == nil {
-		for colRows.Next() {
-			var cid, notNull, pk int
-			var name, colType string
-			var dflt sql.NullString
-			if colRows.Scan(&cid, &name, &colType, &notNull, &dflt, &pk) == nil && name == "power_w" {
-				hasPW = true
-			}
+	// Check optional columns for backward compatibility with pre-v4 backups.
+	hasPW, hasWK := false, false
+	colRows, err := tx.Query(`PRAGMA table_info(project_devices)`)
+	if err != nil {
+		return nil, nil, err
+	}
+	for colRows.Next() {
+		var cid, notNull, pk int
+		var name, colType string
+		var dflt sql.NullString
+		if err := colRows.Scan(&cid, &name, &colType, &notNull, &dflt, &pk); err != nil {
+			colRows.Close()
+			return nil, nil, err
 		}
+		hasPW = hasPW || name == "power_w"
+		hasWK = hasWK || name == "weight_kg"
+	}
+	if err := colRows.Err(); err != nil {
 		colRows.Close()
+		return nil, nil, err
 	}
+	colRows.Close()
 
-	devSQL := `SELECT hostname, model, role, tier, status, region, room, cabinet, u_start, u_height, mgmt_ip, COALESCE(serial_no,''), remark, 0.0, 0.0 FROM project_devices`
+	powerExpr, weightExpr := "0.0", "0.0"
 	if hasPW {
-		devSQL = `SELECT hostname, model, role, tier, status, region, room, cabinet, u_start, u_height, mgmt_ip, COALESCE(serial_no,''), remark, COALESCE(power_w,0), COALESCE(weight_kg,0) FROM project_devices`
+		powerExpr = "COALESCE(power_w,0)"
 	}
-	dRows, err := db.Query(devSQL)
+	if hasWK {
+		weightExpr = "COALESCE(weight_kg,0)"
+	}
+	devSQL := `SELECT hostname, model, role, tier, status, region, room, cabinet, u_start, u_height, mgmt_ip, COALESCE(serial_no,''), remark, ` + powerExpr + `, ` + weightExpr + ` FROM project_devices`
+	dRows, err := tx.Query(devSQL)
 	if err != nil {
 		return nil, nil, fmt.Errorf("读取快照设备表失败: %w", err)
 	}
@@ -135,6 +165,11 @@ func loadSnapshotState(dbPath string) (map[string]diffDeviceSnap, map[string]dif
 		devs[d.Hostname] = d
 	}
 
+	if err := dRows.Err(); err != nil {
+		return nil, nil, err
+	}
+	dRows.Close()
+
 	linkSQL := `
 		SELECT sd.hostname, si.port_name, dd.hostname, di.port_name,
 		       l.part_category, l.src_optic_type, l.dst_optic_type, l.fiber_type,
@@ -145,7 +180,7 @@ func loadSnapshotState(dbPath string) (map[string]diffDeviceSnap, map[string]dif
 		JOIN project_devices dd ON dd.id = l.dst_device_id
 		JOIN device_interfaces di ON di.id = l.dst_interface_id
 	`
-	lRows, err := db.Query(linkSQL)
+	lRows, err := tx.Query(linkSQL)
 	if err != nil {
 		return nil, nil, fmt.Errorf("读取快照连线表失败: %w", err)
 	}
@@ -184,6 +219,9 @@ func loadSnapshotState(dbPath string) (map[string]diffDeviceSnap, map[string]dif
 		}
 	}
 
+	if err := lRows.Err(); err != nil {
+		return nil, nil, err
+	}
 	return devs, links, nil
 }
 
@@ -193,9 +231,21 @@ func (s *DesignDiffService) CompareSnapshots(projectID, baseID, targetID string)
 	if err != nil {
 		return nil, err
 	}
-	targetPath, targetLabel, err := s.resolveSnapshotDB(projectID, targetID)
-	if err != nil {
-		return nil, err
+	defer os.Remove(basePath)
+	targetPath, targetLabel := basePath, baseLabel
+	normalizeID := func(id string) string {
+		id = strings.TrimSpace(id)
+		if id == "" || strings.EqualFold(id, "current") {
+			return "current"
+		}
+		return id
+	}
+	if normalizeID(baseID) != normalizeID(targetID) {
+		targetPath, targetLabel, err = s.resolveSnapshotDB(projectID, targetID)
+		if err != nil {
+			return nil, err
+		}
+		defer os.Remove(targetPath)
 	}
 
 	baseDevs, baseLinks, err := loadSnapshotState(basePath)

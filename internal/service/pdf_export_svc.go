@@ -1,14 +1,18 @@
 package service
 
 import (
+	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"html"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"regexp"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/google/uuid"
@@ -84,23 +88,99 @@ func resolvePaperCSSSize(paperSize string) string {
 	}
 }
 
+// fileURLForPath keeps spaces, Unicode, #, ? and % inside the local path.
+func fileURLForPath(path string) (string, error) {
+	abs, err := filepath.Abs(path)
+	if err != nil {
+		return "", fmt.Errorf("解析 PDF 临时文件路径失败: %w", err)
+	}
+	slashPath := filepath.ToSlash(abs)
+	u := url.URL{Scheme: "file"}
+	if strings.HasPrefix(slashPath, "//") {
+		parts := strings.SplitN(strings.TrimPrefix(slashPath, "//"), "/", 2)
+		u.Host = parts[0]
+		if len(parts) == 2 {
+			u.Path = "/" + parts[1]
+		}
+	} else {
+		if !strings.HasPrefix(slashPath, "/") {
+			slashPath = "/" + slashPath // Windows drive letter
+		}
+		u.Path = slashPath
+	}
+	return u.String(), nil
+}
+
+type pdfCommandOutput struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (o *pdfCommandOutput) Write(p []byte) (int, error) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	return o.buf.Write(p)
+}
+
+func (o *pdfCommandOutput) Bytes() []byte {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	return append([]byte(nil), o.buf.Bytes()...)
+}
+
+// runPDFCommand bounds both process exit and inherited output pipes. The platform
+// helper contains descendants before execution and also cleans up an exited
+// browser's remaining children, which CommandContext alone cannot do.
+func runPDFCommand(ctx context.Context, browserBin string, args ...string) ([]byte, error) {
+	cmd := exec.CommandContext(ctx, browserBin, args...)
+	cmd.WaitDelay = 2 * time.Second
+	tree, err := newPDFProcessTree(cmd)
+	if err != nil {
+		return nil, err
+	}
+	defer tree.close()
+	cmd.Cancel = tree.terminate
+	var out pdfCommandOutput
+	cmd.Stdout = &out
+	cmd.Stderr = &out
+	if err := tree.start(); err != nil {
+		if cmd.Process != nil {
+			_ = cmd.Process.Kill()
+			_ = cmd.Wait()
+		}
+		return out.Bytes(), err
+	}
+	err = cmd.Wait()
+	cleanupErr := tree.terminate()
+	if ctx.Err() != nil {
+		err = errors.Join(ctx.Err(), err)
+	}
+	if cleanupErr != nil {
+		err = errors.Join(err, fmt.Errorf("终止 PDF 浏览器进程树失败: %w", cleanupErr))
+	}
+	return out.Bytes(), err
+}
+
 // RenderTopologyPDF renders a standard engineering framed landscape PDF via local headless Edge/Chrome.
 func (s *PDFExportService) RenderTopologyPDF(projectID string, req PDFExportRequest) ([]byte, string, error) {
-	browserBin, ok := DetectHeadlessBrowser()
-	if !ok {
-		return nil, "", fmt.Errorf("未在本机检测到 Chrome 或 Microsoft Edge 浏览器，请先使用高清 PNG 或矢量 SVG 导出")
-	}
 	proj, err := s.projSvc.GetProject(projectID, false)
 	if err != nil {
 		return nil, "", err
 	}
-	settings, _ := s.projSvc.GetProjectSettings(projectID)
+	settings, err := s.projSvc.GetProjectSettings(projectID)
+	if err != nil {
+		return nil, "", fmt.Errorf("读取工程图签设置失败: %w", err)
+	}
 	var tb *model.TitleBlockConfig
 	if settings != nil {
 		tbCopy := settings.TitleBlock
 		tb = &tbCopy
 	}
 
+	browserBin, ok := DetectHeadlessBrowser()
+	if !ok {
+		return nil, "", fmt.Errorf("未在本机检测到 Chrome 或 Microsoft Edge 浏览器，请先使用高清 PNG 或矢量 SVG 导出")
+	}
 	paperCSS := resolvePaperCSSSize(req.PaperSize)
 
 	id := strings.ReplaceAll(uuid.NewString()[:10], "-", "")
@@ -119,8 +199,11 @@ func (s *PDFExportService) RenderTopologyPDF(projectID string, req PDFExportRequ
 	ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
 	defer cancel()
 
-	fileURL := "file:///" + filepath.ToSlash(htmlPath)
-	cmd := exec.CommandContext(ctx, browserBin,
+	fileURL, err := fileURLForPath(htmlPath)
+	if err != nil {
+		return nil, "", err
+	}
+	out, err := runPDFCommand(ctx, browserBin,
 		"--headless",
 		"--disable-gpu",
 		"--no-sandbox",
@@ -128,9 +211,9 @@ func (s *PDFExportService) RenderTopologyPDF(projectID string, req PDFExportRequ
 		"--print-to-pdf="+pdfPath,
 		fileURL,
 	)
-	if out, err := cmd.CombinedOutput(); err != nil {
+	if err != nil {
 		logger.Warn("pdf_export", "Headless print-to-pdf failed: %v, out=%s", err, string(out))
-		return nil, "", fmt.Errorf("调用本机无头浏览器生成 PDF 失败: %v", err)
+		return nil, "", fmt.Errorf("调用本机无头浏览器生成 PDF 失败: %w", err)
 	}
 
 	pdfBytes, err := os.ReadFile(pdfPath)
@@ -156,7 +239,10 @@ func (s *PDFExportService) ExportRackElevationSVG(projectID, roomFilter string) 
 	if err != nil {
 		return nil, "", err
 	}
-	settings, _ := s.projSvc.GetProjectSettings(projectID)
+	settings, err := s.projSvc.GetProjectSettings(projectID)
+	if err != nil {
+		return nil, "", fmt.Errorf("读取工程图签设置失败: %w", err)
+	}
 	racks, err := s.rackSvc.ListRacks(projectID)
 	if err != nil {
 		return nil, "", err
@@ -180,15 +266,14 @@ func (s *PDFExportService) RenderRackElevationPDF(projectID, roomFilter, paperSi
 	if s.rackSvc == nil {
 		return nil, "", fmt.Errorf("机柜服务未初始化")
 	}
-	browserBin, ok := DetectHeadlessBrowser()
-	if !ok {
-		return nil, "", fmt.Errorf("未在本机检测到 Chrome 或 Microsoft Edge 浏览器，请先使用矢量 SVG 导出")
-	}
 	proj, err := s.projSvc.GetProject(projectID, false)
 	if err != nil {
 		return nil, "", err
 	}
-	settings, _ := s.projSvc.GetProjectSettings(projectID)
+	settings, err := s.projSvc.GetProjectSettings(projectID)
+	if err != nil {
+		return nil, "", fmt.Errorf("读取工程图签设置失败: %w", err)
+	}
 	racks, err := s.rackSvc.ListRacks(projectID)
 	if err != nil {
 		return nil, "", err
@@ -199,6 +284,10 @@ func (s *PDFExportService) RenderRackElevationPDF(projectID, roomFilter, paperSi
 		tb = &tbCopy
 	}
 
+	browserBin, ok := DetectHeadlessBrowser()
+	if !ok {
+		return nil, "", fmt.Errorf("未在本机检测到 Chrome 或 Microsoft Edge 浏览器，请先使用矢量 SVG 导出")
+	}
 	svg := BuildRackElevationSVG(proj, tb, racks, roomFilter)
 	paperCSS := resolvePaperCSSSize(paperSize)
 
@@ -222,8 +311,11 @@ func (s *PDFExportService) RenderRackElevationPDF(projectID, roomFilter, paperSi
 	ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
 	defer cancel()
 
-	fileURL := "file:///" + filepath.ToSlash(htmlPath)
-	cmd := exec.CommandContext(ctx, browserBin,
+	fileURL, err := fileURLForPath(htmlPath)
+	if err != nil {
+		return nil, "", err
+	}
+	out, err := runPDFCommand(ctx, browserBin,
 		"--headless",
 		"--disable-gpu",
 		"--no-sandbox",
@@ -231,9 +323,9 @@ func (s *PDFExportService) RenderRackElevationPDF(projectID, roomFilter, paperSi
 		"--print-to-pdf="+pdfPath,
 		fileURL,
 	)
-	if out, err := cmd.CombinedOutput(); err != nil {
+	if err != nil {
 		logger.Warn("pdf_export", "Headless rack print-to-pdf failed: %v, out=%s", err, string(out))
-		return nil, "", fmt.Errorf("调用本机无头浏览器生成机柜立面 PDF 失败: %v", err)
+		return nil, "", fmt.Errorf("调用本机无头浏览器生成机柜立面 PDF 失败: %w", err)
 	}
 
 	pdfBytes, err := os.ReadFile(pdfPath)
@@ -299,7 +391,7 @@ func BuildRackElevationSVG(proj *model.ProjectRegistry, tb *model.TitleBlockConf
 	}
 
 	totalW := padX*2 + cols*rackW + (cols-1)*gapX
-	totalH := padY*2
+	totalH := padY * 2
 	for r, h := range rowHeights {
 		totalH += h
 		if r < rows-1 {
@@ -408,12 +500,12 @@ func BuildRackElevationSVG(proj *model.ProjectRegistry, tb *model.TitleBlockConf
 }
 
 var (
-	reSVGScriptBlock        = regexp.MustCompile(`(?is)<\s*script\b[^>]*>.*?<\s*/\s*script\s*>|<\s*script\b[^>]*\/?>`)
-	reSVGIframeBlock        = regexp.MustCompile(`(?is)<\s*(?:iframe|object|embed|meta|link)\b[^>]*>.*?<\s*/\s*(?:iframe|object|embed|meta|link)\s*>|<\s*(?:iframe|object|embed|meta|link)\b[^>]*\/?>`)
-	reSVGEventAttr          = regexp.MustCompile(`(?is)\s+on[a-z0-9_-]+\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)`)
+	reSVGScriptBlock = regexp.MustCompile(`(?is)<\s*script\b[^>]*>.*?<\s*/\s*script\s*>|<\s*script\b[^>]*\/?>`)
+	reSVGIframeBlock = regexp.MustCompile(`(?is)<\s*(?:iframe|object|embed|meta|link)\b[^>]*>.*?<\s*/\s*(?:iframe|object|embed|meta|link)\s*>|<\s*(?:iframe|object|embed|meta|link)\b[^>]*\/?>`)
+	reSVGEventAttr   = regexp.MustCompile(`(?is)\s+on[a-z0-9_-]+\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)`)
 	// RE2 has no backreferences, so quoted/unquoted values are captured via separate branches.
-	reSVGAnyHref            = regexp.MustCompile(`(?is)((?:xlink:)?(?:href|src)\s*=\s*)(?:"([^"]*)"|'([^']*)'|([^\s>]+))`)
-	reSVGStyleURL           = regexp.MustCompile(`(?i)url\(\s*(?:"([^"]*)"|'([^']*)'|([^)'"]*))\s*\)`)
+	reSVGAnyHref  = regexp.MustCompile(`(?is)((?:xlink:)?(?:href|src)\s*=\s*)(?:"([^"]*)"|'([^']*)'|([^\s>]+))`)
+	reSVGStyleURL = regexp.MustCompile(`(?i)url\(\s*(?:"([^"]*)"|'([^']*)'|([^)'"]*))\s*\)`)
 )
 
 // unsafeSVGURI reports whether a URI value (href/src/url()) is dangerous after decoding HTML

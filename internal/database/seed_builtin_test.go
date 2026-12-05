@@ -27,8 +27,8 @@ func TestSeedBuiltinHuaweiSwitchesAndCards(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ListTemplates failed: %v", err)
 	}
-	if len(tpls) < 328 {
-		t.Fatalf("expected at least 328 builtin device templates, got %d", len(tpls))
+	if len(tpls) != 334 {
+		t.Fatalf("expected exactly 334 builtin device templates, got %d", len(tpls))
 	}
 
 	foundTarget := false
@@ -109,8 +109,8 @@ func TestSeedBuiltinHuaweiSwitchesAndCards(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ListLinecards failed: %v", err)
 	}
-	if len(cards) < 25 {
-		t.Fatalf("expected at least 25 builtin linecards, got %d", len(cards))
+	if len(cards) != 25 {
+		t.Fatalf("expected exactly 25 builtin linecards, got %d", len(cards))
 	}
 	for _, c := range cards {
 		for _, g := range c.PortGroups {

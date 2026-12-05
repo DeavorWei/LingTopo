@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeEach, vi } from 'vitest'
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest'
 import { mount, flushPromises } from '@vue/test-utils'
 import { createPinia, setActivePinia } from 'pinia'
 import { defineComponent, h, ref } from 'vue'
@@ -6,7 +6,10 @@ import { NDialogProvider, NMessageProvider, NNotificationProvider } from 'naive-
 import TopologyCanvas from '@/components/TopologyCanvas.vue'
 import { useWorkspaceStore } from '@/stores/workspace'
 import { api } from '@/api/client'
-import type { ProjectDevice } from '@/types/models'
+import { canSendSessionRequest, sessionWriteHeaders, setAuthSession } from '@/api/auth_session'
+import type { CanvasAnnotation, ProjectDevice } from '@/types/models'
+import { feLogger } from '@/utils/fe_logger'
+import { CANVAS_PREFS_STORAGE_KEY, DEFAULT_CANVAS_PREFS } from '@/utils/canvas_theme'
 
 const mockGraphInstances: any[] = []
 const mockResizeCallbacks: ResizeObserverCallback[] = []
@@ -115,10 +118,16 @@ vi.mock('@antv/x6-plugin-snapline', () => ({ Snapline: class {} }))
 vi.mock('@antv/x6-plugin-history', () => ({ History: class {} }))
 vi.mock('@antv/x6-plugin-selection', () => ({ Selection: class {} }))
 
-vi.mock('@/api/client', () => ({
+vi.mock('@/utils/fe_logger', () => ({ feLogger: { info: vi.fn(), error: vi.fn() } }))
+
+vi.mock('@/api/client', async (original) => ({
+  ...await original<typeof import('@/api/client')>(),
   CLIENT_ID: 'test-client',
   api: {
+    cloneDevice: vi.fn(),
     getSystemInfo: vi.fn(),
+    getProject: vi.fn(),
+    updateAnnotation: vi.fn(),
     listProjects: vi.fn(),
     getProjectSnapshot: vi.fn().mockResolvedValue({ devices: [], links: [], racks: [] }),
     patchPositions: vi.fn().mockResolvedValue({ updated: 1 }),
@@ -174,10 +183,53 @@ function makeDevice(id: string, hostname: string, x = 120, y = 120): ProjectDevi
   }
 }
 
+function deferred<T = any>() {
+  let resolve!: (value: T) => void
+  let reject!: (reason: unknown) => void
+  const promise = new Promise<T>((res, rej) => { resolve = res; reject = rej })
+  return { promise, resolve, reject }
+}
+
+function makeAnnotation(id: string, x = 10, y = 20): CanvasAnnotation {
+  return {
+    id, kind: 'text', title: id, content: '', x, y, width: 140, height: 60,
+    bg_color: '', border_color: '', text_color: '', linked_device_id: '', link_label: '',
+    z_index: 1, created_at: '', updated_at: ''
+  }
+}
+
+const layout = (id: string) => ({ id, name: id, description: '', device_count: 1, created_at: '', updated_at: '' })
+
+function showProject(id: string, savedPrefs: Record<string, any> | null = null) {
+  const store = useWorkspaceStore()
+  store.currentProject = { id, name: id, db_filename: id + '.ltopo' } as any
+  store.devices = [makeDevice('shared', id, 10, 20)]
+  store.annotations = [makeAnnotation('shared')]
+  store.savedCanvasPrefs = savedPrefs
+  store.canvasLayouts = [layout(id + '-layout')]
+  store.activeCanvasLayoutId = id + '-layout'
+  return store
+}
+
 describe('TopologyCanvas.vue keep-alive & lifecycle guards', () => {
+  const mounted: ReturnType<typeof mount>[] = []
+  afterEach(async () => {
+    for (const wrapper of mounted.splice(0)) if (wrapper.exists()) wrapper.unmount()
+    await flushPromises()
+    vi.unstubAllGlobals()
+  })
   beforeEach(() => {
     setActivePinia(createPinia())
-    vi.clearAllMocks()
+    vi.resetAllMocks()
+    setAuthSession({ enabled: false, authenticated: false })
+    localStorage.clear()
+    vi.mocked(api.patchPositions).mockResolvedValue({ updated: 1 })
+    vi.mocked(api.saveCanvasViewport).mockResolvedValue({ saved: true })
+    vi.mocked(api.saveCanvasPrefs).mockResolvedValue({ saved: true })
+    vi.mocked(api.getCanvasState).mockResolvedValue({ viewport: null, annotations: [], layouts: [], active_layout_id: '' })
+    vi.mocked(api.listDevices).mockResolvedValue([])
+    vi.mocked(api.listDeviceInterfaces).mockResolvedValue([])
+    vi.mocked(api.getProjectSnapshot).mockResolvedValue({ devices: [], links: [], racks: [] } as any)
     mockGraphInstances.length = 0
     mockResizeCallbacks.length = 0
 
@@ -214,6 +266,7 @@ describe('TopologyCanvas.vue keep-alive & lifecycle guards', () => {
       }
     })
     const wrapper = mount(Wrapper, attachToBody ? { attachTo: document.body } : undefined)
+    mounted.push(wrapper)
     return { wrapper, active, canvasRef }
   }
 
@@ -778,5 +831,556 @@ describe('TopologyCanvas.vue keep-alive & lifecycle guards', () => {
     )
 
     wrapper.unmount()
+  })
+
+  async function persistenceCanvas() {
+    const store = showProject('A', { canvasTheme: 'pure_white' })
+    const { wrapper, canvasRef } = mountCanvas()
+    await flushPromises()
+    const state = (wrapper.findComponent(TopologyCanvas).vm as any).$.setupState
+    return { store, wrapper, canvasRef, state, graph: mockGraphInstances[0] }
+  }
+
+  function move(graph: any, cellId: string, x: number, y: number) {
+    const node = graph.getCellById(cellId)
+    node.position(x, y)
+    graph.emitMock('node:moved', { node })
+  }
+
+  it.each(['positions', 'viewport', 'prefs'] as const)('invalidates the real auth session after native %s keepalive returns 401', async (kind) => {
+    const { state, canvasRef, graph } = await persistenceCanvas()
+    setAuthSession({ enabled: true, authenticated: true, csrf_token: 'csrf-canvas' })
+    const fetcher = vi.fn().mockResolvedValue({ status: 401, ok: false })
+    vi.stubGlobal('fetch', fetcher)
+    const authRequired = vi.fn()
+    window.addEventListener('lingtopo:auth-required', authRequired)
+    try {
+      if (kind === 'positions') move(graph, 'shared', 30, 40)
+      else if (kind === 'viewport') state.scheduleSaveViewport()
+      else state.prefs.canvasTheme = 'dark_tech'
+      await expect(canvasRef.value.flushPendingSaves(true)).rejects.toThrow()
+      const endpoint = kind === 'positions' ? 'devices/positions' : `canvas/${kind}`
+      expect(fetcher).toHaveBeenCalledExactlyOnceWith(`/api/v1/projects/A/${endpoint}`, expect.objectContaining({
+        method: kind === 'positions' ? 'PATCH' : 'PUT',
+        credentials: 'same-origin', keepalive: true,
+        headers: expect.objectContaining({ 'Content-Type': 'application/json', 'X-LingTopo-Client': '1', 'X-LingTopo-CSRF': 'csrf-canvas' })
+      }))
+      expect(authRequired).toHaveBeenCalledOnce()
+      expect(canSendSessionRequest()).toBe(false)
+      expect(sessionWriteHeaders()).toEqual({})
+      expect(api.patchPositions).not.toHaveBeenCalled()
+      expect(api.saveCanvasViewport).not.toHaveBeenCalled()
+      expect(api.saveCanvasPrefs).not.toHaveBeenCalled()
+    } finally {
+      window.removeEventListener('lingtopo:auth-required', authRequired)
+    }
+  })
+
+  it.each([false, true])('orders canvas removal after an in-flight drag and revokes unsent movement (in-flight=%s)', async (inFlight) => {
+    const { store, state, graph, canvasRef } = await persistenceCanvas()
+    const first = deferred()
+    const removal = deferred()
+    if (inFlight) vi.mocked(api.patchPositions).mockReturnValueOnce(first.promise)
+    vi.mocked(api.patchPositions).mockReturnValueOnce(removal.promise)
+    vi.mocked(api.getProjectSnapshot).mockResolvedValue({ devices: [{ ...makeDevice('shared', 'A', 30, 40), on_canvas: false }], links: [], racks: [] } as any)
+    const detachedNode = graph.getCellById('shared')
+    move(graph, 'shared', 30, 40)
+    const saving = inFlight ? canvasRef.value.flushPositionsNow() : Promise.resolve()
+    await flushPromises()
+    const removing = state.softRemoveDevicesFromCanvas([...store.devices])
+    await flushPromises()
+    expect(store.devices[0].on_canvas).toBe(false)
+    // X6 may dispatch a queued event after its node has left the graph.
+    detachedNode.position(70, 80)
+    graph.emitMock('node:moved', { node: detachedNode })
+    if (inFlight) {
+      expect(api.patchPositions).toHaveBeenCalledTimes(1)
+      first.resolve({ updated: 1 })
+      await flushPromises()
+    }
+    expect(api.patchPositions).toHaveBeenCalledTimes(inFlight ? 2 : 1)
+    removal.resolve({ updated: 1 })
+    await Promise.all([saving, removing])
+    await canvasRef.value.flushPendingSaves()
+    const calls = vi.mocked(api.patchPositions).mock.calls
+    expect(calls).toHaveLength(inFlight ? 2 : 1)
+    expect(calls.at(-1)).toEqual(['A', [{ id: 'shared', on_canvas: false, canvas_x: 30, canvas_y: 40 }]])
+    expect(store.devices[0]).toMatchObject({ on_canvas: false, canvas_x: 30, canvas_y: 40 })
+  })
+
+  it('rolls failed removal back after a pending snapshot has merged the membership overlay', async () => {
+    const { store, state } = await persistenceCanvas()
+    const request = deferred()
+    vi.mocked(api.patchPositions).mockReturnValueOnce(request.promise)
+    const removing = state.softRemoveDevicesFromCanvas([...store.devices])
+    await flushPromises()
+    store.devices = state.mergeQueuedDevices('A', [makeDevice('shared', 'remote', 10, 20)])
+    expect(store.devices[0].on_canvas).toBe(false)
+    request.reject(new Error('remove failed'))
+    await removing
+    expect(store.devices[0]).toMatchObject({ on_canvas: true, canvas_x: 10, canvas_y: 20 })
+  })
+
+  it('stops the remaining clone requests when A changes to B with the same device IDs', async () => {
+    const { store, state } = await persistenceCanvas()
+    store.devices.push(makeDevice('second', 'second'))
+    const request = deferred()
+    vi.mocked(api.cloneDevice).mockReturnValueOnce(request.promise)
+    const copying = state.cloneDeviceList(['shared', 'second'])
+    await flushPromises()
+    showProject('B')
+    await flushPromises()
+    request.resolve({})
+    await copying
+    expect(api.cloneDevice).toHaveBeenCalledExactlyOnceWith('A', 'shared', 45, 45)
+    expect(api.getProjectSnapshot).not.toHaveBeenCalled()
+    expect(store.devices[0].hostname).toBe('B')
+  })
+
+  it.each([false, true])('rolls device Q2 failure back to the last API-confirmed position (Q1 success=%s)', async (firstSucceeds) => {
+    const { store, canvasRef, graph } = await persistenceCanvas()
+    const first = deferred()
+    const second = deferred()
+    vi.mocked(api.patchPositions).mockImplementationOnce(() => first.promise).mockImplementationOnce(() => second.promise)
+    move(graph, 'shared', 30, 40)
+    const firstFlush = canvasRef.value.flushPositionsNow()
+    await flushPromises()
+    move(graph, 'shared', 50, 60)
+    const secondFlush = canvasRef.value.flushPositionsNow()
+    expect(api.patchPositions).toHaveBeenCalledTimes(1)
+    if (firstSucceeds) first.resolve({ updated: 1 })
+    else first.reject(new Error('first disk failure'))
+    await firstFlush
+    await flushPromises()
+    expect(api.patchPositions).toHaveBeenCalledTimes(2)
+    expect(store.devices[0].canvas_x).toBe(50)
+    expect(graph.getCellById('shared').getPosition()).toEqual({ x: 50, y: 60 })
+    const flush = canvasRef.value.flushPendingSaves()
+    const rejected = expect(flush).rejects.toThrow('second disk failure')
+    second.reject(new Error('second disk failure'))
+    await Promise.all([secondFlush, rejected])
+    const expected = firstSucceeds ? { x: 30, y: 40 } : { x: 10, y: 20 }
+    expect(store.devices[0]).toMatchObject({ canvas_x: expected.x, canvas_y: expected.y })
+    expect(graph.getCellById('shared').getPosition()).toEqual(expected)
+    expect(feLogger.error).toHaveBeenCalledWith('topology_canvas', expect.stringContaining('second disk failure'))
+    await expect(canvasRef.value.flushPendingSaves()).resolves.toBeUndefined()
+  })
+
+  it.each([false, true])('serializes annotation writes and rolls Q2 failure back to confirmed coordinates (Q1 success=%s)', async (firstSucceeds) => {
+    const { store, canvasRef, graph } = await persistenceCanvas()
+    const first = deferred()
+    const second = deferred()
+    vi.mocked(api.updateAnnotation).mockImplementationOnce(() => first.promise).mockImplementationOnce(() => second.promise)
+    move(graph, 'ann_node_shared', 30, 40)
+    await flushPromises()
+    move(graph, 'ann_node_shared', 50, 60)
+    expect(api.updateAnnotation).toHaveBeenCalledTimes(1)
+    if (firstSucceeds) first.resolve(makeAnnotation('shared', 30, 40))
+    else first.reject(new Error('first annotation failure'))
+    await flushPromises()
+    expect(api.updateAnnotation).toHaveBeenCalledTimes(2)
+    expect(store.annotations[0]).toMatchObject({ x: 50, y: 60 })
+    const rejected = expect(canvasRef.value.flushPendingSaves()).rejects.toThrow('second annotation failure')
+    second.reject(new Error('second annotation failure'))
+    await rejected
+    const expected = firstSucceeds ? { x: 30, y: 40 } : { x: 10, y: 20 }
+    expect(store.annotations[0]).toMatchObject(expected)
+    expect(graph.getCellById('ann_node_shared').getPosition()).toEqual(expected)
+  })
+
+  it('propagates one failed coordinate write to concurrent workspace flushes and blocks project switching/snapshot reload', async () => {
+    const { store, canvasRef, graph } = await persistenceCanvas()
+    const response = deferred()
+    vi.mocked(api.patchPositions).mockImplementationOnce(() => response.promise)
+    move(graph, 'shared', 30, 40)
+    const saving = canvasRef.value.flushPositionsNow()
+    await flushPromises()
+    const reload = expect(store.reloadProjectAll()).rejects.toThrow('disk unavailable')
+    const opening = expect(store.openProject('B')).rejects.toThrow('disk unavailable')
+    response.reject(new Error('disk unavailable'))
+    await Promise.all([saving, reload, opening])
+    expect(store.currentProject?.id).toBe('A')
+    expect(store.devices[0]).toMatchObject({ canvas_x: 10, canvas_y: 20 })
+    expect(store.loadingProject).toBe(false)
+    expect(api.getProjectSnapshot).not.toHaveBeenCalled()
+    expect(api.getProject).not.toHaveBeenCalled()
+  })
+
+  it.each([false, true])('waits for the pending save before closing and retains the project on failure (save success=%s)', async (saveSucceeds) => {
+    const { store, graph } = await persistenceCanvas()
+    const response = deferred()
+    vi.mocked(api.patchPositions).mockImplementationOnce(() => response.promise)
+    const node = graph.getCellById('shared')
+    node.position(50, 60)
+    graph.emitMock('node:change:position', { node })
+    const closing = Promise.resolve(store.closeCurrentProject()).then(() => null, (error) => error)
+    await flushPromises()
+    const projectWhileSaving = store.currentProject?.id
+    if (saveSucceeds) response.resolve({ updated: 1 })
+    else response.reject(new Error('close disk failure'))
+    const error = await closing
+    await flushPromises()
+    expect(projectWhileSaving).toBe('A')
+    expect(api.patchPositions).toHaveBeenCalledWith('A', [expect.objectContaining({ id: 'shared', canvas_x: 50, canvas_y: 60 })])
+    if (saveSucceeds) {
+      expect(error).toBeNull()
+      expect(store.currentProject).toBeNull()
+      expect(store.devices).toEqual([])
+    } else {
+      expect(error).toBeInstanceOf(Error)
+      expect(error?.message).toBe('close disk failure')
+      expect(store.currentProject?.id).toBe('A')
+      expect(store.devices[0]).toMatchObject({ id: 'shared', canvas_x: 10, canvas_y: 20 })
+    }
+    expect(store.loadingProject).toBe(false)
+  })
+
+  it.each(['device', 'annotation', 'preferences', 'viewport'] as const)('waits for %s edits added while a coordinate flush is still pending', async (resource) => {
+    const { canvasRef, state, graph } = await persistenceCanvas()
+    const first = deferred()
+    const last = deferred()
+    vi.mocked(api.updateAnnotation).mockImplementationOnce(() => first.promise)
+    const lastWrite = resource === 'device' ? vi.mocked(api.patchPositions)
+      : resource === 'annotation' ? vi.mocked(api.updateAnnotation)
+        : resource === 'preferences' ? vi.mocked(api.saveCanvasPrefs) : vi.mocked(api.saveCanvasViewport)
+    lastWrite.mockImplementationOnce(() => last.promise)
+    move(graph, 'ann_node_shared', 30, 40)
+    let settled = false
+    const flush = canvasRef.value.flushPendingSaves().then(() => { settled = true })
+    await flushPromises()
+    if (resource === 'device') move(graph, 'shared', 50, 60)
+    else if (resource === 'annotation') move(graph, 'ann_node_shared', 50, 60)
+    else if (resource === 'preferences') state.prefs.canvasTheme = 'dark_tech'
+    else {
+      graph.translate.mockReturnValue({ tx: 50, ty: 60 })
+      graph.emitMock('translate', {})
+    }
+    await flushPromises()
+    first.resolve(makeAnnotation('shared', 30, 40))
+    await flushPromises()
+    const settledBeforeLastWrite = settled
+    const lastWriteCalls = lastWrite.mock.calls.length
+    last.resolve(makeAnnotation('shared', 50, 60))
+    await flush
+    expect(settledBeforeLastWrite).toBe(false)
+    expect(lastWriteCalls).toBe(resource === 'annotation' ? 2 : 1)
+  })
+
+  it.each(['device', 'annotation'] as const)('flushes %s drags made while the next project is loading and stays on A if saving fails', async (resource) => {
+    const { store, graph } = await persistenceCanvas()
+    vi.stubGlobal('WebSocket', class { close() {} })
+    const projectResponse = deferred()
+    vi.mocked(api.getProject).mockImplementationOnce(() => projectResponse.promise)
+    const write = resource === 'device' ? vi.mocked(api.patchPositions) : vi.mocked(api.updateAnnotation)
+    write.mockRejectedValueOnce(new Error('late drag disk failure'))
+    const opening = store.openProject('B').then(() => null, (error) => error)
+    await flushPromises()
+    expect(api.getProject).toHaveBeenCalledWith('B', true)
+    const node = graph.getCellById(resource === 'device' ? 'shared' : 'ann_node_shared')
+    node.position(50, 60)
+    graph.emitMock('node:change:position', { node })
+    projectResponse.resolve({ id: 'B', name: 'B', db_filename: 'B.ltopo' })
+    const error = await opening
+    await flushPromises()
+    expect(error).toBeInstanceOf(Error)
+    expect(error?.message).toBe('late drag disk failure')
+    expect(write).toHaveBeenCalledWith('A', ...(resource === 'device'
+      ? [expect.arrayContaining([expect.objectContaining({ id: 'shared', canvas_x: 50, canvas_y: 60 })])]
+      : ['shared', expect.objectContaining({ x: 50, y: 60 })]))
+    expect(store.currentProject?.id).toBe('A')
+    expect(store.loadingProject).toBe(false)
+  })
+
+  it('retains failed preferences for retry and writes only API-confirmed per-project cache', async () => {
+    const { store, canvasRef, state } = await persistenceCanvas()
+    vi.mocked(api.saveCanvasPrefs).mockRejectedValueOnce(new Error('prefs disk full'))
+    state.prefs.canvasTheme = 'dark_tech'
+    expect(localStorage.getItem(CANVAS_PREFS_STORAGE_KEY + ':A')).toBeNull()
+    await expect(canvasRef.value.flushPendingSaves()).rejects.toThrow('prefs disk full')
+    expect(store.savedCanvasPrefs).toEqual({ canvasTheme: 'pure_white' })
+    expect(localStorage.getItem(CANVAS_PREFS_STORAGE_KEY + ':A')).toBeNull()
+    expect(feLogger.error).toHaveBeenCalledWith('topology_canvas', expect.stringContaining('prefs disk full'))
+    store.savedCanvasPrefs = { canvasTheme: 'eye_care' }
+    await flushPromises()
+    expect(state.prefs.canvasTheme).toBe('dark_tech')
+    await canvasRef.value.flushPendingSaves()
+    expect(api.saveCanvasPrefs).toHaveBeenCalledTimes(2)
+    expect(store.savedCanvasPrefs?.canvasTheme).toBe('dark_tech')
+    expect(JSON.parse(localStorage.getItem(CANVAS_PREFS_STORAGE_KEY + ':A')!).canvasTheme).toBe('dark_tech')
+    expect(localStorage.getItem(CANVAS_PREFS_STORAGE_KEY)).toBeNull()
+    await canvasRef.value.flushPendingSaves()
+    expect(api.saveCanvasPrefs).toHaveBeenCalledTimes(2)
+  })
+
+  it('drains newer local preferences behind an in-flight save without replacing the pending UI with a remote update', async () => {
+    const { store, canvasRef, state } = await persistenceCanvas()
+    const first = deferred()
+    const second = deferred()
+    vi.mocked(api.saveCanvasPrefs).mockImplementationOnce(() => first.promise).mockImplementationOnce(() => second.promise)
+    state.prefs.canvasTheme = 'dark_tech'
+    const flush = canvasRef.value.flushPendingSaves()
+    state.prefs.canvasTheme = 'eye_care'
+    store.savedCanvasPrefs = null
+    await flushPromises()
+    expect(state.prefs.canvasTheme).toBe('eye_care')
+    expect(api.saveCanvasPrefs).toHaveBeenCalledTimes(1)
+    first.resolve({ saved: true })
+    await flushPromises()
+    expect(api.saveCanvasPrefs).toHaveBeenCalledTimes(2)
+    expect(state.prefs.canvasTheme).toBe('eye_care')
+    expect(JSON.parse(localStorage.getItem(CANVAS_PREFS_STORAGE_KEY + ':A')!).canvasTheme).toBe('dark_tech')
+    second.resolve({ saved: true })
+    await flush
+    expect(store.savedCanvasPrefs).toMatchObject({ canvasTheme: 'eye_care' })
+  })
+
+  it('applies same-project canvas reload preferences and authoritative null defaults without saving old UI/cache back', async () => {
+    localStorage.setItem(CANVAS_PREFS_STORAGE_KEY + ':A', JSON.stringify({ canvasTheme: 'dark_tech', nodeStyle: 'card' }))
+    const { store, state, wrapper, canvasRef } = await persistenceCanvas()
+    vi.mocked(api.getCanvasState).mockResolvedValueOnce({
+      annotations: [makeAnnotation('shared')], viewport: null,
+      prefs: { canvasTheme: 'dark_tech', aggregateLinksMode: true, nodeStyle: 'card' }
+    })
+    await store.reloadByScopes('A', ['canvas'])
+    await flushPromises()
+    expect(state.prefs.canvasTheme).toBe('dark_tech')
+    expect(store.aggregateLinksMode).toBe(true)
+    expect(wrapper.find('.canvas-wrapper').classes()).toContain('dark-stage')
+    vi.mocked(api.getCanvasState).mockResolvedValueOnce({ annotations: [], viewport: null, prefs: null })
+    await store.reloadByScopes('A', ['canvas'])
+    await flushPromises()
+    expect(state.prefs.canvasTheme).toBe(DEFAULT_CANVAS_PREFS.canvasTheme)
+    expect(state.prefs.nodeStyle).toBe(DEFAULT_CANVAS_PREFS.nodeStyle)
+    expect(store.aggregateLinksMode).toBe(false)
+    await canvasRef.value.flushPendingSaves()
+    expect(api.saveCanvasPrefs).not.toHaveBeenCalled()
+  })
+
+  it('changes preference ownership before old-project flush resolves and never stores B preferences under A', async () => {
+    const { store, canvasRef, state } = await persistenceCanvas()
+    const oldSave = deferred()
+    vi.mocked(api.saveCanvasPrefs).mockImplementationOnce(() => oldSave.promise)
+    state.prefs.canvasTheme = 'dark_tech'
+    const flushingA = canvasRef.value.flushPendingSaves()
+    showProject('B', { canvasTheme: 'pure_white' })
+    await flushPromises()
+    expect(state.prefs.canvasTheme).toBe('pure_white')
+    state.prefs.canvasTheme = 'eye_care'
+    oldSave.resolve({ saved: true })
+    await flushingA
+    await flushPromises()
+    expect(store.currentProject?.id).toBe('B')
+    expect(store.savedCanvasPrefs?.canvasTheme).toBe('pure_white')
+    expect(state.prefs.canvasTheme).toBe('eye_care')
+    expect(JSON.parse(localStorage.getItem(CANVAS_PREFS_STORAGE_KEY + ':A')!).canvasTheme).toBe('dark_tech')
+    expect(localStorage.getItem(CANVAS_PREFS_STORAGE_KEY + ':B')).toBeNull()
+    await canvasRef.value.flushPendingSaves()
+    expect(api.saveCanvasPrefs).toHaveBeenLastCalledWith('B', expect.objectContaining({ canvasTheme: 'eye_care' }))
+    expect(JSON.parse(localStorage.getItem(CANVAS_PREFS_STORAGE_KEY + ':B')!).canvasTheme).toBe('eye_care')
+  })
+
+  function invokeLayout(state: any, action: string) {
+    state.layoutForm.name = 'new-layout'
+    state.layoutModalMode = action === 'edit' ? 'edit' : 'create'
+    state.editingLayoutId = 'A-layout'
+    return action === 'switch' ? state.switchToCanvasLayout(layout('A-layout'))
+      : action === 'overwrite' ? state.overwriteCanvasLayout(layout('A-layout')) : state.submitLayoutModal()
+  }
+
+  function expectBIntact(store: ReturnType<typeof useWorkspaceStore>, state: any) {
+    expect(store.currentProject?.id).toBe('B')
+    expect(store.devices[0].hostname).toBe('B')
+    expect(store.annotations[0]).toMatchObject({ id: 'shared', x: 10, y: 20 })
+    expect(store.savedCanvasPrefs).toEqual({ canvasTheme: 'eye_care' })
+    expect(state.prefs.canvasTheme).toBe('eye_care')
+    expect(store.canvasLayouts.map((x) => x.id)).toEqual(['B-layout'])
+    expect(store.activeCanvasLayoutId).toBe('B-layout')
+  }
+
+  it.each(['create', 'edit', 'overwrite', 'switch'])('ignores an A layout %s response after switching to B', async (action) => {
+    const { store, state } = await persistenceCanvas()
+    const response = deferred()
+    vi.mocked(api.saveCanvasLayout).mockImplementationOnce(() => response.promise)
+    vi.mocked(api.updateCanvasLayout).mockImplementationOnce(() => response.promise)
+    vi.mocked(api.applyCanvasLayout).mockImplementationOnce(() => response.promise)
+    const operation = invokeLayout(state, action)
+    await flushPromises()
+    const called = action === 'switch' ? api.applyCanvasLayout : action === 'create' ? api.saveCanvasLayout : api.updateCanvasLayout
+    expect(called).toHaveBeenCalledWith('A', expect.anything(), ...(action === 'edit' || action === 'overwrite' ? [expect.anything()] : []))
+    showProject('B', { canvasTheme: 'eye_care' })
+    await flushPromises()
+    response.resolve(action === 'switch' ? { layout: layout('stale'), prefs: { canvasTheme: 'dark_tech' }, applied_devices: 1, skipped_devices: 0 } : layout('stale'))
+    await operation
+    expectBIntact(store, state)
+    if (action === 'switch') expect(api.listDevices).not.toHaveBeenCalled()
+  })
+
+  it.each(['create', 'overwrite', 'switch'])('checks project ownership after flush before sending a layout %s request', async (action) => {
+    const { store, state } = await persistenceCanvas()
+    const response = deferred()
+    vi.mocked(api.saveCanvasPrefs).mockImplementationOnce(() => response.promise)
+    state.prefs.canvasTheme = 'dark_tech'
+    const operation = invokeLayout(state, action)
+    await flushPromises()
+    showProject('B', { canvasTheme: 'eye_care' })
+    await flushPromises()
+    response.resolve({ saved: true })
+    await operation
+    expect(api.saveCanvasLayout).not.toHaveBeenCalled()
+    expect(api.updateCanvasLayout).not.toHaveBeenCalled()
+    expect(api.applyCanvasLayout).not.toHaveBeenCalled()
+    expectBIntact(store, state)
+  })
+
+  it('ignores the A layout device/canvas fetches when B opens after apply succeeds', async () => {
+    const { store, state } = await persistenceCanvas()
+    const devices = deferred()
+    const canvas = deferred()
+    vi.mocked(api.applyCanvasLayout).mockResolvedValueOnce({ layout: layout('A-layout'), prefs: { canvasTheme: 'dark_tech' }, applied_devices: 1, skipped_devices: 0 })
+    vi.mocked(api.listDevices).mockImplementationOnce(() => devices.promise)
+    vi.mocked(api.getCanvasState).mockImplementationOnce(() => canvas.promise)
+    const operation = invokeLayout(state, 'switch')
+    await flushPromises()
+    expect(api.listDevices).toHaveBeenCalledWith('A')
+    showProject('B', { canvasTheme: 'eye_care' })
+    await flushPromises()
+    devices.resolve([makeDevice('shared', 'stale-A', 90, 90)])
+    canvas.resolve({ annotations: [], prefs: null, layouts: [], viewport: null })
+    await operation
+    expectBIntact(store, state)
+  })
+
+  it('keeps a newer same-project canvas reload when a layout fetch returns late', async () => {
+    const { store, state } = await persistenceCanvas()
+    const devices = deferred()
+    const canvas = deferred()
+    vi.mocked(api.applyCanvasLayout).mockResolvedValueOnce({ layout: layout('A-layout'), prefs: null, applied_devices: 1, skipped_devices: 0 })
+    vi.mocked(api.listDevices).mockImplementationOnce(() => devices.promise)
+    vi.mocked(api.getCanvasState).mockImplementationOnce(() => canvas.promise).mockResolvedValueOnce({
+      annotations: [makeAnnotation('remote', 70, 80)], prefs: { canvasTheme: 'eye_care' }, viewport: null, layouts: [layout('remote-layout')], active_layout_id: 'remote-layout'
+    })
+    const operation = invokeLayout(state, 'switch')
+    await flushPromises()
+    await store.reloadByScopes('A', ['canvas'])
+    devices.resolve([makeDevice('shared', 'stale', 90, 90)])
+    canvas.resolve({ annotations: [], prefs: null, layouts: [], viewport: null })
+    await operation
+    expect(store.devices[0].hostname).toBe('A')
+    expect(store.annotations[0].id).toBe('remote')
+    expect(store.activeCanvasLayoutId).toBe('remote-layout')
+    expect(state.prefs.canvasTheme).toBe('eye_care')
+  })
+
+  it('keeps the newest layout save when an earlier same-project operation returns last', async () => {
+    const { store, state } = await persistenceCanvas()
+    const older = deferred()
+    const newer = deferred()
+    vi.mocked(api.saveCanvasLayout).mockImplementationOnce(() => older.promise)
+    vi.mocked(api.updateCanvasLayout).mockImplementationOnce(() => newer.promise)
+    const first = invokeLayout(state, 'create')
+    await flushPromises()
+    const second = invokeLayout(state, 'overwrite')
+    await flushPromises()
+    newer.resolve(layout('newer-layout'))
+    await second
+    older.resolve(layout('older-layout'))
+    await first
+    expect(store.activeCanvasLayoutId).toBe('newer-layout')
+    expect(store.canvasLayouts.map((x) => x.id)).not.toContain('older-layout')
+  })
+
+  it.each(['device', 'annotation'])('isolates an old-project %s failure from B pending coordinates with the same object id', async (kind) => {
+    const { store, state, canvasRef, graph } = await persistenceCanvas()
+    const oldResponse = deferred()
+    const newResponse = deferred()
+    const apiWrite = kind === 'device' ? api.patchPositions : api.updateAnnotation
+    vi.mocked(apiWrite).mockImplementationOnce(() => oldResponse.promise).mockImplementationOnce(() => newResponse.promise)
+    move(graph, kind === 'device' ? 'shared' : 'ann_node_shared', 30, 40)
+    const oldFlush = canvasRef.value.flushPositionsNow()
+    await flushPromises()
+    showProject('B', { canvasTheme: 'eye_care' })
+    await flushPromises()
+    move(graph, kind === 'device' ? 'shared' : 'ann_node_shared', 70, 80)
+    const flushingB = canvasRef.value.flushPendingSaves()
+    await flushPromises()
+    oldResponse.reject(new Error('A-only failure'))
+    await oldFlush
+    await flushPromises()
+    expect(graph.getCellById(kind === 'device' ? 'shared' : 'ann_node_shared').getPosition()).toEqual({ x: 70, y: 80 })
+    expect(state.prefs.canvasTheme).toBe('eye_care')
+    newResponse.resolve(kind === 'device' ? { updated: 1 } : makeAnnotation('shared', 70, 80))
+    await expect(flushingB).resolves.toBeUndefined()
+    expect(store.currentProject?.id).toBe('B')
+    if (kind === 'device') expect(store.devices[0]).toMatchObject({ canvas_x: 70, canvas_y: 80 })
+    else expect(store.annotations[0]).toMatchObject({ x: 70, y: 80 })
+    expect(apiWrite).toHaveBeenCalledTimes(2)
+    expect(vi.mocked(apiWrite).mock.calls.map((call) => call[0])).toEqual(['A', 'B'])
+  })
+
+  it('uses authoritative defaults for an initially null remote preference state even with old local cache', async () => {
+    showProject('A', null)
+    localStorage.setItem(CANVAS_PREFS_STORAGE_KEY, JSON.stringify({ canvasTheme: 'dark_tech' }))
+    localStorage.setItem(CANVAS_PREFS_STORAGE_KEY + ':A', JSON.stringify({ nodeStyle: 'card', canvasTheme: 'eye_care' }))
+    const { wrapper, canvasRef } = mountCanvas()
+    await flushPromises()
+    const state = (wrapper.findComponent(TopologyCanvas).vm as any).$.setupState
+    expect(state.prefs.canvasTheme).toBe(DEFAULT_CANVAS_PREFS.canvasTheme)
+    expect(state.prefs.nodeStyle).toBe(DEFAULT_CANVAS_PREFS.nodeStyle)
+    await canvasRef.value.flushPendingSaves()
+    expect(api.saveCanvasPrefs).not.toHaveBeenCalled()
+  })
+
+  it('treats null layout preferences as authoritative defaults instead of falling back to another canvas state', async () => {
+    const { store, state } = await persistenceCanvas()
+    vi.mocked(api.applyCanvasLayout).mockResolvedValueOnce({ layout: layout('A-layout'), prefs: null, applied_devices: 1, skipped_devices: 0 })
+    vi.mocked(api.listDevices).mockResolvedValueOnce([makeDevice('shared', 'A', 90, 90)])
+    vi.mocked(api.getCanvasState).mockResolvedValueOnce({ annotations: [], viewport: null, prefs: { canvasTheme: 'dark_tech' }, layouts: [layout('A-layout')] })
+    await invokeLayout(state, 'switch')
+    expect(store.savedCanvasPrefs).toBeNull()
+    expect(state.prefs.canvasTheme).toBe(DEFAULT_CANVAS_PREFS.canvasTheme)
+    expect(api.saveCanvasPrefs).not.toHaveBeenCalled()
+  })
+
+  it.each(['align', 'distribute', 'auto'])('serializes %s behind a drag and rolls its failure back to API-confirmed positions', async (action) => {
+    const { store, state, canvasRef, graph } = await persistenceCanvas()
+    store.devices.push(makeDevice('second', 'second', 300, 200), makeDevice('third', 'third', 700, 300))
+    store.selectedDeviceIds = ['shared', 'second', 'third']
+    await flushPromises()
+    const dragResponse = deferred()
+    const commandResponse = deferred()
+    vi.mocked(api.patchPositions).mockImplementationOnce(() => dragResponse.promise).mockImplementationOnce(() => commandResponse.promise)
+    move(graph, 'shared', 30, 40)
+    const drag = canvasRef.value.flushPositionsNow()
+    await flushPromises()
+    const command = action === 'align' ? state.alignSelectedNodes('top') : action === 'distribute' ? state.distributeSelectedNodes('h') : state.autoLayoutByTier()
+    const completion = action === 'auto' ? expect(command).rejects.toThrow('command disk failure') : command
+    expect(api.patchPositions).toHaveBeenCalledTimes(1)
+    expect(store.devices[1].canvas_x !== 300 || store.devices[1].canvas_y !== 200).toBe(true)
+    dragResponse.resolve({ updated: 1 })
+    await drag
+    await flushPromises()
+    expect(api.patchPositions).toHaveBeenCalledTimes(2)
+    commandResponse.reject(new Error('command disk failure'))
+    await completion
+    expect(store.devices[0]).toMatchObject({ canvas_x: 30, canvas_y: 40 })
+    expect(store.devices[1]).toMatchObject({ canvas_x: 300, canvas_y: 200 })
+    expect(graph.getCellById('shared').getPosition()).toEqual({ x: 30, y: 40 })
+    expect(graph.getCellById('second').getPosition()).toEqual({ x: 300, y: 200 })
+    expect(api.saveCanvasPrefs).not.toHaveBeenCalled()
+  })
+
+  it('does not apply old auto-layout frame preferences or graph sync after B opens', async () => {
+    const { store, state } = await persistenceCanvas()
+    const response = deferred()
+    vi.mocked(api.patchPositions).mockImplementationOnce(() => response.promise)
+    const operation = state.autoLayoutByTier()
+    await flushPromises()
+    expect(api.patchPositions).toHaveBeenCalledWith('A', expect.any(Array))
+    showProject('B', { canvasTheme: 'eye_care' })
+    await flushPromises()
+    response.resolve({ updated: 1 })
+    await operation
+    expectBIntact(store, state)
+    expect(api.saveCanvasPrefs).not.toHaveBeenCalled()
   })
 })

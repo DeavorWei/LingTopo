@@ -420,7 +420,9 @@ const healthRuleCatalog = [
   { id: 'R-18', label: '命名不符合规范', severity: 'info', sevLabel: '提示' },
   { id: 'R-19', label: '端口耗尽', severity: 'info', sevLabel: '提示' },
   { id: 'R-20', label: '未接入带外管理', severity: 'info', sevLabel: '提示' },
-  { id: 'R-21', label: '成品线缆非标或超长', severity: 'info', sevLabel: '提示' }
+  { id: 'R-21', label: '成品线缆非标或超长', severity: 'info', sevLabel: '提示' },
+  { id: 'R-22', label: '机柜功耗超容量', severity: 'error', sevLabel: '错误' },
+  { id: 'R-23', label: '机柜承重超限', severity: 'error', sevLabel: '错误' }
 ]
 
 const metaForm = reactive({

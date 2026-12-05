@@ -2252,7 +2252,7 @@ func builtinHuaweiSwitches() []model.DeviceTemplate {
 			PortGroups: []model.PortGroupDef{
 				{GroupName: "2.5GE Multi-GE以太网电接口", InterfaceSpecCode: "ETH_RJ45_2_5G", Connector: "RJ45", DefaultRate: "2.5G", SupportedRates: []string{"1G", "2.5G"}, Prefix: "MultiGE1/0/", StartIndex: 1, Count: 24, PortRole: "service"},
 				{GroupName: "25GE SFP28以太网光接口", InterfaceSpecCode: "OPTIC_SFP28_25G", Connector: "SFP28", DefaultRate: "25G", SupportedRates: []string{"1G", "10G", "25G"}, Prefix: "25GE1/0/", StartIndex: 1, Count: 4, PortRole: "uplink"},
-				{GroupName: "Console接口", InterfaceSpecCode: "CONSOLE_RJ45", Connector: "USB", DefaultRate: "Console", SupportedRates: []string{"Console"}, Prefix: "Console", StartIndex: 0, Count: 1, NoIndex: true, PortRole: "console"},
+				{GroupName: "Console接口", InterfaceSpecCode: "CONSOLE_USB", Connector: "USB", DefaultRate: "Console", SupportedRates: []string{"Console"}, Prefix: "Console", StartIndex: 0, Count: 1, NoIndex: true, PortRole: "console"},
 			},
 		},
 		{
@@ -2268,7 +2268,7 @@ func builtinHuaweiSwitches() []model.DeviceTemplate {
 			PortGroups: []model.PortGroupDef{
 				{GroupName: "2.5GE Multi-GE以太网电接口", InterfaceSpecCode: "ETH_RJ45_2_5G", Connector: "RJ45", DefaultRate: "2.5G", SupportedRates: []string{"1G", "2.5G"}, Prefix: "MultiGE1/0/", StartIndex: 1, Count: 48, PortRole: "service"},
 				{GroupName: "25GE SFP28以太网光接口", InterfaceSpecCode: "OPTIC_SFP28_25G", Connector: "SFP28", DefaultRate: "25G", SupportedRates: []string{"1G", "10G", "25G"}, Prefix: "25GE1/0/", StartIndex: 1, Count: 4, PortRole: "uplink"},
-				{GroupName: "Console接口", InterfaceSpecCode: "CONSOLE_RJ45", Connector: "USB", DefaultRate: "Console", SupportedRates: []string{"Console"}, Prefix: "Console", StartIndex: 0, Count: 1, NoIndex: true, PortRole: "console"},
+				{GroupName: "Console接口", InterfaceSpecCode: "CONSOLE_USB", Connector: "USB", DefaultRate: "Console", SupportedRates: []string{"Console"}, Prefix: "Console", StartIndex: 0, Count: 1, NoIndex: true, PortRole: "console"},
 			},
 		},
 		{

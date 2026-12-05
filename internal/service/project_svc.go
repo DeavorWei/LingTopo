@@ -1,10 +1,14 @@
 package service
 
 import (
+	"context"
 	"database/sql"
+	"database/sql/driver"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -19,12 +23,13 @@ import (
 
 // ProjectService manages multi-project lifecycle, isolation, cloning, and .ltopo file import/export.
 type ProjectService struct {
-	globalDB    *sql.DB
-	projMgr     *database.ProjectDBManager
-	devCenter   *DeviceCenterService
-	backupSvc   *BackupService
-	projectsDir string
-	exportsDir  string
+	globalDB          *sql.DB
+	projMgr           *database.ProjectDBManager
+	devCenter         *DeviceCenterService
+	backupSvc         *BackupService
+	projectsDir       string
+	exportsDir        string
+	fileOperationHook projectFileOperationHook
 }
 
 func NewProjectService(globalDB *sql.DB, projMgr *database.ProjectDBManager, devCenter *DeviceCenterService, projectsDir string) *ProjectService {
@@ -124,13 +129,19 @@ func (s *ProjectService) CreateProject(req *model.ProjectRegistry) (*model.Proje
 	now := time.Now().Format("2006-01-02 15:04:05")
 	id := "prj_" + strings.ReplaceAll(uuid.NewString()[:12], "-", "")
 	dbFilename := id + ".ltopo"
-	fullPath := filepath.Join(s.projectsDir, dbFilename)
 
-	pdb, err := database.OpenAndMigrateProjectFile(fullPath)
+	stageDir, err := os.MkdirTemp(s.projectsDir, ".project-stage-*")
 	if err != nil {
 		return nil, err
 	}
-	_ = writeProjectMeta(pdb, &model.ProjectRegistry{
+	defer os.RemoveAll(stageDir)
+	stagedPath := filepath.Join(stageDir, "new.ltopo")
+	pdb, err := database.OpenAndMigrateProjectFile(stagedPath)
+	if err != nil {
+		return nil, err
+	}
+	defer pdb.Close()
+	if err := writeProjectMeta(pdb, &model.ProjectRegistry{
 		ID:          id,
 		Name:        req.Name,
 		ProjectCode: req.ProjectCode,
@@ -138,28 +149,37 @@ func (s *ProjectService) CreateProject(req *model.ProjectRegistry) (*model.Proje
 		Author:      req.Author,
 		Version:     req.Version,
 		Description: req.Description,
-	})
-	if tbCfg, tbErr := s.GetGlobalTitleBlock(); tbErr == nil && tbCfg != nil {
+	}); err != nil {
+		return nil, fmt.Errorf("初始化工程元数据失败: %w", err)
+	}
+	tbCfg, tbErr := s.GetGlobalTitleBlock()
+	if tbErr != nil {
+		return nil, fmt.Errorf("读取全局默认图签失败: %w", tbErr)
+	}
+	if tbCfg != nil {
 		if strings.TrimSpace(tbCfg.Designer) == "" {
 			tbCfg.Designer = strings.TrimSpace(req.Author)
 		}
-		if tbBytes, mErr := json.Marshal(tbCfg); mErr == nil {
-			_, _ = pdb.Exec(`INSERT INTO project_meta(key, value) VALUES('settings_title_block_json', ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value`, string(tbBytes))
+		tbBytes, err := json.Marshal(tbCfg)
+		if err != nil {
+			return nil, fmt.Errorf("初始化工程图签失败: %w", err)
+		}
+		if _, err := pdb.Exec(`INSERT INTO project_meta(key, value) VALUES('settings_title_block_json', ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value`, string(tbBytes)); err != nil {
+			return nil, fmt.Errorf("初始化工程图签失败: %w", err)
 		}
 	}
-	_, _ = pdb.Exec(`INSERT INTO project_meta(key, value) VALUES('settings_setup_completed', '0') ON CONFLICT(key) DO UPDATE SET value=excluded.value`)
-	_ = pdb.Close()
-
-	_, err = s.globalDB.Exec(`
-		INSERT INTO projects_registry (
-			id, name, db_filename, project_code, customer, author, version, description, last_opened_at, created_at, updated_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-	`, id, req.Name, dbFilename, req.ProjectCode, req.Customer, req.Author, req.Version, req.Description, now, now, now)
-	if err != nil {
-		_ = os.Remove(fullPath)
-		return nil, fmt.Errorf("注册项目失败: %w", err)
+	if _, err := pdb.Exec(`INSERT INTO project_meta(key, value) VALUES('settings_setup_completed', '0') ON CONFLICT(key) DO UPDATE SET value=excluded.value`); err != nil {
+		return nil, fmt.Errorf("初始化工程设置失败: %w", err)
+	}
+	if err := errors.Join(database.CheckpointDB(pdb), pdb.Close()); err != nil {
+		return nil, fmt.Errorf("保存新工程失败: %w", err)
 	}
 
+	meta := *req
+	meta.ID = id
+	if _, err := s.registerStagedProject(&meta, dbFilename, stagedPath, now, nil); err != nil {
+		return nil, fmt.Errorf("注册项目失败: %w", err)
+	}
 	logger.Info("project_svc", "Created isolated project id=%s name=%s db=%s", id, req.Name, dbFilename)
 	return s.GetProject(id, false)
 }
@@ -178,19 +198,64 @@ func (s *ProjectService) UpdateProject(id string, req *model.ProjectRegistry) (*
 		req.Version = existing.Version
 	}
 
+	req.ID = id
 	now := time.Now().Format("2006-01-02 15:04:05")
-	_, err = s.globalDB.Exec(`
-		UPDATE projects_registry SET
-			name=?, project_code=?, customer=?, author=?, version=?, description=?, updated_at=?
-		WHERE id=?
-	`, req.Name, req.ProjectCode, req.Customer, req.Author, req.Version, req.Description, now, id)
+	// A single SQLite transaction covers the registry and attached project. Hold
+	// the manager lock so restore/delete cannot replace the attached file.
+	err = s.projMgr.WithProjectDBFile(id, func(path string) (applyErr error) {
+		conn, err := s.globalDB.Conn(context.Background())
+		if err != nil {
+			return err
+		}
+		defer conn.Close()
+		absPath, err := filepath.Abs(path)
+		if err != nil {
+			return err
+		}
+		uriPath := filepath.ToSlash(absPath)
+		if !strings.HasPrefix(uriPath, "/") {
+			uriPath = "/" + uriPath
+		}
+		u := url.URL{Scheme: "file", Path: uriPath}
+		u.RawQuery = "mode=rw"
+		if _, err := conn.ExecContext(context.Background(), `ATTACH DATABASE ? AS project_metadata`, u.String()); err != nil {
+			return fmt.Errorf("打开工程元数据失败: %w", err)
+		}
+		defer func() {
+			if _, err := conn.ExecContext(context.Background(), `DETACH DATABASE project_metadata`); err != nil {
+				// Do not return a connection with an unexpected attachment to the pool.
+				_ = conn.Raw(func(any) error { return driver.ErrBadConn })
+				applyErr = errors.Join(applyErr, fmt.Errorf("关闭工程元数据连接失败: %w", err))
+			}
+		}()
+		tx, err := conn.BeginTx(context.Background(), nil)
+		if err != nil {
+			return err
+		}
+		defer tx.Rollback()
+		result, err := tx.Exec(`UPDATE projects_registry SET
+			name=?, project_code=?, customer=?, author=?, version=?, description=?, updated_at=? WHERE id=?`,
+			req.Name, req.ProjectCode, req.Customer, req.Author, req.Version, req.Description, now, id)
+		if err != nil {
+			return err
+		}
+		if n, err := result.RowsAffected(); err != nil || n != 1 {
+			return fmt.Errorf("更新工程注册记录失败 (更新行数=%d): %w", n, errors.Join(err, fmt.Errorf("工程注册记录不存在或不唯一")))
+		}
+		for key, value := range projectMetaPairs(req) {
+			if _, err := tx.Exec(`INSERT INTO project_metadata.project_meta(key,value) VALUES(?,?)
+				ON CONFLICT(key) DO UPDATE SET value=excluded.value`, key, value); err != nil {
+				return fmt.Errorf("更新工程文件元数据失败: %w", err)
+			}
+		}
+		if err := tx.Commit(); err != nil {
+			_, rollbackErr := conn.ExecContext(context.Background(), `ROLLBACK`)
+			return errors.Join(err, rollbackErr)
+		}
+		return nil
+	})
 	if err != nil {
 		return nil, err
-	}
-
-	if pdb, err := s.projMgr.GetProjectDB(id); err == nil {
-		req.ID = id
-		_ = writeProjectMeta(pdb, req)
 	}
 	logger.Info("project_svc", "Updated project metadata id=%s name=%s", id, req.Name)
 	return s.GetProject(id, false)
@@ -202,7 +267,6 @@ func (s *ProjectService) CloneProject(sourceID, newName string) (*model.ProjectR
 	if err != nil {
 		return nil, err
 	}
-	_ = s.projMgr.CheckpointProject(sourceID)
 
 	newName = strings.TrimSpace(newName)
 	if newName == "" {
@@ -212,82 +276,106 @@ func (s *ProjectService) CloneProject(sourceID, newName string) (*model.ProjectR
 	now := time.Now().Format("2006-01-02 15:04:05")
 	newID := "prj_" + strings.ReplaceAll(uuid.NewString()[:12], "-", "")
 	newFilename := newID + ".ltopo"
-	srcPath := filepath.Join(s.projectsDir, filepath.Base(src.DBFilename))
-	dstPath := filepath.Join(s.projectsDir, newFilename)
-
-	if err := copyFile(srcPath, dstPath); err != nil {
-		return nil, fmt.Errorf("复制项目实例文件失败: %w", err)
-	}
-
-	pdb, err := database.OpenAndMigrateProjectFile(dstPath)
+	stageDir, err := os.MkdirTemp(s.projectsDir, ".project-stage-*")
 	if err != nil {
-		_ = os.Remove(dstPath)
 		return nil, err
 	}
-	clonedMeta := *src
+	defer os.RemoveAll(stageDir)
+	dstPath := filepath.Join(stageDir, "new.ltopo")
+	if err := s.projMgr.SnapshotProject(sourceID, dstPath); err != nil {
+		return nil, fmt.Errorf("复制项目实例文件失败: %w", err)
+	}
+	pdb, err := database.OpenAndMigrateProjectFile(dstPath)
+	if err != nil {
+		return nil, err
+	}
+	clonedMeta, metaErr := readProjectMetaChecked(pdb)
 	clonedMeta.ID = newID
 	clonedMeta.Name = newName
-	_ = writeProjectMeta(pdb, &clonedMeta)
-	_ = pdb.Close()
-
-	_, err = s.globalDB.Exec(`
-		INSERT INTO projects_registry (
-			id, name, db_filename, project_code, customer, author, version, description, last_opened_at, created_at, updated_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-	`, newID, newName, newFilename, src.ProjectCode, src.Customer, src.Author, src.Version, src.Description, now, now, now)
-	if err != nil {
-		_ = os.Remove(dstPath)
+	clonedMeta.Version = emptyFallback(clonedMeta.Version, "v1.0")
+	if metaErr == nil {
+		metaErr = writeProjectMeta(pdb, &clonedMeta)
+	}
+	if err := errors.Join(metaErr, database.CheckpointDB(pdb), pdb.Close()); err != nil {
+		return nil, fmt.Errorf("初始化克隆工程元数据失败: %w", err)
+	}
+	if _, err := s.registerStagedProject(&clonedMeta, newFilename, dstPath, now, nil); err != nil {
 		return nil, err
 	}
 	logger.Info("project_svc", "Cloned project %s -> %s (%s)", sourceID, newID, newName)
 	return s.GetProject(newID, false)
 }
 
-// DeleteProject safely closes the project's SQLite file handle, archives a safety backup, and removes its .ltopo file and registry row.
+// DeleteProject archives the final state and retains existing backup history.
+// SQL failures restore the original file; archive/checkpoint failures abort deletion.
 func (s *ProjectService) DeleteProject(id string) error {
+	if s.backupSvc != nil {
+		// All backup operations acquire this mutex before the manager lock.
+		s.backupSvc.mu.Lock()
+		defer s.backupSvc.mu.Unlock()
+	}
 	p, err := s.GetProject(id, false)
 	if err != nil {
 		return err
 	}
-	_ = s.projMgr.CloseProject(id)
-
 	fullPath := filepath.Join(s.projectsDir, filepath.Base(p.DBFilename))
-	if s.backupSvc != nil {
-		s.backupSvc.ArchiveDeletedProject(id, fullPath)
-	}
-	_, err = s.globalDB.Exec(`DELETE FROM projects_registry WHERE id = ?`, id)
+	err = s.projMgr.SwapProjectFile(id, func() error {
+		if s.backupSvc != nil {
+			if err := s.backupSvc.archiveDeletedProjectLocked(id, fullPath); err != nil {
+				return err
+			}
+		}
+		return runProjectFileOperation(s.globalDB, id, "delete", fullPath, "", s.fileOperationHook, func(tx *sql.Tx) error {
+			result, err := tx.Exec("DELETE FROM projects_registry WHERE id=?", id)
+			if err != nil {
+				return err
+			}
+			if n, err := result.RowsAffected(); err != nil || n != 1 {
+				return errors.Join(err, fmt.Errorf("删除工程注册记录失败 (更新行数=%d)", n))
+			}
+			return nil
+		})
+	})
 	if err != nil {
 		return err
-	}
-
-	for _, suffix := range []string{"", "-wal", "-shm"} {
-		_ = os.Remove(fullPath + suffix)
 	}
 	if s.exportsDir != "" {
 		safeHist := sanitizeFilename(filepath.Base(id))
 		if safeHist != "" {
-			_ = os.RemoveAll(filepath.Join(s.exportsDir, "history", safeHist))
+			if err := os.RemoveAll(filepath.Join(s.exportsDir, "history", safeHist)); err != nil {
+				logger.Warn("project_svc", "Project %s deleted; export history cleanup failed: %v", id, err)
+			}
 		}
 	}
 	logger.Info("project_svc", "Deleted project id=%s name=%s", id, p.Name)
 	return nil
 }
 
-// ExportProjectFile flushes WAL and returns the consistent .ltopo file path and download filename.
+// ExportProjectFile returns an independent consistent SQLite snapshot. The caller
+// owns the returned temporary file and must remove it after sending the download.
 func (s *ProjectService) ExportProjectFile(id string) (filePath string, downloadName string, err error) {
 	p, err := s.GetProject(id, false)
 	if err != nil {
 		return "", "", err
 	}
-	if err := s.projMgr.CheckpointProject(id); err != nil {
-		logger.Warn("project_svc", "Checkpoint project %s warning: %v", id, err)
+	tmp, err := os.CreateTemp("", "lingtopo-export-*.ltopo")
+	if err != nil {
+		return "", "", err
 	}
-	fullPath := filepath.Join(s.projectsDir, filepath.Base(p.DBFilename))
+	path := tmp.Name()
+	if err := tmp.Close(); err != nil {
+		_ = os.Remove(path)
+		return "", "", err
+	}
+	if err := s.projMgr.SnapshotProject(id, path); err != nil {
+		_ = os.Remove(path)
+		return "", "", fmt.Errorf("创建工程导出快照失败: %w", err)
+	}
 	safeName := sanitizeFilename(p.Name)
 	if safeName == "" {
 		safeName = p.ID
 	}
-	return fullPath, safeName + ".ltopo", nil
+	return path, safeName + ".ltopo", nil
 }
 
 // ImportProjectResult summarizes an imported .ltopo package.
@@ -304,27 +392,36 @@ func (s *ProjectService) ImportProjectFile(tempPath, overrideName string, syncCu
 	if err != nil {
 		return nil, fmt.Errorf("读取上传工程文件失败: %w", err)
 	}
-	n, _ := io.ReadFull(hf, header)
-	_ = hf.Close()
+	n, readErr := io.ReadFull(hf, header)
+	closeErr := hf.Close()
+	if err := errors.Join(readErr, closeErr); err != nil {
+		return nil, fmt.Errorf("读取上传工程文件失败: %w", err)
+	}
 	if n < 16 || string(header) != "SQLite format 3\x00" {
 		return nil, fmt.Errorf("无效的 .ltopo 工程文件（非标准 SQLite3 数据库格式）")
 	}
 
 	newID := "prj_" + strings.ReplaceAll(uuid.NewString()[:12], "-", "")
 	newFilename := newID + ".ltopo"
-	dstPath := filepath.Join(s.projectsDir, newFilename)
-
-	if err := copyFile(tempPath, dstPath); err != nil {
+	stageDir, err := os.MkdirTemp(s.projectsDir, ".project-stage-*")
+	if err != nil {
+		return nil, err
+	}
+	defer os.RemoveAll(stageDir)
+	dstPath := filepath.Join(stageDir, "new.ltopo")
+	if err := database.SnapshotSQLiteFile(tempPath, dstPath); err != nil {
 		return nil, fmt.Errorf("写入导入项目文件失败: %w", err)
 	}
-
 	pdb, err := database.OpenAndMigrateProjectFile(dstPath)
 	if err != nil {
-		_ = os.Remove(dstPath)
 		return nil, fmt.Errorf("无效的 .ltopo 工程数据库文件: %w", err)
 	}
+	defer pdb.Close()
 
-	meta := readProjectMeta(pdb)
+	meta, err := readProjectMetaChecked(pdb)
+	if err != nil {
+		return nil, fmt.Errorf("读取导入工程元数据失败: %w", err)
+	}
 	if strings.TrimSpace(overrideName) != "" {
 		meta.Name = strings.TrimSpace(overrideName)
 	}
@@ -335,67 +432,119 @@ func (s *ProjectService) ImportProjectFile(tempPath, overrideName string, syncCu
 		meta.Version = "v1.0"
 	}
 	meta.ID = newID
-	_ = writeProjectMeta(pdb, &meta)
-
-	syncedCount := 0
-	if syncCustom {
-		syncedCount = s.syncEmbeddedTemplatesFromProjectDB(pdb)
+	if err := writeProjectMeta(pdb, &meta); err != nil {
+		return nil, fmt.Errorf("初始化导入工程元数据失败: %w", err)
 	}
-	_ = pdb.Close()
 
+	var templates []model.DeviceTemplate
+	if syncCustom {
+		templates, err = s.embeddedTemplatesFromProjectDB(pdb)
+		if err != nil {
+			return nil, fmt.Errorf("读取导入工程设备模板失败: %w", err)
+		}
+	}
+	if err := errors.Join(database.CheckpointDB(pdb), pdb.Close()); err != nil {
+		return nil, fmt.Errorf("保存导入工程失败: %w", err)
+	}
+
+	// Catalog changes and registry registration share the committed decision.
 	now := time.Now().Format("2006-01-02 15:04:05")
-	_, err = s.globalDB.Exec(`
-		INSERT INTO projects_registry (
-			id, name, db_filename, project_code, customer, author, version, description, last_opened_at, created_at, updated_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-	`, newID, meta.Name, newFilename, meta.ProjectCode, meta.Customer, meta.Author, meta.Version, meta.Description, now, now, now)
+	syncedCount, err := s.registerStagedProject(&meta, newFilename, dstPath, now, templates)
 	if err != nil {
-		_ = os.Remove(dstPath)
 		return nil, err
 	}
-
 	proj, err := s.GetProject(newID, false)
 	if err != nil {
 		return nil, err
 	}
 	logger.Info("project_svc", "Imported .ltopo project id=%s name=%s synced_templates=%d", newID, proj.Name, syncedCount)
-	return &ImportProjectResult{
-		Project:               proj,
-		SyncedCustomTemplates: syncedCount,
-	}, nil
+	return &ImportProjectResult{Project: proj, SyncedCustomTemplates: syncedCount}, nil
 }
 
-func (s *ProjectService) syncEmbeddedTemplatesFromProjectDB(pdb *sql.DB) int {
-	rows, err := pdb.Query(`SELECT DISTINCT template_snapshot_json FROM project_devices WHERE template_snapshot_json != '' AND template_snapshot_json != '{}'`)
+func (s *ProjectService) embeddedTemplatesFromProjectDB(pdb *sql.DB) ([]model.DeviceTemplate, error) {
+	if s.devCenter == nil {
+		return nil, fmt.Errorf("设备中心不可用")
+	}
+	rows, err := pdb.Query(`SELECT DISTINCT template_snapshot_json FROM project_devices
+		WHERE TRIM(template_snapshot_json) != '' AND TRIM(template_snapshot_json) != '{}' ORDER BY template_snapshot_json`)
 	if err != nil {
-		return 0
+		return nil, err
 	}
 	defer rows.Close()
-
-	count := 0
+	var templates []model.DeviceTemplate
+	seen := map[string]bool{}
 	for rows.Next() {
-		var snap string
-		if err := rows.Scan(&snap); err != nil {
-			continue
+		var snapshot string
+		if err := rows.Scan(&snapshot); err != nil {
+			return nil, err
 		}
 		var tpl model.DeviceTemplate
-		if err := json.Unmarshal([]byte(snap), &tpl); err != nil || strings.TrimSpace(tpl.Model) == "" {
+		if err := json.Unmarshal([]byte(snapshot), &tpl); err != nil {
+			return nil, fmt.Errorf("设备模板快照 JSON 损坏: %w", err)
+		}
+		if strings.TrimSpace(tpl.Model) == "" {
+			return nil, fmt.Errorf("设备模板快照缺少型号")
+		}
+		key := strings.ToLower(strings.TrimSpace(tpl.Model))
+		if seen[key] {
 			continue
 		}
-		existing, _ := s.devCenter.FindTemplateByModel(tpl.Model)
+		seen[key] = true
+		existing, err := s.devCenter.FindTemplateByModel(tpl.Model)
+		if err != nil {
+			return nil, fmt.Errorf("查询设备模板 %q 失败: %w", tpl.Model, err)
+		}
 		if existing != nil {
 			continue
 		}
-		tpl.IsBuiltin = false
-		if _, err := s.devCenter.CreateTemplate(&tpl); err == nil {
-			count++
+		if err := s.devCenter.normalizeAndValidateTemplate(&tpl, false); err != nil {
+			return nil, fmt.Errorf("设备模板 %q 无效: %w", tpl.Model, err)
 		}
+		templates = append(templates, tpl)
 	}
-	return count
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return templates, nil
 }
 
-func writeProjectMeta(pdb *sql.DB, p *model.ProjectRegistry) error {
-	pairs := map[string]string{
+func syncEmbeddedTemplatesTx(tx *sql.Tx, templates []model.DeviceTemplate) (int, error) {
+	count := 0
+	now := time.Now().Format("2006-01-02 15:04:05")
+	for _, tpl := range templates {
+		var existingID string
+		err := tx.QueryRow("SELECT id FROM device_templates WHERE LOWER(TRIM(model))=LOWER(TRIM(?)) LIMIT 1", tpl.Model).Scan(&existingID)
+		if err == nil {
+			continue
+		}
+		if err != sql.ErrNoRows {
+			return 0, err
+		}
+		pgJSON, err := json.Marshal(tpl.PortGroups)
+		if err != nil {
+			return 0, err
+		}
+		csJSON, err := json.Marshal(tpl.ChassisSlots)
+		if err != nil {
+			return 0, err
+		}
+		id := "custom_dev_" + strings.ReplaceAll(uuid.NewString()[:12], "-", "")
+		_, err = tx.Exec(`INSERT INTO device_templates (
+			id, vendor, category, form_factor, model, display_name, u_height, power_w, weight_kg, icon_type,
+			port_groups_json, chassis_slots_json, remark, is_builtin, created_at, updated_at
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)`,
+			id, tpl.Vendor, tpl.Category, tpl.FormFactor, tpl.Model, tpl.DisplayName, tpl.UHeight,
+			tpl.PowerW, tpl.WeightKg, tpl.IconType, string(pgJSON), string(csJSON), tpl.Remark, now, now)
+		if err != nil {
+			return 0, err
+		}
+		count++
+	}
+	return count, nil
+}
+
+func projectMetaPairs(p *model.ProjectRegistry) map[string]string {
+	return map[string]string{
 		"project_id":   p.ID,
 		"name":         p.Name,
 		"project_code": p.ProjectCode,
@@ -404,25 +553,33 @@ func writeProjectMeta(pdb *sql.DB, p *model.ProjectRegistry) error {
 		"version":      p.Version,
 		"description":  p.Description,
 	}
-	for k, v := range pairs {
-		if _, err := pdb.Exec(`INSERT INTO project_meta(key, value) VALUES(?, ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value`, k, v); err != nil {
+}
+
+func writeProjectMeta(pdb *sql.DB, p *model.ProjectRegistry) error {
+	tx, err := pdb.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	for k, v := range projectMetaPairs(p) {
+		if _, err := tx.Exec(`INSERT INTO project_meta(key, value) VALUES(?, ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value`, k, v); err != nil {
 			return err
 		}
 	}
-	return nil
+	return tx.Commit()
 }
 
-func readProjectMeta(pdb *sql.DB) model.ProjectRegistry {
+func readProjectMetaChecked(pdb *sql.DB) (model.ProjectRegistry, error) {
 	var p model.ProjectRegistry
 	rows, err := pdb.Query(`SELECT key, value FROM project_meta`)
 	if err != nil {
-		return p
+		return p, err
 	}
 	defer rows.Close()
 	for rows.Next() {
 		var k, v string
 		if err := rows.Scan(&k, &v); err != nil {
-			continue
+			return p, err
 		}
 		switch k {
 		case "name":
@@ -439,7 +596,7 @@ func readProjectMeta(pdb *sql.DB) model.ProjectRegistry {
 			p.Description = v
 		}
 	}
-	return p
+	return p, rows.Err()
 }
 
 func copyFile(src, dst string) error {
@@ -451,157 +608,257 @@ func sanitizeFilename(name string) string {
 	return strings.TrimSpace(replacer.Replace(name))
 }
 
-// GetProjectSettings reads project-level region/room settings from project_meta and merges any locations already used by devices/cabinets.
+// GetProjectSettings reads the explicitly registered locations from project_meta.
+// Observed device/cabinet locations are returned separately as non-authoritative UI suggestions.
 func (s *ProjectService) GetProjectSettings(projectID string) (*model.ProjectSettings, error) {
 	pdb, err := s.projMgr.GetProjectDB(projectID)
 	if err != nil {
 		return nil, err
 	}
-
-	meta := make(map[string]string)
-	rows, err := pdb.Query(`SELECT key, value FROM project_meta WHERE key LIKE 'settings_%'`)
+	tx, err := pdb.Begin()
 	if err != nil {
 		return nil, err
 	}
+	defer func() { _ = tx.Rollback() }()
+	settings, err := s.readProjectSettingsDB(tx)
+	if err != nil {
+		return nil, err
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+	return settings, nil
+}
+
+type projectSettingsReader interface {
+	Query(string, ...any) (*sql.Rows, error)
+	QueryRow(string, ...any) *sql.Row
+}
+
+// The caller owns the snapshot so response validation can also precede a write commit.
+func (s *ProjectService) readProjectSettingsDB(pdb projectSettingsReader) (*model.ProjectSettings, error) {
+	meta := make(map[string]string)
+	rows, err := pdb.Query(`SELECT key, value FROM project_meta WHERE key LIKE 'settings_%'`)
+	if err != nil {
+		return nil, fmt.Errorf("读取项目设置失败: %w", err)
+	}
 	for rows.Next() {
 		var k, v string
-		if rows.Scan(&k, &v) == nil {
-			meta[k] = v
+		if err := rows.Scan(&k, &v); err != nil {
+			rows.Close()
+			return nil, fmt.Errorf("读取项目设置记录失败: %w", err)
 		}
+		meta[k] = v
 	}
-	rows.Close()
-
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return nil, fmt.Errorf("遍历项目设置失败: %w", err)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, fmt.Errorf("关闭项目设置读取失败: %w", err)
+	}
+	defaultU, err := GetProjectDefaultRackU(pdb)
+	if err != nil {
+		return nil, err
+	}
 	settings := &model.ProjectSettings{
-		Regions:              []string{},
-		Rooms:                []model.ProjectRoomItem{},
-		DefaultRegion:        strings.TrimSpace(meta["settings_default_region"]),
-		DefaultRoom:          strings.TrimSpace(meta["settings_default_room"]),
-		DefaultRackU:         GetProjectDefaultRackU(pdb),
-		HealthDisabledRules:  []string{},
-		HostnameRegex:        strings.TrimSpace(meta["settings_hostname_regex"]),
-		MgmtSubnetCIDR:       strings.TrimSpace(meta["settings_mgmt_subnet_cidr"]),
-		AutoRoundCableLength: meta["settings_auto_round_cable_length"] == "1" || strings.EqualFold(meta["settings_auto_round_cable_length"], "true"),
+		Regions: []string{}, Rooms: []model.ProjectRoomItem{},
+		SuggestedRegions: []string{}, SuggestedRooms: []model.ProjectRoomItem{},
+		DefaultRegion: strings.TrimSpace(meta["settings_default_region"]),
+		DefaultRoom: strings.TrimSpace(meta["settings_default_room"]),
+		DefaultRackU: defaultU, HealthDisabledRules: []string{},
+		HostnameRegex: strings.TrimSpace(meta["settings_hostname_regex"]),
+		MgmtSubnetCIDR: strings.TrimSpace(meta["settings_mgmt_subnet_cidr"]),
 		StandardCableLengths: DefaultStandardCableLengths(),
 	}
-
-	if raw := strings.TrimSpace(meta["settings_standard_cable_lengths_json"]); raw != "" {
+	if raw, exists := meta["settings_auto_round_cable_length"]; exists {
+		settings.AutoRoundCableLength, err = strconv.ParseBool(strings.TrimSpace(raw))
+		if err != nil {
+			return nil, fmt.Errorf("settings_auto_round_cable_length 不是有效布尔值: %w", err)
+		}
+	}
+	if raw, exists := meta["settings_standard_cable_lengths_json"]; exists {
 		var parsed map[string][]float64
-		if json.Unmarshal([]byte(raw), &parsed) == nil && len(parsed) > 0 {
-			for k, v := range parsed {
-				if len(v) > 0 {
-					settings.StandardCableLengths[k] = v
-				}
+		if err := decodeProjectSettingsJSON("settings_standard_cable_lengths_json", raw, &parsed, '{'); err != nil {
+			return nil, err
+		}
+		if err := validateProjectStandardCableLengths(parsed); err != nil {
+			return nil, err
+		}
+		for k, v := range parsed {
+			settings.StandardCableLengths[k] = v
+		}
+	}
+	if raw, exists := meta["settings_health_disabled_rules_json"]; exists {
+		if err := decodeProjectSettingsJSON("settings_health_disabled_rules_json", raw, &settings.HealthDisabledRules, '['); err != nil {
+			return nil, err
+		}
+		for _, rule := range settings.HealthDisabledRules {
+			if strings.TrimSpace(rule) == "" {
+				return nil, fmt.Errorf("settings_health_disabled_rules_json 包含空规则")
 			}
 		}
 	}
-	if raw := strings.TrimSpace(meta["settings_health_disabled_rules_json"]); raw != "" {
-		_ = json.Unmarshal([]byte(raw), &settings.HealthDisabledRules)
+	if raw, exists := meta["settings_regions_json"]; exists {
+		if err := decodeProjectSettingsJSON("settings_regions_json", raw, &settings.Regions, '['); err != nil {
+			return nil, err
+		}
 	}
-	if settings.HealthDisabledRules == nil {
-		settings.HealthDisabledRules = []string{}
+	if raw, exists := meta["settings_rooms_json"]; exists {
+		if err := decodeProjectSettingsJSON("settings_rooms_json", raw, &settings.Rooms, '['); err != nil {
+			return nil, err
+		}
 	}
-	if raw := strings.TrimSpace(meta["settings_regions_json"]); raw != "" {
-		_ = json.Unmarshal([]byte(raw), &settings.Regions)
-	}
-	if raw := strings.TrimSpace(meta["settings_rooms_json"]); raw != "" {
-		_ = json.Unmarshal([]byte(raw), &settings.Rooms)
-	}
-	if rawTB := strings.TrimSpace(meta["settings_title_block_json"]); rawTB != "" {
-		var tb model.TitleBlockConfig
-		if json.Unmarshal([]byte(rawTB), &tb) == nil {
-			settings.TitleBlock = tb
+	if raw, exists := meta["settings_title_block_json"]; exists {
+		if err := decodeProjectSettingsJSON("settings_title_block_json", raw, &settings.TitleBlock, '{'); err != nil {
+			return nil, err
 		}
 	} else {
-		if globalTB, tbErr := s.GetGlobalTitleBlock(); tbErr == nil && globalTB != nil {
-			settings.TitleBlock = *globalTB
+		globalTB, err := s.GetGlobalTitleBlock()
+		if err != nil {
+			return nil, fmt.Errorf("继承全局默认图签失败: %w", err)
 		}
+		if globalTB == nil {
+			return nil, fmt.Errorf("继承全局默认图签失败: 返回空配置")
+		}
+		settings.TitleBlock = *globalTB
 	}
 
+	// Normalize only explicit entries. Nothing observed below may register a location.
+	regions := []string{}
 	regionSet := make(map[string]bool)
-	var cleanRegions []string
-	addRegion := func(r string) {
-		r = strings.TrimSpace(r)
-		if r == "" || r == "默认区域" || regionSet[r] {
-			return
-		}
-		regionSet[r] = true
-		cleanRegions = append(cleanRegions, r)
-	}
-	for _, r := range settings.Regions {
-		addRegion(r)
-	}
-
-	roomSet := make(map[string]bool)
-	var cleanRooms []model.ProjectRoomItem
-	addRoom := func(name, region, remark string) {
-		name = strings.TrimSpace(name)
+	for _, region := range settings.Regions {
 		region = strings.TrimSpace(region)
-		if region == "默认区域" {
-			region = ""
+		if region == "" {
+			return nil, fmt.Errorf("settings_regions_json 包含空区域名称")
 		}
-		if name == "" || roomSet[name] {
-			return
+		if !regionSet[region] {
+			regionSet[region] = true
+			regions = append(regions, region)
 		}
-		roomSet[name] = true
-		if region != "" {
-			addRegion(region)
-		}
-		cleanRooms = append(cleanRooms, model.ProjectRoomItem{
-			Name:   name,
-			Region: region,
-			Remark: strings.TrimSpace(remark),
-		})
 	}
-	for _, rm := range settings.Rooms {
-		addRoom(rm.Name, rm.Region, rm.Remark)
+	rooms := []model.ProjectRoomItem{}
+	type roomKey struct{ region, name string }
+	roomSet := make(map[roomKey]bool)
+	for _, room := range settings.Rooms {
+		room.Name, room.Region, room.Remark = strings.TrimSpace(room.Name), strings.TrimSpace(room.Region), strings.TrimSpace(room.Remark)
+		if room.Name == "" {
+			return nil, fmt.Errorf("settings_rooms_json 包含空机房名称")
+		}
+		key := roomKey{room.Region, room.Name}
+		if !roomSet[key] {
+			roomSet[key] = true
+			rooms = append(rooms, room)
+		}
 	}
-
-	// Merge distinct regions/rooms already present on devices or cabinets
-	dRows, err := pdb.Query(`SELECT DISTINCT TRIM(region), TRIM(room) FROM project_devices WHERE TRIM(region) != '' OR TRIM(room) != ''`)
-	if err == nil {
-		for dRows.Next() {
-			var reg, rm string
-			if dRows.Scan(&reg, &rm) == nil {
-				addRegion(reg)
-				if rm != "" {
-					addRoom(rm, reg, "")
-				}
+	settings.Regions, settings.Rooms = regions, rooms
+	settings.SuggestedRegions = append(settings.SuggestedRegions, regions...)
+	settings.SuggestedRooms = append(settings.SuggestedRooms, rooms...)
+	addSuggestion := func(region, name string) {
+		region, name = strings.TrimSpace(region), strings.TrimSpace(name)
+		if region != "" && region != "默认区域" && !regionSet[region] {
+			regionSet[region] = true
+			settings.SuggestedRegions = append(settings.SuggestedRegions, region)
+		}
+		key := roomKey{region, name}
+		if name != "" && !roomSet[key] {
+			roomSet[key] = true
+			settings.SuggestedRooms = append(settings.SuggestedRooms, model.ProjectRoomItem{Name: name, Region: region})
+		}
+	}
+	for _, room := range rooms {
+		addSuggestion(room.Region, room.Name)
+	}
+	for _, source := range []struct{ name, query string }{
+		{"设备", `SELECT DISTINCT TRIM(region), TRIM(room) FROM project_devices WHERE TRIM(region) != '' OR TRIM(room) != '' ORDER BY 1, 2`},
+		{"机柜", `SELECT DISTINCT TRIM(region), TRIM(room) FROM project_cabinets WHERE TRIM(region) != '' OR TRIM(room) != '' ORDER BY 1, 2`},
+	} {
+		locationRows, err := pdb.Query(source.query)
+		if err != nil {
+			return nil, fmt.Errorf("读取%s位置建议失败: %w", source.name, err)
+		}
+		for locationRows.Next() {
+			var region, room string
+			if err := locationRows.Scan(&region, &room); err != nil {
+				locationRows.Close()
+				return nil, fmt.Errorf("读取%s位置建议记录失败: %w", source.name, err)
 			}
+			addSuggestion(region, room)
 		}
-		dRows.Close()
-	}
-	cRows, err := pdb.Query(`SELECT DISTINCT TRIM(region), TRIM(room) FROM project_cabinets WHERE TRIM(region) != '' OR TRIM(room) != ''`)
-	if err == nil {
-		for cRows.Next() {
-			var reg, rm string
-			if cRows.Scan(&reg, &rm) == nil {
-				addRegion(reg)
-				if rm != "" {
-					addRoom(rm, reg, "")
-				}
-			}
+		if err := locationRows.Err(); err != nil {
+			locationRows.Close()
+			return nil, fmt.Errorf("遍历%s位置建议失败: %w", source.name, err)
 		}
-		cRows.Close()
+		if err := locationRows.Close(); err != nil {
+			return nil, fmt.Errorf("关闭%s位置建议读取失败: %w", source.name, err)
+		}
 	}
-
-	if cleanRegions == nil {
-		cleanRegions = []string{}
-	}
-	if cleanRooms == nil {
-		cleanRooms = []model.ProjectRoomItem{}
-	}
-	settings.Regions = cleanRegions
-	settings.Rooms = cleanRooms
-
-	if rawFlag, exists := meta["settings_setup_completed"]; exists {
-		settings.SetupCompleted = rawFlag == "1" || strings.EqualFold(rawFlag, "true")
+	if raw, exists := meta["settings_setup_completed"]; exists {
+		settings.SetupCompleted, err = strconv.ParseBool(strings.TrimSpace(raw))
+		if err != nil {
+			return nil, fmt.Errorf("settings_setup_completed 不是有效布尔值: %w", err)
+		}
 	} else {
 		var devCount int
-		_ = pdb.QueryRow(`SELECT COUNT(*) FROM project_devices`).Scan(&devCount)
-		settings.SetupCompleted = devCount > 0 || len(cleanRegions) > 0 || len(cleanRooms) > 0
+		if err := pdb.QueryRow(`SELECT COUNT(*) FROM project_devices`).Scan(&devCount); err != nil {
+			return nil, fmt.Errorf("读取项目初始化状态失败: %w", err)
+		}
+		settings.SetupCompleted = devCount > 0 || len(regions) > 0 || len(rooms) > 0
 	}
-
 	return settings, nil
+}
+
+// Persisted JSON settings must have the expected root and must not contain nulls.
+// In particular, null/partial arrays must never be mistaken for an empty registry.
+func decodeProjectSettingsJSON(key, raw string, out any, root byte) error {
+	raw = strings.TrimSpace(raw)
+	if raw == "" || raw[0] != root {
+		return fmt.Errorf("项目设置 %s 的 JSON 结构无效", key)
+	}
+	var value any
+	if err := json.Unmarshal([]byte(raw), &value); err != nil {
+		return fmt.Errorf("解析项目设置 %s 失败: %w", key, err)
+	}
+	var containsNull func(any) bool
+	containsNull = func(value any) bool {
+		switch v := value.(type) {
+		case nil:
+			return true
+		case []any:
+			for _, item := range v {
+				if containsNull(item) { return true }
+			}
+		case map[string]any:
+			for _, item := range v {
+				if containsNull(item) { return true }
+			}
+		}
+		return false
+	}
+	if containsNull(value) {
+		return fmt.Errorf("项目设置 %s 的 JSON 包含无效 null", key)
+	}
+	if err := json.Unmarshal([]byte(raw), out); err != nil {
+		return fmt.Errorf("解析项目设置 %s 结构失败: %w", key, err)
+	}
+	return nil
+}
+
+func validateProjectStandardCableLengths(lengths map[string][]float64) error {
+	for kind, values := range lengths {
+		if strings.TrimSpace(kind) == "" || len(values) == 0 {
+			return fmt.Errorf("settings_standard_cable_lengths_json 包含空介质类别或空长度列表")
+		}
+		for _, value := range values {
+			if !(value > 0) {
+				return fmt.Errorf("settings_standard_cable_lengths_json 中 %s 的长度必须为正数", kind)
+			}
+		}
+	}
+	if _, err := json.Marshal(lengths); err != nil {
+		return fmt.Errorf("settings_standard_cable_lengths_json 包含无效长度: %w", err)
+	}
+	return nil
 }
 
 // UpdateProjectSettings persists project-level region/room definitions and cascades renames to devices, cabinets, and links.
@@ -653,11 +910,12 @@ func (s *ProjectService) UpdateProjectSettings(projectID string, req model.Updat
 		defaultRoom = ""
 	}
 
-	oldDefaultRackU := GetProjectDefaultRackU(pdb)
-	targetRackU := req.DefaultRackU
-	if targetRackU <= 0 {
-		targetRackU = oldDefaultRackU
-	} else if err := ValidateRackU(targetRackU); err != nil {
+	if req.DefaultRackU != 0 {
+		if err := ValidateRackU(req.DefaultRackU); err != nil {
+			return nil, err
+		}
+	}
+	if err := validateProjectStandardCableLengths(req.StandardCableLengths); err != nil {
 		return nil, err
 	}
 
@@ -666,6 +924,14 @@ func (s *ProjectService) UpdateProjectSettings(projectID string, req model.Updat
 		return nil, err
 	}
 	defer func() { _ = tx.Rollback() }()
+	oldDefaultRackU, err := GetProjectDefaultRackU(tx)
+	if err != nil {
+		return nil, err
+	}
+	targetRackU := req.DefaultRackU
+	if targetRackU == 0 {
+		targetRackU = oldDefaultRackU
+	}
 
 	if req.ApplyRackUToAll || (req.DefaultRackU > 0 && targetRackU != oldDefaultRackU) {
 		if _, err := BatchUpdateProjectRackUSmartTx(tx, oldDefaultRackU, targetRackU, req.ApplyRackUToAll); err != nil {
@@ -712,14 +978,26 @@ func (s *ProjectService) UpdateProjectSettings(projectID string, req model.Updat
 
 	regionsJSON, _ := json.Marshal(regions)
 	roomsJSON, _ := json.Marshal(rooms)
-	disabledRulesJSON, _ := json.Marshal(req.HealthDisabledRules)
+	disabledRules := append([]string{}, req.HealthDisabledRules...)
+	for _, rule := range disabledRules {
+		if strings.TrimSpace(rule) == "" {
+			return nil, fmt.Errorf("禁用自检规则不能为空")
+		}
+	}
+	disabledRulesJSON, err := json.Marshal(disabledRules)
+	if err != nil {
+		return nil, fmt.Errorf("编码禁用自检规则失败: %w", err)
+	}
 	stdLengths := DefaultStandardCableLengths()
 	for k, v := range req.StandardCableLengths {
 		if len(v) > 0 {
 			stdLengths[k] = v
 		}
 	}
-	stdLengthsJSON, _ := json.Marshal(stdLengths)
+	stdLengthsJSON, err := json.Marshal(stdLengths)
+	if err != nil {
+		return nil, fmt.Errorf("编码标准线长失败: %w", err)
+	}
 	autoRoundStr := "0"
 	if req.AutoRoundCableLength {
 		autoRoundStr = "1"
@@ -744,9 +1022,11 @@ func (s *ProjectService) UpdateProjectSettings(projectID string, req model.Updat
 	}
 	if req.TitleBlock != nil {
 		cleanTB := sanitizeTitleBlockConfig(*req.TitleBlock)
-		if tbBytes, mErr := json.Marshal(cleanTB); mErr == nil {
-			pairs["settings_title_block_json"] = string(tbBytes)
+		tbBytes, err := json.Marshal(cleanTB)
+		if err != nil {
+			return nil, fmt.Errorf("编码项目图签失败: %w", err)
 		}
+		pairs["settings_title_block_json"] = string(tbBytes)
 	}
 	for k, v := range pairs {
 		if _, err := tx.Exec(`INSERT INTO project_meta(key, value) VALUES(?, ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value`, k, v); err != nil {
@@ -754,17 +1034,19 @@ func (s *ProjectService) UpdateProjectSettings(projectID string, req model.Updat
 		}
 	}
 
+	// Validate every retained setting and build the exact response before committing.
+	// A damaged inherited/retained title block must roll back capacity and location writes.
+	res, err := s.readProjectSettingsDB(tx)
+	if err != nil {
+		return nil, err
+	}
+	res.MediaWarnings = mediaWarnings
 	if err := tx.Commit(); err != nil {
 		return nil, err
 	}
 
 	logger.Info("project_svc", "Updated project settings proj=%s regions=%d rooms=%d setup_completed=%s",
 		projectID, len(regions), len(rooms), setupStr)
-	res, err := s.GetProjectSettings(projectID)
-	if err != nil {
-		return nil, err
-	}
-	res.MediaWarnings = mediaWarnings
 	return res, nil
 }
 
@@ -800,12 +1082,15 @@ func sanitizeTitleBlockConfig(cfg model.TitleBlockConfig) model.TitleBlockConfig
 func (s *ProjectService) GetGlobalTitleBlock() (*model.TitleBlockConfig, error) {
 	var raw string
 	err := s.globalDB.QueryRow(`SELECT value FROM global_meta WHERE key='default_title_block_json'`).Scan(&raw)
-	if err != nil {
+	if errors.Is(err, sql.ErrNoRows) {
 		return &model.TitleBlockConfig{}, nil
 	}
+	if err != nil {
+		return nil, fmt.Errorf("读取全局默认图签失败: %w", err)
+	}
 	var cfg model.TitleBlockConfig
-	if strings.TrimSpace(raw) != "" {
-		_ = json.Unmarshal([]byte(raw), &cfg)
+	if err := decodeProjectSettingsJSON("default_title_block_json", raw, &cfg, '{'); err != nil {
+		return nil, fmt.Errorf("全局默认图签无效: %w", err)
 	}
 	cleaned := sanitizeTitleBlockConfig(cfg)
 	return &cleaned, nil

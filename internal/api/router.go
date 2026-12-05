@@ -32,17 +32,17 @@ func bindOptionalJSON(c *gin.Context, obj any) bool {
 
 // ServerDeps aggregates all initialized services for HTTP & WebSocket handlers.
 type ServerDeps struct {
-	Config      *config.AppConfig
-	RotateLog   *logger.RotateLogger
-	DevCenter   *service.DeviceCenterService
-	ProjectSvc  *service.ProjectService
-	DeviceSvc   *service.DeviceService
-	RackSvc     *service.RackService
-	LinkSvc     *service.LinkService
-	ExcelImpSvc *service.ExcelImportService
-	TopoPlanSvc *service.TopologyPlanService
-	HealthSvc   *service.HealthService
-	BackupSvc   *service.BackupService
+	Config          *config.AppConfig
+	RotateLog       FrontendLogWriter
+	DevCenter       *service.DeviceCenterService
+	ProjectSvc      *service.ProjectService
+	DeviceSvc       *service.DeviceService
+	RackSvc         *service.RackService
+	LinkSvc         *service.LinkService
+	ExcelImpSvc     *service.ExcelImportService
+	TopoPlanSvc     *service.TopologyPlanService
+	HealthSvc       *service.HealthService
+	BackupSvc       *service.BackupService
 	CanvasSvc       *service.CanvasService
 	LLDExpSvc       *service.LLDExportService
 	PDFExpSvc       *service.PDFExportService
@@ -52,6 +52,9 @@ type ServerDeps struct {
 	WSHub           *WSHub
 	WebDistFS       fs.FS
 	ShutdownFn      func()
+	Lifecycle       *RequestLifecycle
+	AllowedOrigins  []string
+	Auth            *AuthManager
 }
 
 func okResp(c *gin.Context, data any) {
@@ -59,6 +62,14 @@ func okResp(c *gin.Context, data any) {
 }
 
 func errResp(c *gin.Context, status int, err error) {
+	var conflict *service.ErrDeviceUConflict
+	if errors.As(err, &conflict) || errors.Is(err, service.ErrBatchPreviewConflict) {
+		status = http.StatusConflict
+	}
+	var maxErr *http.MaxBytesError
+	if errors.As(err, &maxErr) || errors.Is(err, errRequestTooLarge) {
+		status = http.StatusRequestEntityTooLarge
+	}
 	msg := "请求失败"
 	if err != nil {
 		msg = err.Error()
@@ -70,7 +81,21 @@ func errResp(c *gin.Context, status int, err error) {
 func NewRouter(deps *ServerDeps) *gin.Engine {
 	gin.SetMode(gin.ReleaseMode)
 	r := gin.New()
-	r.MaxMultipartMemory = 64 << 20 // 64 MB
+	r.MaxMultipartMemory = 8 << 20 // larger uploads spill to temporary files
+	if deps.Lifecycle == nil {
+		deps.Lifecycle = NewRequestLifecycle()
+	}
+	if deps.WSHub == nil {
+		deps.WSHub = NewWSHub()
+	}
+	deps.WSHub.configure(func(id string) bool {
+		if deps.ProjectSvc == nil {
+			return false
+		}
+		_, err := deps.ProjectSvc.GetProject(id, false)
+		return err == nil
+	}, deps.AllowedOrigins)
+	r.Use(deps.Lifecycle.Middleware(), requestSecurity(deps), requestAuthentication(deps), requestBodyLimit())
 
 	r.Use(func(c *gin.Context) {
 		defer func() {
@@ -85,41 +110,33 @@ func NewRouter(deps *ServerDeps) *gin.Engine {
 		c.Next()
 	})
 
+	registerAuthRoutes(r, deps)
 	v1 := r.Group("/api/v1")
 	{
 		// 1. Unified Frontend-to-Backend Single-Writer Log Ingestion Endpoint
 		v1.POST("/logs", func(c *gin.Context) {
-			raw, err := io.ReadAll(io.LimitReader(c.Request.Body, 512*1024))
-			if err != nil || len(bytes.TrimSpace(raw)) == 0 {
-				okResp(c, gin.H{"written": 0})
+			raw, err := readLimitedBody(c.Request.Body, 512*1024)
+			if err != nil {
+				errResp(c, http.StatusBadRequest, err)
 				return
 			}
-			trimmed := bytes.TrimSpace(raw)
-			var items []model.FrontendLogItem
-			if trimmed[0] == '[' {
-				_ = json.Unmarshal(trimmed, &items)
-			} else {
-				var wrapper struct {
-					Logs []model.FrontendLogItem `json:"logs"`
-				}
-				if json.Unmarshal(trimmed, &wrapper) == nil && len(wrapper.Logs) > 0 {
-					items = wrapper.Logs
-				} else {
-					var single model.FrontendLogItem
-					if json.Unmarshal(trimmed, &single) == nil && single.Message != "" {
-						items = []model.FrontendLogItem{single}
-					}
-				}
+			items, err := decodeFrontendLogs(raw)
+			if err != nil {
+				errResp(c, http.StatusBadRequest, err)
+				return
 			}
 			written := 0
 			for _, it := range items {
-				if strings.TrimSpace(it.Message) == "" {
-					continue
+				if deps.RotateLog == nil {
+					c.JSON(http.StatusInternalServerError, gin.H{"code": -1, "message": "日志服务未初始化", "data": gin.H{"written": written}})
+					return
 				}
-				if deps.RotateLog != nil {
-					deps.RotateLog.WriteFrontend(it.Level, it.Module, it.Message, it.ClientTime)
-					written++
+				if err := deps.RotateLog.WriteFrontendErr(it.Level, it.Module, it.Message, it.ClientTime); err != nil {
+					// Count only confirmed successes; the failing record may have a partial write.
+					c.JSON(http.StatusInternalServerError, gin.H{"code": -1, "message": fmt.Sprintf("写入日志失败: %v", err), "data": gin.H{"written": written}})
+					return
 				}
+				written++
 			}
 			okResp(c, gin.H{"written": written})
 		})
@@ -268,7 +285,7 @@ func NewRouter(deps *ServerDeps) *gin.Engine {
 				errResp(c, http.StatusBadRequest, err)
 				return
 			}
-			deps.WSHub.BroadcastProjectUpdate("", c.GetHeader("X-Client-ID"), "project_imported", "projects", "device_center")
+			deps.WSHub.BroadcastGlobalUpdate(c.GetHeader("X-Client-ID"), "project_imported", "projects", "device_center")
 			okResp(c, res)
 		})
 
@@ -297,7 +314,7 @@ func NewRouter(deps *ServerDeps) *gin.Engine {
 					errResp(c, http.StatusBadRequest, err)
 					return
 				}
-				deps.WSHub.BroadcastProjectUpdate("", c.GetHeader("X-Client-ID"), "interface_types_reordered", "device_center")
+				deps.WSHub.BroadcastGlobalUpdate(c.GetHeader("X-Client-ID"), "interface_types_reordered", "device_center")
 				okResp(c, list)
 			})
 
@@ -325,7 +342,7 @@ func NewRouter(deps *ServerDeps) *gin.Engine {
 					errResp(c, http.StatusBadRequest, err)
 					return
 				}
-				deps.WSHub.BroadcastProjectUpdate("", c.GetHeader("X-Client-ID"), "template_created", "device_center")
+				deps.WSHub.BroadcastGlobalUpdate(c.GetHeader("X-Client-ID"), "template_created", "device_center")
 				okResp(c, tpl)
 			})
 
@@ -340,7 +357,7 @@ func NewRouter(deps *ServerDeps) *gin.Engine {
 					errResp(c, http.StatusBadRequest, err)
 					return
 				}
-				deps.WSHub.BroadcastProjectUpdate("", c.GetHeader("X-Client-ID"), "template_updated", "device_center")
+				deps.WSHub.BroadcastGlobalUpdate(c.GetHeader("X-Client-ID"), "template_updated", "device_center")
 				okResp(c, tpl)
 			})
 
@@ -356,7 +373,7 @@ func NewRouter(deps *ServerDeps) *gin.Engine {
 					errResp(c, http.StatusBadRequest, err)
 					return
 				}
-				deps.WSHub.BroadcastProjectUpdate("", c.GetHeader("X-Client-ID"), "template_cloned", "device_center")
+				deps.WSHub.BroadcastGlobalUpdate(c.GetHeader("X-Client-ID"), "template_cloned", "device_center")
 				okResp(c, tpl)
 			})
 
@@ -365,7 +382,7 @@ func NewRouter(deps *ServerDeps) *gin.Engine {
 					errResp(c, http.StatusBadRequest, err)
 					return
 				}
-				deps.WSHub.BroadcastProjectUpdate("", c.GetHeader("X-Client-ID"), "template_deleted", "device_center")
+				deps.WSHub.BroadcastGlobalUpdate(c.GetHeader("X-Client-ID"), "template_deleted", "device_center")
 				okResp(c, gin.H{"deleted": true})
 			})
 
@@ -410,7 +427,7 @@ func NewRouter(deps *ServerDeps) *gin.Engine {
 					errResp(c, http.StatusBadRequest, err)
 					return
 				}
-				deps.WSHub.BroadcastProjectUpdate("", c.GetHeader("X-Client-ID"), "card_created", "device_center")
+				deps.WSHub.BroadcastGlobalUpdate(c.GetHeader("X-Client-ID"), "card_created", "device_center")
 				okResp(c, card)
 			})
 
@@ -419,7 +436,7 @@ func NewRouter(deps *ServerDeps) *gin.Engine {
 					errResp(c, http.StatusBadRequest, err)
 					return
 				}
-				deps.WSHub.BroadcastProjectUpdate("", c.GetHeader("X-Client-ID"), "card_deleted", "device_center")
+				deps.WSHub.BroadcastGlobalUpdate(c.GetHeader("X-Client-ID"), "card_deleted", "device_center")
 				okResp(c, gin.H{"deleted": true})
 			})
 
@@ -443,7 +460,7 @@ func NewRouter(deps *ServerDeps) *gin.Engine {
 					errResp(c, http.StatusBadRequest, err)
 					return
 				}
-				deps.WSHub.BroadcastProjectUpdate("", c.GetHeader("X-Client-ID"), "optic_dict_updated", "device_center")
+				deps.WSHub.BroadcastGlobalUpdate(c.GetHeader("X-Client-ID"), "optic_dict_updated", "device_center", "health", "bom")
 				okResp(c, saved)
 			})
 
@@ -452,7 +469,7 @@ func NewRouter(deps *ServerDeps) *gin.Engine {
 					errResp(c, http.StatusBadRequest, err)
 					return
 				}
-				deps.WSHub.BroadcastProjectUpdate("", c.GetHeader("X-Client-ID"), "optic_dict_updated", "device_center")
+				deps.WSHub.BroadcastGlobalUpdate(c.GetHeader("X-Client-ID"), "optic_dict_updated", "device_center", "health", "bom")
 				okResp(c, gin.H{"deleted": true})
 			})
 
@@ -476,7 +493,7 @@ func NewRouter(deps *ServerDeps) *gin.Engine {
 					errResp(c, http.StatusBadRequest, err)
 					return
 				}
-				deps.WSHub.BroadcastProjectUpdate("", c.GetHeader("X-Client-ID"), "fiber_dict_updated", "device_center")
+				deps.WSHub.BroadcastGlobalUpdate(c.GetHeader("X-Client-ID"), "fiber_dict_updated", "device_center", "health", "bom")
 				okResp(c, saved)
 			})
 
@@ -485,7 +502,7 @@ func NewRouter(deps *ServerDeps) *gin.Engine {
 					errResp(c, http.StatusBadRequest, err)
 					return
 				}
-				deps.WSHub.BroadcastProjectUpdate("", c.GetHeader("X-Client-ID"), "fiber_dict_updated", "device_center")
+				deps.WSHub.BroadcastGlobalUpdate(c.GetHeader("X-Client-ID"), "fiber_dict_updated", "device_center", "health", "bom")
 				okResp(c, gin.H{"deleted": true})
 			})
 
@@ -510,7 +527,7 @@ func NewRouter(deps *ServerDeps) *gin.Engine {
 					errResp(c, http.StatusBadRequest, err)
 					return
 				}
-				deps.WSHub.BroadcastProjectUpdate("", c.GetHeader("X-Client-ID"), "port_alias_updated", "device_center")
+				deps.WSHub.BroadcastGlobalUpdate(c.GetHeader("X-Client-ID"), "port_alias_updated", "device_center")
 				okResp(c, saved)
 			})
 
@@ -519,7 +536,7 @@ func NewRouter(deps *ServerDeps) *gin.Engine {
 					errResp(c, http.StatusBadRequest, err)
 					return
 				}
-				deps.WSHub.BroadcastProjectUpdate("", c.GetHeader("X-Client-ID"), "port_alias_updated", "device_center")
+				deps.WSHub.BroadcastGlobalUpdate(c.GetHeader("X-Client-ID"), "port_alias_updated", "device_center")
 				okResp(c, gin.H{"deleted": true})
 			})
 
@@ -550,7 +567,7 @@ func NewRouter(deps *ServerDeps) *gin.Engine {
 						return
 					}
 					defer f.Close()
-					raw, rErr := io.ReadAll(io.LimitReader(f, 16*1024*1024))
+					raw, rErr := readLimitedBody(f, 16*1024*1024)
 					if rErr != nil {
 						errResp(c, http.StatusBadRequest, rErr)
 						return
@@ -564,7 +581,7 @@ func NewRouter(deps *ServerDeps) *gin.Engine {
 						Pack      *model.DeviceCenterPack `json:"pack"`
 						Overwrite bool                    `json:"overwrite"`
 					}
-					raw, rErr := io.ReadAll(io.LimitReader(c.Request.Body, 16*1024*1024))
+					raw, rErr := readLimitedBody(c.Request.Body, 16*1024*1024)
 					if rErr != nil {
 						errResp(c, http.StatusBadRequest, rErr)
 						return
@@ -584,7 +601,7 @@ func NewRouter(deps *ServerDeps) *gin.Engine {
 					errResp(c, http.StatusBadRequest, err)
 					return
 				}
-				deps.WSHub.BroadcastProjectUpdate("", c.GetHeader("X-Client-ID"), "device_pack_imported", "device_center")
+				deps.WSHub.BroadcastGlobalUpdate(c.GetHeader("X-Client-ID"), "device_pack_imported", "device_center", "health", "bom")
 				okResp(c, res)
 			})
 
@@ -606,7 +623,7 @@ func NewRouter(deps *ServerDeps) *gin.Engine {
 		}
 
 		// 6. Per-Project Isolated Scope Endpoints (/api/v1/projects/:pid/...)
-		proj := v1.Group("/projects/:pid")
+		proj := v1.Group("/projects/:pid", projectResourceGuard(deps))
 		{
 			proj.GET("", func(c *gin.Context) {
 				p, err := deps.ProjectSvc.GetProject(c.Param("pid"), c.Query("open") == "1")
@@ -645,7 +662,11 @@ func NewRouter(deps *ServerDeps) *gin.Engine {
 					errResp(c, http.StatusBadRequest, err)
 					return
 				}
-				canvasState, _ := deps.CanvasSvc.GetCanvasState(pid)
+				canvasState, err := deps.CanvasSvc.GetCanvasState(pid)
+				if err != nil {
+					errResp(c, http.StatusInternalServerError, fmt.Errorf("读取画布状态失败: %w", err))
+					return
+				}
 				bom := service.BuildBOMSummaryFromLinksWithSettings(links, settings)
 				service.PopulateBOMProcurement(bom, devices)
 				var opticMap map[string]model.OpticModuleDict
@@ -708,7 +729,7 @@ func NewRouter(deps *ServerDeps) *gin.Engine {
 					errResp(c, http.StatusBadRequest, err)
 					return
 				}
-				deps.WSHub.BroadcastProjectUpdate(pid, c.GetHeader("X-Client-ID"), "project_settings_updated", "project", "devices", "links", "bom", "racks")
+				deps.WSHub.BroadcastProjectUpdate(pid, c.GetHeader("X-Client-ID"), "project_settings_updated", "project", "devices", "links", "bom", "racks", "health")
 				okResp(c, updated)
 			})
 
@@ -741,6 +762,7 @@ func NewRouter(deps *ServerDeps) *gin.Engine {
 					errResp(c, http.StatusBadRequest, err)
 					return
 				}
+				defer func() { _ = os.Remove(fp) }()
 				c.FileAttachment(fp, dlName)
 			})
 
@@ -780,7 +802,7 @@ func NewRouter(deps *ServerDeps) *gin.Engine {
 					errResp(c, http.StatusBadRequest, err)
 					return
 				}
-				deps.WSHub.BroadcastProjectUpdate(pid, c.GetHeader("X-Client-ID"), "devices_batch_created", "devices", "racks")
+				deps.WSHub.BroadcastProjectUpdate(pid, c.GetHeader("X-Client-ID"), "devices_batch_created", "devices", "racks", "health")
 				okResp(c, res)
 			})
 
@@ -796,7 +818,7 @@ func NewRouter(deps *ServerDeps) *gin.Engine {
 					errResp(c, http.StatusBadRequest, err)
 					return
 				}
-				deps.WSHub.BroadcastProjectUpdate(pid, c.GetHeader("X-Client-ID"), "devices_batch_updated", "devices", "links", "bom", "racks")
+				deps.WSHub.BroadcastProjectUpdate(pid, c.GetHeader("X-Client-ID"), "devices_batch_updated", "devices", "links", "bom", "racks", "health")
 				okResp(c, res)
 			})
 
@@ -814,7 +836,7 @@ func NewRouter(deps *ServerDeps) *gin.Engine {
 					return
 				}
 				if !req.DryRun {
-					deps.WSHub.BroadcastProjectUpdate(pid, c.GetHeader("X-Client-ID"), "mgmt_ip_allocated", "devices", "racks")
+					deps.WSHub.BroadcastProjectUpdate(pid, c.GetHeader("X-Client-ID"), "mgmt_ip_allocated", "devices", "racks", "health")
 				}
 				okResp(c, res)
 			})
@@ -831,7 +853,7 @@ func NewRouter(deps *ServerDeps) *gin.Engine {
 					errResp(c, http.StatusBadRequest, err)
 					return
 				}
-				deps.WSHub.BroadcastProjectUpdate(pid, c.GetHeader("X-Client-ID"), "devices_batch_cloned", "devices", "racks")
+				deps.WSHub.BroadcastProjectUpdate(pid, c.GetHeader("X-Client-ID"), "devices_batch_cloned", "devices", "racks", "health")
 				okResp(c, res)
 			})
 
@@ -847,7 +869,7 @@ func NewRouter(deps *ServerDeps) *gin.Engine {
 					errResp(c, http.StatusBadRequest, err)
 					return
 				}
-				deps.WSHub.BroadcastProjectUpdate(pid, c.GetHeader("X-Client-ID"), "chassis_cards_batch_updated", "devices")
+				deps.WSHub.BroadcastProjectUpdate(pid, c.GetHeader("X-Client-ID"), "chassis_cards_batch_updated", "devices", "links", "bom", "racks", "health")
 				okResp(c, res)
 			})
 
@@ -863,7 +885,7 @@ func NewRouter(deps *ServerDeps) *gin.Engine {
 					errResp(c, http.StatusBadRequest, err)
 					return
 				}
-				deps.WSHub.BroadcastProjectUpdate(pid, c.GetHeader("X-Client-ID"), "device_created", "devices", "racks")
+				deps.WSHub.BroadcastProjectUpdate(pid, c.GetHeader("X-Client-ID"), "device_created", "devices", "racks", "health")
 				okResp(c, dev)
 			})
 
@@ -879,7 +901,7 @@ func NewRouter(deps *ServerDeps) *gin.Engine {
 					errResp(c, http.StatusBadRequest, err)
 					return
 				}
-				deps.WSHub.BroadcastProjectUpdate(pid, c.GetHeader("X-Client-ID"), "device_updated", "devices", "links", "bom", "racks")
+				deps.WSHub.BroadcastProjectUpdate(pid, c.GetHeader("X-Client-ID"), "device_updated", "devices", "links", "bom", "racks", "health")
 				okResp(c, res)
 			})
 
@@ -890,7 +912,7 @@ func NewRouter(deps *ServerDeps) *gin.Engine {
 					errResp(c, http.StatusBadRequest, err)
 					return
 				}
-				deps.WSHub.BroadcastProjectUpdate(pid, c.GetHeader("X-Client-ID"), "device_deleted", "devices", "links", "bom", "racks")
+				deps.WSHub.BroadcastProjectUpdate(pid, c.GetHeader("X-Client-ID"), "device_deleted", "devices", "links", "bom", "racks", "canvas", "health")
 				okResp(c, res)
 			})
 
@@ -920,7 +942,10 @@ func NewRouter(deps *ServerDeps) *gin.Engine {
 					errResp(c, http.StatusBadRequest, err)
 					return
 				}
-				deps.WSHub.BroadcastProjectUpdate(pid, c.GetHeader("X-Client-ID"), "devices_batch_deleted", "devices", "links", "racks", "bom", "health")
+				for _, warning := range res.MaintenanceWarnings {
+					appendResponseWarning(c, warning)
+				}
+				deps.WSHub.BroadcastProjectUpdate(pid, c.GetHeader("X-Client-ID"), "devices_batch_deleted", "devices", "links", "racks", "bom", "canvas", "health")
 				okResp(c, res)
 			})
 
@@ -938,7 +963,7 @@ func NewRouter(deps *ServerDeps) *gin.Engine {
 					errResp(c, http.StatusBadRequest, err)
 					return
 				}
-				deps.WSHub.BroadcastProjectUpdate(pid, c.GetHeader("X-Client-ID"), "chassis_cards_updated", "devices")
+				deps.WSHub.BroadcastProjectUpdate(pid, c.GetHeader("X-Client-ID"), "chassis_cards_updated", "devices", "links", "bom", "racks", "health")
 				okResp(c, dev)
 			})
 
@@ -951,12 +976,13 @@ func NewRouter(deps *ServerDeps) *gin.Engine {
 					return
 				}
 				pid := c.Param("pid")
-				if err := deps.DeviceSvc.UpdateDevicePositions(pid, req.Positions); err != nil {
+				count, err := deps.DeviceSvc.UpdateDevicePositionsDetailed(pid, req.Positions)
+				if err != nil {
 					errResp(c, http.StatusBadRequest, err)
 					return
 				}
 				deps.WSHub.BroadcastProjectUpdate(pid, c.GetHeader("X-Client-ID"), "positions_updated", "positions")
-				okResp(c, gin.H{"updated": len(req.Positions)})
+				okResp(c, gin.H{"updated": count})
 			})
 
 			proj.PATCH("/devices/colors", func(c *gin.Context) {
@@ -966,12 +992,13 @@ func NewRouter(deps *ServerDeps) *gin.Engine {
 					return
 				}
 				pid := c.Param("pid")
-				if err := deps.DeviceSvc.BatchUpdateDeviceColors(pid, req.DeviceIDs, req.CanvasColor); err != nil {
+				count, err := deps.DeviceSvc.BatchUpdateDeviceColorsDetailed(pid, req.DeviceIDs, req.CanvasColor)
+				if err != nil {
 					errResp(c, http.StatusBadRequest, err)
 					return
 				}
 				deps.WSHub.BroadcastProjectUpdate(pid, c.GetHeader("X-Client-ID"), "device_colors_updated", "devices")
-				okResp(c, gin.H{"updated": len(req.DeviceIDs)})
+				okResp(c, gin.H{"updated": count})
 			})
 
 			proj.POST("/devices/:id/clone", func(c *gin.Context) {
@@ -985,7 +1012,7 @@ func NewRouter(deps *ServerDeps) *gin.Engine {
 					errResp(c, http.StatusBadRequest, err)
 					return
 				}
-				deps.WSHub.BroadcastProjectUpdate(pid, c.GetHeader("X-Client-ID"), "device_cloned", "devices", "racks")
+				deps.WSHub.BroadcastProjectUpdate(pid, c.GetHeader("X-Client-ID"), "device_cloned", "devices", "racks", "health")
 				okResp(c, dev)
 			})
 
@@ -1002,7 +1029,7 @@ func NewRouter(deps *ServerDeps) *gin.Engine {
 					errResp(c, http.StatusBadRequest, err)
 					return
 				}
-				deps.WSHub.BroadcastProjectUpdate(pid, c.GetHeader("X-Client-ID"), "device_rack_moved", "devices", "racks")
+				deps.WSHub.BroadcastProjectUpdate(pid, c.GetHeader("X-Client-ID"), "device_rack_moved", "devices", "links", "bom", "racks", "health")
 				okResp(c, dev)
 			})
 
@@ -1035,7 +1062,7 @@ func NewRouter(deps *ServerDeps) *gin.Engine {
 					errResp(c, http.StatusBadRequest, err)
 					return
 				}
-				deps.WSHub.BroadcastProjectUpdate(pid, c.GetHeader("X-Client-ID"), "device_template_changed", "devices", "links", "racks", "bom")
+				deps.WSHub.BroadcastProjectUpdate(pid, c.GetHeader("X-Client-ID"), "device_template_changed", "devices", "links", "racks", "bom", "health")
 				okResp(c, res)
 			})
 
@@ -1098,7 +1125,7 @@ func NewRouter(deps *ServerDeps) *gin.Engine {
 					errResp(c, http.StatusBadRequest, err)
 					return
 				}
-				deps.WSHub.BroadcastProjectUpdate(pid, c.GetHeader("X-Client-ID"), "interface_rate_switched", "links", "bom")
+				deps.WSHub.BroadcastProjectUpdate(pid, c.GetHeader("X-Client-ID"), "interface_rate_switched", "devices", "links", "bom", "health")
 				okResp(c, res)
 			})
 
@@ -1113,7 +1140,7 @@ func NewRouter(deps *ServerDeps) *gin.Engine {
 			})
 
 			proj.POST("/links", func(c *gin.Context) {
-				raw, err := io.ReadAll(io.LimitReader(c.Request.Body, 2*1024*1024))
+				raw, err := readLimitedBody(c.Request.Body, 2*1024*1024)
 				if err != nil {
 					errResp(c, http.StatusBadRequest, err)
 					return
@@ -1146,7 +1173,7 @@ func NewRouter(deps *ServerDeps) *gin.Engine {
 					errResp(c, http.StatusBadRequest, err)
 					return
 				}
-				deps.WSHub.BroadcastProjectUpdate(pid, c.GetHeader("X-Client-ID"), "links_created", "devices", "links", "bom")
+				deps.WSHub.BroadcastProjectUpdate(pid, c.GetHeader("X-Client-ID"), "links_created", "devices", "links", "bom", "health")
 				okResp(c, created)
 			})
 
@@ -1162,7 +1189,7 @@ func NewRouter(deps *ServerDeps) *gin.Engine {
 					errResp(c, http.StatusBadRequest, err)
 					return
 				}
-				deps.WSHub.BroadcastProjectUpdate(pid, c.GetHeader("X-Client-ID"), "link_updated", "devices", "links", "bom")
+				deps.WSHub.BroadcastProjectUpdate(pid, c.GetHeader("X-Client-ID"), "link_updated", "devices", "links", "bom", "health")
 				okResp(c, updated)
 			})
 
@@ -1173,7 +1200,7 @@ func NewRouter(deps *ServerDeps) *gin.Engine {
 					errResp(c, http.StatusBadRequest, err)
 					return
 				}
-				deps.WSHub.BroadcastProjectUpdate(pid, c.GetHeader("X-Client-ID"), "link_deleted", "devices", "links", "bom")
+				deps.WSHub.BroadcastProjectUpdate(pid, c.GetHeader("X-Client-ID"), "link_deleted", "devices", "links", "bom", "health")
 				okResp(c, res)
 			})
 
@@ -1213,12 +1240,12 @@ func NewRouter(deps *ServerDeps) *gin.Engine {
 					errResp(c, http.StatusBadRequest, err)
 					return
 				}
-				matched, err := deps.LinkSvc.PreviewBatchLength(c.Param("pid"), filter)
+				matched, token, err := deps.LinkSvc.PreviewBatchLengthWithToken(c.Param("pid"), filter)
 				if err != nil {
 					errResp(c, http.StatusBadRequest, err)
 					return
 				}
-				okResp(c, gin.H{"count": len(matched), "links": matched})
+				okResp(c, gin.H{"count": len(matched), "links": matched, "preview_token": token})
 			})
 
 			proj.PATCH("/links/batch-length", func(c *gin.Context) {
@@ -1227,13 +1254,17 @@ func NewRouter(deps *ServerDeps) *gin.Engine {
 					errResp(c, http.StatusBadRequest, err)
 					return
 				}
+				if strings.TrimSpace(filter.PreviewToken) == "" {
+					errResp(c, http.StatusBadRequest, fmt.Errorf("请先预览批量修改，再提交预览令牌"))
+					return
+				}
 				pid := c.Param("pid")
 				count, err := deps.LinkSvc.ApplyBatchLength(pid, filter)
 				if err != nil {
 					errResp(c, http.StatusBadRequest, err)
 					return
 				}
-				deps.WSHub.BroadcastProjectUpdate(pid, c.GetHeader("X-Client-ID"), "batch_length_applied", "links", "bom")
+				deps.WSHub.BroadcastProjectUpdate(pid, c.GetHeader("X-Client-ID"), "batch_length_applied", "links", "bom", "health")
 				okResp(c, gin.H{"affected_count": count})
 			})
 
@@ -1243,12 +1274,12 @@ func NewRouter(deps *ServerDeps) *gin.Engine {
 					errResp(c, http.StatusBadRequest, err)
 					return
 				}
-				matched, err := deps.LinkSvc.PreviewBatchLength(c.Param("pid"), filter)
+				matched, token, err := deps.LinkSvc.PreviewBatchLengthWithToken(c.Param("pid"), filter)
 				if err != nil {
 					errResp(c, http.StatusBadRequest, err)
 					return
 				}
-				okResp(c, gin.H{"count": len(matched), "links": matched})
+				okResp(c, gin.H{"count": len(matched), "links": matched, "preview_token": token})
 			})
 
 			proj.PATCH("/links/batch-update", func(c *gin.Context) {
@@ -1257,13 +1288,17 @@ func NewRouter(deps *ServerDeps) *gin.Engine {
 					errResp(c, http.StatusBadRequest, err)
 					return
 				}
+				if strings.TrimSpace(req.PreviewToken) == "" {
+					errResp(c, http.StatusBadRequest, fmt.Errorf("请先预览批量修改，再提交预览令牌"))
+					return
+				}
 				pid := c.Param("pid")
 				count, warnings, err := deps.LinkSvc.ApplyBatchLinkUpdate(pid, req)
 				if err != nil {
 					errResp(c, http.StatusBadRequest, err)
 					return
 				}
-				deps.WSHub.BroadcastProjectUpdate(pid, c.GetHeader("X-Client-ID"), "batch_links_updated", "links", "bom")
+				deps.WSHub.BroadcastProjectUpdate(pid, c.GetHeader("X-Client-ID"), "batch_links_updated", "links", "bom", "health")
 				okResp(c, gin.H{"affected_count": count, "media_warnings": warnings})
 			})
 
@@ -1289,7 +1324,7 @@ func NewRouter(deps *ServerDeps) *gin.Engine {
 					errResp(c, http.StatusBadRequest, err)
 					return
 				}
-				deps.WSHub.BroadcastProjectUpdate(pid, c.GetHeader("X-Client-ID"), "rack_created", "racks")
+				deps.WSHub.BroadcastProjectUpdate(pid, c.GetHeader("X-Client-ID"), "rack_created", "racks", "health")
 				okResp(c, cab)
 			})
 
@@ -1305,7 +1340,7 @@ func NewRouter(deps *ServerDeps) *gin.Engine {
 					errResp(c, http.StatusBadRequest, err)
 					return
 				}
-				deps.WSHub.BroadcastProjectUpdate(pid, c.GetHeader("X-Client-ID"), "rack_updated", "devices", "links", "bom", "racks")
+				deps.WSHub.BroadcastProjectUpdate(pid, c.GetHeader("X-Client-ID"), "rack_updated", "devices", "links", "bom", "racks", "health")
 				okResp(c, gin.H{"updated": true, "media_warnings": warnings})
 			})
 
@@ -1317,7 +1352,7 @@ func NewRouter(deps *ServerDeps) *gin.Engine {
 					errResp(c, http.StatusBadRequest, err)
 					return
 				}
-				deps.WSHub.BroadcastProjectUpdate(pid, c.GetHeader("X-Client-ID"), "rack_deleted", "devices", "links", "bom", "racks")
+				deps.WSHub.BroadcastProjectUpdate(pid, c.GetHeader("X-Client-ID"), "rack_deleted", "devices", "links", "bom", "racks", "health")
 				okResp(c, res)
 			})
 
@@ -1335,7 +1370,7 @@ func NewRouter(deps *ServerDeps) *gin.Engine {
 					errResp(c, http.StatusBadRequest, err)
 					return
 				}
-				deps.WSHub.BroadcastProjectUpdate(pid, c.GetHeader("X-Client-ID"), "rack_updated", "racks")
+				deps.WSHub.BroadcastProjectUpdate(pid, c.GetHeader("X-Client-ID"), "rack_updated", "racks", "health")
 				okResp(c, gin.H{"updated": true})
 			})
 
@@ -1354,7 +1389,7 @@ func NewRouter(deps *ServerDeps) *gin.Engine {
 					errResp(c, http.StatusBadRequest, err)
 					return
 				}
-				deps.WSHub.BroadcastProjectUpdate(pid, c.GetHeader("X-Client-ID"), "racks_batch_u_updated", "project", "devices", "racks")
+				deps.WSHub.BroadcastProjectUpdate(pid, c.GetHeader("X-Client-ID"), "racks_batch_u_updated", "project", "devices", "racks", "health")
 				okResp(c, gin.H{"affected_count": affected, "total_u": req.TotalU})
 			})
 
@@ -1394,7 +1429,7 @@ func NewRouter(deps *ServerDeps) *gin.Engine {
 					return
 				}
 				defer f.Close()
-				fileBytes, err := io.ReadAll(io.LimitReader(f, 32*1024*1024))
+				fileBytes, err := readLimitedBody(f, 32*1024*1024)
 				if err != nil {
 					errResp(c, http.StatusBadRequest, err)
 					return
@@ -1419,7 +1454,7 @@ func NewRouter(deps *ServerDeps) *gin.Engine {
 					return
 				}
 				defer f.Close()
-				fileBytes, err := io.ReadAll(io.LimitReader(f, 32*1024*1024))
+				fileBytes, err := readLimitedBody(f, 32*1024*1024)
 				if err != nil {
 					errResp(c, http.StatusBadRequest, err)
 					return
@@ -1430,7 +1465,7 @@ func NewRouter(deps *ServerDeps) *gin.Engine {
 					errResp(c, http.StatusBadRequest, err)
 					return
 				}
-				deps.WSHub.BroadcastProjectUpdate(pid, c.GetHeader("X-Client-ID"), "excel_imported", "devices", "links", "bom", "racks")
+				deps.WSHub.BroadcastProjectUpdate(pid, c.GetHeader("X-Client-ID"), "excel_imported", "devices", "links", "bom", "racks", "health")
 				okResp(c, report)
 			})
 
@@ -1475,7 +1510,10 @@ func NewRouter(deps *ServerDeps) *gin.Engine {
 					errResp(c, http.StatusBadRequest, err)
 					return
 				}
-				deps.WSHub.BroadcastProjectUpdate(pid, c.GetHeader("X-Client-ID"), "topology_restored", "devices", "positions", "links", "bom", "racks")
+				for _, warning := range res.MaintenanceWarnings {
+					appendResponseWarning(c, warning)
+				}
+				deps.WSHub.BroadcastProjectUpdate(pid, c.GetHeader("X-Client-ID"), "topology_restored", "devices", "positions", "links", "bom", "racks", "health")
 				okResp(c, res)
 			})
 
@@ -1491,7 +1529,7 @@ func NewRouter(deps *ServerDeps) *gin.Engine {
 					return
 				}
 				if deps.ExportCenterSvc != nil {
-					_, _ = deps.ExportCenterSvc.RecordFileExport(pid, "lld_xlsx", dlName, b)
+					recordExportHistoryWarning(c, deps.ExportCenterSvc, pid, "lld_xlsx", dlName, b)
 				}
 				c.Header("Content-Disposition", fmt.Sprintf(`attachment; filename*=UTF-8''%s`, urlEncodeFilename(dlName)))
 				c.Data(http.StatusOK, "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", b)
@@ -1536,7 +1574,7 @@ func NewRouter(deps *ServerDeps) *gin.Engine {
 					return
 				}
 				if deps.ExportCenterSvc != nil {
-					_, _ = deps.ExportCenterSvc.RecordFileExport(pid, "port_alloc_xlsx", dlName, b)
+					recordExportHistoryWarning(c, deps.ExportCenterSvc, pid, "port_alloc_xlsx", dlName, b)
 				}
 				c.Header("Content-Disposition", fmt.Sprintf(`attachment; filename*=UTF-8''%s`, urlEncodeFilename(dlName)))
 				c.Data(http.StatusOK, "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", b)
@@ -1551,7 +1589,7 @@ func NewRouter(deps *ServerDeps) *gin.Engine {
 					return
 				}
 				if deps.ExportCenterSvc != nil {
-					_, _ = deps.ExportCenterSvc.RecordFileExport(pid, "cable_labels_xlsx", dlName, b)
+					recordExportHistoryWarning(c, deps.ExportCenterSvc, pid, "cable_labels_xlsx", dlName, b)
 				}
 				c.Header("Content-Disposition", fmt.Sprintf(`attachment; filename*=UTF-8''%s`, urlEncodeFilename(dlName)))
 				c.Data(http.StatusOK, "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", b)
@@ -1566,7 +1604,7 @@ func NewRouter(deps *ServerDeps) *gin.Engine {
 					return
 				}
 				if deps.ExportCenterSvc != nil {
-					_, _ = deps.ExportCenterSvc.RecordFileExport(pid, "rack_svg", dlName, b)
+					recordExportHistoryWarning(c, deps.ExportCenterSvc, pid, "rack_svg", dlName, b)
 				}
 				c.Header("Content-Disposition", fmt.Sprintf(`attachment; filename*=UTF-8''%s`, urlEncodeFilename(dlName)))
 				c.Data(http.StatusOK, "image/svg+xml; charset=utf-8", b)
@@ -1587,7 +1625,7 @@ func NewRouter(deps *ServerDeps) *gin.Engine {
 					return
 				}
 				if deps.ExportCenterSvc != nil {
-					_, _ = deps.ExportCenterSvc.RecordFileExport(pid, "rack_pdf", dlName, b)
+					recordExportHistoryWarning(c, deps.ExportCenterSvc, pid, "rack_pdf", dlName, b)
 				}
 				c.Header("Content-Disposition", fmt.Sprintf(`attachment; filename*=UTF-8''%s`, urlEncodeFilename(dlName)))
 				c.Data(http.StatusOK, "application/pdf", b)
@@ -1606,7 +1644,7 @@ func NewRouter(deps *ServerDeps) *gin.Engine {
 					return
 				}
 				if deps.ExportCenterSvc != nil {
-					_, _ = deps.ExportCenterSvc.RecordFileExport(pid, "topology_pdf", dlName, b)
+					recordExportHistoryWarning(c, deps.ExportCenterSvc, pid, "topology_pdf", dlName, b)
 				}
 				c.Header("Content-Disposition", fmt.Sprintf(`attachment; filename*=UTF-8''%s`, urlEncodeFilename(dlName)))
 				c.Data(http.StatusOK, "application/pdf", b)
@@ -1624,8 +1662,12 @@ func NewRouter(deps *ServerDeps) *gin.Engine {
 				}
 				b, dlName, err := deps.ExportCenterSvc.BuildDeliveryPackage(c.Param("pid"), req)
 				if err != nil {
-					errResp(c, http.StatusBadRequest, err)
-					return
+					var warning *service.ExportMaintenanceWarning
+					if !errors.As(err, &warning) || len(b) == 0 || dlName == "" {
+						errResp(c, http.StatusBadRequest, err)
+						return
+					}
+					appendResponseWarning(c, warning.Error())
 				}
 				c.Header("Content-Disposition", fmt.Sprintf(`attachment; filename*=UTF-8''%s`, urlEncodeFilename(dlName)))
 				c.Data(http.StatusOK, "application/zip", b)
@@ -1702,20 +1744,30 @@ func NewRouter(deps *ServerDeps) *gin.Engine {
 				}
 				item, err := deps.BackupSvc.CreateBackup(c.Param("pid"), req.Reason)
 				if err != nil {
-					errResp(c, http.StatusBadRequest, err)
-					return
+					var warning *service.BackupPruneWarning
+					if !errors.As(err, &warning) || item == nil {
+						errResp(c, http.StatusBadRequest, err)
+						return
+					}
+					appendResponseWarning(c, warning.Error())
 				}
 				okResp(c, item)
 			})
 
 			proj.POST("/backups/:bid/restore", func(c *gin.Context) {
 				pid := c.Param("pid")
+				result := gin.H{"restored": true}
 				if err := deps.BackupSvc.RestoreBackup(pid, c.Param("bid")); err != nil {
-					errResp(c, http.StatusBadRequest, err)
-					return
+					var warning *service.BackupPruneWarning
+					if !errors.As(err, &warning) || warning.Backup == nil {
+						errResp(c, http.StatusBadRequest, err)
+						return
+					}
+					appendResponseWarning(c, warning.Error())
+					result["maintenance_warnings"] = []string{warning.Error()}
 				}
-				deps.WSHub.BroadcastProjectUpdate(pid, c.GetHeader("X-Client-ID"), "backup_restored", "project", "devices", "links", "bom", "racks")
-				okResp(c, gin.H{"restored": true})
+				deps.WSHub.BroadcastProjectUpdate(pid, c.GetHeader("X-Client-ID"), "backup_restored", "project", "devices", "links", "bom", "racks", "canvas", "health")
+				okResp(c, result)
 			})
 
 			proj.DELETE("/backups/:bid", func(c *gin.Context) {
@@ -1789,7 +1841,7 @@ func NewRouter(deps *ServerDeps) *gin.Engine {
 					errResp(c, http.StatusBadRequest, err)
 					return
 				}
-				deps.WSHub.BroadcastProjectUpdate(pid, c.GetHeader("X-Client-ID"), "recycle_restored", "devices", "links", "bom", "racks")
+				deps.WSHub.BroadcastProjectUpdate(pid, c.GetHeader("X-Client-ID"), "recycle_restored", "devices", "links", "bom", "racks", "health")
 				okResp(c, res)
 			})
 
@@ -1802,11 +1854,17 @@ func NewRouter(deps *ServerDeps) *gin.Engine {
 			})
 
 			proj.DELETE("/recycle-bin", func(c *gin.Context) {
+				result := gin.H{"emptied": true}
 				if err := deps.BackupSvc.EmptyRecycleBin(c.Param("pid")); err != nil {
-					errResp(c, http.StatusBadRequest, err)
-					return
+					var warning *service.BackupPruneWarning
+					if !errors.As(err, &warning) || warning.Backup == nil {
+						errResp(c, http.StatusBadRequest, err)
+						return
+					}
+					appendResponseWarning(c, warning.Error())
+					result["maintenance_warnings"] = []string{warning.Error()}
 				}
-				okResp(c, gin.H{"emptied": true})
+				okResp(c, result)
 			})
 
 			// Canvas Viewport & D5 Annotations / External Schematic Nodes
@@ -1875,7 +1933,7 @@ func NewRouter(deps *ServerDeps) *gin.Engine {
 			})
 
 			proj.PUT("/canvas/prefs", func(c *gin.Context) {
-				raw, err := io.ReadAll(io.LimitReader(c.Request.Body, 64*1024))
+				raw, err := readLimitedBody(c.Request.Body, 64*1024)
 				if err != nil {
 					errResp(c, http.StatusBadRequest, err)
 					return
@@ -1954,32 +2012,7 @@ func NewRouter(deps *ServerDeps) *gin.Engine {
 		}
 	}
 
-	// Serve Embedded Frontend SPA (web/dist)
-	if deps.WebDistFS != nil {
-		fileServer := http.FileServer(http.FS(deps.WebDistFS))
-		r.NoRoute(func(c *gin.Context) {
-			if strings.HasPrefix(c.Request.URL.Path, "/api/") {
-				c.JSON(http.StatusNotFound, gin.H{"code": -1, "message": "API 路径不存在"})
-				return
-			}
-			reqPath := strings.TrimPrefix(c.Request.URL.Path, "/")
-			if reqPath == "" {
-				reqPath = "index.html"
-			}
-			if f, err := deps.WebDistFS.Open(reqPath); err == nil {
-				_ = f.Close()
-				fileServer.ServeHTTP(c.Writer, c.Request)
-				return
-			}
-			// SPA fallback to index.html
-			indexBytes, err := fs.ReadFile(deps.WebDistFS, "index.html")
-			if err != nil {
-				c.String(http.StatusOK, "LingTopo Backend Running")
-				return
-			}
-			c.Data(http.StatusOK, "text/html; charset=utf-8", indexBytes)
-		})
-	}
+	r.NoRoute(embeddedSPAFallback(deps.WebDistFS))
 
 	return r
 }
@@ -2008,7 +2041,7 @@ func parseTopologyPlanUpload(c *gin.Context) ([]byte, model.TopologyRestoreOptio
 	}
 	defer f.Close()
 
-	fileBytes, err := io.ReadAll(io.LimitReader(f, 32*1024*1024))
+	fileBytes, err := readLimitedBody(f, 32*1024*1024)
 	if err != nil {
 		return nil, opts, err
 	}

@@ -1,7 +1,7 @@
 <template>
   <div v-if="showSecurityBanner" class="sec-warn-banner">
     <span>
-      [安全提示] 当前 LingTopo 服务监听在非回环地址 ({{ store.systemInfo?.listen_host }}) 且无内置身份鉴权，请勿暴露至公网或不可信局域网。
+      [远程访问] 当前服务监听在非回环地址 ({{ store.systemInfo?.listen_host }})。已登录会话共享管理员权限，请仅向可信用户提供凭据。
     </span>
     <button class="sec-close-btn" @click="bannerDismissed = true">知道了</button>
   </div>

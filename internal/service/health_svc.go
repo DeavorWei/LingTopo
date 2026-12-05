@@ -45,15 +45,16 @@ func (s *HealthService) RunHealthCheck(projectID string) (*model.HealthCheckSumm
 	if err != nil {
 		return nil, err
 	}
+	// Materialize missing cabinets before devices calculate their live U conflicts.
+	racks, err := s.rackSvc.ListRacks(projectID)
+	if err != nil {
+		return nil, err
+	}
 	devices, err := s.devSvc.ListDevices(projectID)
 	if err != nil {
 		return nil, err
 	}
 	links, err := s.linkSvc.ListLinks(projectID)
-	if err != nil {
-		return nil, err
-	}
-	racks, err := s.rackSvc.ListRacks(projectID)
 	if err != nil {
 		return nil, err
 	}
@@ -99,9 +100,24 @@ func EvaluateHealthCheck(
 		Issues:        []model.HealthCheckIssue{},
 	}
 
+	// Track complete R-09 causes by issue identity. A substring is not evidence
+	// that a separate cause has already been recorded.
+	r09Causes := make(map[int]map[string]struct{})
 	addIssue := func(issue model.HealthCheckIssue) {
 		if disabled[issue.RuleID] {
 			return
+		}
+		if issue.RuleID == "R-09" {
+			for i := range summary.Issues {
+				previous := &summary.Issues[i]
+				if previous.RuleID == issue.RuleID && previous.ObjectID == issue.ObjectID && previous.ObjectName == issue.ObjectName && previous.ObjectType == issue.ObjectType && previous.Severity == issue.Severity {
+					if _, exists := r09Causes[i][issue.Message]; !exists {
+						r09Causes[i][issue.Message] = struct{}{}
+						previous.Message += "；" + issue.Message
+					}
+					return
+				}
+			}
 		}
 		switch issue.Severity {
 		case "error":
@@ -111,12 +127,16 @@ func EvaluateHealthCheck(
 		default:
 			summary.InfoCount++
 		}
+		if issue.RuleID == "R-09" {
+			r09Causes[len(summary.Issues)] = map[string]struct{}{issue.Message: {}}
+		}
 		summary.Issues = append(summary.Issues, issue)
 	}
 
 	// Build room/region registry sets from project settings (R-04)
 	regSet := make(map[string]bool)
 	roomSet := make(map[string]bool)
+	roomRegions := make(map[string]map[string]bool)
 	if settings != nil {
 		for _, r := range settings.Regions {
 			if strings.TrimSpace(r) != "" {
@@ -125,7 +145,13 @@ func EvaluateHealthCheck(
 		}
 		for _, rm := range settings.Rooms {
 			if strings.TrimSpace(rm.Name) != "" {
-				roomSet[strings.TrimSpace(rm.Name)] = true
+				name := strings.TrimSpace(rm.Name)
+				roomSet[name] = true
+				if roomRegions[name] == nil {
+					roomRegions[name] = make(map[string]bool)
+				}
+				region := strings.TrimSpace(rm.Region)
+				roomRegions[name][region] = true
 			}
 		}
 	}
@@ -187,14 +213,15 @@ func EvaluateHealthCheck(
 		}
 
 		// R-04: Unregistered region/room (only check when project settings already maintains a catalog or device has unmapped location)
-		if len(roomSet) > 0 && strings.TrimSpace(d.Room) != "" && !roomSet[strings.TrimSpace(d.Room)] {
+		if len(roomSet) > 0 && strings.TrimSpace(d.Room) != "" && !roomRegions[strings.TrimSpace(d.Room)][NormalizeRegion(d.Region)] && !roomRegions[strings.TrimSpace(d.Room)][""] {
 			addIssue(model.HealthCheckIssue{
 				RuleID: "R-04", RuleName: "机房未在项目设置登记", Severity: "warning",
 				ObjectType: "device", ObjectID: d.ID, ObjectName: d.Hostname,
-				Message:   fmt.Sprintf("设备 [%s] 所在机房 [%s] 未在项目设置中登记，可能存在拼写差异", d.Hostname, d.Room),
+				Message:   fmt.Sprintf("设备 [%s] 所在区域/机房 [%s/%s] 未在项目设置中登记，可能存在拼写或区域归属差异", d.Hostname, NormalizeRegion(d.Region), d.Room),
 				FixAction: "project_settings", FixLabel: "项目设置",
 			})
-		} else if len(regSet) > 0 && strings.TrimSpace(d.Region) != "" && d.Region != "默认区域" && !regSet[strings.TrimSpace(d.Region)] {
+		}
+		if len(regSet) > 0 && strings.TrimSpace(d.Region) != "" && d.Region != "默认区域" && !regSet[strings.TrimSpace(d.Region)] {
 			addIssue(model.HealthCheckIssue{
 				RuleID: "R-04", RuleName: "区域未在项目设置登记", Severity: "warning",
 				ObjectType: "device", ObjectID: d.ID, ObjectName: d.Hostname,
@@ -310,25 +337,38 @@ func EvaluateHealthCheck(
 		}
 
 		// R-08 & R-09: Media & endpoint compatibility validation
-		valRes := ValidateLinkMedia(LinkMediaContext{
-			SrcHostname:       l.SrcHostname,
-			SrcPortName:       l.SrcPortName,
-			SrcConnector:      l.SrcConnector,
-			SrcPortRate:       l.SrcPortRate,
-			SrcSupportedRates: l.SrcSupportedRates,
-			DstHostname:       l.DstHostname,
-			DstPortName:       l.DstPortName,
-			DstConnector:      l.DstConnector,
-			DstPortRate:       l.DstPortRate,
-			DstSupportedRates: l.DstSupportedRates,
-			PartCategory:      l.PartCategory,
-			SrcOpticType:      l.SrcOpticType,
-			DstOpticType:      l.DstOpticType,
-			FiberType:         l.FiberType,
-			SpaceType:         l.SpaceType,
-		}, opticMap, fiberMap)
-
-		confirmedNotes := parseManualConfirmedNotes(l.Remark)
+		mediaContext := LinkMediaContext{
+			SrcInterfaceSpecCode: l.SrcInterfaceSpecCode,
+			DstInterfaceSpecCode: l.DstInterfaceSpecCode,
+			SrcPortRole:          l.SrcPortRole,
+			DstPortRole:          l.DstPortRole,
+			SrcHostname:          l.SrcHostname,
+			SrcPortName:          l.SrcPortName,
+			SrcConnector:         l.SrcConnector,
+			SrcPortRate:          l.SrcPortRate,
+			SrcSupportedRates:    l.SrcSupportedRates,
+			DstHostname:          l.DstHostname,
+			DstPortName:          l.DstPortName,
+			DstConnector:         l.DstConnector,
+			DstPortRate:          l.DstPortRate,
+			DstSupportedRates:    l.DstSupportedRates,
+			PartCategory:         l.PartCategory,
+			SrcOpticType:         l.SrcOpticType,
+			DstOpticType:         l.DstOpticType,
+			FiberType:            l.FiberType,
+			SpaceType:            l.SpaceType,
+		}
+		valRes := ValidateLinkMedia(mediaContext, opticMap, fiberMap)
+		confirmed, confirmationErr := MatchesLinkMediaConfirmation(l.MediaConfirmation, l, mediaContext, valRes, opticMap, fiberMap)
+		if confirmationErr != nil {
+			confirmed = false
+			addIssue(model.HealthCheckIssue{
+				RuleID: "R-08", RuleName: "人工确认证据无法核验", Severity: "error",
+				ObjectType: "link", ObjectID: l.ID, ObjectName: linkLabel,
+				Message:   fmt.Sprintf("连线 [%s] 人工确认证据核验失败：%v", linkLabel, confirmationErr),
+				FixAction: "edit_link", FixLabel: "重新确认介质",
+			})
+		}
 		for _, errMsg := range valRes.Errors {
 			ruleID := "R-08"
 			ruleName := "模块、光纤、连接器不一致"
@@ -338,10 +378,8 @@ func EvaluateHealthCheck(
 			}
 			sev := "error"
 			msg := fmt.Sprintf("连线 [%s]：%s", linkLabel, errMsg)
-			// [人工确认] only downgrades the SPECIFIC errors recorded when the link was
-			// force-saved (remark carries the exact error text after the marker), never
-			// unrelated or newly introduced mismatches.
-			confirmed := matchManualConfirm(confirmedNotes, errMsg)
+			// Only server-stored evidence for the complete current endpoint, dictionary,
+			// and validation snapshot can downgrade errors. Remarks are explanatory text.
 			if confirmed {
 				sev = "info"
 				msg = fmt.Sprintf("连线 [%s]：[已人工确认] %s", linkLabel, errMsg)
@@ -403,8 +441,16 @@ func EvaluateHealthCheck(
 	// B6: Management IP duplicate & subnet consistency check (R-16)
 	evaluateMgmtIPHealth(settings, devices, addIssue)
 
-	// Keep unused racks check hook cleanly acknowledged
-	_ = racks
+	// Cabinet overloads are delivery-blocking and participate in Passed.
+	for _, rack := range racks {
+		name := fmt.Sprintf("%s/%s/%s", NormalizeRegion(rack.Region), rack.Room, rack.Cabinet)
+		if rack.MaxPowerW > 0 && rack.TotalPowerW > rack.MaxPowerW {
+			addIssue(model.HealthCheckIssue{RuleID: "R-22", RuleName: "机柜功耗超限", Severity: "error", ObjectType: "cabinet", ObjectID: rack.ID, ObjectName: name, Message: fmt.Sprintf("机柜 [%s] 总功耗 %gW 超出额定 %gW", name, rack.TotalPowerW, rack.MaxPowerW), FixAction: "open_racks", FixLabel: "机柜立面图"})
+		}
+		if rack.MaxWeightKg > 0 && rack.TotalWeightKg > rack.MaxWeightKg {
+			addIssue(model.HealthCheckIssue{RuleID: "R-23", RuleName: "机柜承重超限", Severity: "error", ObjectType: "cabinet", ObjectID: rack.ID, ObjectName: name, Message: fmt.Sprintf("机柜 [%s] 总重量 %gkg 超出额定 %gkg", name, rack.TotalWeightKg, rack.MaxWeightKg), FixAction: "open_racks", FixLabel: "机柜立面图"})
+		}
+	}
 
 	summary.Passed = summary.ErrorCount == 0
 	return summary
@@ -623,12 +669,24 @@ func parseManualConfirmedNotes(remark string) []string {
 	return notes
 }
 
-// matchManualConfirm reports whether errMsg was covered by one of the recorded manual-confirm
-// notes (substring match in both directions tolerates the "；"-joined multi-error format).
+// appendManualConfirmation preserves existing user notes; a bare legacy marker stays unbound.
+func appendManualConfirmation(remark string, errors []string) string {
+	if len(errors) == 0 || strings.Contains(remark, "[人工确认]") {
+		return remark
+	}
+	if remark != "" {
+		remark += " | "
+	}
+	return remark + "[人工确认] " + strings.Join(errors, "；")
+}
+
+// matchManualConfirm compares complete recorded error tokens, never short legacy substrings.
 func matchManualConfirm(notes []string, errMsg string) bool {
 	for _, n := range notes {
-		if strings.Contains(n, errMsg) || strings.Contains(errMsg, n) {
-			return true
+		for _, token := range strings.Split(n, "；") {
+			if strings.TrimSpace(token) == strings.TrimSpace(errMsg) && strings.TrimSpace(errMsg) != "" {
+				return true
+			}
 		}
 	}
 	return false

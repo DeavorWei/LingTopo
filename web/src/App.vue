@@ -3,7 +3,7 @@
     <n-dialog-provider>
       <n-notification-provider :max="4" placement="top-right">
         <n-message-provider :max="4">
-          <AppShell />
+          <AuthGate><AppShell /></AuthGate>
         </n-message-provider>
       </n-notification-provider>
     </n-dialog-provider>
@@ -21,4 +21,5 @@ import {
 } from 'naive-ui'
 import { lingTopoThemeOverrides } from '@/theme'
 import AppShell from '@/components/AppShell.vue'
+import AuthGate from '@/components/AuthGate.vue'
 </script>

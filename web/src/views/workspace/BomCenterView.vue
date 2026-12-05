@@ -281,6 +281,7 @@ const linecardPurchaseColumns: DataTableColumns<LinecardPurchaseBOMItem> = [
   { title: '总数量(块)', key: 'total_count', width: 96, align: 'center', sorter: (a, b) => a.total_count - b.total_count, className: 'tabular-nums' },
   { title: '新购设备板卡', key: 'new_count', width: 112, align: 'center', className: 'tabular-nums' },
   { title: '利旧/搬迁设备板卡', key: 'old_count', width: 132, align: 'center', className: 'tabular-nums' },
+  { title: '退网', key: 'retired_count', width: 72, align: 'center', className: 'tabular-nums', render: (row) => row.retired_count ?? 0 },
   { title: '所在设备及槽位分布', key: 'placements_summary', minWidth: 240, ellipsis: { tooltip: true } }
 ]
 

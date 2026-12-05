@@ -305,10 +305,12 @@ async function handleExportLabels() {
   }
 }
 
-function handleExportLtopo() {
+async function handleExportLtopo() {
   if (!store.currentProject) return
-  api.downloadProjectFile(store.currentProject.id)
-  message.success('独立工程文件 (.ltopo) 已开始下载')
+  try {
+    await api.downloadProjectFile(store.currentProject.id)
+    message.success('独立工程文件 (.ltopo) 已开始下载')
+  } catch (e: any) { message.error(e?.message || '下载工程失败') }
 }
 
 async function handleTopoPDF() {

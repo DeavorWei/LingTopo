@@ -245,7 +245,7 @@
 
                   <n-tooltip trigger="hover">
                     <template #trigger>
-                      <n-button size="small" quaternary type="info" @click="api.downloadProjectFile(p.id)">
+                      <n-button size="small" quaternary type="info" @click="handleDownloadProject(p.id)">
                         <template #icon><Download :size="15" /></template>
                       </n-button>
                     </template>
@@ -464,6 +464,10 @@ async function retryInitGlobal() {
   } catch (e: any) {
     message.error(`重新加载失败: ${e?.message || '未知错误'}`)
   }
+}
+
+async function handleDownloadProject(projectId: string) {
+  try { await api.downloadProjectFile(projectId) } catch (e: any) { message.error(e?.message || '下载工程失败') }
 }
 
 async function handleOpenProject(projectId: string) {

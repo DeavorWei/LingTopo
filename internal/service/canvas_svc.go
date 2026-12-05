@@ -4,6 +4,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"fmt"
+	"math"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -18,6 +19,13 @@ import (
 // These objects are intentionally isolated from project_links, BOM, racks, and health checks.
 type CanvasService struct {
 	projMgr *database.ProjectDBManager
+}
+
+// canvasReader lets each composite operation read from its own SQL snapshot.
+// A transaction must never re-enter *sql.DB: project databases have one connection.
+type canvasReader interface {
+	Query(string, ...any) (*sql.Rows, error)
+	QueryRow(string, ...any) *sql.Row
 }
 
 func NewCanvasService(projMgr *database.ProjectDBManager) *CanvasService {
@@ -56,17 +64,35 @@ func (s *CanvasService) GetCanvasState(projectID string) (*model.CanvasState, er
 		return nil, err
 	}
 
-	vp := s.readViewportMetaDB(pdb)
-	prefs := s.readPrefsMetaDB(pdb)
-	activeLayoutID := s.readActiveLayoutMetaDB(pdb)
+	tx, err := pdb.Begin()
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = tx.Rollback() }()
 
-	layouts, err := s.listCanvasLayoutsDB(pdb)
+	vp, err := s.readViewportMetaDB(tx)
+	if err != nil {
+		return nil, fmt.Errorf("读取画布视口失败: %w", err)
+	}
+	prefs, err := s.readPrefsMetaDB(tx)
+	if err != nil {
+		return nil, fmt.Errorf("读取画布配置失败: %w", err)
+	}
+	activeLayoutID, err := s.readActiveLayoutMetaDB(tx)
+	if err != nil {
+		return nil, fmt.Errorf("读取活动画布布局失败: %w", err)
+	}
+
+	layouts, err := s.listCanvasLayoutsDB(tx)
 	if err != nil {
 		return nil, err
 	}
 
-	anns, err := s.listAnnotationsDB(pdb)
+	anns, err := s.listAnnotationsDB(tx)
 	if err != nil {
+		return nil, err
+	}
+	if err := tx.Commit(); err != nil {
 		return nil, err
 	}
 	return &model.CanvasState{
@@ -78,34 +104,44 @@ func (s *CanvasService) GetCanvasState(projectID string) (*model.CanvasState, er
 	}, nil
 }
 
-func (s *CanvasService) readViewportMetaDB(pdb *sql.DB) *model.CanvasViewport {
+func (s *CanvasService) readViewportMetaDB(pdb canvasReader) (*model.CanvasViewport, error) {
 	var vpJSON string
-	if err := pdb.QueryRow(`SELECT value FROM project_meta WHERE key = 'canvas_viewport'`).Scan(&vpJSON); err == nil && strings.TrimSpace(vpJSON) != "" {
-		var parsed model.CanvasViewport
-		if json.Unmarshal([]byte(vpJSON), &parsed) == nil && parsed.Zoom >= 0.1 {
-			return &parsed
-		}
+	err := pdb.QueryRow(`SELECT value FROM project_meta WHERE key = 'canvas_viewport'`).Scan(&vpJSON)
+	if err == sql.ErrNoRows {
+		return nil, nil
 	}
-	return nil
+	if err != nil {
+		return nil, err
+	}
+	return decodeCanvasViewport(vpJSON)
 }
 
-func (s *CanvasService) readPrefsMetaDB(pdb *sql.DB) json.RawMessage {
+func (s *CanvasService) readPrefsMetaDB(pdb canvasReader) (json.RawMessage, error) {
 	var raw string
-	if err := pdb.QueryRow(`SELECT value FROM project_meta WHERE key = 'canvas_prefs'`).Scan(&raw); err == nil {
-		trimmed := strings.TrimSpace(raw)
-		if strings.HasPrefix(trimmed, "{") && json.Valid([]byte(trimmed)) {
-			return json.RawMessage(trimmed)
-		}
+	err := pdb.QueryRow(`SELECT value FROM project_meta WHERE key = 'canvas_prefs'`).Scan(&raw)
+	if err == sql.ErrNoRows {
+		return nil, nil
 	}
-	return nil
+	if err != nil {
+		return nil, err
+	}
+	trimmed := strings.TrimSpace(raw)
+	if !strings.HasPrefix(trimmed, "{") || !json.Valid([]byte(trimmed)) {
+		return nil, fmt.Errorf("画布显示配置 JSON 损坏")
+	}
+	return json.RawMessage(trimmed), nil
 }
 
-func (s *CanvasService) readActiveLayoutMetaDB(pdb *sql.DB) string {
+func (s *CanvasService) readActiveLayoutMetaDB(pdb canvasReader) (string, error) {
 	var id string
-	if err := pdb.QueryRow(`SELECT value FROM project_meta WHERE key = 'active_canvas_layout_id'`).Scan(&id); err == nil {
-		return strings.TrimSpace(id)
+	err := pdb.QueryRow(`SELECT value FROM project_meta WHERE key = 'active_canvas_layout_id'`).Scan(&id)
+	if err == sql.ErrNoRows {
+		return "", nil
 	}
-	return ""
+	if err != nil {
+		return "", err
+	}
+	return strings.TrimSpace(id), nil
 }
 
 // SaveCanvasPrefs persists per-project canvas visual preferences in project_meta.
@@ -125,7 +161,7 @@ func (s *CanvasService) SaveCanvasPrefs(projectID string, rawPrefs json.RawMessa
 	return err
 }
 
-func (s *CanvasService) listCanvasLayoutsDB(pdb *sql.DB) ([]model.CanvasLayoutSummary, error) {
+func (s *CanvasService) listCanvasLayoutsDB(pdb canvasReader) ([]model.CanvasLayoutSummary, error) {
 	rows, err := pdb.Query(`
 		SELECT id, name, description, device_count, created_at, updated_at
 		FROM canvas_layouts
@@ -155,15 +191,28 @@ func (s *CanvasService) ListCanvasLayouts(projectID string) ([]model.CanvasLayou
 	if err != nil {
 		return nil, "", err
 	}
-	list, err := s.listCanvasLayoutsDB(pdb)
+	tx, err := pdb.Begin()
 	if err != nil {
 		return nil, "", err
 	}
-	return list, s.readActiveLayoutMetaDB(pdb), nil
+	defer func() { _ = tx.Rollback() }()
+
+	list, err := s.listCanvasLayoutsDB(tx)
+	if err != nil {
+		return nil, "", err
+	}
+	activeLayoutID, err := s.readActiveLayoutMetaDB(tx)
+	if err != nil {
+		return nil, "", err
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, "", err
+	}
+	return list, activeLayoutID, nil
 }
 
 func (s *CanvasService) captureCanvasLayoutPayloadDB(
-	pdb *sql.DB,
+	pdb canvasReader,
 	reqViewport *model.CanvasViewport,
 	reqPrefs json.RawMessage,
 ) (model.CanvasLayoutPayload, int, error) {
@@ -201,19 +250,31 @@ func (s *CanvasService) captureCanvasLayoutPayloadDB(
 	}
 
 	var vp *model.CanvasViewport
-	if reqViewport != nil && reqViewport.Zoom >= 0.1 && reqViewport.Zoom <= 5.0 {
+	if reqViewport != nil {
+		if err := validateCanvasViewport(*reqViewport); err != nil {
+			return model.CanvasLayoutPayload{}, 0, err
+		}
 		vpCopy := *reqViewport
 		vp = &vpCopy
 	} else {
-		vp = s.readViewportMetaDB(pdb)
+		vp, err = s.readViewportMetaDB(pdb)
+		if err != nil {
+			return model.CanvasLayoutPayload{}, 0, fmt.Errorf("读取画布视口失败: %w", err)
+		}
 	}
 
 	var prefs json.RawMessage
-	trimmedPrefs := strings.TrimSpace(string(reqPrefs))
-	if strings.HasPrefix(trimmedPrefs, "{") && json.Valid([]byte(trimmedPrefs)) {
+	if len(reqPrefs) > 0 {
+		trimmedPrefs := strings.TrimSpace(string(reqPrefs))
+		if !strings.HasPrefix(trimmedPrefs, "{") || !json.Valid([]byte(trimmedPrefs)) {
+			return model.CanvasLayoutPayload{}, 0, fmt.Errorf("无效的画布显示配置 JSON")
+		}
 		prefs = json.RawMessage(trimmedPrefs)
 	} else {
-		prefs = s.readPrefsMetaDB(pdb)
+		prefs, err = s.readPrefsMetaDB(pdb)
+		if err != nil {
+			return model.CanvasLayoutPayload{}, 0, fmt.Errorf("读取画布配置失败: %w", err)
+		}
 	}
 
 	return model.CanvasLayoutPayload{
@@ -222,6 +283,22 @@ func (s *CanvasService) captureCanvasLayoutPayloadDB(
 		Annotations: anns,
 		Prefs:       prefs,
 	}, onCanvasCount, nil
+}
+
+// execCanvasSingleRow also detects triggers that silently ignore a requested write.
+func execCanvasSingleRow(tx *sql.Tx, query string, args ...any) error {
+	res, err := tx.Exec(query, args...)
+	if err != nil {
+		return err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if n != 1 {
+		return fmt.Errorf("画布目标写入未完成（影响 %d 行）", n)
+	}
+	return nil
 }
 
 // SaveCanvasLayout captures the current topology canvas into a new or existing named layout view.
@@ -234,7 +311,12 @@ func (s *CanvasService) SaveCanvasLayout(projectID string, req *model.SaveCanvas
 		return nil, err
 	}
 
-	payload, deviceCount, err := s.captureCanvasLayoutPayloadDB(pdb, req.Viewport, req.Prefs)
+	tx, err := pdb.Begin()
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = tx.Rollback() }()
+	payload, deviceCount, err := s.captureCanvasLayoutPayloadDB(tx, req.Viewport, req.Prefs)
 	if err != nil {
 		return nil, err
 	}
@@ -242,12 +324,11 @@ func (s *CanvasService) SaveCanvasLayout(projectID string, req *model.SaveCanvas
 	if err != nil {
 		return nil, err
 	}
-
 	now := time.Now().Format("2006-01-02 15:04:05")
 	overwriteID := strings.TrimSpace(req.OverwriteID)
 	if overwriteID != "" {
 		var existing model.CanvasLayoutSummary
-		err := pdb.QueryRow(`
+		err := tx.QueryRow(`
 			SELECT id, name, description, created_at FROM canvas_layouts WHERE id = ?
 		`, overwriteID).Scan(&existing.ID, &existing.Name, &existing.Description, &existing.CreatedAt)
 		if err == sql.ErrNoRows {
@@ -263,7 +344,7 @@ func (s *CanvasService) SaveCanvasLayout(projectID string, req *model.SaveCanvas
 				return nil, fmt.Errorf("拓扑视图名称不能超过 64 个字符")
 			}
 			var dup int
-			if err := pdb.QueryRow(`SELECT COUNT(*) FROM canvas_layouts WHERE name = ? AND id != ?`, newName, overwriteID).Scan(&dup); err != nil {
+			if err := tx.QueryRow(`SELECT COUNT(*) FROM canvas_layouts WHERE name = ? AND id != ?`, newName, overwriteID).Scan(&dup); err != nil {
 				return nil, err
 			}
 			if dup > 0 {
@@ -275,18 +356,23 @@ func (s *CanvasService) SaveCanvasLayout(projectID string, req *model.SaveCanvas
 			existing.Description = desc
 		}
 
-		if _, err := pdb.Exec(`
+		if err := execCanvasSingleRow(tx, `
 			UPDATE canvas_layouts
 			SET name = ?, description = ?, device_count = ?, payload_json = ?, updated_at = ?
 			WHERE id = ?
 		`, existing.Name, existing.Description, deviceCount, string(payloadBytes), now, overwriteID); err != nil {
 			return nil, err
 		}
-		_, _ = pdb.Exec(`
+		if _, err := tx.Exec(`
 			INSERT INTO project_meta (key, value) VALUES ('active_canvas_layout_id', ?)
 			ON CONFLICT(key) DO UPDATE SET value = excluded.value
-		`, overwriteID)
+		`, overwriteID); err != nil {
+			return nil, err
+		}
 
+		if err := tx.Commit(); err != nil {
+			return nil, err
+		}
 		existing.DeviceCount = deviceCount
 		existing.UpdatedAt = now
 		logger.Info("canvas_svc", "Overwrote layout proj=%s id=%s name=%s devices=%d", projectID, overwriteID, existing.Name, deviceCount)
@@ -301,7 +387,7 @@ func (s *CanvasService) SaveCanvasLayout(projectID string, req *model.SaveCanvas
 		return nil, fmt.Errorf("拓扑视图名称不能超过 64 个字符")
 	}
 	var dup int
-	if err := pdb.QueryRow(`SELECT COUNT(*) FROM canvas_layouts WHERE name = ?`, name).Scan(&dup); err != nil {
+	if err := tx.QueryRow(`SELECT COUNT(*) FROM canvas_layouts WHERE name = ?`, name).Scan(&dup); err != nil {
 		return nil, err
 	}
 	if dup > 0 {
@@ -310,17 +396,22 @@ func (s *CanvasService) SaveCanvasLayout(projectID string, req *model.SaveCanvas
 
 	id := "tlay_" + strings.ReplaceAll(uuid.NewString()[:12], "-", "")
 	desc := strings.TrimSpace(req.Description)
-	if _, err := pdb.Exec(`
+	if _, err := tx.Exec(`
 		INSERT INTO canvas_layouts (id, name, description, device_count, payload_json, created_at, updated_at)
 		VALUES (?, ?, ?, ?, ?, ?, ?)
 	`, id, name, desc, deviceCount, string(payloadBytes), now, now); err != nil {
 		return nil, err
 	}
-	_, _ = pdb.Exec(`
+	if _, err := tx.Exec(`
 		INSERT INTO project_meta (key, value) VALUES ('active_canvas_layout_id', ?)
 		ON CONFLICT(key) DO UPDATE SET value = excluded.value
-	`, id)
+	`, id); err != nil {
+		return nil, err
+	}
 
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
 	logger.Info("canvas_svc", "Saved layout proj=%s id=%s name=%s devices=%d", projectID, id, name, deviceCount)
 	return &model.CanvasLayoutSummary{
 		ID:          id,
@@ -342,9 +433,15 @@ func (s *CanvasService) UpdateCanvasLayout(projectID, layoutID string, req *mode
 		return nil, err
 	}
 
+	tx, err := pdb.Begin()
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
 	var cur model.CanvasLayoutSummary
 	var payloadJSON string
-	err = pdb.QueryRow(`
+	err = tx.QueryRow(`
 		SELECT id, name, description, device_count, payload_json, created_at, updated_at
 		FROM canvas_layouts WHERE id = ?
 	`, layoutID).Scan(&cur.ID, &cur.Name, &cur.Description, &cur.DeviceCount, &payloadJSON, &cur.CreatedAt, &cur.UpdatedAt)
@@ -364,7 +461,7 @@ func (s *CanvasService) UpdateCanvasLayout(projectID, layoutID string, req *mode
 			return nil, fmt.Errorf("拓扑视图名称不能超过 64 个字符")
 		}
 		var dup int
-		if err := pdb.QueryRow(`SELECT COUNT(*) FROM canvas_layouts WHERE name = ? AND id != ?`, trimmed, layoutID).Scan(&dup); err != nil {
+		if err := tx.QueryRow(`SELECT COUNT(*) FROM canvas_layouts WHERE name = ? AND id != ?`, trimmed, layoutID).Scan(&dup); err != nil {
 			return nil, err
 		}
 		if dup > 0 {
@@ -376,7 +473,7 @@ func (s *CanvasService) UpdateCanvasLayout(projectID, layoutID string, req *mode
 		cur.Description = strings.TrimSpace(*req.Description)
 	}
 	if req.UpdateSnapshot {
-		payload, deviceCount, err := s.captureCanvasLayoutPayloadDB(pdb, req.Viewport, req.Prefs)
+		payload, deviceCount, err := s.captureCanvasLayoutPayloadDB(tx, req.Viewport, req.Prefs)
 		if err != nil {
 			return nil, err
 		}
@@ -389,14 +486,139 @@ func (s *CanvasService) UpdateCanvasLayout(projectID, layoutID string, req *mode
 	}
 
 	cur.UpdatedAt = time.Now().Format("2006-01-02 15:04:05")
-	if _, err := pdb.Exec(`
+	if err := execCanvasSingleRow(tx, `
 		UPDATE canvas_layouts
 		SET name = ?, description = ?, device_count = ?, payload_json = ?, updated_at = ?
 		WHERE id = ?
 	`, cur.Name, cur.Description, cur.DeviceCount, payloadJSON, cur.UpdatedAt, layoutID); err != nil {
 		return nil, err
 	}
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
 	return &cur, nil
+}
+
+func requireCanvasObject(raw json.RawMessage, keys ...string) error {
+	if !strings.HasPrefix(strings.TrimSpace(string(raw)), "{") {
+		return fmt.Errorf("需要 JSON 对象")
+	}
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &fields); err != nil {
+		return err
+	}
+	for _, key := range keys {
+		value, ok := fields[key]
+		if !ok || strings.TrimSpace(string(value)) == "null" {
+			return fmt.Errorf("缺少有效的 %s 字段", key)
+		}
+	}
+	return nil
+}
+
+func validateCanvasViewport(vp model.CanvasViewport) error {
+	for _, value := range []float64{vp.TX, vp.TY, vp.Zoom} {
+		if math.IsNaN(value) || math.IsInf(value, 0) {
+			return fmt.Errorf("画布视口坐标和缩放必须为有限数值")
+		}
+	}
+	if vp.Zoom < 0.1 || vp.Zoom > 5.0 {
+		return fmt.Errorf("画布视口缩放值无效: %v", vp.Zoom)
+	}
+	return nil
+}
+
+func decodeCanvasViewport(raw string) (*model.CanvasViewport, error) {
+	if err := requireCanvasObject(json.RawMessage(raw), "tx", "ty", "zoom"); err != nil {
+		return nil, fmt.Errorf("画布视口 JSON 损坏: %w", err)
+	}
+	var vp model.CanvasViewport
+	if err := json.Unmarshal([]byte(raw), &vp); err != nil {
+		return nil, fmt.Errorf("画布视口 JSON 损坏: %w", err)
+	}
+	if err := validateCanvasViewport(vp); err != nil {
+		return nil, err
+	}
+	return &vp, nil
+}
+
+func decodeCanvasLayoutPayload(raw string) (model.CanvasLayoutPayload, error) {
+	trimmed := strings.TrimSpace(raw)
+	if !strings.HasPrefix(trimmed, "{") || !json.Valid([]byte(trimmed)) {
+		return model.CanvasLayoutPayload{}, fmt.Errorf("拓扑视图 JSON 损坏")
+	}
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal([]byte(trimmed), &fields); err != nil {
+		return model.CanvasLayoutPayload{}, err
+	}
+	// Decode only canonical fields. Struct JSON decoding is case-insensitive,
+	// whereas the raw-object validation below is case-sensitive. Mixing the two
+	// would allow aliases to replace validated arrays and break their alignment.
+	for field := range fields {
+		for _, canonical := range []string{"positions", "annotations", "viewport", "prefs"} {
+			if field != canonical && strings.EqualFold(field, canonical) {
+				return model.CanvasLayoutPayload{}, fmt.Errorf("拓扑视图字段名无效: %s", field)
+			}
+		}
+	}
+	for _, key := range []string{"positions", "annotations"} {
+		value, ok := fields[key]
+		if !ok || !strings.HasPrefix(strings.TrimSpace(string(value)), "[") {
+			return model.CanvasLayoutPayload{}, fmt.Errorf("拓扑视图缺少有效的 %s 数组", key)
+		}
+	}
+	var payload model.CanvasLayoutPayload
+	if err := json.Unmarshal(fields["positions"], &payload.Positions); err != nil {
+		return model.CanvasLayoutPayload{}, err
+	}
+	if err := json.Unmarshal(fields["annotations"], &payload.Annotations); err != nil {
+		return model.CanvasLayoutPayload{}, err
+	}
+	payload.Prefs = fields["prefs"]
+	var positionItems, annotationItems []json.RawMessage
+	if err := json.Unmarshal(fields["positions"], &positionItems); err != nil {
+		return model.CanvasLayoutPayload{}, err
+	}
+	if err := json.Unmarshal(fields["annotations"], &annotationItems); err != nil {
+		return model.CanvasLayoutPayload{}, err
+	}
+	seenDevices := make(map[string]bool)
+	for i, pos := range payload.Positions {
+		if err := requireCanvasObject(positionItems[i], "device_id", "on_canvas", "canvas_x", "canvas_y"); err != nil {
+			return model.CanvasLayoutPayload{}, fmt.Errorf("拓扑视图位置 %d 损坏: %w", i+1, err)
+		}
+		if strings.TrimSpace(pos.DeviceID) == "" || seenDevices[pos.DeviceID] {
+			return model.CanvasLayoutPayload{}, fmt.Errorf("拓扑视图包含空白或重复设备 ID")
+		}
+		seenDevices[pos.DeviceID] = true
+	}
+	seenAnnotations := make(map[string]bool)
+	for i, ann := range payload.Annotations {
+		if err := requireCanvasObject(annotationItems[i], "id", "kind", "x", "y", "width", "height"); err != nil {
+			return model.CanvasLayoutPayload{}, fmt.Errorf("拓扑视图标注 %d 损坏: %w", i+1, err)
+		}
+		if strings.TrimSpace(ann.ID) == "" || seenAnnotations[ann.ID] || strings.TrimSpace(ann.Kind) == "" || ann.Width <= 0 || ann.Height <= 0 {
+			return model.CanvasLayoutPayload{}, fmt.Errorf("拓扑视图包含无效或重复标注")
+		}
+		if err := validateCanvasAnnotation(ann); err != nil {
+			return model.CanvasLayoutPayload{}, err
+		}
+		seenAnnotations[ann.ID] = true
+	}
+	if rawViewport, exists := fields["viewport"]; exists {
+		viewport, err := decodeCanvasViewport(string(rawViewport))
+		if err != nil {
+			return model.CanvasLayoutPayload{}, err
+		}
+		payload.Viewport = viewport
+	}
+	if len(payload.Prefs) > 0 {
+		prefs := strings.TrimSpace(string(payload.Prefs))
+		if !strings.HasPrefix(prefs, "{") || !json.Valid([]byte(prefs)) {
+			return model.CanvasLayoutPayload{}, fmt.Errorf("拓扑视图包含损坏的显示配置 JSON")
+		}
+	}
+	return payload, nil
 }
 
 // ApplyCanvasLayout restores device canvas coordinates/colors, annotations, viewport, and display preferences from a saved layout view.
@@ -406,9 +628,15 @@ func (s *CanvasService) ApplyCanvasLayout(projectID, layoutID string) (*model.Ap
 		return nil, err
 	}
 
+	tx, err := pdb.Begin()
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
 	var summary model.CanvasLayoutSummary
 	var payloadJSON string
-	err = pdb.QueryRow(`
+	err = tx.QueryRow(`
 		SELECT id, name, description, device_count, payload_json, created_at, updated_at
 		FROM canvas_layouts WHERE id = ?
 	`, layoutID).Scan(&summary.ID, &summary.Name, &summary.Description, &summary.DeviceCount, &payloadJSON, &summary.CreatedAt, &summary.UpdatedAt)
@@ -419,16 +647,10 @@ func (s *CanvasService) ApplyCanvasLayout(projectID, layoutID string) (*model.Ap
 		return nil, err
 	}
 
-	var payload model.CanvasLayoutPayload
-	if err := json.Unmarshal([]byte(payloadJSON), &payload); err != nil {
+	payload, err := decodeCanvasLayoutPayload(payloadJSON)
+	if err != nil {
 		return nil, fmt.Errorf("解析拓扑视图数据失败: %w", err)
 	}
-
-	tx, err := pdb.Begin()
-	if err != nil {
-		return nil, err
-	}
-	defer func() { _ = tx.Rollback() }()
 
 	type devGuard struct {
 		formFactor   string
@@ -486,6 +708,7 @@ func (s *CanvasService) ApplyCanvasLayout(projectID, layoutID string) (*model.Ap
 			if linkedID != "" {
 				if _, ok := existingDevs[linkedID]; !ok {
 					linkedID = ""
+					ann.LinkLabel = ""
 				}
 			}
 			annID := strings.TrimSpace(ann.ID)
@@ -507,7 +730,10 @@ func (s *CanvasService) ApplyCanvasLayout(projectID, layoutID string) (*model.Ap
 	}
 
 	if payload.Viewport != nil && payload.Viewport.Zoom >= 0.1 && payload.Viewport.Zoom <= 5.0 {
-		vpBytes, _ := json.Marshal(payload.Viewport)
+		vpBytes, err := json.Marshal(payload.Viewport)
+		if err != nil {
+			return nil, err
+		}
 		if _, err := tx.Exec(`
 			INSERT INTO project_meta (key, value) VALUES ('canvas_viewport', ?)
 			ON CONFLICT(key) DO UPDATE SET value = excluded.value
@@ -553,27 +779,41 @@ func (s *CanvasService) DeleteCanvasLayout(projectID, layoutID string) error {
 	if err != nil {
 		return err
 	}
-	res, err := pdb.Exec(`DELETE FROM canvas_layouts WHERE id = ?`, layoutID)
+	tx, err := pdb.Begin()
 	if err != nil {
 		return err
 	}
-	if rows, _ := res.RowsAffected(); rows == 0 {
+	defer func() { _ = tx.Rollback() }()
+	res, err := tx.Exec(`DELETE FROM canvas_layouts WHERE id = ?`, layoutID)
+	if err != nil {
+		return err
+	}
+	rows, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if rows == 0 {
 		return fmt.Errorf("拓扑视图不存在")
 	}
-	_, _ = pdb.Exec(`DELETE FROM project_meta WHERE key = 'active_canvas_layout_id' AND value = ?`, layoutID)
-	return nil
+	if _, err := tx.Exec(`DELETE FROM project_meta WHERE key = 'active_canvas_layout_id' AND value = ?`, layoutID); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 // SaveCanvasViewport persists per-project canvas pan/zoom coordinates in project_meta.
 func (s *CanvasService) SaveCanvasViewport(projectID string, vp model.CanvasViewport) error {
-	if vp.Zoom < 0.1 || vp.Zoom > 5.0 {
-		return fmt.Errorf("无效的画布缩放倍率: %.2f", vp.Zoom)
+	if err := validateCanvasViewport(vp); err != nil {
+		return err
 	}
 	pdb, err := s.projMgr.GetProjectDB(projectID)
 	if err != nil {
 		return err
 	}
-	raw, _ := json.Marshal(vp)
+	raw, err := json.Marshal(vp)
+	if err != nil {
+		return err
+	}
 	_, err = pdb.Exec(`
 		INSERT INTO project_meta (key, value) VALUES ('canvas_viewport', ?)
 		ON CONFLICT(key) DO UPDATE SET value = excluded.value
@@ -590,7 +830,7 @@ func (s *CanvasService) ListAnnotations(projectID string) ([]model.CanvasAnnotat
 	return s.listAnnotationsDB(pdb)
 }
 
-func (s *CanvasService) listAnnotationsDB(pdb *sql.DB) ([]model.CanvasAnnotation, error) {
+func (s *CanvasService) listAnnotationsDB(pdb canvasReader) ([]model.CanvasAnnotation, error) {
 	rows, err := pdb.Query(`
 		SELECT id, kind, title, content, x, y, width, height,
 		       bg_color, border_color, text_color, linked_device_id, link_label,
@@ -613,13 +853,52 @@ func (s *CanvasService) listAnnotationsDB(pdb *sql.DB) ([]model.CanvasAnnotation
 		); err != nil {
 			return nil, err
 		}
+		if err := validateCanvasAnnotation(a); err != nil {
+			return nil, fmt.Errorf("画布标注 %s 数据损坏: %w", a.ID, err)
+		}
 		list = append(list, a)
 	}
 	return list, rows.Err()
 }
 
+// validateCanvasAnnotation checks values shared by requests and stored snapshots.
+func validateCanvasAnnotation(ann model.CanvasAnnotation) error {
+	if _, err := normalizeAnnotationKind(ann.Kind); err != nil {
+		return err
+	}
+	if strings.TrimSpace(ann.Title) == "" && strings.TrimSpace(ann.Content) == "" {
+		return fmt.Errorf("标注标题或内容不能同时为空")
+	}
+	for _, value := range []float64{ann.X, ann.Y, ann.Width, ann.Height} {
+		if math.IsNaN(value) || math.IsInf(value, 0) {
+			return fmt.Errorf("标注坐标和尺寸必须为有限数值")
+		}
+	}
+	if ann.Width <= 0 || ann.Height <= 0 {
+		return fmt.Errorf("标注宽高必须大于零")
+	}
+	return nil
+}
+
+func validateAnnotationDevice(q canvasReader, linkedID string) error {
+	if linkedID == "" {
+		return nil
+	}
+	var exists int
+	if err := q.QueryRow("SELECT 1 FROM project_devices WHERE id = ?", linkedID).Scan(&exists); err != nil {
+		if err == sql.ErrNoRows {
+			return fmt.Errorf("标注关联设备不存在或已删除: %s", linkedID)
+		}
+		return fmt.Errorf("检查标注关联设备失败: %w", err)
+	}
+	return nil
+}
+
 // CreateAnnotation creates a new D5 canvas annotation or external schematic node.
 func (s *CanvasService) CreateAnnotation(projectID string, req *model.CanvasAnnotation) (*model.CanvasAnnotation, error) {
+	if req == nil {
+		return nil, fmt.Errorf("创建标注参数不能为空")
+	}
 	kind, err := normalizeAnnotationKind(req.Kind)
 	if err != nil {
 		return nil, err
@@ -673,7 +952,18 @@ func (s *CanvasService) CreateAnnotation(projectID string, req *model.CanvasAnno
 		UpdatedAt:      now,
 	}
 
-	_, err = pdb.Exec(`
+	if err := validateCanvasAnnotation(*out); err != nil {
+		return nil, err
+	}
+	tx, err := pdb.Begin()
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = tx.Rollback() }()
+	if err := validateAnnotationDevice(tx, out.LinkedDeviceID); err != nil {
+		return nil, err
+	}
+	_, err = tx.Exec(`
 		INSERT INTO canvas_annotations (
 			id, kind, title, content, x, y, width, height,
 			bg_color, border_color, text_color, linked_device_id, link_label,
@@ -683,6 +973,9 @@ func (s *CanvasService) CreateAnnotation(projectID string, req *model.CanvasAnno
 		out.BgColor, out.BorderColor, out.TextColor, out.LinkedDeviceID, out.LinkLabel,
 		out.ZIndex, out.CreatedAt, out.UpdatedAt)
 	if err != nil {
+		return nil, err
+	}
+	if err := tx.Commit(); err != nil {
 		return nil, err
 	}
 	logger.Info("canvas_svc", "Created annotation proj=%s id=%s kind=%s", projectID, out.ID, out.Kind)
@@ -699,8 +992,14 @@ func (s *CanvasService) UpdateAnnotation(projectID, annID string, req *model.Can
 		return nil, err
 	}
 
+	tx, err := pdb.Begin()
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
 	var cur model.CanvasAnnotation
-	err = pdb.QueryRow(`
+	err = tx.QueryRow(`
 		SELECT id, kind, title, content, x, y, width, height,
 		       bg_color, border_color, text_color, linked_device_id, link_label,
 		       z_index, created_at, updated_at
@@ -730,10 +1029,10 @@ func (s *CanvasService) UpdateAnnotation(projectID, annID string, req *model.Can
 	if req.Content != nil {
 		cur.Content = strings.TrimSpace(*req.Content)
 	}
-	if req.Width != nil && *req.Width > 0 {
+	if req.Width != nil {
 		cur.Width = *req.Width
 	}
-	if req.Height != nil && *req.Height > 0 {
+	if req.Height != nil {
 		cur.Height = *req.Height
 	}
 	if req.ZIndex != nil {
@@ -762,7 +1061,13 @@ func (s *CanvasService) UpdateAnnotation(projectID, annID string, req *model.Can
 	}
 	cur.UpdatedAt = time.Now().Format("2006-01-02 15:04:05")
 
-	_, err = pdb.Exec(`
+	if err := validateCanvasAnnotation(cur); err != nil {
+		return nil, err
+	}
+	if err := validateAnnotationDevice(tx, cur.LinkedDeviceID); err != nil {
+		return nil, err
+	}
+	err = execCanvasSingleRow(tx, `
 		UPDATE canvas_annotations SET
 			kind=?, title=?, content=?, x=?, y=?, width=?, height=?,
 			bg_color=?, border_color=?, text_color=?, linked_device_id=?, link_label=?,
@@ -772,6 +1077,9 @@ func (s *CanvasService) UpdateAnnotation(projectID, annID string, req *model.Can
 		cur.BgColor, cur.BorderColor, cur.TextColor, cur.LinkedDeviceID, cur.LinkLabel,
 		cur.ZIndex, cur.UpdatedAt, annID)
 	if err != nil {
+		return nil, err
+	}
+	if err := tx.Commit(); err != nil {
 		return nil, err
 	}
 	return &cur, nil
@@ -787,7 +1095,11 @@ func (s *CanvasService) DeleteAnnotation(projectID, annID string) error {
 	if err != nil {
 		return err
 	}
-	if rows, _ := res.RowsAffected(); rows == 0 {
+	rows, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if rows == 0 {
 		return fmt.Errorf("画布标注不存在")
 	}
 	return nil

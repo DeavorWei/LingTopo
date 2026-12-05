@@ -165,11 +165,11 @@ func TestCanvasService_PrefsAndSavedLayouts(t *testing.T) {
 	}
 
 	d1, err := devSvc.CreateDevice(proj.ID, CreateDeviceRequest{
-		Hostname:   "Core-01",
-		TemplateID: "builtin_sw_24ge_4x",
-		OnCanvas:   true,
-		CanvasX:    120,
-		CanvasY:    180,
+		Hostname:    "Core-01",
+		TemplateID:  "builtin_sw_24ge_4x",
+		OnCanvas:    true,
+		CanvasX:     120,
+		CanvasY:     180,
 		CanvasColor: "#dbeafe",
 	})
 	if err != nil {
@@ -253,7 +253,7 @@ func TestCanvasService_PrefsAndSavedLayouts(t *testing.T) {
 		t.Fatalf("expected 1 on_canvas device in layoutB, got %d", layoutB.DeviceCount)
 	}
 
-	// Delete d2 to ensure ApplyCanvasLayout skips missing devices cleanly
+	// Deleting d2 prunes its positions from saved layouts before applying them.
 	if err := devSvc.DeleteDevice(proj.ID, d2.ID); err != nil {
 		t.Fatal(err)
 	}
@@ -263,8 +263,9 @@ func TestCanvasService_PrefsAndSavedLayouts(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ApplyCanvasLayout A failed: %v", err)
 	}
-	if resA.AppliedDevices < 1 || resA.SkippedDevices != 1 {
-		t.Fatalf("unexpected apply counts: %+v", resA)
+	// d1 and the unready chassis remain in positions; the chassis stays off canvas.
+	if resA.Layout.DeviceCount != 1 || resA.AppliedDevices != 2 || resA.SkippedDevices != 0 {
+		t.Fatalf("unexpected apply counts after pruning deleted device: %+v", resA)
 	}
 	gotD1, _ := devSvc.GetDevice(proj.ID, d1.ID)
 	if gotD1.CanvasX != 120 || gotD1.CanvasY != 180 || gotD1.CanvasColor != "#dbeafe" {

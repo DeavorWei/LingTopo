@@ -162,6 +162,14 @@ export interface DeviceInterface {
 
 export type LinkUsageType = 'peer-link' | 'dad' | 'stack-link' | 'normal' | 'mgmt' | 'console'
 
+// Server-issued evidence; remark text never grants confirmation.
+export interface LinkMediaConfirmation {
+  version: number
+  fingerprint: string
+  errors: string[]
+  confirmed_at: string
+}
+
 export interface ProjectLink {
   id: string
   src_device_id: string
@@ -192,6 +200,8 @@ export interface ProjectLink {
   src_connector: string
   src_port_rate: string
   src_supported_rates: string[]
+  src_interface_spec_code?: string
+  src_port_role?: string
 
   dst_hostname: string
   dst_model: string
@@ -203,8 +213,11 @@ export interface ProjectLink {
   dst_connector: string
   dst_port_rate: string
   dst_supported_rates: string[]
+  dst_interface_spec_code?: string
+  dst_port_role?: string
 
   media_warning: string
+  media_confirmation?: LinkMediaConfirmation | null
 }
 
 export interface RackDeviceSlot {
@@ -271,7 +284,14 @@ export interface DeleteCabinetResult {
   cabinet_label: string
 }
 
+export interface BatchLinkPreviewResult {
+  count: number
+  links: ProjectLink[]
+  preview_token: string
+}
+
 export interface BatchLengthFilter {
+  preview_token?: string
   dimension: 'region_pair' | 'room_pair' | 'cabinet_pair' | 'space_type' | 'link_ids'
   endpoint_a: string
   endpoint_b: string
@@ -351,6 +371,7 @@ export interface LinecardPurchaseBOMItem {
   total_count: number
   new_count: number
   old_count: number
+  retired_count: number
   placements_summary: string
 }
 
@@ -401,6 +422,8 @@ export interface TitleBlockConfig {
 export interface ProjectSettings {
   regions: string[]
   rooms: ProjectRoomItem[]
+  suggested_regions?: string[]
+  suggested_rooms?: ProjectRoomItem[]
   default_region: string
   default_room: string
   default_rack_u: number
@@ -500,6 +523,7 @@ export interface TopologyRestoreResult {
   layout_devices: number
   rate_adjusted_ports: number
   summary_message: string
+  maintenance_warnings?: string[]
 }
 
 export interface OpticModuleDict {
@@ -627,6 +651,7 @@ export interface BatchDeleteDevicesResult {
   deleted_link_count: number
   batch_id: string
   summary: string
+  maintenance_warnings?: string[]
 }
 
 export interface BatchDeleteLinksPreview {

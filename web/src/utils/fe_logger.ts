@@ -1,3 +1,5 @@
+import { canSendSessionRequest, checkSessionResponse, sessionWriteHeaders } from '@/api/auth_session'
+
 interface LogRecord {
   level: 'DEBUG' | 'INFO' | 'WARN' | 'ERROR'
   module: string
@@ -16,34 +18,34 @@ function formatNow(): string {
   return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}_${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}.${pad(d.getMilliseconds(), 3)}`
 }
 
-async function flushLogs(useBeacon = false) {
+async function flushLogs() {
   if (timer) {
     clearTimeout(timer)
     timer = null
   }
+  if (!canSendSessionRequest()) { queue.length = 0; return }
   if (queue.length === 0) return
 
   const batch = queue.splice(0, 50)
   const payload = JSON.stringify(batch)
 
   try {
-    if (useBeacon && typeof navigator !== 'undefined' && navigator.sendBeacon) {
-      const blob = new Blob([payload], { type: 'application/json' })
-      navigator.sendBeacon(LOG_ENDPOINT, blob)
-      return
-    }
-    await fetch(LOG_ENDPOINT, {
+    // sendBeacon cannot carry the per-session CSRF header. keepalive fetch can.
+    const response = await fetch(LOG_ENDPOINT, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', ...sessionWriteHeaders() },
+      credentials: 'same-origin',
       body: payload,
       keepalive: true
     })
+    checkSessionResponse(response)
   } catch {
     // Avoid infinite error recursion if backend is shutting down
   }
 }
 
 function enqueue(level: LogRecord['level'], module: string, message: string) {
+  if (!canSendSessionRequest()) return
   queue.push({
     level,
     module,
@@ -52,10 +54,10 @@ function enqueue(level: LogRecord['level'], module: string, message: string) {
   })
 
   if (level === 'ERROR' || queue.length >= 20) {
-    void flushLogs(false)
+    void flushLogs()
   } else if (!timer) {
     timer = setTimeout(() => {
-      void flushLogs(false)
+      void flushLogs()
     }, 500)
   }
 }
@@ -86,7 +88,7 @@ export const feLogger = {
 
     document.addEventListener('visibilitychange', () => {
       if (document.visibilityState === 'hidden') {
-        void flushLogs(true)
+        void flushLogs()
       }
     })
 

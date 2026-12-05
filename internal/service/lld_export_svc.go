@@ -144,7 +144,9 @@ func (s *LLDExportService) GenerateLLDWorkbook(projectID string, opts LLDExportO
 	if opts.IncludePortAllocSheet {
 		s9 := "9.全量端口分配表"
 		_, _ = f.NewSheet(s9)
-		s.buildSheet9PortAllocation(f, s9, styles, projectID, devices, links)
+		if err := s.buildSheet9PortAllocation(f, s9, styles, projectID, devices, links); err != nil {
+			return nil, "", err
+		}
 	}
 	if opts.IncludeCableLabelsSheet {
 		s10 := "10.跳线标签打印表"
@@ -1061,6 +1063,9 @@ func decodeDataURLPNG(dataURL string) []byte {
 	if err != nil {
 		return nil
 	}
+	if _, format, err := image.Decode(bytes.NewReader(b)); err != nil || format != "png" {
+		return nil
+	}
 	return b
 }
 
@@ -1165,10 +1170,10 @@ func (s *LLDExportService) buildSheet7Procurement(f *excelize.File, sheet string
 
 	_ = f.MergeCell(sheet, "A1", "L1")
 	_ = f.SetRowHeight(sheet, 1, 28)
-	_ = f.SetCellValue(sheet, "A1", "表 7-1：设备按型号采购汇总表（已区分 新增/利旧/搬迁/退网，利旧设备不计入新购数量）")
+	_ = f.SetCellValue(sheet, "A1", "表 7-1：设备按型号采购汇总表（新增/利旧/搬迁计入规划总量，退网另列；利旧设备不计入新购数量）")
 	_ = f.SetCellStyle(sheet, "A1", "L1", st.sectionHeader)
 
-	h1 := []string{"序号", "厂商", "设备类别", "设备形态", "单台U高", "设备型号", "总数量(台)", "新购数量", "利旧数量", "搬迁数量", "替换退网", "涉及机房分布"}
+	h1 := []string{"序号", "厂商", "设备类别", "设备形态", "单台U高", "设备型号", "规划总量(台)", "新购数量", "利旧数量", "搬迁数量", "替换退网", "涉及机房分布"}
 	_ = f.SetRowHeight(sheet, 2, 26)
 	for i, h := range h1 {
 		col, _ := excelize.ColumnNumberToName(i + 1)
@@ -1221,13 +1226,13 @@ func (s *LLDExportService) buildSheet7Procurement(f *excelize.File, sheet string
 	row += 2
 
 	// Table 7-2: Chassis Linecards Summary
-	_ = f.MergeCell(sheet, fmt.Sprintf("A%d", row), fmt.Sprintf("F%d", row))
+	_ = f.MergeCell(sheet, fmt.Sprintf("A%d", row), fmt.Sprintf("G%d", row))
 	_ = f.SetRowHeight(sheet, row, 28)
 	_ = f.SetCellValue(sheet, fmt.Sprintf("A%d", row), "表 7-2：框式交换机业务板卡采购汇总表")
-	_ = f.SetCellStyle(sheet, fmt.Sprintf("A%d", row), fmt.Sprintf("F%d", row), st.sectionHeader)
+	_ = f.SetCellStyle(sheet, fmt.Sprintf("A%d", row), fmt.Sprintf("G%d", row), st.sectionHeader)
 	row++
 
-	h2 := []string{"序号", "板卡型号", "总数量(块)", "新购设备板卡", "利旧/搬迁设备板卡", "所在设备及槽位分布"}
+	h2 := []string{"序号", "板卡型号", "规划总量(块)", "新购设备板卡", "利旧/搬迁设备板卡", "所在设备及槽位分布", "替换退网板卡"}
 	_ = f.SetRowHeight(sheet, row, 26)
 	for i, h := range h2 {
 		col, _ := excelize.ColumnNumberToName(i + 1)
@@ -1238,18 +1243,19 @@ func (s *LLDExportService) buildSheet7Procurement(f *excelize.File, sheet string
 	row++
 
 	if len(cardList) == 0 {
-		_ = f.MergeCell(sheet, fmt.Sprintf("A%d", row), fmt.Sprintf("F%d", row))
+		_ = f.MergeCell(sheet, fmt.Sprintf("A%d", row), fmt.Sprintf("G%d", row))
 		_ = f.SetCellValue(sheet, fmt.Sprintf("A%d", row), "当前工程暂无框式业务板卡配置记录")
-		_ = f.SetCellStyle(sheet, fmt.Sprintf("A%d", row), fmt.Sprintf("F%d", row), st.tdCenter)
+		_ = f.SetCellStyle(sheet, fmt.Sprintf("A%d", row), fmt.Sprintf("G%d", row), st.tdCenter)
 		row++
 	} else {
-		totCards, totNewCards, totOldCards := 0, 0, 0
+		totCards, totNewCards, totOldCards, totRetiredCards := 0, 0, 0, 0
 		for idx, item := range cardList {
 			_ = f.SetRowHeight(sheet, row, 22)
 			totCards += item.TotalCount
 			totNewCards += item.NewCount
 			totOldCards += item.OldCount
-			vals := []any{idx + 1, item.CardModel, item.TotalCount, item.NewCount, item.OldCount, item.PlacementsSummary}
+			totRetiredCards += item.RetiredCount
+			vals := []any{idx + 1, item.CardModel, item.TotalCount, item.NewCount, item.OldCount, item.PlacementsSummary, item.RetiredCount}
 			for cIdx, v := range vals {
 				col, _ := excelize.ColumnNumberToName(cIdx + 1)
 				cell := fmt.Sprintf("%s%d", col, row)
@@ -1268,7 +1274,8 @@ func (s *LLDExportService) buildSheet7Procurement(f *excelize.File, sheet string
 		_ = f.SetCellValue(sheet, fmt.Sprintf("C%d", row), totCards)
 		_ = f.SetCellValue(sheet, fmt.Sprintf("D%d", row), totNewCards)
 		_ = f.SetCellValue(sheet, fmt.Sprintf("E%d", row), totOldCards)
-		_ = f.SetCellStyle(sheet, fmt.Sprintf("A%d", row), fmt.Sprintf("F%d", row), st.tdTotalRow)
+		_ = f.SetCellValue(sheet, fmt.Sprintf("G%d", row), totRetiredCards)
+		_ = f.SetCellStyle(sheet, fmt.Sprintf("A%d", row), fmt.Sprintf("G%d", row), st.tdTotalRow)
 		row++
 	}
 
@@ -1281,7 +1288,7 @@ func (s *LLDExportService) buildSheet7Procurement(f *excelize.File, sheet string
 		_ = f.SetCellStyle(sheet, fmt.Sprintf("A%d", row), fmt.Sprintf("L%d", row), st.sectionHeader)
 		row++
 
-		h3 := []string{"序号", "厂商", "附件类别", "形态", "单台U高", "规格型号", "总数量(件)", "新购数量", "利旧数量", "搬迁数量", "替换退网", "涉及机房分布"}
+		h3 := []string{"序号", "厂商", "附件类别", "形态", "单台U高", "规格型号", "规划总量(件)", "新购数量", "利旧数量", "搬迁数量", "替换退网", "涉及机房分布"}
 		_ = f.SetRowHeight(sheet, row, 26)
 		for i, h := range h3 {
 			col, _ := excelize.ColumnNumberToName(i + 1)
@@ -1701,7 +1708,7 @@ func FormatCableTag(seq int) string {
 }
 
 // buildSheet9PortAllocation generates Sheet 9: Full Port Allocation Matrix across all devices & ports (A5).
-func (s *LLDExportService) buildSheet9PortAllocation(f *excelize.File, sheet string, st lldStyleBundle, projectID string, devices []model.ProjectDevice, links []model.ProjectLink) {
+func (s *LLDExportService) buildSheet9PortAllocation(f *excelize.File, sheet string, st lldStyleBundle, projectID string, devices []model.ProjectDevice, links []model.ProjectLink) error {
 	widths := []float64{8, 22, 20, 14, 18, 12, 14, 12, 22, 16, 16, 20, 14, 24}
 	for i, w := range widths {
 		col, _ := excelize.ColumnNumberToName(i + 1)
@@ -1737,7 +1744,10 @@ func (s *LLDExportService) buildSheet9PortAllocation(f *excelize.File, sheet str
 	totalPorts := 0
 	usedPorts := 0
 	for _, d := range devices {
-		ifaces, _ := s.devSvc.ListDeviceInterfaces(projectID, d.ID)
+		ifaces, err := s.devSvc.ListDeviceInterfaces(projectID, d.ID)
+		if err != nil {
+			return fmt.Errorf("读取设备 %q (%s) 的全量端口分配失败: %w", d.Hostname, d.ID, err)
+		}
 		devIfaces[d.ID] = ifaces
 		for _, p := range ifaces {
 			totalPorts++
@@ -1808,6 +1818,7 @@ func (s *LLDExportService) buildSheet9PortAllocation(f *excelize.File, sheet str
 		}
 	}
 	_ = f.AutoFilter(sheet, fmt.Sprintf("A2:N%d", maxInt(3, row-1)), nil)
+	return nil
 }
 
 // buildSheet10CableLabels generates Sheet 10: Printable A/B end Cable Labels table (A12).
@@ -1916,7 +1927,9 @@ func (s *LLDExportService) ExportPortAllocationXLSX(projectID string) ([]byte, s
 	st := buildLLDStyles(f)
 	sheet := "全量端口分配表"
 	f.SetSheetName("Sheet1", sheet)
-	s.buildSheet9PortAllocation(f, sheet, st, projectID, devices, links)
+	if err := s.buildSheet9PortAllocation(f, sheet, st, projectID, devices, links); err != nil {
+		return nil, "", err
+	}
 
 	var buf bytes.Buffer
 	if err := f.Write(&buf); err != nil {

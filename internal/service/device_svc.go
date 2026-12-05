@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"net/netip"
 	"regexp"
-	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -18,6 +17,13 @@ import (
 	"lingtopo/internal/logger"
 	"lingtopo/internal/model"
 )
+
+// ErrDeviceUConflict reports a valid placement that conflicts with occupied rack units.
+type ErrDeviceUConflict struct {
+	Message string
+}
+
+func (e *ErrDeviceUConflict) Error() string { return e.Message }
 
 // ErrLinkedPortRateSwitch indicates B3 blocked a rate change on an occupied port until the caller explicitly confirms.
 type ErrLinkedPortRateSwitch struct {
@@ -71,25 +77,25 @@ func (s *DeviceService) SetBackupService(b *BackupService) {
 
 // CreateDeviceRequest defines parameters to instantiate a device inside a project.
 type CreateDeviceRequest struct {
-	Hostname   string  `json:"hostname"`
-	TemplateID string  `json:"template_id"`
-	Role       string  `json:"role"`
-	Tier       string  `json:"tier"`
-	Status     string  `json:"status"`
-	SerialNo   string  `json:"serial_no"`
-	Region     string  `json:"region"`
-	Room       string  `json:"room"`
-	Cabinet    string  `json:"cabinet"`
-	UStart     *int     `json:"u_start"`
-	UHeight    int      `json:"u_height"`
-	PowerW     *float64 `json:"power_w,omitempty"`
-	WeightKg   *float64 `json:"weight_kg,omitempty"`
-	MgmtIP     string   `json:"mgmt_ip"`
-	OnCanvas    bool    `json:"on_canvas"`
-	CanvasX     float64 `json:"canvas_x"`
-	CanvasY     float64 `json:"canvas_y"`
-	CanvasColor string  `json:"canvas_color"`
-	Remark      string  `json:"remark"`
+	Hostname    string   `json:"hostname"`
+	TemplateID  string   `json:"template_id"`
+	Role        string   `json:"role"`
+	Tier        string   `json:"tier"`
+	Status      string   `json:"status"`
+	SerialNo    string   `json:"serial_no"`
+	Region      string   `json:"region"`
+	Room        string   `json:"room"`
+	Cabinet     string   `json:"cabinet"`
+	UStart      *int     `json:"u_start"`
+	UHeight     int      `json:"u_height"`
+	PowerW      *float64 `json:"power_w,omitempty"`
+	WeightKg    *float64 `json:"weight_kg,omitempty"`
+	MgmtIP      string   `json:"mgmt_ip"`
+	OnCanvas    bool     `json:"on_canvas"`
+	CanvasX     float64  `json:"canvas_x"`
+	CanvasY     float64  `json:"canvas_y"`
+	CanvasColor string   `json:"canvas_color"`
+	Remark      string   `json:"remark"`
 }
 
 // UpdateDeviceRequest defines editable fields of a ProjectDevice.
@@ -112,6 +118,32 @@ type UpdateDeviceRequest struct {
 	CanvasY     *float64 `json:"canvas_y"`
 	CanvasColor *string  `json:"canvas_color"`
 	Remark      string   `json:"remark"`
+	present     map[string]json.RawMessage
+}
+
+// UnmarshalJSON records field presence while keeping source compatibility with Go callers.
+// In JSON patches, an omitted field is preserved and an explicit empty value clears it.
+func (r *UpdateDeviceRequest) UnmarshalJSON(data []byte) error {
+	type plain UpdateDeviceRequest
+	var decoded plain
+	if err := json.Unmarshal(data, &decoded); err != nil {
+		return err
+	}
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(data, &fields); err != nil {
+		return err
+	}
+	*r = UpdateDeviceRequest(decoded)
+	r.present = fields
+	return nil
+}
+
+func (r UpdateDeviceRequest) hasField(name string, nonzero bool) bool {
+	if r.present == nil {
+		return nonzero
+	}
+	_, ok := r.present[name]
+	return ok
 }
 
 // NormalizeDeviceStatus validates and normalizes device lifecycle status ("new", "reused", "relocated", "retired").
@@ -309,7 +341,7 @@ func (s *DeviceService) CreateDevice(projectID string, req CreateDeviceRequest) 
 		return nil, err
 	}
 	if hasConflict {
-		return nil, fmt.Errorf("%s", conflictMsg)
+		return nil, &ErrDeviceUConflict{Message: conflictMsg}
 	}
 
 	devID := "dev_" + strings.ReplaceAll(uuid.NewString()[:12], "-", "")
@@ -418,10 +450,10 @@ func (s *DeviceService) resolveDesiredChassisSlots(inputs []SlotCardConfigInput)
 }
 
 func configureChassisCardsTx(tx *sql.Tx, deviceID string, desired map[string]*model.LinecardTemplate) (string, int, error) {
-	var formFactor, hostname string
+	var formFactor, hostname, snapshot string
 	var onCanvas int
-	err := tx.QueryRow(`SELECT hostname, form_factor, on_canvas FROM project_devices WHERE id = ?`, deviceID).
-		Scan(&hostname, &formFactor, &onCanvas)
+	err := tx.QueryRow(`SELECT hostname, form_factor, on_canvas, template_snapshot_json FROM project_devices WHERE id = ?`, deviceID).
+		Scan(&hostname, &formFactor, &onCanvas, &snapshot)
 	if err == sql.ErrNoRows {
 		return "", 0, fmt.Errorf("设备不存在")
 	}
@@ -430,6 +462,15 @@ func configureChassisCardsTx(tx *sql.Tx, deviceID string, desired map[string]*mo
 	}
 	if formFactor != "chassis" {
 		return "", 0, fmt.Errorf("设备 [%s] 不是框式设备，无法配置槽位业务板卡", hostname)
+	}
+	allowedSlots := make(map[string]bool)
+	for _, slot := range extractLPUSlotsFromSnapshot(snapshot) {
+		allowedSlots[strings.TrimSpace(slot)] = true
+	}
+	for slot := range desired {
+		if !allowedSlots[slot] {
+			return "", 0, fmt.Errorf("设备 [%s] 不存在业务板卡槽位 [%s]，请使用设备模板声明的 LPU 槽位", hostname, slot)
+		}
 	}
 	if len(desired) == 0 && onCanvas == 1 {
 		return "", 0, fmt.Errorf("框式设备 [%s] 当前已在拓扑画布上，至少需保留 1 块业务板卡", hostname)
@@ -589,179 +630,317 @@ func (s *DeviceService) BatchConfigureChassisCards(projectID string, req model.B
 
 // UpdateDevice updates device attributes, validates U-slot conflicts, and automatically recalculates all attached links' space classification!
 func (s *DeviceService) UpdateDevice(projectID, deviceID string, req UpdateDeviceRequest) (*UpdateDeviceResult, error) {
-	req.Hostname = strings.TrimSpace(req.Hostname)
-	if req.Hostname == "" {
-		return nil, fmt.Errorf("设备名称不能为空")
-	}
-
 	pdb, err := s.projMgr.GetProjectDB(projectID)
 	if err != nil {
 		return nil, err
 	}
-
 	tx, err := pdb.Begin()
 	if err != nil {
 		return nil, err
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	var formFactor, curStatus, curColor string
-	var chassisReady, curOnCanvas, curUHeight int
-	var curX, curY, curPowerW, curWeightKg float64
-	err = tx.QueryRow(`
-		SELECT form_factor, chassis_ready, on_canvas, canvas_x, canvas_y, canvas_color, u_height, status, power_w, weight_kg
-		FROM project_devices WHERE id = ?
-	`, deviceID).Scan(&formFactor, &chassisReady, &curOnCanvas, &curX, &curY, &curColor, &curUHeight, &curStatus, &curPowerW, &curWeightKg)
+	var d model.ProjectDevice
+	var uStartSQL sql.NullInt64
+	var chassisReady, onCanvas int
+	err = tx.QueryRow(`SELECT hostname, form_factor, chassis_ready, on_canvas, canvas_x, canvas_y, canvas_color,
+		u_start, u_height, status, power_w, weight_kg, role, tier, serial_no, region, room, cabinet, mgmt_ip, remark
+		FROM project_devices WHERE id = ?`, deviceID).Scan(
+		&d.Hostname, &d.FormFactor, &chassisReady, &onCanvas, &d.CanvasX, &d.CanvasY, &d.CanvasColor,
+		&uStartSQL, &d.UHeight, &d.Status, &d.PowerW, &d.WeightKg, &d.Role, &d.Tier, &d.SerialNo,
+		&d.Region, &d.Room, &d.Cabinet, &d.MgmtIP, &d.Remark)
 	if err == sql.ErrNoRows {
 		return nil, fmt.Errorf("设备不存在")
 	}
 	if err != nil {
 		return nil, err
 	}
+	if uStartSQL.Valid {
+		v := int(uStartSQL.Int64)
+		d.UStart = &v
+	}
+	d.OnCanvas = onCanvas == 1
 
-	var dupCount int
-	if err := tx.QueryRow(`SELECT COUNT(*) FROM project_devices WHERE LOWER(hostname) = LOWER(?) AND id != ?`, req.Hostname, deviceID).Scan(&dupCount); err != nil {
+	setText := func(name, value string, target *string) {
+		if req.hasField(name, value != "") {
+			*target = strings.TrimSpace(value)
+		}
+	}
+	setText("hostname", req.Hostname, &d.Hostname)
+	setText("role", req.Role, &d.Role)
+	setText("tier", req.Tier, &d.Tier)
+	setText("serial_no", req.SerialNo, &d.SerialNo)
+	setText("region", req.Region, &d.Region)
+	setText("room", req.Room, &d.Room)
+	setText("cabinet", req.Cabinet, &d.Cabinet)
+	setText("mgmt_ip", req.MgmtIP, &d.MgmtIP)
+	setText("remark", req.Remark, &d.Remark)
+	if d.Hostname == "" {
+		return nil, fmt.Errorf("设备名称不能为空")
+	}
+	var duplicates int
+	if err := tx.QueryRow(`SELECT COUNT(*) FROM project_devices WHERE LOWER(TRIM(hostname)) = LOWER(?) AND id != ?`, d.Hostname, deviceID).Scan(&duplicates); err != nil {
 		return nil, err
 	}
-	if dupCount > 0 {
-		return nil, fmt.Errorf("设备名称 [%s] 已存在", req.Hostname)
+	if duplicates > 0 {
+		return nil, fmt.Errorf("设备名称 [%s] 已存在", d.Hostname)
 	}
 
-	uHeight := req.UHeight
-	if uHeight <= 0 {
-		uHeight = curUHeight
+	if req.hasField("u_start", req.UStart != nil) {
+		d.UStart = req.UStart
+		if d.UStart != nil {
+			if *d.UStart < 0 {
+				return nil, fmt.Errorf("起始 U 位不能为负数")
+			}
+			if *d.UStart == 0 {
+				d.UStart = nil
+			}
+		}
 	}
-	if uHeight < 1 || uHeight > 48 {
+	if req.hasField("u_height", req.UHeight != 0) {
+		d.UHeight = req.UHeight
+	}
+	if d.UHeight < 1 || d.UHeight > 48 {
 		return nil, fmt.Errorf("占用 U 高需在 1 ~ 48U 之间")
 	}
-
-	onCanvas := curOnCanvas == 1
+	if req.hasField("status", req.Status != "") {
+		d.Status, err = NormalizeDeviceStatus(req.Status)
+		if err != nil {
+			return nil, err
+		}
+	} else if d.Status == "" {
+		d.Status = "new"
+	}
+	d.MgmtIP, err = ValidateOptionalMgmtIP(d.MgmtIP)
+	if err != nil {
+		return nil, err
+	}
+	if req.PowerW != nil {
+		if *req.PowerW < 0 {
+			return nil, fmt.Errorf("设备功耗不能为负数")
+		}
+		d.PowerW = *req.PowerW
+	}
+	if req.WeightKg != nil {
+		if *req.WeightKg < 0 {
+			return nil, fmt.Errorf("设备重量不能为负数")
+		}
+		d.WeightKg = *req.WeightKg
+	}
 	if req.OnCanvas != nil {
-		onCanvas = *req.OnCanvas
+		d.OnCanvas = *req.OnCanvas
 	}
-	if formFactor == "chassis" && chassisReady == 0 && onCanvas {
-		return nil, fmt.Errorf("框式交换机 [%s] 尚未配置业务板卡，请先配置板卡后再放入拓扑画布", req.Hostname)
-	}
-
-	canvasX := curX
 	if req.CanvasX != nil {
-		canvasX = *req.CanvasX
+		d.CanvasX = *req.CanvasX
 	}
-	canvasY := curY
 	if req.CanvasY != nil {
-		canvasY = *req.CanvasY
+		d.CanvasY = *req.CanvasY
 	}
-
-	hasConflict, conflictMsg, err := EnsureCabinetAndValidateUTx(tx, deviceID, req.Region, req.Room, req.Cabinet, req.UStart, uHeight)
+	if req.CanvasColor != nil {
+		d.CanvasColor, err = normalizeOptionalHexColor(*req.CanvasColor)
+		if err != nil {
+			return nil, err
+		}
+	}
+	if d.FormFactor == "chassis" && chassisReady == 0 && d.OnCanvas {
+		return nil, fmt.Errorf("框式交换机 [%s] 尚未配置业务板卡，请先配置板卡后再放入拓扑画布", d.Hostname)
+	}
+	hasConflict, conflictMsg, err := EnsureCabinetAndValidateUTx(tx, deviceID, d.Region, d.Room, d.Cabinet, d.UStart, d.UHeight)
 	if err != nil {
 		return nil, err
 	}
 	if hasConflict {
-		return nil, fmt.Errorf("%s", conflictMsg)
-	}
-
-	devStatus := curStatus
-	if strings.TrimSpace(req.Status) != "" {
-		var statusErr error
-		devStatus, statusErr = NormalizeDeviceStatus(req.Status)
-		if statusErr != nil {
-			return nil, statusErr
-		}
-	} else if devStatus == "" {
-		devStatus = "new"
-	}
-
-	mgmtIP, ipErr := ValidateOptionalMgmtIP(req.MgmtIP)
-	if ipErr != nil {
-		return nil, ipErr
-	}
-
-	canvasColor := curColor
-	if req.CanvasColor != nil {
-		var colorErr error
-		canvasColor, colorErr = normalizeOptionalHexColor(*req.CanvasColor)
-		if colorErr != nil {
-			return nil, colorErr
-		}
-	}
-
-	powerW := curPowerW
-	if req.PowerW != nil && *req.PowerW >= 0 {
-		powerW = *req.PowerW
-	}
-	weightKg := curWeightKg
-	if req.WeightKg != nil && *req.WeightKg >= 0 {
-		weightKg = *req.WeightKg
+		return nil, &ErrDeviceUConflict{Message: conflictMsg}
 	}
 
 	now := time.Now().Format("2006-01-02 15:04:05")
-	_, err = tx.Exec(`
-		UPDATE project_devices SET
-			hostname=?, role=?, tier=?, status=?, serial_no=?, region=?, room=?, cabinet=?, u_start=?, u_height=?,
-			power_w=?, weight_kg=?, mgmt_ip=?, on_canvas=?, canvas_x=?, canvas_y=?, canvas_color=?, remark=?, updated_at=?
-		WHERE id=?
-	`, req.Hostname, strings.TrimSpace(req.Role), strings.TrimSpace(req.Tier), devStatus, strings.TrimSpace(req.SerialNo),
-		strings.TrimSpace(req.Region), strings.TrimSpace(req.Room), strings.TrimSpace(req.Cabinet), req.UStart, uHeight,
-		powerW, weightKg, mgmtIP, boolToInt(onCanvas), canvasX, canvasY, canvasColor,
-		strings.TrimSpace(req.Remark), now, deviceID)
+	_, err = tx.Exec(`UPDATE project_devices SET
+		hostname=?, role=?, tier=?, status=?, serial_no=?, region=?, room=?, cabinet=?, u_start=?, u_height=?,
+		power_w=?, weight_kg=?, mgmt_ip=?, on_canvas=?, canvas_x=?, canvas_y=?, canvas_color=?, remark=?, updated_at=?
+		WHERE id=?`, d.Hostname, d.Role, d.Tier, d.Status, d.SerialNo, d.Region, d.Room, d.Cabinet, d.UStart, d.UHeight,
+		d.PowerW, d.WeightKg, d.MgmtIP, boolToInt(d.OnCanvas), d.CanvasX, d.CanvasY, d.CanvasColor, d.Remark, now, deviceID)
 	if err != nil {
 		return nil, err
 	}
-
-	// Global SSoT linkage: recalculate space classification for all links touching this device!
 	warnings, err := RecalculateDeviceLinksSpaceTx(tx, deviceID)
 	if err != nil {
 		return nil, err
 	}
-
 	if err := tx.Commit(); err != nil {
 		return nil, err
 	}
-
 	dev, err := s.GetDevice(projectID, deviceID)
 	if err != nil {
 		return nil, err
 	}
-	logger.Info("device_svc", "Updated device proj=%s id=%s host=%s warnings=%d", projectID, deviceID, req.Hostname, len(warnings))
-	return &UpdateDeviceResult{
-		Device:        dev,
-		MediaWarnings: warnings,
-	}, nil
+	logger.Info("device_svc", "Updated device proj=%s id=%s host=%s warnings=%d", projectID, deviceID, d.Hostname, len(warnings))
+	return &UpdateDeviceResult{Device: dev, MediaWarnings: warnings}, nil
 }
 
-// UpdateDevicePositions batch-updates canvas coordinates and on_canvas state (enforcing chassis_ready guard).
+// UpdateDevicePositions preserves the original error-only API for Go callers.
 func (s *DeviceService) UpdateDevicePositions(projectID string, patches []model.DevicePositionPatch) error {
+	_, err := s.UpdateDevicePositionsDetailed(projectID, patches)
+	return err
+}
+
+// UpdateDevicePositionsDetailed validates all targets atomically and counts unique devices.
+// The last patch for a duplicate device ID wins; omitted JSON visual fields are preserved.
+func (s *DeviceService) UpdateDevicePositionsDetailed(projectID string, patches []model.DevicePositionPatch) (int, error) {
 	if len(patches) == 0 {
-		return nil
+		return 0, nil
+	}
+	unique := make(map[string]model.DevicePositionPatch, len(patches))
+	var ids []string
+	for _, p := range patches {
+		p.ID = strings.TrimSpace(p.ID)
+		if p.ID == "" {
+			return 0, fmt.Errorf("设备 ID 不能为空")
+		}
+		if _, exists := unique[p.ID]; !exists {
+			ids = append(ids, p.ID)
+		}
+		unique[p.ID] = p
 	}
 	pdb, err := s.projMgr.GetProjectDB(projectID)
 	if err != nil {
-		return err
+		return 0, err
 	}
 	tx, err := pdb.Begin()
 	if err != nil {
-		return err
+		return 0, err
 	}
 	defer func() { _ = tx.Rollback() }()
-
 	now := time.Now().Format("2006-01-02 15:04:05")
-	for _, p := range patches {
-		if p.OnCanvas {
-			var host, ff string
-			var ready int
-			err := tx.QueryRow(`SELECT hostname, form_factor, chassis_ready FROM project_devices WHERE id = ?`, p.ID).
-				Scan(&host, &ff, &ready)
-			if err == nil && ff == "chassis" && ready == 0 {
-				return fmt.Errorf("框式设备 [%s] 尚未配置板卡，无法放入拓扑画布", host)
-			}
+	for _, id := range ids {
+		p := unique[id]
+		var host, form string
+		var ready, onCanvas int
+		var x, y float64
+		err := tx.QueryRow(`SELECT hostname, form_factor, chassis_ready, on_canvas, canvas_x, canvas_y FROM project_devices WHERE id = ?`, id).Scan(&host, &form, &ready, &onCanvas, &x, &y)
+		if err == sql.ErrNoRows {
+			return 0, fmt.Errorf("设备 [%s] 不存在或已被删除", id)
 		}
-		if _, err := tx.Exec(`
-			UPDATE project_devices SET on_canvas=?, canvas_x=?, canvas_y=?, updated_at=? WHERE id=?
-		`, boolToInt(p.OnCanvas), p.CanvasX, p.CanvasY, now, p.ID); err != nil {
+		if err != nil {
+			return 0, err
+		}
+		if p.HasField("on_canvas") {
+			onCanvas = boolToInt(p.OnCanvas)
+		}
+		if p.HasField("canvas_x") {
+			x = p.CanvasX
+		}
+		if p.HasField("canvas_y") {
+			y = p.CanvasY
+		}
+		if onCanvas == 1 && form == "chassis" && ready == 0 {
+			return 0, fmt.Errorf("框式设备 [%s] 尚未配置板卡，无法放入拓扑画布", host)
+		}
+		if _, err := tx.Exec(`UPDATE project_devices SET on_canvas=?, canvas_x=?, canvas_y=?, updated_at=? WHERE id=?`, onCanvas, x, y, now, id); err != nil {
+			return 0, err
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return 0, err
+	}
+	return len(ids), nil
+}
+
+// pruneDeletedDeviceCanvasReferencesTx removes deleted endpoints from live and saved visual state.
+// Keep annotations themselves and preserve unrecognized layout JSON fields.
+func pruneDeletedDeviceCanvasReferencesTx(tx *sql.Tx, deviceIDs, recycleIDs []string) error {
+	deleted := make(map[string]bool, len(deviceIDs))
+	now := time.Now().Format("2006-01-02 15:04:05")
+	for _, id := range deviceIDs {
+		deleted[id] = true
+		if _, err := tx.Exec(`UPDATE canvas_annotations SET linked_device_id='', link_label='', updated_at=? WHERE linked_device_id=?`, now, id); err != nil {
 			return err
 		}
 	}
-	return tx.Commit()
+	type layoutRow struct{ id, raw string }
+	rows, err := tx.Query(`SELECT id, payload_json FROM canvas_layouts`)
+	if err != nil {
+		return err
+	}
+	var layouts []layoutRow
+	for rows.Next() {
+		var layout layoutRow
+		if err := rows.Scan(&layout.id, &layout.raw); err != nil {
+			rows.Close()
+			return err
+		}
+		layouts = append(layouts, layout)
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return err
+	}
+	rows.Close()
+	for _, layout := range layouts {
+		var payload map[string]json.RawMessage
+		if err := json.Unmarshal([]byte(layout.raw), &payload); err != nil {
+			return fmt.Errorf("清理布局 [%s] 的设备引用失败: %w", layout.id, err)
+		}
+		var positions []json.RawMessage
+		if err := json.Unmarshal(payload["positions"], &positions); len(payload["positions"]) > 0 && err != nil {
+			return err
+		}
+		remaining := make([]json.RawMessage, 0, len(positions))
+		changed, onCanvasCount := false, 0
+		for _, raw := range positions {
+			var position model.CanvasLayoutPosition
+			if err := json.Unmarshal(raw, &position); err != nil {
+				return err
+			}
+			if deleted[position.DeviceID] {
+				changed = true
+				continue
+			}
+			remaining = append(remaining, raw)
+			if position.OnCanvas {
+				onCanvasCount++
+			}
+		}
+		if len(remaining) != len(positions) {
+			payload["positions"], err = json.Marshal(remaining)
+			if err != nil {
+				return err
+			}
+		}
+		var annotations []map[string]json.RawMessage
+		if err := json.Unmarshal(payload["annotations"], &annotations); len(payload["annotations"]) > 0 && err != nil {
+			return err
+		}
+		annotationsChanged := false
+		for _, annotation := range annotations {
+			var id string
+			if err := json.Unmarshal(annotation["linked_device_id"], &id); len(annotation["linked_device_id"]) > 0 && err != nil {
+				return err
+			}
+			if deleted[id] {
+				annotation["linked_device_id"] = json.RawMessage(`""`)
+				annotation["link_label"] = json.RawMessage(`""`)
+				annotationsChanged = true
+			}
+		}
+		if annotationsChanged {
+			payload["annotations"], err = json.Marshal(annotations)
+			if err != nil {
+				return err
+			}
+			changed = true
+		}
+		if !changed {
+			continue
+		}
+		raw, err := json.Marshal(payload)
+		if err != nil {
+			return err
+		}
+		if _, err := tx.Exec(`UPDATE canvas_layouts SET payload_json=?, device_count=?, updated_at=? WHERE id=?`, string(raw), onCanvasCount, now, layout.id); err != nil {
+			return err
+		}
+	}
+	return finalizeRecycleVisualRefsTx(tx, deviceIDs, recycleIDs)
 }
 
 // DeleteDevice snapshots the device and its links to recycle_bin_items, deletes it, and frees peer interfaces.
@@ -800,6 +979,9 @@ func (s *DeviceService) DeleteDeviceDetailed(projectID, deviceID string) (*model
 	}
 
 	if _, err := tx.Exec(`DELETE FROM project_links WHERE src_device_id = ? OR dst_device_id = ?`, deviceID, deviceID); err != nil {
+		return nil, err
+	}
+	if err := pruneDeletedDeviceCanvasReferencesTx(tx, []string{deviceID}, []string{recID}); err != nil {
 		return nil, err
 	}
 	if _, err := tx.Exec(`DELETE FROM project_devices WHERE id = ?`, deviceID); err != nil {
@@ -988,10 +1170,13 @@ func (s *DeviceService) BatchDeleteDevices(projectID string, deviceIDs []string)
 	batchID := "batch_" + strings.ReplaceAll(uuid.NewString()[:12], "-", "")
 
 	// Step 1: Snapshot every device BEFORE deleting any links so attached links are captured intact on each snapshot
+	recycleIDs := make([]string, 0, len(validIDs))
 	for _, id := range validIDs {
-		if err := SnapshotDeviceToRecycleBinWithBatchTx(tx, id, batchID); err != nil {
+		recycleID, _, _, err := SnapshotDeviceToRecycleBinDetailTx(tx, id, batchID)
+		if err != nil {
 			return nil, fmt.Errorf("保存批量删除回收站快照失败: %w", err)
 		}
+		recycleIDs = append(recycleIDs, recycleID)
 	}
 
 	vp := strings.TrimRight(strings.Repeat("?,", len(validIDs)), ",")
@@ -1019,6 +1204,9 @@ func (s *DeviceService) BatchDeleteDevices(projectID string, deviceIDs []string)
 
 	// Step 3: Delete links & devices
 	if _, err := tx.Exec(fmt.Sprintf(`DELETE FROM project_links WHERE src_device_id IN (%s) OR dst_device_id IN (%s)`, vp, vp), twoArgs...); err != nil {
+		return nil, err
+	}
+	if err := pruneDeletedDeviceCanvasReferencesTx(tx, validIDs, recycleIDs); err != nil {
 		return nil, err
 	}
 	if _, err := tx.Exec(fmt.Sprintf(`DELETE FROM project_devices WHERE id IN (%s)`, vp), vArgs...); err != nil {
@@ -1087,7 +1275,13 @@ func (s *DeviceService) ListDeviceInterfaces(projectID, deviceID string) ([]mode
 		); err != nil {
 			return nil, err
 		}
-		_ = json.Unmarshal([]byte(ratesJSON), &it.SupportedRates)
+		it.SupportedRates, err = model.DecodeSupportedRatesJSON(ratesJSON)
+		if err != nil {
+			return nil, fmt.Errorf("设备 [%s] 接口 [%s] supported_rates_json 损坏: %w", it.DeviceID, it.PortName, err)
+		}
+		if err := model.ValidateStoredPortRates(it.PortRate, it.SupportedRates); err != nil {
+			return nil, fmt.Errorf("设备 [%s] 接口 [%s] 速率能力无效: %w", it.DeviceID, it.PortName, err)
+		}
 		if occ.Valid && occ.String != "" {
 			s := occ.String
 			it.OccupiedLinkID = &s
@@ -1240,7 +1434,13 @@ func (s *DeviceService) ListProjectInterfaces(projectID string, filter model.Pro
 		); err != nil {
 			return nil, err
 		}
-		_ = json.Unmarshal([]byte(ratesJSON), &it.SupportedRates)
+		it.SupportedRates, err = model.DecodeSupportedRatesJSON(ratesJSON)
+		if err != nil {
+			return nil, fmt.Errorf("设备 [%s] 接口 [%s] supported_rates_json 损坏: %w", it.DeviceID, it.PortName, err)
+		}
+		if err := model.ValidateStoredPortRates(it.PortRate, it.SupportedRates); err != nil {
+			return nil, fmt.Errorf("设备 [%s] 接口 [%s] 速率能力无效: %w", it.DeviceID, it.PortName, err)
+		}
 		if occ.Valid && occ.String != "" {
 			v := occ.String
 			it.OccupiedLinkID = &v
@@ -1294,106 +1494,130 @@ func (s *DeviceService) SwitchInterfaceRate(projectID, interfaceID, newRate stri
 	return err
 }
 
-// SwitchInterfaceRateWithConfirm updates active port_rate for multi-rate ports with B3 occupied-link guard & media re-validation.
+// SwitchInterfaceRateWithConfirm updates a supported rate atomically and invalidates prior media confirmation.
 func (s *DeviceService) SwitchInterfaceRateWithConfirm(projectID, interfaceID, newRate string, confirmLinked bool) (*model.SwitchInterfaceRateResult, error) {
 	pdb, err := s.projMgr.GetProjectDB(projectID)
 	if err != nil {
 		return nil, err
 	}
-	var ratesJSON, portName, curRate string
+	tx, err := pdb.Begin()
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = tx.Rollback() }()
+	var ratesJSON, portName, curRate, specCode, connector string
 	var occupied sql.NullString
-	err = pdb.QueryRow(`
-		SELECT port_name, port_rate, supported_rates_json, occupied_link_id
-		FROM device_interfaces WHERE id = ?
-	`, interfaceID).Scan(&portName, &curRate, &ratesJSON, &occupied)
+	err = tx.QueryRow("SELECT port_name, port_rate, supported_rates_json, occupied_link_id, interface_spec_code, connector FROM device_interfaces WHERE id=?", interfaceID).Scan(&portName, &curRate, &ratesJSON, &occupied, &specCode, &connector)
 	if err == sql.ErrNoRows {
 		return nil, fmt.Errorf("接口不存在")
 	}
 	if err != nil {
 		return nil, err
 	}
-	var supported []string
-	_ = json.Unmarshal([]byte(ratesJSON), &supported)
+	supported, err := model.DecodeSupportedRatesJSON(ratesJSON)
+	if err != nil {
+		return nil, fmt.Errorf("接口 [%s] supported_rates_json 损坏: %w", portName, err)
+	}
+	if err := model.ValidateStoredPortRates(curRate, supported); err != nil {
+		return nil, fmt.Errorf("接口 [%s] 速率能力无效: %w", portName, err)
+	}
 	newRate = strings.TrimSpace(newRate)
 	if newRate == "" {
 		return nil, fmt.Errorf("目标速率不能为空")
 	}
-	if len(supported) > 0 && !slices.Contains(supported, newRate) {
+	canonical := ""
+	for _, rate := range supported {
+		if strings.EqualFold(strings.TrimSpace(rate), newRate) {
+			canonical = strings.TrimSpace(rate)
+			break
+		}
+	}
+	if canonical == "" {
 		return nil, fmt.Errorf("该接口不支持切换至速率 %s（支持范围: %s）", newRate, strings.Join(supported, "/"))
 	}
-
-	res := &model.SwitchInterfaceRateResult{
-		Updated:  true,
-		Warnings: []string{},
+	newRate = canonical
+	if s.devCenter == nil {
+		return nil, fmt.Errorf("无法校验接口切速率能力：设备规格服务不可用")
 	}
-
-	if occupied.Valid && strings.TrimSpace(occupied.String) != "" && newRate != curRate {
-		linkID := strings.TrimSpace(occupied.String)
-		links, lErr := queryEnrichedLinks(pdb, "l.id = ?", []any{linkID})
-		linkSummary := linkID
-		if lErr == nil && len(links) > 0 {
-			l := links[0]
-			linkSummary = fmt.Sprintf("%s(%s) ↔ %s(%s)", l.SrcHostname, l.SrcPortName, l.DstHostname, l.DstPortName)
-		}
-		if !confirmLinked {
-			return nil, &ErrLinkedPortRateSwitch{
-				AffectedLinkID:      linkID,
-				AffectedLinkSummary: linkSummary,
-				Message:             fmt.Sprintf("接口 [%s] 已被物理连线 [%s] 占用，确认切换速率为 %s 并同步复核模块/对端速率吗？", portName, linkSummary, newRate),
-			}
-		}
-		res.AffectedLinkID = linkID
-		res.AffectedLinkSummary = linkSummary
-	}
-
-	if _, err := pdb.Exec(`UPDATE device_interfaces SET port_rate = ? WHERE id = ?`, newRate, interfaceID); err != nil {
+	specs, err := s.devCenter.GetInterfaceTypeMap()
+	if err != nil {
 		return nil, err
 	}
-
-	// Re-validate attached link after rate switch so user receives immediate mismatch warnings
-	if res.AffectedLinkID != "" {
-		links, lErr := queryEnrichedLinks(pdb, "l.id = ?", []any{res.AffectedLinkID})
-		if lErr == nil && len(links) > 0 {
-			l := links[0]
-			var opticMap map[string]model.OpticModuleDict
-			var fiberMap map[string]model.FiberTypeDict
-			dictOK := s.devCenter == nil // no devCenter means the whole path is already degraded; keep legacy behaviour
-			if s.devCenter != nil {
-				var dictErr error
-				opticMap, fiberMap, dictErr = s.devCenter.GetMediaDicts()
-				dictOK = dictErr == nil
-				if dictErr != nil {
-					res.Warnings = append(res.Warnings, "光模块/光纤字典加载失败，已跳过速率切换后的介质复核，请稍后手动执行自检: "+dictErr.Error())
-					logger.Warn("device_svc", "SwitchInterfaceRate re-validate skipped, media dict load failed: %v", dictErr)
-				}
+	group := model.PortGroupDef{InterfaceSpecCode: specCode, Connector: connector, DefaultRate: newRate, SupportedRates: supported}
+	if strings.TrimSpace(specCode) != "" {
+		if err := model.NormalizePortGroupSpec(&group, specs); err != nil {
+			return nil, fmt.Errorf("接口 [%s] 能力与字典不符: %w", portName, err)
+		}
+	} else {
+		// Historical ports may omit a spec code, but their explicit capabilities
+		// still need a matching registered connector and rate set.
+		proven := false
+		for code, spec := range specs {
+			if strings.TrimSpace(connector) == "" || !strings.EqualFold(strings.TrimSpace(connector), strings.TrimSpace(spec.Connector)) {
+				continue
 			}
-			if dictOK {
-				valRes := ValidateLinkMedia(LinkMediaContext{
-					SrcHostname:       l.SrcHostname,
-					SrcPortName:       l.SrcPortName,
-					SrcConnector:      l.SrcConnector,
-					SrcPortRate:       l.SrcPortRate,
-					SrcSupportedRates: l.SrcSupportedRates,
-					DstHostname:       l.DstHostname,
-					DstPortName:       l.DstPortName,
-					DstConnector:      l.DstConnector,
-					DstPortRate:       l.DstPortRate,
-					DstSupportedRates: l.DstSupportedRates,
-					PartCategory:      l.PartCategory,
-					SrcOpticType:      l.SrcOpticType,
-					DstOpticType:      l.DstOpticType,
-					FiberType:         l.FiberType,
-					SpaceType:         l.SpaceType,
-				}, opticMap, fiberMap)
-				res.Warnings = append(res.Warnings, valRes.Errors...)
-				res.Warnings = append(res.Warnings, valRes.Warnings...)
-			}
-			if !strings.EqualFold(l.SrcPortRate, l.DstPortRate) && l.SrcPortRate != "" && l.DstPortRate != "" {
-				res.Warnings = append(res.Warnings, fmt.Sprintf("当前连线两端端口速率不一致 (%s ↔ %s)，请记得同步调整对端或模块型号", l.SrcPortRate, l.DstPortRate))
+			candidate := group
+			candidate.InterfaceSpecCode = code
+			if model.NormalizePortGroupSpec(&candidate, specs) == nil {
+				proven = true
+				break
 			}
 		}
+		if !proven {
+			return nil, fmt.Errorf("接口 [%s] 缺少有效的封装和速率能力证明", portName)
+		}
 	}
-
+	res := &model.SwitchInterfaceRateResult{Updated: true, Warnings: []string{}}
+	changed := newRate != curRate
+	if occupied.Valid && strings.TrimSpace(occupied.String) != "" && changed {
+		linkID := strings.TrimSpace(occupied.String)
+		links, err := queryEnrichedLinks(tx, "l.id = ?", []any{linkID})
+		if err != nil {
+			return nil, err
+		}
+		if len(links) != 1 {
+			return nil, fmt.Errorf("接口 [%s] 占用连线 [%s] 不存在", portName, linkID)
+		}
+		link := links[0]
+		summary := fmt.Sprintf("%s(%s) ↔ %s(%s)", link.SrcHostname, link.SrcPortName, link.DstHostname, link.DstPortName)
+		if !confirmLinked {
+			return nil, &ErrLinkedPortRateSwitch{AffectedLinkID: linkID, AffectedLinkSummary: summary, Message: fmt.Sprintf("接口 [%s] 已被物理连线 [%s] 占用，确认切换速率为 %s 并同步复核模块/对端速率吗？", portName, summary, newRate)}
+		}
+		res.AffectedLinkID, res.AffectedLinkSummary = linkID, summary
+	}
+	if _, err := tx.Exec("UPDATE device_interfaces SET port_rate=? WHERE id=?", newRate, interfaceID); err != nil {
+		return nil, err
+	}
+	if res.AffectedLinkID != "" {
+		links, err := queryEnrichedLinks(tx, "l.id = ?", []any{res.AffectedLinkID})
+		if err != nil {
+			return nil, err
+		}
+		if len(links) != 1 {
+			return nil, fmt.Errorf("连线 [%s] 不存在", res.AffectedLinkID)
+		}
+		var optics map[string]model.OpticModuleDict
+		var fibers map[string]model.FiberTypeDict
+		if s.devCenter != nil {
+			optics, fibers, err = s.devCenter.GetMediaDicts()
+			if err != nil {
+				return nil, err
+			}
+		}
+		link := links[0]
+		validation := ValidateLinkMedia(LinkMediaContextFromProjectLink(link), optics, fibers)
+		res.Warnings = append(res.Warnings, validation.Errors...)
+		res.Warnings = append(res.Warnings, validation.Warnings...)
+		if !strings.EqualFold(link.SrcPortRate, link.DstPortRate) && link.SrcPortRate != "" && link.DstPortRate != "" {
+			res.Warnings = append(res.Warnings, fmt.Sprintf("当前连线两端端口速率不一致 (%s ↔ %s)，请记得同步调整对端或模块型号", link.SrcPortRate, link.DstPortRate))
+		}
+		if err := StoreLinkMediaConfirmationTx(tx, link.ID, nil); err != nil {
+			return nil, err
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
 	return res, nil
 }
 
@@ -1456,35 +1680,54 @@ func normalizeOptionalHexColor(raw string) (string, error) {
 	return strings.ToLower(c), nil
 }
 
-// BatchUpdateDeviceColors sets or clears canvas_color across multiple selected devices atomically.
+// BatchUpdateDeviceColors preserves the original error-only API for Go callers.
 func (s *DeviceService) BatchUpdateDeviceColors(projectID string, deviceIDs []string, color string) error {
+	_, err := s.BatchUpdateDeviceColorsDetailed(projectID, deviceIDs, color)
+	return err
+}
+
+// BatchUpdateDeviceColorsDetailed sets/clears colors atomically and reports unique existing targets.
+func (s *DeviceService) BatchUpdateDeviceColorsDetailed(projectID string, deviceIDs []string, color string) (int, error) {
 	if len(deviceIDs) == 0 {
-		return nil
+		return 0, nil
 	}
+	for _, id := range deviceIDs {
+		if strings.TrimSpace(id) == "" {
+			return 0, fmt.Errorf("设备 ID 不能为空")
+		}
+	}
+	ids := dedupNonEmptyIDs(deviceIDs)
 	normColor, err := normalizeOptionalHexColor(color)
 	if err != nil {
-		return err
+		return 0, err
 	}
 	pdb, err := s.projMgr.GetProjectDB(projectID)
 	if err != nil {
-		return err
+		return 0, err
 	}
 	tx, err := pdb.Begin()
 	if err != nil {
-		return err
+		return 0, err
 	}
 	defer func() { _ = tx.Rollback() }()
-
 	now := time.Now().Format("2006-01-02 15:04:05")
-	for _, id := range deviceIDs {
-		if strings.TrimSpace(id) == "" {
-			continue
+	for _, id := range ids {
+		res, err := tx.Exec(`UPDATE project_devices SET canvas_color = ?, updated_at = ? WHERE id = ?`, normColor, now, id)
+		if err != nil {
+			return 0, err
 		}
-		if _, err := tx.Exec(`UPDATE project_devices SET canvas_color = ?, updated_at = ? WHERE id = ?`, normColor, now, id); err != nil {
-			return err
+		n, err := res.RowsAffected()
+		if err != nil {
+			return 0, err
+		}
+		if n != 1 {
+			return 0, fmt.Errorf("设备 [%s] 不存在或已被删除", id)
 		}
 	}
-	return tx.Commit()
+	if err := tx.Commit(); err != nil {
+		return 0, err
+	}
+	return len(ids), nil
 }
 
 func (s *DeviceService) loadDevicesByIDs(projectID string, ids []string) ([]model.ProjectDevice, error) {
@@ -1514,6 +1757,13 @@ func cloneSingleDeviceInTx(
 	canvasX, canvasY float64,
 	now string,
 ) (string, error) {
+	var duplicates int
+	if err := tx.QueryRow(`SELECT COUNT(*) FROM project_devices WHERE LOWER(TRIM(hostname)) = LOWER(?)`, newHost).Scan(&duplicates); err != nil {
+		return "", err
+	}
+	if duplicates > 0 {
+		return "", fmt.Errorf("设备名称 [%s] 已存在", newHost)
+	}
 	devID := "dev_" + strings.ReplaceAll(uuid.NewString()[:12], "-", "")
 	_, err := tx.Exec(`
 		INSERT INTO project_devices (
@@ -1562,65 +1812,133 @@ func cloneSingleDeviceInTx(
 	return devID, nil
 }
 
-// CloneDevice duplicates an existing device (including chassis cards & expanded ports, excluding occupied links and U-slot to avoid conflicts).
-func (s *DeviceService) CloneDevice(projectID, sourceDeviceID string, offsetX, offsetY float64) (*model.ProjectDevice, error) {
-	src, err := s.GetDevice(projectID, sourceDeviceID)
+func (s *DeviceService) loadCloneSourceTx(tx *sql.Tx, deviceID string) (*model.ProjectDevice, error) {
+	var d model.ProjectDevice
+	var ready, onCanvas int
+	err := tx.QueryRow(`SELECT id, hostname, template_id, template_snapshot_json, vendor, category, form_factor, model,
+		role, tier, status, region, room, cabinet, u_height, power_w, weight_kg, chassis_ready, on_canvas, canvas_x, canvas_y, canvas_color, remark
+		FROM project_devices WHERE id = ?`, deviceID).Scan(
+		&d.ID, &d.Hostname, &d.TemplateID, &d.TemplateSnapshotJSON, &d.Vendor, &d.Category, &d.FormFactor, &d.Model,
+		&d.Role, &d.Tier, &d.Status, &d.Region, &d.Room, &d.Cabinet, &d.UHeight, &d.PowerW, &d.WeightKg,
+		&ready, &onCanvas, &d.CanvasX, &d.CanvasY, &d.CanvasColor, &d.Remark)
+	if err == sql.ErrNoRows {
+		return nil, fmt.Errorf("所选设备 [%s] 不存在或已被删除", deviceID)
+	}
 	if err != nil {
 		return nil, err
 	}
+	d.ChassisReady, d.OnCanvas = ready == 1, onCanvas == 1
+	if s.devCenter == nil {
+		return nil, fmt.Errorf("无法校验源设备快照：设备规格服务不可用")
+	}
+	var snapshot model.DeviceTemplate
+	var rawSnapshot map[string]json.RawMessage
+	if !strings.HasPrefix(strings.TrimSpace(d.TemplateSnapshotJSON), "{") {
+		return nil, fmt.Errorf("源设备 [%s] 模板快照必须为 JSON 对象", d.Hostname)
+	}
+	if err := json.Unmarshal([]byte(d.TemplateSnapshotJSON), &rawSnapshot); err != nil {
+		return nil, fmt.Errorf("源设备模板快照损坏: %w", err)
+	}
+	if err := json.Unmarshal([]byte(d.TemplateSnapshotJSON), &snapshot); err != nil {
+		return nil, fmt.Errorf("源设备模板快照损坏: %w", err)
+	}
+	snapshot.FormFactor, snapshot.Category = d.FormFactor, d.Category
+	if err := decodeStoredPortGroups(string(rawSnapshot["port_groups"]), &snapshot.PortGroups, d.FormFactor == "chassis" || d.Category == "Accessory"); err != nil {
+		return nil, fmt.Errorf("源设备端口快照损坏: %w", err)
+	}
+	if err := s.devCenter.validateStoredTemplateCapabilities(&snapshot); err != nil {
+		return nil, fmt.Errorf("源设备 [%s] 快照能力无效: %w", d.Hostname, err)
+	}
+	resolvedSnapshot, err := json.Marshal(snapshot)
+	if err != nil {
+		return nil, err
+	}
+	d.TemplateSnapshotJSON = string(resolvedSnapshot)
+	specs, err := s.devCenter.GetInterfaceTypeMap()
+	if err != nil {
+		return nil, err
+	}
+	rows, err := tx.Query(`SELECT slot_no, card_template_id, card_model, port_groups_json FROM device_chassis_cards WHERE device_id = ? ORDER BY slot_no`, deviceID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var card model.DeviceChassisCard
+		var raw string
+		if err := rows.Scan(&card.SlotNo, &card.CardTemplateID, &card.CardModel, &raw); err != nil {
+			return nil, err
+		}
+		if err := decodeStoredPortGroups(raw, &card.PortGroups, false); err != nil {
+			return nil, fmt.Errorf("源设备板卡端口快照无效: %w", err)
+		}
+		if err := enrichAndValidatePortGroups(card.PortGroups, specs, card.SlotNo); err != nil {
+			return nil, fmt.Errorf("源设备板卡 [%s] 快照能力无效: %w", card.CardModel, err)
+		}
+		d.ChassisCards = append(d.ChassisCards, card)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return &d, nil
+}
+
+func loadCloneHostnamesTx(tx *sql.Tx) (map[string]bool, error) {
+	rows, err := tx.Query(`SELECT hostname FROM project_devices`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	names := make(map[string]bool)
+	for rows.Next() {
+		var hostname string
+		if err := rows.Scan(&hostname); err != nil {
+			return nil, err
+		}
+		names[strings.ToLower(strings.TrimSpace(hostname))] = true
+	}
+	return names, rows.Err()
+}
+
+// CloneDevice reads its source and reserves a case-insensitive hostname in the same transaction.
+func (s *DeviceService) CloneDevice(projectID, sourceDeviceID string, offsetX, offsetY float64) (*model.ProjectDevice, error) {
 	pdb, err := s.projMgr.GetProjectDB(projectID)
 	if err != nil {
 		return nil, err
 	}
-
-	var snapJSON string
-	if err := pdb.QueryRow(`SELECT template_snapshot_json FROM project_devices WHERE id = ?`, sourceDeviceID).Scan(&snapJSON); err != nil {
-		return nil, err
-	}
-
-	existingNames := make(map[string]bool)
-	rows, err := pdb.Query(`SELECT hostname FROM project_devices`)
-	if err != nil {
-		return nil, err
-	}
-	for rows.Next() {
-		var h string
-		if rows.Scan(&h) == nil {
-			existingNames[strings.ToLower(strings.TrimSpace(h))] = true
-		}
-	}
-	rows.Close()
-
-	newHost := generateNextCloneHostname(src.Hostname, existingNames)
-	if offsetX == 0 && offsetY == 0 {
-		offsetX = 40
-		offsetY = 40
-	}
-
 	tx, err := pdb.Begin()
 	if err != nil {
 		return nil, err
 	}
 	defer func() { _ = tx.Rollback() }()
-
-	now := time.Now().Format("2006-01-02 15:04:05")
-	devID, err := cloneSingleDeviceInTx(tx, src, snapJSON, newHost, src.ChassisReady, src.CanvasX+offsetX, src.CanvasY+offsetY, now)
+	src, err := s.loadCloneSourceTx(tx, sourceDeviceID)
 	if err != nil {
 		return nil, err
 	}
-
+	names, err := loadCloneHostnamesTx(tx)
+	if err != nil {
+		return nil, err
+	}
+	newHost := generateNextCloneHostname(src.Hostname, names)
+	if offsetX == 0 && offsetY == 0 {
+		offsetX, offsetY = 40, 40
+	}
+	now := time.Now().Format("2006-01-02 15:04:05")
+	id, err := cloneSingleDeviceInTx(tx, src, src.TemplateSnapshotJSON, newHost, src.ChassisReady, src.CanvasX+offsetX, src.CanvasY+offsetY, now)
+	if err != nil {
+		return nil, err
+	}
 	if err := tx.Commit(); err != nil {
 		return nil, err
 	}
-	logger.Info("device_svc", "Cloned device proj=%s src=%s -> id=%s host=%s", projectID, sourceDeviceID, devID, newHost)
-	return s.GetDevice(projectID, devID)
+	logger.Info("device_svc", "Cloned device proj=%s src=%s -> id=%s host=%s", projectID, sourceDeviceID, id, newHost)
+	return s.GetDevice(projectID, id)
 }
 
-// BatchCloneDevices duplicates one or more selected devices in a single atomic transaction,
-// clearing serial numbers, management IPs, and U-slots to avoid physical collisions.
+// BatchCloneDevices atomically clones sources, clearing serial numbers, management IPs, and U-slots.
 func (s *DeviceService) BatchCloneDevices(projectID string, req model.BatchCloneDevicesRequest) (*model.BatchCloneDevicesResult, error) {
-	cleanIDs := dedupNonEmptyIDs(req.DeviceIDs)
-	if len(cleanIDs) == 0 {
+	ids := dedupNonEmptyIDs(req.DeviceIDs)
+	if len(ids) == 0 {
 		return nil, fmt.Errorf("请至少选择 1 台要克隆的设备")
 	}
 	countPer := req.CountPerDevice
@@ -1630,80 +1948,49 @@ func (s *DeviceService) BatchCloneDevices(projectID string, req model.BatchClone
 	if countPer > 20 {
 		return nil, fmt.Errorf("每台设备单次最多克隆 20 份（当前指定 %d 份）", countPer)
 	}
-	if len(cleanIDs)*countPer > 100 {
-		return nil, fmt.Errorf("单次批量克隆总量上限为 100 台（当前 %d 台 × %d 份 = %d 台）", len(cleanIDs), countPer, len(cleanIDs)*countPer)
+	if len(ids)*countPer > 100 {
+		return nil, fmt.Errorf("单次批量克隆总量上限为 100 台（当前 %d 台 × %d 份 = %d 台）", len(ids), countPer, len(ids)*countPer)
 	}
-
-	allDevs, err := s.ListDevices(projectID)
-	if err != nil {
-		return nil, err
-	}
-	devByID := make(map[string]model.ProjectDevice, len(allDevs))
-	existingNames := make(map[string]bool, len(allDevs))
-	for _, d := range allDevs {
-		devByID[d.ID] = d
-		existingNames[strings.ToLower(strings.TrimSpace(d.Hostname))] = true
-	}
-
 	pdb, err := s.projMgr.GetProjectDB(projectID)
 	if err != nil {
 		return nil, err
 	}
-
-	snapByID := make(map[string]string, len(cleanIDs))
-	placeholders := strings.TrimRight(strings.Repeat("?,", len(cleanIDs)), ",")
-	args := make([]any, len(cleanIDs))
-	for i, id := range cleanIDs {
-		if _, ok := devByID[id]; !ok {
-			return nil, fmt.Errorf("所选设备 [%s] 不存在或已被删除", id)
-		}
-		args[i] = id
-	}
-	sRows, err := pdb.Query(fmt.Sprintf(`SELECT id, template_snapshot_json FROM project_devices WHERE id IN (%s)`, placeholders), args...)
-	if err != nil {
-		return nil, err
-	}
-	for sRows.Next() {
-		var id, sj string
-		if sRows.Scan(&id, &sj) == nil {
-			snapByID[id] = sj
-		}
-	}
-	sRows.Close()
-
 	tx, err := pdb.Begin()
 	if err != nil {
 		return nil, err
 	}
 	defer func() { _ = tx.Rollback() }()
-
+	names, err := loadCloneHostnamesTx(tx)
+	if err != nil {
+		return nil, err
+	}
+	createdIDs := make([]string, 0, len(ids)*countPer)
 	now := time.Now().Format("2006-01-02 15:04:05")
-	createdIDs := make([]string, 0, len(cleanIDs)*countPer)
-	for _, srcID := range cleanIDs {
-		src := devByID[srcID]
-		snapJSON := snapByID[srcID]
+	for _, srcID := range ids {
+		src, err := s.loadCloneSourceTx(tx, srcID)
+		if err != nil {
+			return nil, err
+		}
 		for copyIdx := 1; copyIdx <= countPer; copyIdx++ {
-			newHost := generateNextCloneHostname(src.Hostname, existingNames)
-			existingNames[strings.ToLower(newHost)] = true
-			cx := src.CanvasX + float64(40*copyIdx)
-			cy := src.CanvasY + float64(40*copyIdx)
-			newID, cErr := cloneSingleDeviceInTx(tx, &src, snapJSON, newHost, req.PlaceOnCanvas, cx, cy, now)
-			if cErr != nil {
-				return nil, cErr
+			host := generateNextCloneHostname(src.Hostname, names)
+			names[strings.ToLower(host)] = true
+			id, err := cloneSingleDeviceInTx(tx, src, src.TemplateSnapshotJSON, host, req.PlaceOnCanvas,
+				src.CanvasX+float64(40*copyIdx), src.CanvasY+float64(40*copyIdx), now)
+			if err != nil {
+				return nil, err
 			}
-			createdIDs = append(createdIDs, newID)
+			createdIDs = append(createdIDs, id)
 		}
 	}
-
 	if err := tx.Commit(); err != nil {
 		return nil, err
 	}
-	clonedDevs, _ := s.loadDevicesByIDs(projectID, createdIDs)
-	logger.Info("device_svc", "Batch cloned devices proj=%s sources=%d total_cloned=%d", projectID, len(cleanIDs), len(createdIDs))
-	return &model.BatchCloneDevicesResult{
-		ClonedCount: len(createdIDs),
-		Devices:     clonedDevs,
-	}, nil
+	devices, err := s.loadDevicesByIDs(projectID, createdIDs)
+	if err != nil {
+		return nil, err
+	}
+	logger.Info("device_svc", "Batch cloned devices proj=%s sources=%d total_cloned=%d", projectID, len(ids), len(createdIDs))
+	return &model.BatchCloneDevicesResult{ClonedCount: len(createdIDs), Devices: devices}, nil
 }
 
 var trailingDigitsRegex = regexp.MustCompile(`^(.*?)(\d+)$`)
@@ -1730,7 +2017,12 @@ func generateNextCloneHostname(base string, existingLower map[string]bool) strin
 			return cand
 		}
 	}
-	return trimmed + "-" + uuid.NewString()[:4]
+	for {
+		candidate := trimmed + "-" + uuid.NewString()[:8]
+		if !existingLower[strings.ToLower(candidate)] {
+			return candidate
+		}
+	}
 }
 
 // PreviewBatchCreateDevices performs read-only validation on rule-generated device rows against
@@ -1755,7 +2047,10 @@ func (s *DeviceService) PreviewBatchCreateDevices(projectID string, req model.Ba
 		return nil, err
 	}
 
-	defaultRackU := GetProjectDefaultRackU(pdb)
+	defaultRackU, err := GetProjectDefaultRackU(pdb)
+	if err != nil {
+		return nil, err
+	}
 
 	type cabKey struct{ region, room, cabinet string }
 	type occSpan struct {
@@ -1994,7 +2289,7 @@ func (s *DeviceService) BatchCreateDevices(projectID string, req model.BatchCrea
 			return nil, cErr
 		}
 		if hasConflict {
-			return nil, fmt.Errorf("第 %d 条 [%s] %s", idx+1, host, conflictMsg)
+			return nil, &ErrDeviceUConflict{Message: fmt.Sprintf("第 %d 条 [%s] %s", idx+1, host, conflictMsg)}
 		}
 
 		var cx, cy float64
@@ -2076,7 +2371,10 @@ func (s *DeviceService) BatchUpdateDevices(projectID string, req model.BatchUpda
 	defer func() { _ = tx.Rollback() }()
 
 	now := time.Now().Format("2006-01-02 15:04:05")
-	defaultRackU := GetProjectDefaultRackU(tx)
+	defaultRackU, err := GetProjectDefaultRackU(tx)
+	if err != nil {
+		return nil, err
+	}
 	updated := 0
 
 	for _, id := range req.DeviceIDs {
@@ -2152,7 +2450,7 @@ func (s *DeviceService) BatchUpdateDevices(projectID string, req model.BatchUpda
 					if locChanged && req.ClearUStartOnMove {
 						finalUStart = nil
 					} else {
-						return nil, fmt.Errorf("设备 [%s] 批量变更失败：%s", hostname, conflictMsg)
+						return nil, &ErrDeviceUConflict{Message: fmt.Sprintf("设备 [%s] 批量变更失败：%s", hostname, conflictMsg)}
 					}
 				}
 			} else {
@@ -2415,9 +2713,15 @@ func (s *DeviceService) PreviewChangeDeviceTemplate(projectID, deviceID, newTemp
 		return nil, err
 	}
 
+	tx, err := pdb.Begin()
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
 	var hostname, oldModel, oldForm string
 	var oldUHeight int
-	err = pdb.QueryRow(`SELECT hostname, model, form_factor, u_height FROM project_devices WHERE id = ?`, deviceID).
+	err = tx.QueryRow(`SELECT hostname, model, form_factor, u_height FROM project_devices WHERE id = ?`, deviceID).
 		Scan(&hostname, &oldModel, &oldForm, &oldUHeight)
 	if err == sql.ErrNoRows {
 		return nil, fmt.Errorf("设备不存在")
@@ -2436,7 +2740,7 @@ func (s *DeviceService) PreviewChangeDeviceTemplate(projectID, deviceID, newTemp
 		aliases, _ = s.devCenter.ListPortAliases()
 	}
 
-	occList, err := loadOccupiedInterfacesForDevice(pdb, deviceID)
+	occList, err := loadOccupiedInterfacesForDevice(tx, deviceID)
 	if err != nil {
 		return nil, err
 	}
@@ -2465,6 +2769,29 @@ func (s *DeviceService) PreviewChangeDeviceTemplate(projectID, deviceID, newTemp
 		warnings = append(warnings, fmt.Sprintf("目标模板默认高度 (%dU) 与当前设备高度 (%dU) 不同，可选择是否同步更新。", tpl.UHeight, oldUHeight))
 	}
 
+	var opticMap map[string]model.OpticModuleDict
+	var fiberMap map[string]model.FiberTypeDict
+	if s.devCenter != nil {
+		opticMap, fiberMap, err = s.devCenter.GetMediaDicts()
+		if err != nil {
+			return nil, fmt.Errorf("加载换型介质校验字典失败: %w", err)
+		}
+	}
+	proposed := make(map[string]ExpandedPortItem, len(matched))
+	for _, mapping := range matched {
+		for _, port := range targetPorts {
+			if port.PortName == mapping.NewPortName {
+				proposed[mapping.OldInterfaceID] = port
+				break
+			}
+		}
+	}
+	mediaWarnings, mediaErr := validateDeviceTemplateLinksTx(tx, deviceID, opticMap, fiberMap, proposed)
+	warnings = append(warnings, mediaWarnings...)
+	if mediaErr != nil {
+		warnings = append(warnings, mediaErr.Error())
+	}
+
 	return &model.ChangeTemplatePreview{
 		DeviceID:             deviceID,
 		Hostname:             hostname,
@@ -2474,7 +2801,7 @@ func (s *DeviceService) PreviewChangeDeviceTemplate(projectID, deviceID, newTemp
 		NewModel:             tpl.Model,
 		NewUHeight:           tpl.UHeight,
 		TargetIsChassis:      tpl.FormFactor == "chassis",
-		CanMigrateSafely:     len(unmatched) == 0,
+		CanMigrateSafely:     len(unmatched) == 0 && mediaErr == nil,
 		MatchedMappings:      matched,
 		UnmatchedLinks:       unmatched,
 		AvailableTargetPorts: avail,
@@ -2493,10 +2820,24 @@ func (s *DeviceService) ChangeDeviceTemplate(projectID, deviceID string, req mod
 		return nil, err
 	}
 
+	var opticMap map[string]model.OpticModuleDict
+	var fiberMap map[string]model.FiberTypeDict
+	if s.devCenter != nil {
+		opticMap, fiberMap, err = s.devCenter.GetMediaDicts()
+		if err != nil {
+			return nil, fmt.Errorf("加载换型介质校验字典失败: %w", err)
+		}
+	}
+	tx, err := pdb.Begin()
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
 	var hostname, region, room, cabinet string
 	var uStartSQL sql.NullInt64
 	var oldUHeight, curOnCanvas int
-	err = pdb.QueryRow(`
+	err = tx.QueryRow(`
 		SELECT hostname, region, room, cabinet, u_start, u_height, on_canvas
 		FROM project_devices WHERE id = ?
 	`, deviceID).Scan(&hostname, &region, &room, &cabinet, &uStartSQL, &oldUHeight, &curOnCanvas)
@@ -2531,7 +2872,7 @@ func (s *DeviceService) ChangeDeviceTemplate(projectID, deviceID string, req mod
 		aliases, _ = s.devCenter.ListPortAliases()
 	}
 
-	occList, err := loadOccupiedInterfacesForDevice(pdb, deviceID)
+	occList, err := loadOccupiedInterfacesForDevice(tx, deviceID)
 	if err != nil {
 		return nil, err
 	}
@@ -2574,19 +2915,13 @@ func (s *DeviceService) ChangeDeviceTemplate(projectID, deviceID string, req mod
 		return nil, fmt.Errorf("有 %d 条已占用连线在新模板中没有对应端口，请手动指定映射或勾选“删除无法映射的连线（将移入回收站）”", len(autoUnmatched))
 	}
 
-	tx, err := pdb.Begin()
-	if err != nil {
-		return nil, err
-	}
-	defer func() { _ = tx.Rollback() }()
-
 	if finalUHeight != oldUHeight {
 		hasConflict, conflictMsg, cErr := EnsureCabinetAndValidateUTx(tx, deviceID, region, room, cabinet, uStart, finalUHeight)
 		if cErr != nil {
 			return nil, cErr
 		}
 		if hasConflict {
-			return nil, fmt.Errorf("更换模板更新 U 高失败：%s", conflictMsg)
+			return nil, &ErrDeviceUConflict{Message: "更换模板更新 U 高失败：" + conflictMsg}
 		}
 	}
 
@@ -2618,9 +2953,15 @@ func (s *DeviceService) ChangeDeviceTemplate(projectID, deviceID string, req mod
 	var oldIfIDs []string
 	for oldIDRows.Next() {
 		var oid string
-		if oldIDRows.Scan(&oid) == nil {
-			oldIfIDs = append(oldIfIDs, oid)
+		if err := oldIDRows.Scan(&oid); err != nil {
+			oldIDRows.Close()
+			return nil, err
 		}
+		oldIfIDs = append(oldIfIDs, oid)
+	}
+	if err := oldIDRows.Err(); err != nil {
+		oldIDRows.Close()
+		return nil, err
 	}
 	oldIDRows.Close()
 
@@ -2658,7 +2999,7 @@ func (s *DeviceService) ChangeDeviceTemplate(projectID, deviceID string, req mod
 
 	// Re-point surviving occupied links to new interface IDs
 	migratedCount := 0
-	var migratedLinkIDs []string
+	migratedLinkIDs := make(map[string]bool)
 	for _, occ := range occList {
 		if deletedLinkIDs[occ.linkID] {
 			continue
@@ -2683,12 +3024,14 @@ func (s *DeviceService) ChangeDeviceTemplate(projectID, deviceID string, req mod
 		if _, err := tx.Exec(`UPDATE device_interfaces SET occupied_link_id = ? WHERE id = ?`, occ.linkID, newIfID); err != nil {
 			return nil, err
 		}
-		migratedLinkIDs = append(migratedLinkIDs, occ.linkID)
-		migratedCount++
+		if !migratedLinkIDs[occ.linkID] {
+			migratedCount++
+		}
+		migratedLinkIDs[occ.linkID] = true
 	}
 
 	// Delete old interface rows cleanly
-	for _, oid := range oldIDRowsSlice(oldIfIDs) {
+	for _, oid := range oldIfIDs {
 		if _, err := tx.Exec(`DELETE FROM device_interfaces WHERE id = ?`, oid); err != nil {
 			return nil, err
 		}
@@ -2713,54 +3056,12 @@ func (s *DeviceService) ChangeDeviceTemplate(projectID, deviceID string, req mod
 		return nil, err
 	}
 
-	if err := tx.Commit(); err != nil {
+	warnings, err := validateDeviceTemplateLinksTx(tx, deviceID, opticMap, fiberMap, nil)
+	if err != nil {
 		return nil, err
 	}
-
-	// Re-validate migrated links against media dict
-	var warnings []string
-	if len(migratedLinkIDs) > 0 {
-		var opticMap map[string]model.OpticModuleDict
-		var fiberMap map[string]model.FiberTypeDict
-		dictOK := s.devCenter == nil
-		if s.devCenter != nil {
-			var dictErr error
-			opticMap, fiberMap, dictErr = s.devCenter.GetMediaDicts()
-			dictOK = dictErr == nil
-			if dictErr != nil {
-				warnings = append(warnings, "光模块/光纤字典加载失败，已跳过模板迁移后的介质复核，请稍后手动执行自检: "+dictErr.Error())
-				logger.Warn("device_svc", "ChangeDeviceTemplate re-validate skipped, media dict load failed: %v", dictErr)
-			}
-		}
-		if dictOK {
-			for _, lid := range migratedLinkIDs {
-				ls, lErr := queryEnrichedLinks(pdb, "l.id = ?", []any{lid})
-				if lErr != nil || len(ls) == 0 {
-					continue
-				}
-				l := ls[0]
-				vr := ValidateLinkMedia(LinkMediaContext{
-					SrcHostname:       l.SrcHostname,
-					SrcPortName:       l.SrcPortName,
-					SrcConnector:      l.SrcConnector,
-					SrcPortRate:       l.SrcPortRate,
-					SrcSupportedRates: l.SrcSupportedRates,
-					DstHostname:       l.DstHostname,
-					DstPortName:       l.DstPortName,
-					DstConnector:      l.DstConnector,
-					DstPortRate:       l.DstPortRate,
-					DstSupportedRates: l.DstSupportedRates,
-					PartCategory:      l.PartCategory,
-					SrcOpticType:      l.SrcOpticType,
-					DstOpticType:      l.DstOpticType,
-					FiberType:         l.FiberType,
-					SpaceType:         l.SpaceType,
-				}, opticMap, fiberMap)
-				for _, e := range vr.Errors {
-					warnings = append(warnings, fmt.Sprintf("[%s:%s ↔ %s:%s] %s", l.SrcHostname, l.SrcPortName, l.DstHostname, l.DstPortName, e))
-				}
-			}
-		}
+	if err := tx.Commit(); err != nil {
+		return nil, err
 	}
 
 	dev, err := s.GetDevice(projectID, deviceID)
@@ -2777,11 +3078,74 @@ func (s *DeviceService) ChangeDeviceTemplate(projectID, deviceID string, req mod
 	}, nil
 }
 
-func oldIDRowsSlice(ids []string) []string {
-	return ids
+// validateDeviceTemplateLinksTx checks final endpoints, or proposed ports in a read-only preview.
+// A nil proposal applies negotiated rates inside the caller's model-change transaction.
+func validateDeviceTemplateLinksTx(tx *sql.Tx, deviceID string, optics map[string]model.OpticModuleDict, fibers map[string]model.FiberTypeDict, proposed map[string]ExpandedPortItem) ([]string, error) {
+	links, err := queryEnrichedLinks(tx, "l.src_device_id = ? OR l.dst_device_id = ?", []any{deviceID, deviceID})
+	if err != nil {
+		return nil, err
+	}
+	warnings := []string{}
+	for _, link := range links {
+		src, err := inspectInterfaceTx(tx, link.SrcInterfaceID)
+		if err != nil {
+			return nil, err
+		}
+		dst, err := inspectInterfaceTx(tx, link.DstInterfaceID)
+		if err != nil {
+			return nil, err
+		}
+		applyProposed := func(info *inspectedInterface, interfaceID string) {
+			if port, ok := proposed[interfaceID]; ok {
+				info.portName, info.connector, info.portRate = port.PortName, port.Connector, port.PortRate
+				info.supportedRates, info.portRole = port.SupportedRates, port.PortRole
+			}
+		}
+		applyProposed(&src, link.SrcInterfaceID)
+		applyProposed(&dst, link.DstInterfaceID)
+		effSrc, effDst, targetSrc, targetDst, warning, rateError := NegotiatePortRates(
+			src.hostname, src.portName, src.portRate, src.supportedRates,
+			dst.hostname, dst.portName, dst.portRate, dst.supportedRates)
+		if rateError != "" {
+			return nil, fmt.Errorf("更换模板速率校验失败：%s", rateError)
+		}
+		validation := ValidateLinkMedia(LinkMediaContext{
+			SrcHostname: src.hostname, SrcPortName: src.portName, SrcConnector: src.connector,
+			SrcPortRate: effSrc, SrcSupportedRates: src.supportedRates, SrcPortRole: src.portRole,
+			DstHostname: dst.hostname, DstPortName: dst.portName, DstConnector: dst.connector,
+			DstPortRate: effDst, DstSupportedRates: dst.supportedRates, DstPortRole: dst.portRole,
+			PartCategory: link.PartCategory, SrcOpticType: link.SrcOpticType, DstOpticType: link.DstOpticType,
+			FiberType: link.FiberType, SpaceType: link.SpaceType,
+		}, optics, fibers)
+		if len(validation.Errors) > 0 {
+			return nil, fmt.Errorf("更换模板介质校验失败 [%s:%s ↔ %s:%s]：%s", src.hostname, src.portName, dst.hostname, dst.portName, strings.Join(validation.Errors, "；"))
+		}
+		if proposed == nil && targetSrc != "" {
+			if _, err := tx.Exec(`UPDATE device_interfaces SET port_rate=? WHERE id=?`, targetSrc, link.SrcInterfaceID); err != nil {
+				return nil, err
+			}
+		}
+		if proposed == nil && targetDst != "" {
+			if _, err := tx.Exec(`UPDATE device_interfaces SET port_rate=? WHERE id=?`, targetDst, link.DstInterfaceID); err != nil {
+				return nil, err
+			}
+		}
+		if warning != "" {
+			warnings = append(warnings, warning)
+		}
+		warnings = append(warnings, validation.Warnings...)
+		if proposed == nil {
+			if _, err := tx.Exec(`UPDATE project_links SET updated_at=? WHERE id=?`, time.Now().Format("2006-01-02 15:04:05"), link.ID); err != nil {
+				return nil, err
+			}
+		}
+	}
+	return warnings, nil
 }
 
-func loadOccupiedInterfacesForDevice(pdb *sql.DB, deviceID string) ([]occupiedIfMigrationInfo, error) {
+func loadOccupiedInterfacesForDevice(pdb interface {
+	Query(string, ...any) (*sql.Rows, error)
+}, deviceID string) ([]occupiedIfMigrationInfo, error) {
 	rows, err := pdb.Query(`
 		SELECT i.id, i.port_name, i.port_rate, i.connector, i.port_role, i.port_index,
 		       l.id,
@@ -2956,7 +3320,7 @@ func (s *DeviceService) MoveDeviceRackSlot(projectID, deviceID string, req model
 		return nil, err
 	}
 	if hasConflict {
-		return nil, fmt.Errorf("%s", conflictMsg)
+		return nil, &ErrDeviceUConflict{Message: conflictMsg}
 	}
 
 	now := time.Now().Format("2006-01-02 15:04:05")

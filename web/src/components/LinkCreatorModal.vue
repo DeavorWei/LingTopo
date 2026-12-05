@@ -1,11 +1,11 @@
 <template>
   <n-modal
-    :show="modelValue"
+    :show="modelValue && !!linkSession"
     preset="card"
     :title="editLink ? '编辑物理端口连线' : showPortSelectors ? '创建物理端口连线' : '填写物理连线信息'"
     :style="{ width: showPortSelectors ? 'min(1160px, 94vw)' : 'min(820px, 90vw)' }"
     :mask-closable="false"
-    @update:show="$emit('update:modelValue', $event)"
+    @update:show="closeLinkSession"
   >
     <div class="link-modal-body">
       <!-- Compact Pre-Selected Endpoint Summary (when ports already picked on canvas) -->
@@ -319,7 +319,7 @@
 </template>
 
 <script setup lang="ts">
-import { ref, reactive, computed, watch } from 'vue'
+import { ref, reactive, computed, shallowRef, watch } from 'vue'
 import {
   NModal,
   NButton,
@@ -332,11 +332,12 @@ import {
   NForm,
   NFormItemGi,
   NGrid,
+  NGi,
   useMessage,
   useDialog
 } from 'naive-ui'
 import { ArrowLeftRight } from 'lucide-vue-next'
-import { useWorkspaceStore } from '@/stores/workspace'
+import { useWorkspaceStore, type WorkspaceProjectContext } from '@/stores/workspace'
 import { api } from '@/api/client'
 import type { AllowedPartOption, DeviceInterface, LinkUsageType, ProjectLink } from '@/types/models'
 
@@ -357,6 +358,34 @@ const emit = defineEmits<{
 const store = useWorkspaceStore()
 const message = useMessage()
 const dialog = useDialog()
+
+interface LinkSession {
+  context: WorkspaceProjectContext
+  project: NonNullable<typeof store.currentProject>
+  editLink: ProjectLink | null
+  generation: number
+}
+const linkSession = shallowRef<LinkSession | null>(null)
+let modalGeneration = 0
+let srcLoadSequence = 0
+let dstLoadSequence = 0
+let submitSequence = 0
+
+function ownsLinkSession(session: LinkSession): boolean {
+  return linkSession.value === session && session.generation === modalGeneration && props.modelValue &&
+    store.currentProject === session.project && store.isProjectContextCurrent(session.context) &&
+    (props.editLink || null) === session.editLink
+}
+
+function closeLinkSession() {
+  linkSession.value = null
+  ++modalGeneration
+  ++srcLoadSequence
+  ++dstLoadSequence
+  ++submitSequence
+  saving.value = false
+  emit('update:modelValue', false)
+}
 
 const saving = ref(false)
 const showPortSelectors = ref(true)
@@ -699,18 +728,14 @@ function applySuggestedTrunk() {
   form.link_group = suggestedEthTrunk.value
 }
 
-function saveLastLinkParts(parsedLength: number | null) {
+function saveLastLinkParts(parsedLength: number | null, parts: Pick<typeof form, 'part_category' | 'src_optic_type' | 'dst_optic_type' | 'fiber_type' | 'link_usage'>) {
   if (typeof window === 'undefined') return
   try {
     window.localStorage.setItem(
       LAST_PARTS_KEY,
       JSON.stringify({
-        part_category: form.part_category,
-        src_optic_type: form.src_optic_type,
-        dst_optic_type: form.dst_optic_type,
-        fiber_type: form.fiber_type,
-        cable_length: parsedLength,
-        link_usage: form.link_usage
+        ...parts,
+        cable_length: parsedLength
       })
     )
   } catch {
@@ -815,19 +840,31 @@ async function onDstDeviceSelectChange() {
 }
 
 async function loadSrcInterfaces() {
-  if (!store.currentProject || !srcDeviceId.value) {
-    srcPorts.value = []
-    return
+  const sequence = ++srcLoadSequence
+  const session = linkSession.value
+  const deviceId = srcDeviceId.value
+  srcPorts.value = []
+  if (!session || !ownsLinkSession(session) || !deviceId) return
+  try {
+    const rows = await api.listDeviceInterfaces(session.context.projectId, deviceId)
+    if (ownsLinkSession(session) && sequence === srcLoadSequence && srcDeviceId.value === deviceId) srcPorts.value = rows
+  } catch (error: any) {
+    if (ownsLinkSession(session) && sequence === srcLoadSequence) message.error(error.message)
   }
-  srcPorts.value = await api.listDeviceInterfaces(store.currentProject.id, srcDeviceId.value)
 }
 
 async function loadDstInterfaces() {
-  if (!store.currentProject || !dstDeviceId.value) {
-    dstPorts.value = []
-    return
+  const sequence = ++dstLoadSequence
+  const session = linkSession.value
+  const deviceId = dstDeviceId.value
+  dstPorts.value = []
+  if (!session || !ownsLinkSession(session) || !deviceId) return
+  try {
+    const rows = await api.listDeviceInterfaces(session.context.projectId, deviceId)
+    if (ownsLinkSession(session) && sequence === dstLoadSequence && dstDeviceId.value === deviceId) dstPorts.value = rows
+  } catch (error: any) {
+    if (ownsLinkSession(session) && sequence === dstLoadSequence) message.error(error.message)
   }
-  dstPorts.value = await api.listDeviceInterfaces(store.currentProject.id, dstDeviceId.value)
 }
 
 async function handleSwitchPortRate(p: DeviceInterface, rate: string) {
@@ -866,9 +903,22 @@ async function handleSwitchPortRate(p: DeviceInterface, rate: string) {
 }
 
 watch(
-  () => props.modelValue,
-  async (visible) => {
-    if (!visible || !store.currentProject) return
+  [() => props.modelValue, () => props.editLink],
+  async ([visible, editLink]) => {
+    linkSession.value = null
+    ++modalGeneration
+    ++srcLoadSequence
+    ++dstLoadSequence
+    ++submitSequence
+    saving.value = false
+    if (!visible) return
+    const context = store.captureProjectContext()
+    const project = store.currentProject
+    if (!context || !project) { closeLinkSession(); return }
+    const session: LinkSession = { context, project, editLink: editLink || null, generation: modalGeneration }
+    linkSession.value = session
+    selectedSrcPortIds.value = []
+    selectedDstPortIds.value = []
     srcPortKeyword.value = ''
     dstPortKeyword.value = ''
 
@@ -878,6 +928,7 @@ watch(
       srcDeviceId.value = lnk.src_device_id
       dstDeviceId.value = lnk.dst_device_id
       await Promise.all([loadSrcInterfaces(), loadDstInterfaces()])
+      if (!ownsLinkSession(session) || srcDeviceId.value !== lnk.src_device_id || dstDeviceId.value !== lnk.dst_device_id) return
       selectedSrcPortIds.value = [lnk.src_interface_id]
       selectedDstPortIds.value = [lnk.dst_interface_id]
       form.part_category = lnk.part_category
@@ -894,7 +945,10 @@ watch(
     } else {
       srcDeviceId.value = props.initialSrcDeviceId || store.devices[0]?.id || ''
       dstDeviceId.value = props.initialDstDeviceId || store.devices[1]?.id || store.devices[0]?.id || ''
+      const initialSrc = srcDeviceId.value
+      const initialDst = dstDeviceId.value
       await Promise.all([loadSrcInterfaces(), loadDstInterfaces()])
+      if (!ownsLinkSession(session) || srcDeviceId.value !== initialSrc || dstDeviceId.value !== initialDst) return
       if (props.initialSrcInterfaceId && props.initialDstInterfaceId) {
         selectedSrcPortIds.value = [props.initialSrcInterfaceId]
         selectedDstPortIds.value = [props.initialDstInterfaceId]
@@ -911,11 +965,26 @@ watch(
       selectedPartIdx.value = 0
       applyPartOption()
     }
-  }
+  },
+  { immediate: true, flush: 'sync' }
 )
 
+watch(
+  [() => store.projectEpoch, () => store.currentProject?.id, () => store.loadingProject],
+  () => { const session = linkSession.value; if (session && !ownsLinkSession(session)) closeLinkSession() },
+  { flush: 'sync' }
+)
+
+function linkFormSignature(): string {
+  return JSON.stringify([srcDeviceId.value, dstDeviceId.value, selectedSrcPortIds.value, selectedDstPortIds.value,
+    form, cableLengthInput.value, crossOrderPair.value])
+}
+let formRevision = 0
+watch(linkFormSignature, () => { ++formRevision }, { flush: 'sync' })
+
 async function submitLinks() {
-  if (!store.currentProject) return
+  const session = linkSession.value
+  if (!session || !ownsLinkSession(session) || saving.value) return
   if (selectedSrcPortIds.value.length === 0 || selectedDstPortIds.value.length === 0) {
     message.warning('请在左右两侧选择源端口与目的端口')
     return
@@ -951,71 +1020,79 @@ async function submitLinks() {
     parsedLength = n
   }
 
-  await executeSubmitLinks(parsedLength, false)
+  const destinationIds = crossOrderPair.value ? [...selectedDstPortIds.value].reverse() : [...selectedDstPortIds.value]
+  const batch = selectedSrcPortIds.value.map((srcId, index) => ({
+    src_device_id: srcDeviceId.value,
+    src_interface_id: srcId,
+    dst_device_id: dstDeviceId.value,
+    dst_interface_id: destinationIds[index],
+    part_category: form.part_category,
+    src_optic_type: needsStandaloneOptic.value ? form.src_optic_type : '',
+    dst_optic_type: needsStandaloneOptic.value ? form.dst_optic_type : '',
+    fiber_type: form.fiber_type,
+    cable_length: parsedLength,
+    link_group: form.link_group || '',
+    link_usage: form.link_usage,
+    remark: form.remark
+  }))
+  const request: LinkSubmission = {
+    session, sequence: ++submitSequence, revision: formRevision, signature: linkFormSignature(),
+    linkId: session.editLink?.id || null, batch, parsedLength,
+    parts: { part_category: form.part_category, src_optic_type: form.src_optic_type,
+      dst_optic_type: form.dst_optic_type, fiber_type: form.fiber_type, link_usage: form.link_usage }
+  }
+  await executeSubmitLinks(request, false)
 }
 
-async function executeSubmitLinks(parsedLength: number | null, forceOverride: boolean) {
-  if (!store.currentProject) return
+type LinkSubmission = {
+  session: LinkSession; sequence: number; revision: number; signature: string; linkId: string | null
+  batch: Parameters<typeof api.createLinks>[1]
+  parsedLength: number | null
+  parts: Pick<typeof form, 'part_category' | 'src_optic_type' | 'dst_optic_type' | 'fiber_type' | 'link_usage'>
+}
+
+function ownsSubmission(request: LinkSubmission): boolean {
+  return ownsLinkSession(request.session) && request.sequence === submitSequence &&
+    request.revision === formRevision && request.signature === linkFormSignature()
+}
+
+async function executeSubmitLinks(request: LinkSubmission, forceOverride: boolean) {
+  if (!ownsSubmission(request)) return
   saving.value = true
   try {
-    if (props.editLink) {
-      await api.updateLink(store.currentProject.id, props.editLink.id, {
-        src_device_id: srcDeviceId.value,
-        src_interface_id: selectedSrcPortIds.value[0],
-        dst_device_id: dstDeviceId.value,
-        dst_interface_id: selectedDstPortIds.value[0],
-        part_category: form.part_category,
-        src_optic_type: needsStandaloneOptic.value ? form.src_optic_type : '',
-        dst_optic_type: needsStandaloneOptic.value ? form.dst_optic_type : '',
-        fiber_type: form.fiber_type,
-        cable_length: parsedLength,
-        link_group: form.link_group || '',
-        link_usage: form.link_usage,
-        remark: form.remark,
-        force_override: forceOverride
-      })
-      message.success('物理连线已更新')
+    if (request.linkId) {
+      await api.updateLink(request.session.context.projectId, request.linkId, { ...request.batch[0], force_override: forceOverride })
     } else {
-      const dstOrdered = crossOrderPair.value ? [...selectedDstPortIds.value].reverse() : selectedDstPortIds.value
-      const batch = selectedSrcPortIds.value.map((sIf, idx) => ({
-        src_device_id: srcDeviceId.value,
-        src_interface_id: sIf,
-        dst_device_id: dstDeviceId.value,
-        dst_interface_id: dstOrdered[idx],
-        part_category: form.part_category,
-        src_optic_type: needsStandaloneOptic.value ? form.src_optic_type : '',
-        dst_optic_type: needsStandaloneOptic.value ? form.dst_optic_type : '',
-        fiber_type: form.fiber_type,
-        cable_length: parsedLength,
-        link_group: form.link_group || '',
-        link_usage: form.link_usage,
-        remark: form.remark,
-        force_override: forceOverride
-      }))
-      await api.createLinks(store.currentProject.id, batch)
-      saveLastLinkParts(parsedLength)
-      message.success(`成功创建 ${batch.length} 条物理连线`)
+      await api.createLinks(request.session.context.projectId, request.batch.map((item) => ({ ...item, force_override: forceOverride })))
     }
-    await store.reloadProjectAll()
+    if (!ownsSubmission(request)) return
+    if (!request.linkId) saveLastLinkParts(request.parsedLength, request.parts)
+    await store.reloadByScopes(request.session.context.projectId, ['devices', 'links', 'bom', 'health'])
+    if (!ownsSubmission(request)) return
+    message.success(request.linkId ? '物理连线已更新' : `成功创建 ${request.batch.length} 条物理连线`)
     emit('saved')
-    emit('update:modelValue', false)
+    closeLinkSession()
   } catch (e: any) {
+    if (!ownsSubmission(request)) return
     const errText = e?.message || '保存连线失败'
     if (!forceOverride && (errText.includes('介质/模块校验') || errText.includes('互通组') || errText.includes('BiDi'))) {
+      let consumed = false
       dialog.warning({
         title: '介质与模块一致性校验不通过',
-        content: `${errText}\n\n若现场确有特殊转接/衰耗方案，可选择「人工确认并强制保存」（系统会在备注中自动记录确认标记）。`,
+        content: `${errText}\n\n若现场确有特殊转接/衰耗方案，可选择「人工确认并强制保存」；系统会记录绑定当前连线配置与校验错误的结构化确认证据。`,
         positiveText: '人工确认并强制保存',
         negativeText: '返回修改',
         onPositiveClick: () => {
-          void executeSubmitLinks(parsedLength, true)
+          if (consumed || !ownsSubmission(request)) return
+          consumed = true
+          return executeSubmitLinks(request, true)
         }
       })
     } else {
       message.error(errText)
     }
   } finally {
-    saving.value = false
+    if (linkSession.value === request.session && request.sequence === submitSequence) saving.value = false
   }
 }
 </script>
