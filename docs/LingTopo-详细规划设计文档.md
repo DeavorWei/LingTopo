@@ -40,7 +40,7 @@
 
 | 维度 | 纳入范围（In-Scope） | 排除范围（Out-of-Scope，保持克制与高性价比） |
 | :--- | :--- | :--- |
-| **运行形态与存储路径** | 编译为单个 `lingtopo.exe`；监听 `127.0.0.1:随机端口` 自动唤起默认浏览器；所有运行时数据统一存放在程序同级目录 **`./lingTopoData/`** 下 | **绝对不做 Wails 套壳**；不引入 CGO 编译依赖；不在系统盘 AppData/注册表散落垃圾文件 |
+| **运行形态与存储路径** | 编译为单个 `lingtopo.exe`；监听 `127.0.0.1:31943`（冲突自动 +1，最多 5 次）自动唤起默认浏览器；所有运行时数据统一存放在程序同级目录 **`./lingTopoData/`** 下 | **绝对不做 Wails 套壳**；不引入 CGO 编译依赖；不在系统盘 AppData/注册表散落垃圾文件 |
 | **多项目与跨项目复用** | **以“项目”为运行维度**，支持创建多个相互物理隔离的项目（每项目独立 `.ltopo` SQLite 实例库）；在**全局设备中心**创建的自定义设备存储于全局库 `global.db`，**支持在所有项目间直接调用** | 不做多用户云端协同权限系统（项目分享直接通过导入/导出单个 `.ltopo` 文件完成） |
 | **设备内置与自定义** | **【实现校订】内置约 329 款机型**：11 款通用样板（含 `S6730-H48X6C-TV2` 标杆款、`port1~9` 服务器）+ 275 款华为 S 系列（V600R025C00）+ 43 款华为 CE 系列（V300R026C00），另预置 21 种接口规格与 25 款线卡；提供 **【设备中心】** 由用户自主配置接口类型、封装、数量与可用部件；框式交换机先配板卡再入拓扑 | 不引入繁重的离线文档解析器；内置机型为按原厂硬件文档整理的静态种子数据，其余型号由灵活的【设备中心】接口构建器承接 |
 | **日志落盘机制** | **后端唯一写入者模式**：前端所有异常与操作日志统一通过 HTTP 调用后端日志接口（`POST /api/v1/logs`），由后端唯一日志器串行写入 `./lingTopoData/logs/log.log`，支持启动强归档与按大小自动轮转 | **严禁前后端或多进程同时直接写同一个日志文件**，彻底杜绝文件锁竞争与日志交错损坏 |
@@ -55,7 +55,7 @@
 
 ```mermaid
 flowchart TB
-    subgraph Browser["系统默认浏览器 (http://127.0.0.1:随机端口)"]
+    subgraph Browser["系统默认浏览器 (http://127.0.0.1:31943)"]
         ProjHub["项目管理中心 (新建/切换/导入导出独立项目)"]
         DevCenter["全局设备中心 (新增自定义设备/定义接口类型与数量，跨项目共享)"]
         Canvas["拓扑画布工作台 (Vue 3 + AntV X6: 多线聚合、区域/机房容器)"]
@@ -121,7 +121,7 @@ flowchart TB
 
 | 模块层级 | 选定技术栈 | 选型理由与架构红线 |
 | :--- | :--- | :--- |
-| **运行与窗口呈现** | **Go 本地 HTTP Server (`127.0.0.1:0`) + 自动拉起默认浏览器** | **绝对不做 Wails**。`CGO_ENABLED=0` 纯静态编译为单文件 `lingtopo.exe`，零环境依赖；启动绑定 `127.0.0.1` 随机空闲端口（可用 `--port` 固定）并打开系统默认浏览器；已集成调用本机 Edge/Chrome `--headless` 生成矢量 PDF。 |
+| **运行与窗口呈现** | **Go 本地 HTTP Server (`127.0.0.1:31943`) + 自动拉起默认浏览器** | **绝对不做 Wails**。`CGO_ENABLED=0` 纯静态编译为单文件 `lingtopo.exe`，零环境依赖；默认绑定 `127.0.0.1:31943`（冲突自动 +1，最多 5 次冲突，超过则启动失败；可用 `--port` 覆盖，`0` 仍为随机空闲端口）并打开系统默认浏览器；已集成调用本机 Edge/Chrome `--headless` 生成矢量 PDF。 |
 | **前端核心与画布** | **Vue 3.5 + TypeScript 5.6 + Pinia 2.3 + Vite 6 + AntV X6 2.18** | AntV X6 负责区域/机房框嵌套、多连线折叠聚合边渲染、端口磁点与高清 PNG/SVG 导出；无 vue-router，视图由 Pinia 状态驱动。 |
 | **前端 UI 与表格** | **【实现校订】Naive UI 2.45 + lucide-vue-next 图标** | 由 `NConfigProvider`/`NModal`/`NForm`/`NDataTable` 等构建一致界面；底部台账为 Naive UI 表格而非 Vxe-Table，项目未引入 Element Plus。 |
 | **后端框架** | **Go 1.24 + Gin 1.10 + Gorilla WebSocket 1.5** | RESTful API 承载全部状态变更与前端日志上报；WebSocket 以 `scope` 通知驱动多视图按需刷新，`source_client_id` 让发起端跳过自身广播。 |
@@ -646,7 +646,7 @@ LingTopo/
 ### 10.2 三阶段研发落地路线图（Sprint Plan，【实现校订】均已落地）
 
 #### 阶段一：运行目录底座、单写者日志、多项目隔离与全局【设备中心】（Sprint 1）
-1. **底座与日志闭环**：落地 `./lingTopoData/{logs,db,projects,exports}` 自动初始化、`127.0.0.1:0` 随机端口唤起浏览器、后端独占 `RotateLogger`（启动归档 + 按大小切割）及前端 `POST /api/v1/logs` 统一日志上报链路。
+1. **底座与日志闭环**：落地 `./lingTopoData/{logs,db,projects,exports}` 自动初始化、`127.0.0.1:31943` 默认端口（冲突自动 +1）唤起浏览器、后端独占 `RotateLogger`（启动归档 + 按大小切割）及前端 `POST /api/v1/logs` 统一日志上报链路。
 2. **多项目隔离与全局【设备中心】**：完成 `global.db` 与每项目独立 `projects/*.ltopo` 双层数据库引擎；内置参考华为 `S6730-H48X6C-TV2` 接口规范的**标准接口类型字典**与精选 24/48 口电光交换机、框式样板、防火墙、路由器、服务器（`port1~9`）；上线 **【设备中心】** 支持用户可视化自定义设备接口类型与数量并跨项目直接调用。
 3. **项目内设备管理、框式配卡与 Excel 导入**：实现项目内设备实例化、框式交换机槽位配板卡展开端口、结构化 U 位冲突检测及 Excel 设备清单增量合并导入（Upsert）。
 
@@ -674,12 +674,12 @@ LingTopo/
 | 参数 | 默认值 | 说明 |
 | :--- | :--- | :--- |
 | `--host` | `127.0.0.1` | 监听地址（本地单机使用，无鉴权） |
-| `--port` | `0` | 监听端口，`0` 表示由系统分配随机空闲端口，实际端口打印在控制台 |
+| `--port` | `31943` | 监听端口，冲突自动 +1，最多允许 5 次冲突，超过则启动失败；`0` 表示由系统分配随机空闲端口，实际端口打印在控制台 |
 | `--no-browser` | `false` | 启动后不自动打开系统默认浏览器 |
 | `--log-max-mb` | `10` | 活动日志 `log.log` 的轮转阈值（MB） |
 | `--data-dir` | 空 | 自定义数据根目录；为空时取当前工作目录下的 `lingTopoData/` |
 
-启动顺序：`ParseFlags` → `logger.InitGlobal` → `OpenGlobalDB` + 幂等播种 → `NewProjectDBManager` → 依次构造 9 个 Service 与 `WSHub` → `GetWebDistFS()` 读内嵌前端 → 注册 `SIGINT/SIGTERM` → `NewRouter` → `net.Listen` → `srv.Serve` → 延迟 250ms 打开浏览器。退出由信号或网页「安全退出」（`POST /api/v1/system/shutdown`）触发，5 秒超时内 `srv.Shutdown` 并 `CloseAll` 全部工程库连接。
+启动顺序：`ParseFlags` → `logger.InitGlobal` → `OpenGlobalDB` + 幂等播种 → `NewProjectDBManager` → 依次构造 9 个 Service 与 `WSHub` → `GetWebDistFS()` 读内嵌前端 → 注册 `SIGINT/SIGTERM` → `NewRouter` → `listenWithPortFallback`（冲突 +1，最多 5 次）→ `srv.Serve` → 延迟 250ms 打开浏览器。退出由信号或网页「安全退出」（`POST /api/v1/system/shutdown`）触发，5 秒超时内 `srv.Shutdown` 并 `CloseAll` 全部工程库连接。
 
 ```powershell
 # 生产：一键构建（前端 vue-tsc + vite build → go vet → 单文件编译）

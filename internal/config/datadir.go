@@ -22,6 +22,13 @@ func IsLoopbackHost(host string) bool {
 	return false
 }
 
+const (
+	// DefaultPort is the default HTTP listening port.
+	DefaultPort = 31943
+	// MaxPortConflicts is the maximum number of port conflicts tolerated during startup.
+	MaxPortConflicts = 5
+)
+
 // AppConfig holds runtime configuration and unified ./lingTopoData paths.
 type AppConfig struct {
 	Host        string
@@ -41,7 +48,7 @@ type AppConfig struct {
 func ParseFlags(args []string) (*AppConfig, error) {
 	fs := flag.NewFlagSet("lingtopo", flag.ContinueOnError)
 	host := fs.String("host", "127.0.0.1", "HTTP listen host")
-	port := fs.Int("port", 0, "HTTP listen port (0 for random free port)")
+	port := fs.Int("port", DefaultPort, "HTTP listen port (0 for random free port; conflicts shift the port by +1)")
 	noBrowser := fs.Bool("no-browser", false, "Do not open system default browser automatically")
 	logMaxMB := fs.Int("log-max-mb", 10, "Maximum active log.log size in MB before size-based rotation")
 	dataDir := fs.String("data-dir", "", "Custom path for lingTopoData directory")
