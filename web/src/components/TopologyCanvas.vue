@@ -58,6 +58,7 @@
               <n-checkbox v-model:checked="prefs.labelFields.role" size="small">设备角色</n-checkbox>
               <n-checkbox v-model:checked="prefs.labelFields.tier" size="small">网络层级</n-checkbox>
               <n-checkbox v-model:checked="prefs.labelFields.status" size="small">状态角标</n-checkbox>
+              <n-checkbox v-model:checked="prefs.labelFields.tags" size="small">设备标签</n-checkbox>
             </div>
             <div class="pop-divider"></div>
             <div class="pop-title-row"><span>画布视图与辅助图层</span></div>
@@ -172,7 +173,7 @@
               </span>
             </div>
             <div class="layout-pop-hint">
-              保存当前画布位置、标注、视角与显示风格，仅切换拓扑呈现，不影响设备台账与连线。
+              保存当前画布位置、标注、视角、筛选条件与显示风格，不影响设备台账与连线。
             </div>
             <div class="layout-pop-actions">
               <n-button size="tiny" type="primary" style="flex: 1" @click="openSaveLayoutModal()">
@@ -212,7 +213,7 @@
                   </div>
                   <div v-if="lay.description" class="layout-item-desc">{{ lay.description }}</div>
                   <div class="layout-item-meta tabular-nums">
-                    {{ lay.device_count }} 台设备 · 更新于 {{ formatLayoutTime(lay.updated_at) }}
+                    {{ lay.visible_device_count ?? lay.device_count }}/{{ lay.device_count }} 台可见 · {{ lay.filter_summary || '全部设备' }} · 更新于 {{ formatLayoutTime(lay.updated_at) }}
                   </div>
                 </div>
                 <div class="layout-item-actions" @click.stop>
@@ -257,6 +258,43 @@
                 </div>
               </div>
             </div>
+          </div>
+        </n-popover>
+
+        <n-popover trigger="click" placement="bottom-start" :width="420">
+          <template #trigger>
+            <n-button size="tiny" secondary :type="prefs.filter.enabled ? 'primary' : 'default'">
+              筛选 {{ canvasDevicesCount }}/{{ totalCanvasDevicesCount }}
+            </n-button>
+          </template>
+          <div class="pop-section canvas-filter-panel">
+            <div class="pop-title-row"><span>当前画布筛选</span><n-switch v-model:value="prefs.filter.enabled" size="small" /></div>
+            <small>隐藏的设备仍在台账中；关闭筛选会暂时绕过规则，手动隐藏除外。</small>
+            <div class="canvas-filter-actions"><n-button size="tiny" @click="resetCanvasFilter">清除筛选</n-button><n-button size="tiny" @click="restoreCanvasHidden">恢复手动隐藏</n-button></div>
+            <div class="canvas-filter-tag-header"><label class="canvas-filter-label">标签</label><n-button size="tiny" quaternary @click="tagManagerVisible = true">管理标签</n-button></div>
+            <n-radio-group v-model:value="prefs.filter.tagMode" size="small" @update:value="enableCanvasRules">
+              <n-radio-button value="any">任一</n-radio-button>
+              <n-radio-button value="all">同时</n-radio-button>
+              <n-radio-button value="exclude">排除</n-radio-button>
+            </n-radio-group>
+            <div class="canvas-tag-shortcuts" aria-label="标签快捷筛选">
+              <button v-for="tag in filterTagOptions" :key="tag.value" type="button" class="canvas-tag-chip" :class="{ active: isCanvasTagSelected(tag.value) }" :aria-pressed="isCanvasTagSelected(tag.value)" :style="canvasTagChipStyle(tag.value)" @click="toggleCanvasTag(tag.value)">{{ tag.label }} <span>{{ tag.count }}</span></button>
+              <button type="button" class="canvas-tag-chip" :class="{ active: canvasUntaggedSelected }" :aria-pressed="canvasUntaggedSelected" @click="toggleCanvasUntagged">未打标签 <span>{{ untaggedDeviceCount }}</span></button>
+            </div>
+            <DeviceTagFilter @update:model-value="enableCanvasRules" @update:mode="enableCanvasRules" v-model="prefs.filter.tags" v-model:mode="prefs.filter.tagMode" :options="filterTagOptions" />
+            <n-checkbox v-model:checked="prefs.filter.includeUntagged" @update:checked="enableCanvasRules" size="small">同时包含未打标签</n-checkbox>
+            <label class="canvas-filter-label">区域 / 机房 / 层级 / 类别 / 形态 / 状态 / 角色</label>
+            <div class="canvas-filter-grid">
+              <n-select @update:value="enableCanvasRules" v-model:value="prefs.filter.regions" multiple clearable size="small" placeholder="区域" :options="filterOptions('region')" />
+              <n-select @update:value="enableCanvasRules" v-model:value="prefs.filter.rooms" multiple clearable size="small" placeholder="机房" :options="filterOptions('room')" />
+              <n-select @update:value="enableCanvasRules" v-model:value="prefs.filter.tiers" multiple clearable size="small" placeholder="层级" :options="filterOptions('tier')" />
+              <n-select @update:value="enableCanvasRules" v-model:value="prefs.filter.categories" multiple clearable size="small" placeholder="类别" :options="filterOptions('category')" />
+              <n-select @update:value="enableCanvasRules" v-model:value="prefs.filter.formFactors" multiple clearable size="small" placeholder="形态" :options="formFactorOptions" />
+              <n-select @update:value="enableCanvasRules" v-model:value="prefs.filter.statuses" multiple clearable size="small" placeholder="状态" :options="statusOptions" />
+              <n-select @update:value="enableCanvasRules" v-model:value="prefs.filter.roles" multiple clearable size="small" placeholder="角色" :options="filterOptions('role')" />
+            </div>
+            <n-input @update:value="enableCanvasRules" v-model:value="prefs.filter.keyword" size="small" clearable placeholder="名称 / 管理 IP / 型号 / 机柜" />
+            <small>手动隐藏 {{ prefs.filter.pinnedHiddenIds.length }} · 强制显示 {{ prefs.filter.pinnedVisibleIds.length }}</small>
           </div>
         </n-popover>
       </div>
@@ -340,11 +378,24 @@
           </n-tooltip>
         </n-button-group>
       </div>
+
+      <div class="canvas-view-bar" @mousedown.stop @click.stop>
+      <button type="button" class="canvas-view-chip" :class="{ active: !activeCanvasLayout }" :disabled="!!switchingLayoutId || savingLayout" @click="switchToRealtimeView()">全部 / 实时</button>
+      <button v-for="lay in store.canvasLayouts" :key="lay.id" type="button" class="canvas-view-chip" :class="{ active: lay.id === store.activeCanvasLayoutId }" :disabled="!!switchingLayoutId" @click="switchToCanvasLayout(lay)">
+        {{ lay.name }} <span>{{ lay.visible_device_count ?? lay.device_count }}</span>
+      </button>
+      <span v-if="canvasViewDirty" class="canvas-view-dirty">未保存更改</span>
+      <n-button size="tiny" @click="openSaveLayoutModal">保存为视图</n-button>
+      <n-button v-if="activeCanvasLayout" size="tiny" :loading="savingLayout" @click="overwriteCanvasLayout(activeCanvasLayout)">更新当前视图</n-button>
+      </div>
     </div>
 
     <!-- Multi-Select Floating Action Bar (D2 + #6 Node Color) -->
     <div v-if="store.selectedDeviceIds.length >= 2" class="multi-select-bar" @mousedown.stop @click.stop>
       <span class="ms-count">已选中 <strong>{{ store.selectedDeviceIds.length }}</strong> 台设备</span>
+      <n-button size="tiny" @click="openBatchTagModal('append')">追加标签</n-button>
+      <n-button size="tiny" @click="openBatchTagModal('remove')">移除标签</n-button>
+      <n-button size="tiny" @click="hideCanvasDevices(store.selectedDeviceIds)">在当前视图隐藏</n-button>
       <div class="hud-sep"></div>
       <n-button-group size="tiny">
         <n-button title="左对齐" @click="alignSelectedNodes('left')">左对齐</n-button>
@@ -628,6 +679,8 @@
           />
         </div>
         <div class="ctx-sep"></div>
+        <button class="ctx-item" @click="selectCanvasConnected(ctxDevice.id)">选中当前可见连通域</button>
+        <button class="ctx-item" @click="hideCanvasDevices([ctxDevice.id])">在当前视图隐藏</button>
         <button class="ctx-item" @click="ctxAction('remove_canvas')">从画布移除（保留台账）</button>
         <button class="ctx-item danger" @click="ctxAction('delete_device')">删除设备（移入回收站）</button>
       </template>
@@ -647,7 +700,7 @@
       </template>
     </div>
 
-    <div v-if="!store.loadingProject && !initialGraphPending && canvasDevicesCount === 0 && store.annotations.length === 0" class="canvas-empty-hint">
+    <div v-if="!store.loadingProject && !initialGraphPending && canvasDevicesCount === 0 && visibleAnnotations.length === 0" class="canvas-empty-hint">
       <h3>拓扑画布尚无设备</h3>
       <p>从左侧【标准/自建设备】拖拽或双击设备添加到此画布，或点击顶部【Excel 导入】批量生成。</p>
       <p class="sub">规划还原：先录入设备台账后，可点击顶部「连线表还原拓扑」按连线表一键生成全网连线与分层拓扑。</p>
@@ -724,6 +777,13 @@
       />
     </n-modal>
 
+    <n-modal v-model:show="batchTagModalVisible" preset="card" :title="batchTagMode === 'append' ? '给所选设备追加标签' : '从所选设备移除标签'" style="width: 440px; max-width: 90vw">
+      <DeviceTagInput v-model="batchTags" :options="filterTagOptions" />
+      <template #footer><n-button type="primary" :loading="batchTagsSaving" :disabled="batchTags.length === 0" @click="submitCanvasBatchTags">确认</n-button></template>
+    </n-modal>
+
+    <ProjectTagManager v-model:show="tagManagerVisible" />
+
     <CanvasAnnotationModal
       v-if="annModalMounted || annModalVisible"
       v-model="annModalVisible"
@@ -795,6 +855,13 @@ import { checkSessionResponse } from '@/api/auth_session'
 import { createCanvasHistoryOptions } from '@/utils/canvasHistory'
 import { feLogger } from '@/utils/fe_logger'
 import CanvasAnnotationModal from '@/components/CanvasAnnotationModal.vue'
+import DeviceTagInput from '@/components/common/DeviceTagInput.vue'
+import DeviceTagFilter from '@/components/common/DeviceTagFilter.vue'
+import ProjectTagManager from '@/components/common/ProjectTagManager.vue'
+import { matchesDeviceTags, projectTagOptions, UNTAGGED_TAG } from '@/utils/device_tags'
+import type { CanvasFilterState } from '@/types/models'
+import { tagBadgeColors } from '@/utils/tag_palette'
+import { getCanvasVisibility, normalizeCanvasFilterState, offsetLayoutAroundHidden, visibleConnectedComponent } from '@/utils/canvas_filter'
 import {
   CANVAS_THEMES,
   DEFAULT_CANVAS_PREFS,
@@ -805,6 +872,7 @@ import {
   NODE_COLOR_PRESETS,
   buildCompactExternalLines,
   computeNodeTotalBounds,
+  canvasTagRowLayout,
   darkenHex,
   deviceShortCode,
   deviceStatusPrefix,
@@ -923,6 +991,7 @@ function serializeCanvasPrefsPayload(): Record<string, any> {
     showMiniMap: prefs.showMiniMap,
     neighborHighlight: prefs.neighborHighlight,
     frameGroupMode: prefs.frameGroupMode,
+    filter: normalizeCanvasFilterState(prefs.filter),
     aggregateLinksMode: store.aggregateLinksMode
   }
 }
@@ -949,6 +1018,7 @@ function normalizeSavedCanvasPrefs(raw: Record<string, any> | null | undefined):
   if (typeof saved.showMiniMap === 'boolean') normalized.showMiniMap = saved.showMiniMap
   if (typeof saved.neighborHighlight === 'boolean') normalized.neighborHighlight = saved.neighborHighlight
   if (['room', 'region', 'region_room', 'room_only', 'tier'].includes(saved.frameGroupMode)) normalized.frameGroupMode = saved.frameGroupMode
+  normalized.filter = normalizeCanvasFilterState(saved.filter)
   return normalized
 }
 
@@ -964,6 +1034,7 @@ function canvasPrefsFingerprint(value: CanvasPreferences, aggregateLinksMode: bo
     value.showMiniMap,
     value.neighborHighlight,
     value.frameGroupMode,
+    value.filter,
     aggregateLinksMode
   ])
 }
@@ -1193,6 +1264,7 @@ let isSyncingGraph = false
 // concurrently and each one must suppress exactly one store-driven resync tick.
 let suppressDeviceSyncCount = 0
 let dirtyGraphSync = false
+let dirtyLabelFields = false
 let lastCanvasSyncFingerprint = ''
 let cleanupMiniMapListeners: (() => void) | null = null
 const lastNodeHighlightSig = new Map<string, string>()
@@ -1318,7 +1390,7 @@ const searchDeviceOptions = computed(() =>
   store.devices
     .filter((d) => d.on_canvas)
     .map((d) => ({
-      label: `${d.hostname} (${d.model}${d.mgmt_ip ? ' · ' + d.mgmt_ip : ''})`,
+      label: `${d.hostname} (${d.model}${d.mgmt_ip ? ' · ' + d.mgmt_ip : ''})${d.tags?.length ? ' · ' + d.tags.join(' / ') : ''}${visibleCanvasDeviceIdSet.value.has(d.id) ? '' : '（当前视图已隐藏）'}`,
       value: d.id
     }))
 )
@@ -1337,7 +1409,8 @@ function applyFieldPreset(mode: 'minimal' | 'standard' | 'full') {
       mgmt_ip: false,
       role: false,
       tier: false,
-      status: true
+      status: true,
+      tags: false
     }
   } else if (mode === 'standard') {
     prefs.labelFields = {
@@ -1348,7 +1421,8 @@ function applyFieldPreset(mode: 'minimal' | 'standard' | 'full') {
       mgmt_ip: false,
       role: false,
       tier: false,
-      status: true
+      status: true,
+      tags: false
     }
   } else {
     prefs.labelFields = {
@@ -1359,7 +1433,8 @@ function applyFieldPreset(mode: 'minimal' | 'standard' | 'full') {
       mgmt_ip: true,
       role: true,
       tier: true,
-      status: true
+      status: true,
+      tags: true
     }
   }
 }
@@ -1383,6 +1458,15 @@ function onSearchSelectDevice(deviceId: string | null) {
 function focusDevice(deviceId: string) {
   if (!graph) return
   flushPendingGraphBuild()
+  const device = store.devices.find((row) => row.id === deviceId && row.on_canvas)
+  if (!device) return
+  if (!visibleCanvasDeviceIdSet.value.has(deviceId)) {
+    prefs.filter.pinnedHiddenIds = prefs.filter.pinnedHiddenIds.filter((id) => id !== deviceId)
+    prefs.filter.pinnedVisibleIds = [...new Set([...prefs.filter.pinnedVisibleIds, deviceId])]
+    syncGraphIfNeeded()
+    flushPendingGraphBuild()
+    message.info('已在当前视图强制显示该设备，可在筛选面板中恢复规则')
+  }
   store.selectedDeviceId = deviceId
   store.selectedDeviceIds = [deviceId]
   const cell = graph.getCellById(deviceId)
@@ -1413,6 +1497,66 @@ const layoutForm = reactive({
 const activeCanvasLayout = computed(
   () => store.canvasLayouts.find((l) => l.id === store.activeCanvasLayoutId) || null
 )
+const layoutBaseline = ref('')
+const layoutBaselineId = ref('')
+function canvasViewFingerprint(): string {
+  void viewportTick.value
+  return JSON.stringify({
+    devices: store.devices.map((device) => [device.id, device.on_canvas, device.canvas_x, device.canvas_y, device.canvas_color]).sort((a, b) => String(a[0]).localeCompare(String(b[0]))),
+    annotations: store.annotations.map(({ created_at, updated_at, ...annotation }) => annotation),
+    prefs: serializeCanvasPrefsPayload(),
+    viewport: getCurrentViewportSnapshot()
+  })
+}
+const canvasViewDirty = computed(() => Boolean(activeCanvasLayout.value && layoutBaselineId.value === activeCanvasLayout.value.id && layoutBaseline.value && canvasViewFingerprint() !== layoutBaseline.value))
+function setCanvasViewBaseline(snapshot = canvasViewFingerprint()) {
+  layoutBaselineId.value = store.activeCanvasLayoutId
+  layoutBaseline.value = snapshot
+}
+function protectCanvasViewSwitch(action: () => void) {
+  const pid = canvasProjectId
+  if (!pid || pid !== store.currentProject?.id) return
+  const current = store.guardProjectResources(pid, [])
+  const active = activeCanvasLayout.value
+  if (!canvasViewDirty.value || !active) { action(); return }
+  dialog.warning({
+    title: '当前视图有未保存更改',
+    content: '当前布局、筛选、标注或视角尚未更新到命名视图。可以先保存当前视图再切换，或直接切换；关闭对话框可取消。',
+    positiveText: '先保存并切换',
+    negativeText: '直接切换',
+    onPositiveClick: async () => {
+      if (!current() || canvasProjectId !== pid) return false
+      if (!await overwriteCanvasLayout(active)) return false
+      if (current() && canvasProjectId === pid) action()
+    },
+    onNegativeClick: () => { if (current() && canvasProjectId === pid) action() }
+  })
+}
+async function switchToRealtimeView(confirmed = false) {
+  if (!confirmed && canvasViewDirty.value) {
+    protectCanvasViewSwitch(() => { void switchToRealtimeView(true) })
+    return
+  }
+  const pid = store.currentProject?.id
+  if (!pid || pid !== canvasProjectId || switchingLayoutId.value) return
+  const operation = beginLayoutOperation(pid, ['canvas'])
+  switchingLayoutId.value = '__realtime__'
+  try {
+    await flushPendingSaves(false, pid)
+    if (!operation.current()) return
+    operation.reserve()
+    await api.clearActiveCanvasLayout(pid)
+    if (!operation.current()) return
+    resetCanvasFilter()
+    store.activeCanvasLayoutId = ''
+    layoutBaseline.value = ''
+    layoutBaselineId.value = ''
+  } catch (error: any) {
+    if (operation.current()) message.error(error?.message || '切换实时画布失败')
+  } finally {
+    if (operation.latest()) switchingLayoutId.value = ''
+  }
+}
 
 function formatLayoutTime(t?: string) {
   if (!t) return '-'
@@ -1485,12 +1629,14 @@ async function submitLayoutModal() {
       await flushPendingSaves(false, pid)
       if (!operation.current()) return
       operation.reserve()
+      const snapshot = canvasViewFingerprint()
       const saved = await api.saveCanvasLayout(pid, {
         name, description, viewport: getCurrentViewportSnapshot(), prefs: serializeCanvasPrefsPayload()
       })
       if (!operation.current()) return
       store.canvasLayouts = [saved, ...store.canvasLayouts.filter((x) => x.id !== saved.id)]
       store.activeCanvasLayoutId = saved.id
+      setCanvasViewBaseline(snapshot)
       layoutModalVisible.value = false
       message.success('已保存当前拓扑视图「' + saved.name + '」')
     }
@@ -1501,30 +1647,38 @@ async function submitLayoutModal() {
   }
 }
 
-async function overwriteCanvasLayout(lay: CanvasLayoutSummary) {
+async function overwriteCanvasLayout(lay: CanvasLayoutSummary): Promise<boolean> {
   const pid = store.currentProject?.id
-  if (!pid || pid !== canvasProjectId) return
+  if (!pid || pid !== canvasProjectId) return false
   const operation = beginLayoutOperation(pid, ['canvas'])
   savingLayout.value = true
   try {
     await flushPendingSaves(false, pid)
-    if (!operation.current()) return
+    if (!operation.current()) return false
     operation.reserve()
+    const snapshot = canvasViewFingerprint()
     const updated = await api.updateCanvasLayout(pid, lay.id, {
       update_snapshot: true, viewport: getCurrentViewportSnapshot(), prefs: serializeCanvasPrefsPayload()
     })
-    if (!operation.current()) return
+    if (!operation.current()) return false
     store.canvasLayouts = [updated, ...store.canvasLayouts.filter((x) => x.id !== updated.id)]
     store.activeCanvasLayoutId = updated.id
+    setCanvasViewBaseline(snapshot)
     message.success('已用当前画布更新视图「' + updated.name + '」')
+    return true
   } catch (e: any) {
     if (operation.current()) message.error(e?.message || '更新拓扑视图失败')
+    return false
   } finally {
     if (operation.latest()) savingLayout.value = false
   }
 }
 
-async function switchToCanvasLayout(lay: CanvasLayoutSummary) {
+async function switchToCanvasLayout(lay: CanvasLayoutSummary, confirmed = false) {
+  if (!confirmed && canvasViewDirty.value) {
+    protectCanvasViewSwitch(() => { void switchToCanvasLayout(lay, true) })
+    return
+  }
   const pid = store.currentProject?.id
   if (!pid || pid !== canvasProjectId || switchingLayoutId.value) return
   const operation = beginLayoutOperation(pid, ['devices', 'canvas'])
@@ -1566,10 +1720,11 @@ async function switchToCanvasLayout(lay: CanvasLayoutSummary) {
           isSyncingGraph = false
         }
       } else {
-        setTimeout(() => { if (operation.current()) fitView() }, 40)
+        fitView()
       }
       viewportTick.value++
     }
+    setCanvasViewBaseline()
     layoutPopoverVisible.value = false
     const skipHint = res.skipped_devices > 0 ? '（跳过 ' + res.skipped_devices + ' 台已删除设备）' : ''
     message.success('已切换至拓扑视图「' + lay.name + '」' + skipHint)
@@ -1581,23 +1736,28 @@ async function switchToCanvasLayout(lay: CanvasLayoutSummary) {
 }
 
 function confirmDeleteLayout(lay: CanvasLayoutSummary) {
-  const pid = store.currentProject?.id
-  if (!pid) return
+  const pid = canvasProjectId
+  if (!pid || pid !== store.currentProject?.id) return
+  const current = store.guardProjectResources(pid, [])
   dialog.warning({
     title: '删除拓扑视图',
     content: `确定删除已保存的拓扑视图「${lay.name}」吗？此操作仅删除视图快照，不会影响设备台账或连线。`,
     positiveText: '确认删除',
     negativeText: '取消',
     onPositiveClick: async () => {
+      if (!current() || canvasProjectId !== pid || switchingLayoutId.value) return false
+      const operation = beginLayoutOperation(pid, ['canvas'])
+      operation.reserve()
       try {
         await api.deleteCanvasLayout(pid, lay.id)
+        if (!operation.current()) return false
         store.canvasLayouts = store.canvasLayouts.filter((x) => x.id !== lay.id)
         if (store.activeCanvasLayoutId === lay.id) {
           store.activeCanvasLayoutId = ''
         }
         message.success(`已删除拓扑视图「${lay.name}」`)
       } catch (e: any) {
-        message.error(e?.message || '删除失败')
+        if (operation.current()) message.error(e?.message || '删除失败')
       }
     }
   })
@@ -1870,8 +2030,106 @@ const connectHoverHint = computed(() => {
   }
 })
 
-const canvasDevicesCount = computed(() => store.devices.filter((d) => d.on_canvas).length)
-
+const canvasVisibility = computed(() => getCanvasVisibility(store.devices, prefs.filter))
+const visibleOnCanvasDevs = computed(() => canvasVisibility.value.visibleDevices)
+const visibleCanvasDeviceIdSet = computed(() => canvasVisibility.value.visibleIds)
+const canvasDevicesCount = computed(() => visibleOnCanvasDevs.value.length)
+const totalCanvasDevicesCount = computed(() => store.devices.filter((device) => device.on_canvas).length)
+const visibleAnnotations = computed(() => store.annotations.filter((annotation) => !annotation.linked_device_id || visibleCanvasDeviceIdSet.value.has(annotation.linked_device_id)))
+const filterTagOptions = computed(() => projectTagOptions(store.devices))
+const tagManagerVisible = ref(false)
+const untaggedDeviceCount = computed(() => store.devices.filter((device) => matchesDeviceTags(device.tags, [UNTAGGED_TAG])).length)
+const canvasUntaggedSelected = computed(() => prefs.filter.includeUntagged || prefs.filter.tags.some((tag) => tag.trim().toLowerCase() === UNTAGGED_TAG))
+function isCanvasTagSelected(tag: string) {
+  return prefs.filter.tags.some((selected) => selected.trim().toLowerCase() === tag.trim().toLowerCase())
+}
+function toggleCanvasTag(tag: string) {
+  const selected = isCanvasTagSelected(tag)
+  prefs.filter.tags = selected ? prefs.filter.tags.filter((value) => value.trim().toLowerCase() !== tag.trim().toLowerCase()) : [...prefs.filter.tags, tag]
+  enableCanvasRules()
+}
+function toggleCanvasUntagged() {
+  const selected = canvasUntaggedSelected.value
+  prefs.filter.tags = prefs.filter.tags.filter((tag) => tag.trim().toLowerCase() !== UNTAGGED_TAG)
+  prefs.filter.includeUntagged = !selected
+  enableCanvasRules()
+}
+function canvasTagChipStyle(tag: string) {
+  const colors = tagBadgeColors(tag, store.projectSettings.tag_colors)
+  return { color: colors.textColor, background: colors.color, borderColor: colors.borderColor }
+}
+const FILTER_FIELDS: Record<string, keyof ProjectDevice> = { region: 'region', room: 'room', tier: 'tier', category: 'category', role: 'role' }
+const filterOptions = (key: string) => [...new Set(store.devices.map((device) => String(device[FILTER_FIELDS[key]] || '').trim()).filter(Boolean))].sort((a, b) => a.localeCompare(b, 'zh-CN')).map((value) => ({ label: value, value }))
+const formFactorOptions = [{ label: '固定设备', value: 'fixed' }, { label: '机框设备', value: 'chassis' }]
+const statusOptions = [{ label: '新增', value: 'new' }, { label: '利旧', value: 'reused' }, { label: '迁移', value: 'relocated' }, { label: '退役', value: 'retired' }]
+function resetCanvasFilter() { prefs.filter = normalizeCanvasFilterState(null) }
+function restoreCanvasHidden() { prefs.filter.pinnedHiddenIds = []; prefs.filter.pinnedVisibleIds = [] }
+function enableCanvasRules() { prefs.filter.enabled = true }
+const batchTagModalVisible = ref(false)
+const batchTagMode = ref<'append' | 'remove'>('append')
+const batchTags = ref<string[]>([])
+const batchTagsSaving = ref(false)
+let batchTagTarget: { projectId: string; deviceIds: string[]; current: () => boolean } | null = null
+function openBatchTagModal(mode: 'append' | 'remove') {
+  const pid = canvasProjectId
+  if (!pid || store.currentProject?.id !== pid) return
+  batchTagTarget = { projectId: pid, deviceIds: store.selectedDeviceIds.filter((id) => visibleCanvasDeviceIdSet.value.has(id)), current: store.guardProjectResources(pid, []) }
+  batchTagMode.value = mode
+  batchTags.value = []
+  batchTagsSaving.value = false
+  batchTagModalVisible.value = true
+}
+async function submitCanvasBatchTags() {
+  const target = batchTagTarget
+  if (!target || !target.current() || canvasProjectId !== target.projectId || !target.deviceIds.length || !batchTags.value.length || batchTagsSaving.value) return
+  const tags = [...batchTags.value]
+  const tag_op = batchTagMode.value
+  batchTagsSaving.value = true
+  const current = store.guardProjectResources(target.projectId, ['devices'])
+  const currentSession = () => batchTagTarget === target && batchTagModalVisible.value && target.current() && canvasProjectId === target.projectId
+  try {
+    await api.batchUpdateDevices(target.projectId, { device_ids: target.deviceIds, tags, tag_op })
+    if (!current() || canvasProjectId !== target.projectId) return
+    const devices = await api.listDevices(target.projectId)
+    if (!current() || canvasProjectId !== target.projectId) return
+    store.devices = mergeQueuedDevices(target.projectId, devices || [])
+    if (currentSession()) {
+      batchTagModalVisible.value = false
+      message.success('已更新所选设备标签')
+    }
+  } catch (error: any) {
+    if (currentSession()) message.error(error?.message || '批量标签更新失败')
+  } finally {
+    if (batchTagTarget === target) batchTagsSaving.value = false
+  }
+}
+watch(batchTagModalVisible, (visible) => {
+  if (!visible) {
+    batchTagTarget = null
+    batchTagsSaving.value = false
+  }
+}, { flush: 'sync' })
+function hideCanvasDevices(ids: readonly string[]) {
+  if (canvasProjectId !== store.currentProject?.id) return
+  commitDirtyMovedNodes(true)
+  const hidden = new Set(prefs.filter.pinnedHiddenIds)
+  ids.filter((id) => visibleCanvasDeviceIdSet.value.has(id)).forEach((id) => hidden.add(id))
+  prefs.filter.pinnedHiddenIds = [...hidden]
+  prefs.filter.pinnedVisibleIds = prefs.filter.pinnedVisibleIds.filter((id) => !hidden.has(id))
+  store.selectedDeviceIds = store.selectedDeviceIds.filter((id) => !hidden.has(id))
+  if (store.selectedDeviceId && hidden.has(store.selectedDeviceId)) store.selectedDeviceId = null
+  closeContextMenu()
+}
+function selectCanvasConnected(deviceId: string) {
+  flushPendingGraphBuild()
+  const ids = visibleConnectedComponent(deviceId, store.links, visibleCanvasDeviceIdSet.value)
+  store.selectedDeviceIds = ids
+  store.selectedDeviceId = ids[0] || null
+  graph?.cleanSelection?.()
+  if (graph) graph.select?.(ids.map((id) => graph!.getCellById(id)).filter(Boolean))
+  refreshNodeHighlights()
+  closeContextMenu()
+}
 const HOST_LINE_H = 16
 const HOST_MAX_PX = 168
 
@@ -2335,26 +2593,50 @@ function updateUndoRedoFlags() {
   canRedo.value = graph.canRedo?.() || false
 }
 
-function doUndo() {
-  if (!graph || !graph.canUndo?.()) return
+function performCanvasHistory(direction: "undo" | "redo") {
+  if (!graph || !(direction === "undo" ? graph.canUndo?.() : graph.canRedo?.())) return
+  flushPendingGraphBuild()
   commitDirtyMovedNodes(true)
-  graph.undo()
-  syncMovedPositionsAfterHistory()
+  const temporaryIds: string[] = []
+  // X6 resolves position history targets by cell ID. Temporarily hydrate absent
+  // on-canvas nodes so filtering cannot make an undo/redo command a silent no-op.
+  const wasSyncing = isSyncingGraph
+  isSyncingGraph = true
+  try {
+    for (const device of store.devices) {
+      if (!device.on_canvas || graph.getCellById(device.id)) continue
+      addDeviceNodeToGraph(device, false)
+      temporaryIds.push(device.id)
+    }
+    for (const annotation of store.annotations) {
+      const id = `ann_node_${annotation.id}`
+      if (graph.getCellById(id)) continue
+      addAnnotationNodeAndEdge(annotation, new Set())
+      temporaryIds.push(id)
+    }
+    graph[direction]()
+    syncMovedPositionsAfterHistory()
+  } finally {
+    for (const id of temporaryIds) graph.removeNode(id)
+    renderFrameOverlays()
+    isSyncingGraph = wasSyncing
+  }
 }
-
-function doRedo() {
-  if (!graph || !graph.canRedo?.()) return
-  commitDirtyMovedNodes(true)
-  graph.redo()
-  syncMovedPositionsAfterHistory()
-}
+function doUndo() { performCanvasHistory("undo") }
+function doRedo() { performCanvasHistory("redo") }
 
 function syncMovedPositionsAfterHistory() {
   if (!graph) return
+  const devById = new Map(store.devices.map((dev) => [dev.id, dev]))
   for (const n of graph.getNodes()) {
     const data = n.getData()
     if (data?.annotationId) dirtyMovedAnnotationIds.set(data.annotationId, n)
-    else if (data?.deviceId) dirtyMovedDeviceIds.set(data.deviceId, n)
+    else if (data?.deviceId) {
+      const dev = devById.get(data.deviceId)
+      const pos = n.getPosition()
+      // Rehydrating an unrelated filtered node must not round or persist it.
+      if (dev && (dev.canvas_x !== pos.x || dev.canvas_y !== pos.y)) dirtyMovedDeviceIds.set(data.deviceId, n)
+    }
   }
   commitDirtyMovedNodes(false)
   renderFrameOverlays()
@@ -3789,6 +4071,30 @@ const COMPACT_NODE_MARKUP: any[] = [
   { tagName: 'text', selector: 'extLine2' }
 ]
 
+const DEVICE_TAG_MARKUP = Array.from({ length: 3 }, (_, i) => ({
+  tagName: 'g', selector: 'tagGroup', children: [
+    { tagName: 'title', selector: 'tagTitle' },
+    { tagName: 'rect', selector: 'tagBody' },
+    { tagName: 'text', selector: 'tagText' }
+  ]
+})).map((item, i) => ({ ...item, selector: 'tagGroup' + i, children: item.children.map((child) => ({ ...child, selector: child.selector + i })) }))
+COMPACT_NODE_MARKUP.push(...DEVICE_TAG_MARKUP)
+
+function buildDeviceTagAttrs(dev: ProjectDevice, cardHeight: number): Record<string, any> {
+  const row = canvasTagRowLayout(dev, prefs, cardHeight)
+  const attrs: Record<string, any> = {}
+  for (let i = 0; i < 3; i++) {
+    const chip = row.chips[i]
+    const colors = tagBadgeColors(chip?.tag || '', store.projectSettings.tag_colors)
+    attrs['tagGroup' + i] = { display: chip ? '' : 'none' }
+    attrs['tagTitle' + i] = { text: chip?.title || '' }
+    attrs['tagBody' + i] = { x: chip?.x || 0, y: chip?.y || 0, width: chip?.width || 0, height: 18, rx: 6, ry: 6, fill: colors.color, stroke: colors.borderColor, strokeWidth: 1 }
+    // Override the rect shape's default text reference: chip x/y are absolute.
+    attrs['tagText' + i] = { text: chip?.text || '', refX: 0, refY: 0, x: (chip?.x || 0) + (chip?.width || 0) / 2, y: (chip?.y || 0) + 9, textAnchor: 'middle', textVerticalAnchor: 'middle', fill: colors.textColor, fontSize: 10, fontWeight: 600, fontFamily: 'Microsoft YaHei, sans-serif' }
+  }
+  return attrs
+}
+
 const CARD_NODE_MARKUP: any[] = [
   { tagName: 'rect', selector: 'connectHalo' },
   { tagName: 'rect', selector: 'card' },
@@ -3799,7 +4105,8 @@ const CARD_NODE_MARKUP: any[] = [
   { tagName: 'text', selector: 'subText' },
   { tagName: 'text', selector: 'extraText' },
   { tagName: 'rect', selector: 'portTrack' },
-  { tagName: 'rect', selector: 'portBar' }
+  { tagName: 'rect', selector: 'portBar' },
+  ...DEVICE_TAG_MARKUP
 ]
 
 function buildCompactNodeAttrs(
@@ -3911,7 +4218,7 @@ function buildCompactNodeAttrs(
     }
   }
 
-  return attrs
+  return { ...attrs, ...buildDeviceTagAttrs(dev, COMPACT_ICON_H) }
 }
 
 function buildCardNodeAttrs(
@@ -4040,7 +4347,7 @@ function buildCardNodeAttrs(
     }
   }
 
-  return { layout, attrs }
+  return { layout, attrs: { ...attrs, ...buildDeviceTagAttrs(dev, layout.nodeH) } }
 }
 
 function addDeviceNodeToGraph(dev: ProjectDevice, isSelected: boolean) {
@@ -4081,12 +4388,13 @@ function addDeviceNodeToGraph(dev: ProjectDevice, isSelected: boolean) {
   })
 }
 
-function updateDeviceLabelFieldsInPlace() {
+function updateDeviceLabelFieldsInPlace(force = false) {
   if (!graph) return
-  if (!props.active) {
-    dirtyGraphSync = true
+  if (!props.active && !force) {
+    dirtyLabelFields = true
     return
   }
+  dirtyLabelFields = false
   isSyncingGraph = true
   try {
     const devById = new Map(store.devices.map((d) => [d.id, d]))
@@ -4110,6 +4418,7 @@ function updateDeviceLabelFieldsInPlace() {
           const barMaxW = COMPACT_ICON_W - 14
           const barFillW = Math.max(portRatio > 0 ? 4 : 0, Math.round(barMaxW * portRatio))
           const patch: Record<string, any> = {
+            ...buildDeviceTagAttrs(dev, COMPACT_ICON_H),
             codeText: { refY: prefs.labelFields.ports ? 26 : 29 },
             portTrack: { display: prefs.labelFields.ports ? '' : 'none' },
             portBar: { width: barFillW, fill: barColor, display: prefs.labelFields.ports ? '' : 'none' }
@@ -4135,6 +4444,7 @@ function updateDeviceLabelFieldsInPlace() {
           }
           if (typeof node.setAttrs === 'function') {
             node.setAttrs({
+              ...buildDeviceTagAttrs(dev, layout.nodeH),
               connectHalo: { height: layout.nodeH + 12 },
               card: { height: layout.nodeH },
               badgeText: { text: attrs.badgeText.text },
@@ -4301,7 +4611,7 @@ function addAnnotationNodeAndEdge(ann: CanvasAnnotation, onCanvasSet: Set<string
   }
 }
 
-function syncGraphFromStore(opts?: { immediate?: boolean; progressiveEdges?: boolean }) {
+function syncGraphFromStore(opts?: { immediate?: boolean; progressiveEdges?: boolean; preserveHistory?: boolean }) {
   if (!graph) return
   cancelPendingGraphBuild()
   const buildSeq = ++graphBuildSeq
@@ -4317,7 +4627,7 @@ function syncGraphFromStore(opts?: { immediate?: boolean; progressiveEdges?: boo
     // guaranteeing no stale SVG cell views or frame overlays can ever linger on the stage.
     graph.resetCells([])
 
-    const onCanvasDevs = store.devices.filter((d) => d.on_canvas)
+    const onCanvasDevs = visibleOnCanvasDevs.value
     const onCanvasSet = new Set(onCanvasDevs.map((d) => d.id))
     if (hoveredConnectDeviceId.value && !onCanvasSet.has(hoveredConnectDeviceId.value)) {
       hoveredConnectDeviceId.value = null
@@ -4338,7 +4648,7 @@ function syncGraphFromStore(opts?: { immediate?: boolean; progressiveEdges?: boo
         )
       }
 
-      for (const ann of store.annotations) {
+      for (const ann of visibleAnnotations.value) {
         addAnnotationNodeAndEdge(ann, onCanvasSet)
       }
 
@@ -4536,11 +4846,9 @@ function syncGraphFromStore(opts?: { immediate?: boolean; progressiveEdges?: boo
         if (pid && pid !== lastCleanedProjectId) {
           lastCleanedProjectId = pid
         }
-        // A full rebuild destroys every cell: any surviving History command would reference
-        // dead cells and Ctrl+Z could silently no-op or corrupt the graph after a refresh or
-        // any structural store change. Reset the stack so undo state stays consistent; pure
-        // position changes never reach this path (see the diff-sync fingerprint watch above).
-        graph.cleanHistory?.()
+        // Visibility-only rebuilds retain position history: X6 resolves commands by cell ID.
+        // Hidden history targets are temporarily hydrated by performCanvasHistory().
+        if (!opts?.preserveHistory) graph.cleanHistory?.()
         updateUndoRedoFlags()
 
         if (needsFitView) {
@@ -4817,7 +5125,7 @@ function renderFrameOverlays() {
   const existingFrames = graph.getNodes().filter((n) => n.id.startsWith('room_frame_') || n.id.startsWith('domain_frame_'))
   for (const f of existingFrames) graph.removeNode(f)
 
-  const devNodes = graph.getNodes().filter((n) => Boolean(n.getData()?.deviceId))
+  const devNodes = graph.getNodes().filter((n) => visibleCanvasDeviceIdSet.value.has(n.getData()?.deviceId))
   const devById = new Map(store.devices.map((d) => [d.id, d]))
   const boundsForNode = (n: any) => {
     const pos = n.getPosition()
@@ -5218,7 +5526,9 @@ async function applyAutoLayoutPatches(
   const pid = canvasProjectId
   if (!pid || store.currentProject?.id !== pid) return
   const operation = beginLayoutOperation(pid, [])
-  queueDevicePatches(pid, patches)
+  const hidden = store.devices.filter((device) => canvasVisibility.value.hiddenIds.has(device.id))
+  const safePatches = offsetLayoutAroundHidden(patches.filter((patch) => visibleCanvasDeviceIdSet.value.has(patch.id)), hidden, prefs.nodeStyle === 'compact' ? 220 : CARD_NODE_W + 20, 180)
+  queueDevicePatches(pid, safePatches)
   await flushPendingSaves(false, pid)
   if (!operation.current()) return
   prefs.showRoomFrames = true
@@ -5232,7 +5542,7 @@ async function applyAutoLayoutPatches(
 
 async function autoLayoutByTier() {
   if (!store.currentProject) return
-  const onCanvas = store.devices.filter((d) => d.on_canvas)
+  const onCanvas = visibleOnCanvasDevs.value
   if (onCanvas.length === 0) return
 
   const { degreeMap, haMap } = buildCanvasLinkMaps(onCanvas)
@@ -5266,7 +5576,7 @@ async function autoLayoutByTier() {
 
 async function autoLayoutByRegion() {
   if (!store.currentProject) return
-  const onCanvas = store.devices.filter((d) => d.on_canvas)
+  const onCanvas = visibleOnCanvasDevs.value
   if (onCanvas.length === 0) return
 
   const { degreeMap, haMap } = buildCanvasLinkMaps(onCanvas)
@@ -5333,7 +5643,7 @@ async function autoLayoutByRegion() {
 
 async function autoLayoutByRegionThenRoom() {
   if (!store.currentProject) return
-  const onCanvas = store.devices.filter((d) => d.on_canvas)
+  const onCanvas = visibleOnCanvasDevs.value
   if (onCanvas.length === 0) return
 
   const { degreeMap, haMap } = buildCanvasLinkMaps(onCanvas)
@@ -5461,7 +5771,7 @@ async function autoLayoutByRegionThenRoom() {
 
 async function autoLayoutByRoomOnly() {
   if (!store.currentProject) return
-  const onCanvas = store.devices.filter((d) => d.on_canvas)
+  const onCanvas = visibleOnCanvasDevs.value
   if (onCanvas.length === 0) return
 
   const { degreeMap, haMap } = buildCanvasLinkMaps(onCanvas)
@@ -5529,7 +5839,7 @@ async function autoLayoutByRoomOnly() {
 // D6 Interactive SVG MiniMap calculation & drag-to-pan
 const miniMapData = computed(() => {
   void viewportTick.value
-  const devs = store.devices.filter((d) => d.on_canvas)
+  const devs = visibleOnCanvasDevs.value
   if (devs.length === 0) {
     return { viewBox: '0 0 400 300', nodes: [], vpRect: null }
   }
@@ -5670,13 +5980,44 @@ function addMoreLinksBetweenPair() {
   void openPortPickerForNode(pair.a, 'src')
 }
 
+// X6's default content bbox covers cell geometry, not external labels/chips.
+// Keep its edge/frame/annotation bounds and extend only visible device nodes.
+function canvasExportViewBox() {
+  if (!graph) return undefined
+  const box = graph.graphToLocal(graph.getContentBBox())
+  let minX = box.x
+  let minY = box.y
+  let maxX = box.x + box.width
+  let maxY = box.y + box.height
+  const devById = new Map(store.devices.map((dev) => [dev.id, dev]))
+  for (const node of graph.getNodes()) {
+    const dev = devById.get(node.getData()?.deviceId)
+    if (!dev) continue
+    const pos = node.getPosition()
+    const size = node.getSize()
+    const bounds = computeNodeTotalBounds(dev, prefs, size.height)
+    minX = Math.min(minX, pos.x - bounds.sidePad)
+    minY = Math.min(minY, pos.y)
+    maxX = Math.max(maxX, pos.x + size.width + bounds.sidePad)
+    maxY = Math.max(maxY, pos.y + size.height + bounds.bottomExtra)
+  }
+  return { x: minX, y: minY, width: maxX - minX, height: maxY - minY }
+}
+
+// X6 stores pan/zoom on viewport, while its exporter clears only stage.
+// Our viewBox is in model coordinates, so normalize the export clone only.
+function normalizeCanvasExportSVG(svg: SVGSVGElement) {
+  svg.querySelector('.x6-graph-svg-viewport')?.removeAttribute('transform')
+}
+
 function exportSVGString(): Promise<string> {
   return new Promise((resolve) => {
-    if (!graph || canvasDevicesCount.value === 0) {
+    if (!graph || (canvasDevicesCount.value === 0 && visibleAnnotations.value.length === 0)) {
       resolve('')
       return
     }
     flushPendingGraphBuild()
+    if (dirtyLabelFields) updateDeviceLabelFieldsInPlace(true)
     hoveredConnectDeviceId.value = null
     refreshNodeHighlights()
     setAllPortMagnetsOpacity(0)
@@ -5696,7 +6037,7 @@ function exportSVGString(): Promise<string> {
             resolve(svgStr || '')
           }
         },
-        { preserveDimensions: true, copyStyles: false }
+        { preserveDimensions: true, copyStyles: false, viewBox: canvasExportViewBox(), beforeSerialize: normalizeCanvasExportSVG }
       )
     } catch {
       if (!settled) {
@@ -5710,11 +6051,12 @@ function exportSVGString(): Promise<string> {
 
 function exportPNGDataURL(scale = 2): Promise<string> {
   return new Promise((resolve) => {
-    if (!graph || canvasDevicesCount.value === 0) {
+    if (!graph || (canvasDevicesCount.value === 0 && visibleAnnotations.value.length === 0)) {
       resolve('')
       return
     }
     flushPendingGraphBuild()
+    if (dirtyLabelFields) updateDeviceLabelFieldsInPlace(true)
     hoveredConnectDeviceId.value = null
     refreshNodeHighlights()
     setAllPortMagnetsOpacity(0)
@@ -5736,6 +6078,8 @@ function exportPNGDataURL(scale = 2): Promise<string> {
         },
         {
           padding: 64,
+          viewBox: canvasExportViewBox(),
+          beforeSerialize: normalizeCanvasExportSVG,
           backgroundColor: themeColors.value.isDark ? themeColors.value.bg : '#ffffff',
           ratio: String(scale),
           quality: 1,
@@ -5785,12 +6129,12 @@ function truncateText(s: string, maxLen: number): string {
 // annotation canvas coordinates. If it is unchanged, a store mutation only moved existing
 // nodes and we can patch positions in place - no clearCells() rebuild that would destroy
 // every cell and invalidate the X6 History (undo/redo) stack.
-function computeCanvasSyncFingerprint(): string {
+function computeCanvasSyncFingerprint(includeFilter = true): string {
   const projectSig = JSON.stringify(store.currentProject?.id || '')
   const devSig = store.devices
     .map(
       (d) =>
-        `${d.id}@${d.on_canvas ? 1 : 0}|${d.hostname}|${d.model}|${d.category}|${d.form_factor}|${d.status}|${d.region}|${d.room}|${d.cabinet}|${d.u_start ?? ''}|${d.u_height}|${d.u_range_text}|${d.mgmt_ip}|${d.role}|${d.tier}|${d.total_ports}|${d.used_ports}|${d.u_conflict ? 1 : 0}|${d.canvas_color}`
+        `${d.id}@${d.on_canvas ? 1 : 0}|${d.hostname}|${d.model}|${d.category}|${d.form_factor}|${d.status}|${d.region}|${d.room}|${d.cabinet}|${d.u_start ?? ''}|${d.u_height}|${d.u_range_text}|${d.mgmt_ip}|${d.role}|${d.tier}|${d.total_ports}|${d.used_ports}|${d.u_conflict ? 1 : 0}|${d.canvas_color}|${JSON.stringify(d.tags || [])}`
     )
     .join(';')
   const linkSig = store.links
@@ -5816,7 +6160,7 @@ function computeCanvasSyncFingerprint(): string {
     prefs.frameGroupMode,
     store.aggregateLinksMode
   ])
-  return `${projectSig}##${devSig}##${linkSig}##${annSig}##${prefsSig}`
+  return `${projectSig}##${devSig}##${linkSig}##${annSig}##${prefsSig}##${includeFilter ? JSON.stringify(prefs.filter) : ''}`
 }
 
 // Position-only diff sync: re-position existing nodes from the store without destroying any
@@ -5888,8 +6232,15 @@ watch(
 function syncGraphIfNeeded() {
   if (!graph) return
   if (cancelPendingStage1) return
-  if (computeCanvasSyncFingerprint() === lastCanvasSyncFingerprint) syncGraphPositionsOnly()
-  else syncGraphFromStore()
+  const fingerprint = computeCanvasSyncFingerprint()
+  if (fingerprint === lastCanvasSyncFingerprint) syncGraphPositionsOnly()
+  else {
+    const previousStructure = lastCanvasSyncFingerprint.slice(0, lastCanvasSyncFingerprint.lastIndexOf("##"))
+    const nextStructure = fingerprint.slice(0, fingerprint.lastIndexOf("##"))
+    const preserveHistory = previousStructure === nextStructure
+    if (preserveHistory) commitDirtyMovedNodes(true)
+    syncGraphFromStore({ preserveHistory })
+  }
 }
 
 let canvasProjectWatchSequence = 0
@@ -5905,6 +6256,12 @@ watch(
     savingLayout.value = false
     switchingLayoutId.value = ''
     layoutModalVisible.value = false
+    batchTagModalVisible.value = false
+    batchTagTarget = null
+    batchTagsSaving.value = false
+    tagManagerVisible.value = false
+    layoutBaseline.value = ''
+    layoutBaselineId.value = ''
     restoredProjectId = ''
     dirtyMovedDeviceIds.clear()
     dirtyMovedAnnotationIds.clear()
@@ -5971,6 +6328,7 @@ watch(
         dirtyGraphSync = false
         syncGraphIfNeeded()
       }
+      if (dirtyLabelFields) updateDeviceLabelFieldsInPlace()
       refreshNodeHighlights()
     }
   }
@@ -5982,7 +6340,8 @@ watch(
     store.links,
     store.annotations,
     store.aggregateLinksMode,
-    prefs.nodeStyle
+    prefs.nodeStyle,
+    prefs.filter
   ],
   () => {
     if (suppressDeviceSyncCount > 0) return
@@ -5996,7 +6355,7 @@ watch(
 )
 
 watch(
-  () => prefs.labelFields,
+  () => [prefs.labelFields, store.projectSettings.tag_colors],
   () => {
     if (suppressDeviceSyncCount > 0) return
     updateDeviceLabelFieldsInPlace()
@@ -6055,6 +6414,18 @@ watch(
   { deep: true }
 )
 
+watch(
+  () => [store.currentProject?.id, store.activeCanvasLayoutId, store.loadingProject, initialGraphPending.value],
+  async () => {
+    const pid = canvasProjectId
+    const id = store.activeCanvasLayoutId
+    if (!id || store.loadingProject || initialGraphPending.value || !graph || switchingLayoutId.value) return
+    await nextTick()
+    if (canvasProjectId === pid && store.activeCanvasLayoutId === id && layoutBaselineId.value !== id) setCanvasViewBaseline()
+  },
+  { immediate: true, flush: 'post' }
+)
+
 function onBeforeUnload() {
   void flushPendingSaves(true).catch(() => {})
 }
@@ -6102,6 +6473,41 @@ onBeforeUnmount(() => {
 </script>
 
 <style scoped>
+.canvas-view-bar {
+  flex: 1 0 100%;
+  min-width: 0;
+  max-width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  overflow-x: auto;
+  padding: 5px 8px;
+  border: 1px solid #e2e8f0;
+  border-radius: 10px;
+  background: rgba(255, 255, 255, .94);
+  box-shadow: 0 4px 14px rgba(15, 23, 42, .08);
+  pointer-events: auto;
+}
+.canvas-view-bar > * { flex-shrink: 0; }
+.canvas-view-chip { border: 1px solid transparent; border-radius: 6px; padding: 4px 9px; font: inherit; font-size: 12px; color: #475569; background: transparent; cursor: pointer; white-space: nowrap; }
+.canvas-view-chip span { margin-left: 4px; font-size: 11px; opacity: .7; }
+.canvas-view-chip:hover:not(:disabled) { color: #2563eb; background: #eff6ff; }
+.canvas-view-chip.active { color: #1d4ed8; background: #dbeafe; border-color: #93c5fd; }
+.canvas-view-chip:disabled { opacity: .55; cursor: wait; }
+.canvas-view-chip:focus-visible { outline: 2px solid #2563eb; outline-offset: 1px; }
+.canvas-view-dirty { color: #b45309; font-size: 11px; white-space: nowrap; }
+.dark-stage .canvas-view-bar { color: #e2e8f0; background: rgba(15, 23, 42, .94); border-color: #334155; }
+.dark-stage .canvas-view-chip { color: #cbd5e1; }
+.dark-stage .canvas-view-chip:hover:not(:disabled), .dark-stage .canvas-view-chip.active { color: #bfdbfe; background: #1e3a5f; border-color: #3b82f6; }
+.dark-stage .canvas-view-dirty { color: #fbbf24; }
+.canvas-filter-panel { display: flex; flex-direction: column; gap: 10px; max-height: min(640px, 75vh); overflow-y: auto; }
+.canvas-filter-actions, .canvas-filter-tag-header { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.canvas-filter-label { font-size: 12px; font-weight: 600; }
+.canvas-filter-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
+.canvas-tag-shortcuts { display: flex; flex-wrap: wrap; gap: 6px; max-height: 160px; overflow-y: auto; }
+.canvas-tag-chip { display: inline-flex; align-items: center; gap: 5px; padding: 4px 9px; border: 1px solid var(--border-color); border-radius: 999px; color: var(--text-color-2); background: var(--bg-color); cursor: pointer; font-size: 12px; }
+.canvas-tag-chip.active { outline: 2px solid var(--primary-color, #2563eb); outline-offset: 1px; }
+.canvas-tag-chip span { font-size: 11px; opacity: .8; }
 .canvas-wrapper {
   flex: 1;
   position: relative;
@@ -6342,7 +6748,10 @@ onBeforeUnmount(() => {
 }
 .multi-select-bar {
   position: absolute;
-  top: 56px;
+  bottom: 12px;
+  max-width: calc(100% - 24px);
+  overflow-x: auto;
+  white-space: nowrap;
   left: 50%;
   transform: translateX(-50%);
   z-index: 16;
@@ -6356,6 +6765,7 @@ onBeforeUnmount(() => {
   gap: 8px;
   font-size: 12px;
 }
+.multi-select-bar > * { flex-shrink: 0; }
 .ms-count {
   color: #1e3a8a;
 }

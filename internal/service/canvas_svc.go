@@ -129,6 +129,9 @@ func (s *CanvasService) readPrefsMetaDB(pdb canvasReader) (json.RawMessage, erro
 	if !strings.HasPrefix(trimmed, "{") || !json.Valid([]byte(trimmed)) {
 		return nil, fmt.Errorf("画布显示配置 JSON 损坏")
 	}
+	if _, err := decodeCanvasFilterPrefs(json.RawMessage(trimmed)); err != nil {
+		return nil, err
+	}
 	return json.RawMessage(trimmed), nil
 }
 
@@ -144,11 +147,24 @@ func (s *CanvasService) readActiveLayoutMetaDB(pdb canvasReader) (string, error)
 	return strings.TrimSpace(id), nil
 }
 
+// ClearActiveCanvasLayout persists realtime mode without changing saved views or canvas content.
+func (s *CanvasService) ClearActiveCanvasLayout(projectID string) error {
+	pdb, err := s.projMgr.GetProjectDB(projectID)
+	if err != nil {
+		return err
+	}
+	_, err = pdb.Exec(`DELETE FROM project_meta WHERE key = 'active_canvas_layout_id'`)
+	return err
+}
+
 // SaveCanvasPrefs persists per-project canvas visual preferences in project_meta.
 func (s *CanvasService) SaveCanvasPrefs(projectID string, rawPrefs json.RawMessage) error {
 	trimmed := strings.TrimSpace(string(rawPrefs))
 	if !strings.HasPrefix(trimmed, "{") || !json.Valid([]byte(trimmed)) {
 		return fmt.Errorf("无效的画布显示配置 JSON")
+	}
+	if _, err := decodeCanvasFilterPrefs(json.RawMessage(trimmed)); err != nil {
+		return err
 	}
 	pdb, err := s.projMgr.GetProjectDB(projectID)
 	if err != nil {
@@ -162,27 +178,59 @@ func (s *CanvasService) SaveCanvasPrefs(projectID string, rawPrefs json.RawMessa
 }
 
 func (s *CanvasService) listCanvasLayoutsDB(pdb canvasReader) ([]model.CanvasLayoutSummary, error) {
-	rows, err := pdb.Query(`
-		SELECT id, name, description, device_count, created_at, updated_at
+	rows, err := pdb.Query(
+		`SELECT id, name, description, device_count, payload_json, created_at, updated_at
 		FROM canvas_layouts
-		ORDER BY updated_at DESC, created_at DESC
-	`)
+		ORDER BY updated_at DESC, created_at DESC`)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
 
 	list := []model.CanvasLayoutSummary{}
+	payloads := []model.CanvasLayoutPayload{}
+	filters := []*canvasFilterState{}
+	needsDevices := false
 	for rows.Next() {
 		var item model.CanvasLayoutSummary
+		var raw string
 		if err := rows.Scan(
-			&item.ID, &item.Name, &item.Description, &item.DeviceCount, &item.CreatedAt, &item.UpdatedAt,
+			&item.ID, &item.Name, &item.Description, &item.DeviceCount, &raw, &item.CreatedAt, &item.UpdatedAt,
 		); err != nil {
 			return nil, err
 		}
+		payload, err := decodeCanvasLayoutPayload(raw)
+		if err != nil {
+			return nil, fmt.Errorf("解析拓扑视图 %s 数据失败: %w", item.ID, err)
+		}
+		filter, err := decodeCanvasFilterPrefs(payload.Prefs)
+		if err != nil {
+			return nil, err
+		}
+		needsDevices = needsDevices || filter != nil
 		list = append(list, item)
+		payloads = append(payloads, payload)
+		filters = append(filters, filter)
 	}
-	return list, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	// Release the layout result before any device query. Project databases have
+	// a single connection, and all summaries share this one device read.
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	var devices []canvasFilterDevice
+	if needsDevices {
+		devices, err = readCanvasFilterDevicesDB(pdb)
+		if err != nil {
+			return nil, err
+		}
+	}
+	for i := range list {
+		fillCanvasLayoutSummary(&list[i], payloads[i], filters[i], devices)
+	}
+	return list, nil
 }
 
 // ListCanvasLayouts returns all saved topology layout views and the active layout ID for a project.
@@ -243,6 +291,9 @@ func (s *CanvasService) captureCanvasLayoutPayloadDB(
 	if err := rows.Err(); err != nil {
 		return model.CanvasLayoutPayload{}, 0, err
 	}
+	if err := rows.Close(); err != nil {
+		return model.CanvasLayoutPayload{}, 0, err
+	}
 
 	anns, err := s.listAnnotationsDB(pdb)
 	if err != nil {
@@ -270,6 +321,9 @@ func (s *CanvasService) captureCanvasLayoutPayloadDB(
 			return model.CanvasLayoutPayload{}, 0, fmt.Errorf("无效的画布显示配置 JSON")
 		}
 		prefs = json.RawMessage(trimmedPrefs)
+		if _, err := decodeCanvasFilterPrefs(prefs); err != nil {
+			return model.CanvasLayoutPayload{}, 0, err
+		}
 	} else {
 		prefs, err = s.readPrefsMetaDB(pdb)
 		if err != nil {
@@ -370,11 +424,14 @@ func (s *CanvasService) SaveCanvasLayout(projectID string, req *model.SaveCanvas
 			return nil, err
 		}
 
+		existing.DeviceCount = deviceCount
+		existing.UpdatedAt = now
+		if err := summarizeCanvasLayoutDB(tx, &existing, payload); err != nil {
+			return nil, err
+		}
 		if err := tx.Commit(); err != nil {
 			return nil, err
 		}
-		existing.DeviceCount = deviceCount
-		existing.UpdatedAt = now
 		logger.Info("canvas_svc", "Overwrote layout proj=%s id=%s name=%s devices=%d", projectID, overwriteID, existing.Name, deviceCount)
 		return &existing, nil
 	}
@@ -409,18 +466,22 @@ func (s *CanvasService) SaveCanvasLayout(projectID string, req *model.SaveCanvas
 		return nil, err
 	}
 
-	if err := tx.Commit(); err != nil {
-		return nil, err
-	}
-	logger.Info("canvas_svc", "Saved layout proj=%s id=%s name=%s devices=%d", projectID, id, name, deviceCount)
-	return &model.CanvasLayoutSummary{
+	summary := model.CanvasLayoutSummary{
 		ID:          id,
 		Name:        name,
 		Description: desc,
 		DeviceCount: deviceCount,
 		CreatedAt:   now,
 		UpdatedAt:   now,
-	}, nil
+	}
+	if err := summarizeCanvasLayoutDB(tx, &summary, payload); err != nil {
+		return nil, err
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+	logger.Info("canvas_svc", "Saved layout proj=%s id=%s name=%s devices=%d", projectID, id, name, deviceCount)
+	return &summary, nil
 }
 
 // UpdateCanvasLayout updates metadata (name/description) or refreshes the snapshot of a saved topology layout view.
@@ -491,6 +552,13 @@ func (s *CanvasService) UpdateCanvasLayout(projectID, layoutID string, req *mode
 		SET name = ?, description = ?, device_count = ?, payload_json = ?, updated_at = ?
 		WHERE id = ?
 	`, cur.Name, cur.Description, cur.DeviceCount, payloadJSON, cur.UpdatedAt, layoutID); err != nil {
+		return nil, err
+	}
+	payload, err := decodeCanvasLayoutPayload(payloadJSON)
+	if err != nil {
+		return nil, fmt.Errorf("解析拓扑视图数据失败: %w", err)
+	}
+	if err := summarizeCanvasLayoutDB(tx, &cur, payload); err != nil {
 		return nil, err
 	}
 	if err := tx.Commit(); err != nil {
@@ -612,11 +680,8 @@ func decodeCanvasLayoutPayload(raw string) (model.CanvasLayoutPayload, error) {
 		}
 		payload.Viewport = viewport
 	}
-	if len(payload.Prefs) > 0 {
-		prefs := strings.TrimSpace(string(payload.Prefs))
-		if !strings.HasPrefix(prefs, "{") || !json.Valid([]byte(prefs)) {
-			return model.CanvasLayoutPayload{}, fmt.Errorf("拓扑视图包含损坏的显示配置 JSON")
-		}
+	if _, err := decodeCanvasFilterPrefs(payload.Prefs); err != nil {
+		return model.CanvasLayoutPayload{}, fmt.Errorf("拓扑视图包含损坏的显示配置 JSON: %w", err)
 	}
 	return payload, nil
 }
@@ -759,6 +824,9 @@ func (s *CanvasService) ApplyCanvasLayout(projectID, layoutID string) (*model.Ap
 		return nil, err
 	}
 
+	if err := summarizeCanvasLayoutDB(tx, &summary, payload); err != nil {
+		return nil, err
+	}
 	if err := tx.Commit(); err != nil {
 		return nil, err
 	}

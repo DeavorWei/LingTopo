@@ -55,6 +55,7 @@
 import { h } from 'vue'
 import { NModal, NTag, NDataTable, NButton, type DataTableColumns } from 'naive-ui'
 import type { ExcelImportPreviewResponse, ExcelImportPreviewRow } from '@/types/models'
+import DeviceTagBadges from './common/DeviceTagBadges.vue'
 
 defineProps<{
   modelValue: boolean
@@ -81,6 +82,7 @@ const columns: DataTableColumns<ExcelImportPreviewRow> = [
     }
   },
   { title: '设备名称', key: 'hostname', minWidth: 150, className: 'mono' },
+  { title: '标签', key: 'tags', minWidth: 150, render: (row) => h(DeviceTagBadges, { tags: row.tags }) },
   { title: '设备型号', key: 'model', minWidth: 180, ellipsis: { tooltip: true } },
   { title: '位置 / U位', key: 'location', minWidth: 150, ellipsis: { tooltip: true } },
   { title: '状态', key: 'status', width: 78, align: 'center' },

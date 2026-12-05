@@ -86,6 +86,7 @@ type DeviceChassisCard struct {
 
 // ProjectDevice represents an instantiated device in a project's .ltopo DB.
 type ProjectDevice struct {
+	Tags                 []string            `json:"tags"`
 	ID                   string              `json:"id"`
 	Hostname             string              `json:"hostname"`
 	TemplateID           string              `json:"template_id"`
@@ -154,10 +155,10 @@ type DeviceInterface struct {
 // LinkMediaConfirmation is server-created evidence for one complete validation
 // snapshot. Request remarks and deserialized client fields never authorize it.
 type LinkMediaConfirmation struct {
-	Version int `json:"version"`
-	Fingerprint string `json:"fingerprint"`
-	Errors []string `json:"errors"`
-	ConfirmedAt string `json:"confirmed_at"`
+	Version     int      `json:"version"`
+	Fingerprint string   `json:"fingerprint"`
+	Errors      []string `json:"errors"`
+	ConfirmedAt string   `json:"confirmed_at"`
 }
 
 // ProjectLink represents a point-to-point physical connection in project_links.
@@ -204,12 +205,12 @@ type ProjectLink struct {
 	DstPortRate       string   `json:"dst_port_rate"`
 	DstSupportedRates []string `json:"dst_supported_rates,omitempty"`
 
-	SrcInterfaceSpecCode string `json:"src_interface_spec_code"`
-	DstInterfaceSpecCode string `json:"dst_interface_spec_code"`
-	SrcPortRole string `json:"src_port_role"`
-	DstPortRole string `json:"dst_port_role"`
-	MediaConfirmation *LinkMediaConfirmation `json:"media_confirmation,omitempty"`
-	MediaWarning string `json:"media_warning"`
+	SrcInterfaceSpecCode string                 `json:"src_interface_spec_code"`
+	DstInterfaceSpecCode string                 `json:"dst_interface_spec_code"`
+	SrcPortRole          string                 `json:"src_port_role"`
+	DstPortRole          string                 `json:"dst_port_role"`
+	MediaConfirmation    *LinkMediaConfirmation `json:"media_confirmation,omitempty"`
+	MediaWarning         string                 `json:"media_warning"`
 }
 
 // DevicePositionPatch is used for debounced canvas coordinate persistence.
@@ -366,8 +367,9 @@ type ProjectRoomItem struct {
 
 // ProjectSettings stores project-level spatial planning (regions, rooms, default rack U) and initialization state in project_meta.
 type ProjectSettings struct {
-	Regions              []string             `json:"regions"`
-	Rooms                []ProjectRoomItem    `json:"rooms"`
+	TagColors map[string]string `json:"tag_colors,omitempty"`
+	Regions   []string          `json:"regions"`
+	Rooms     []ProjectRoomItem `json:"rooms"`
 	// Suggestions include observed locations for UI choices; they are not registration.
 	SuggestedRegions     []string             `json:"suggested_regions"`
 	SuggestedRooms       []ProjectRoomItem    `json:"suggested_rooms"`
@@ -386,6 +388,8 @@ type ProjectSettings struct {
 
 // UpdateProjectSettingsRequest updates project-level regions/rooms/rack-U and cascades renames or batch rack U updates across devices, cabinets, and links.
 type UpdateProjectSettingsRequest struct {
+	TagColors            map[string]string `json:"tag_colors,omitempty"`
+	present              map[string]json.RawMessage
 	Regions              []string             `json:"regions"`
 	Rooms                []ProjectRoomItem    `json:"rooms"`
 	DefaultRegion        string               `json:"default_region"`
@@ -483,13 +487,13 @@ type TopologyPlanPreviewResponse struct {
 
 // TopologyRestoreResult summarizes the committed topology restoration transaction.
 type TopologyRestoreResult struct {
-	Preview           TopologyPlanPreviewResponse `json:"preview"`
-	CreatedLinks      int                         `json:"created_links"`
-	UpdatedLinks      int                         `json:"updated_links"`
-	PlacedDevices     int                         `json:"placed_devices"`
-	LayoutDevices     int                         `json:"layout_devices"`
-	RateAdjustedPorts int                         `json:"rate_adjusted_ports"`
-	SummaryMessage    string                      `json:"summary_message"`
+	Preview             TopologyPlanPreviewResponse `json:"preview"`
+	CreatedLinks        int                         `json:"created_links"`
+	UpdatedLinks        int                         `json:"updated_links"`
+	PlacedDevices       int                         `json:"placed_devices"`
+	LayoutDevices       int                         `json:"layout_devices"`
+	RateAdjustedPorts   int                         `json:"rate_adjusted_ports"`
+	SummaryMessage      string                      `json:"summary_message"`
 	MaintenanceWarnings []string                    `json:"maintenance_warnings,omitempty"`
 }
 
@@ -554,10 +558,10 @@ type BatchDeleteDevicesPreview struct {
 
 // BatchDeleteDevicesResult describes the outcome of a batch device deletion.
 type BatchDeleteDevicesResult struct {
-	DeletedDeviceCount int    `json:"deleted_device_count"`
-	DeletedLinkCount   int    `json:"deleted_link_count"`
-	BatchID            string `json:"batch_id"`
-	Summary            string `json:"summary"`
+	DeletedDeviceCount  int      `json:"deleted_device_count"`
+	DeletedLinkCount    int      `json:"deleted_link_count"`
+	BatchID             string   `json:"batch_id"`
+	Summary             string   `json:"summary"`
 	MaintenanceWarnings []string `json:"maintenance_warnings,omitempty"`
 }
 
@@ -675,12 +679,14 @@ type CanvasLayoutPayload struct {
 
 // CanvasLayoutSummary represents metadata for a saved topology layout view in canvas_layouts.
 type CanvasLayoutSummary struct {
-	ID          string `json:"id"`
-	Name        string `json:"name"`
-	Description string `json:"description"`
-	DeviceCount int    `json:"device_count"`
-	CreatedAt   string `json:"created_at"`
-	UpdatedAt   string `json:"updated_at"`
+	VisibleDeviceCount int    `json:"visible_device_count"`
+	FilterSummary      string `json:"filter_summary"`
+	ID                 string `json:"id"`
+	Name               string `json:"name"`
+	Description        string `json:"description"`
+	DeviceCount        int    `json:"device_count"`
+	CreatedAt          string `json:"created_at"`
+	UpdatedAt          string `json:"updated_at"`
 }
 
 // SaveCanvasLayoutRequest creates or overwrites a named topology layout view from the current canvas.
@@ -724,19 +730,21 @@ type CloneDeviceRequest struct {
 
 // BatchCreateDeviceItem defines a single device entry inside C1 batch creation.
 type BatchCreateDeviceItem struct {
-	Hostname string `json:"hostname"`
-	Region   string `json:"region"`
-	Room     string `json:"room"`
-	Cabinet  string `json:"cabinet"`
-	UStart   *int   `json:"u_start"`
-	UHeight  int    `json:"u_height"`
-	MgmtIP   string `json:"mgmt_ip"`
-	SerialNo string `json:"serial_no"`
-	Remark   string `json:"remark"`
+	Tags     []string `json:"tags"`
+	Hostname string   `json:"hostname"`
+	Region   string   `json:"region"`
+	Room     string   `json:"room"`
+	Cabinet  string   `json:"cabinet"`
+	UStart   *int     `json:"u_start"`
+	UHeight  int      `json:"u_height"`
+	MgmtIP   string   `json:"mgmt_ip"`
+	SerialNo string   `json:"serial_no"`
+	Remark   string   `json:"remark"`
 }
 
 // BatchCreateDevicesRequest creates up to 200 devices from a Device Center template atomically (C1).
 type BatchCreateDevicesRequest struct {
+	Tags       []string                `json:"tags"`
 	TemplateID string                  `json:"template_id"`
 	Role       string                  `json:"role"`
 	Tier       string                  `json:"tier"`
@@ -754,17 +762,18 @@ type BatchCreateDevicesResult struct {
 
 // BatchCreatePreviewRow summarizes validation status for one row in batch rule creation.
 type BatchCreatePreviewRow struct {
-	Idx           int    `json:"idx"`
-	Hostname      string `json:"hostname"`
-	Region        string `json:"region"`
-	Room          string `json:"room"`
-	Cabinet       string `json:"cabinet"`
-	UStart        *int   `json:"u_start"`
-	UHeight       int    `json:"u_height"`
-	CabinetTotalU int    `json:"cabinet_total_u"`
-	MgmtIP        string `json:"mgmt_ip"`
-	Conflict      bool   `json:"conflict"`
-	Issue         string `json:"issue"`
+	Tags          []string `json:"tags"`
+	Idx           int      `json:"idx"`
+	Hostname      string   `json:"hostname"`
+	Region        string   `json:"region"`
+	Room          string   `json:"room"`
+	Cabinet       string   `json:"cabinet"`
+	UStart        *int     `json:"u_start"`
+	UHeight       int      `json:"u_height"`
+	CabinetTotalU int      `json:"cabinet_total_u"`
+	MgmtIP        string   `json:"mgmt_ip"`
+	Conflict      bool     `json:"conflict"`
+	Issue         string   `json:"issue"`
 }
 
 // BatchCreateDevicesPreview summarizes preflight validation across all rows before creating devices.
@@ -777,6 +786,8 @@ type BatchCreateDevicesPreview struct {
 
 // BatchUpdateDevicesRequest updates shared attributes across selected devices.
 type BatchUpdateDevicesRequest struct {
+	TagOp             string   `json:"tag_op,omitempty"`
+	Tags              []string `json:"tags"`
 	DeviceIDs         []string `json:"device_ids"`
 	Region            *string  `json:"region"`
 	Room              *string  `json:"room"`
@@ -842,14 +853,15 @@ type BatchLinkUpdateRequest struct {
 
 // ExcelImportPreviewRow describes preflight analysis of one row in device Excel import (C10).
 type ExcelImportPreviewRow struct {
-	RowNo     int    `json:"row_no"`
-	Action    string `json:"action"` // create | update | error
-	Hostname  string `json:"hostname"`
-	Model     string `json:"model"`
-	Location  string `json:"location"`
-	Status    string `json:"status"`
-	UConflict bool   `json:"u_conflict"`
-	Message   string `json:"message"`
+	Tags      []string `json:"tags"`
+	RowNo     int      `json:"row_no"`
+	Action    string   `json:"action"` // create | update | error
+	Hostname  string   `json:"hostname"`
+	Model     string   `json:"model"`
+	Location  string   `json:"location"`
+	Status    string   `json:"status"`
+	UConflict bool     `json:"u_conflict"`
+	Message   string   `json:"message"`
 }
 
 // ExcelImportPreviewResponse summarizes C10 Excel device import preflight without modifying DB.
@@ -1091,16 +1103,19 @@ type ProjectInterfaceRow struct {
 
 // ProjectInterfacesFilter defines server-side query and pagination parameters for project-wide port lookup.
 type ProjectInterfacesFilter struct {
-	Keyword   string `json:"keyword"`
-	DeviceID  string `json:"device_id"`
-	Room      string `json:"room"`
-	Role      string `json:"role"`
-	PortRate  string `json:"port_rate"`
-	Connector string `json:"connector"`
-	PortRole  string `json:"port_role"`
-	Occupied  string `json:"occupied"` // "" | "free" | "used"
-	Page      int    `json:"page"`
-	PageSize  int    `json:"page_size"`
+	Tag       string   `json:"tag"`
+	Tags      []string `json:"tags"`
+	TagMode   string   `json:"tag_mode"`
+	Keyword   string   `json:"keyword"`
+	DeviceID  string   `json:"device_id"`
+	Room      string   `json:"room"`
+	Role      string   `json:"role"`
+	PortRate  string   `json:"port_rate"`
+	Connector string   `json:"connector"`
+	PortRole  string   `json:"port_role"`
+	Occupied  string   `json:"occupied"` // "" | "free" | "used"
+	Page      int      `json:"page"`
+	PageSize  int      `json:"page_size"`
 }
 
 // ProjectInterfacesPage returns a paginated slice of project interfaces and available filter facets.

@@ -29,6 +29,14 @@
         </div>
       </div>
 
+      <DeviceTagFilter
+        v-model="highlightTags"
+        v-model:mode="highlightTagMode"
+        :options="tagOptions"
+        placeholder="按标签高亮柜内设备"
+        style="width: 210px; flex-shrink: 0"
+      />
+
       <div class="rack-tb-actions">
         <n-button size="small" type="primary" @click="openCreateCabinetModal">
           <template #icon><Plus :size="14" /></template>
@@ -90,17 +98,18 @@
         >
           <div class="sec-head">
             <span>待落柜设备池</span>
-            <span class="sec-meta tabular-nums">{{ unmountedDevices.length }} 台</span>
+            <span class="sec-meta tabular-nums">{{ filteredUnmountedDevices.length }} / {{ unmountedDevices.length }} 台</span>
           </div>
           <div class="pool-search-wrap">
             <n-input
               v-model:value="poolSearch"
               size="tiny"
               clearable
-              placeholder="筛选待落柜主机 / 型号..."
+              placeholder="搜索主机 / 型号 / 标签..."
             >
               <template #prefix><Search :size="12" class="text-muted" /></template>
             </n-input>
+            <DeviceTagFilter v-model="poolTags" v-model:mode="poolTagMode" :options="tagOptions" style="width: 100%" />
           </div>
           <div class="pool-hint">
             拖拽下方设备到右侧空闲 U 位上架；将机柜内设备拖回此处即下架。
@@ -125,6 +134,7 @@
               <div class="pi-sub">
                 {{ dev.model }} · {{ dev.room || '未设机房' }}{{ dev.cabinet ? ` / ${dev.cabinet}(未定U)` : '' }}
               </div>
+              <DeviceTagBadges v-if="dev.tags?.length" :tags="dev.tags" :max="2" />
             </div>
           </div>
         </div>
@@ -173,6 +183,7 @@
                   v-for="dv in getOutOfBoundsDevices(cab)"
                   :key="dv.device_id"
                   class="oob-chip"
+                  :class="{ 'tag-dimmed': !matchesRackHighlight(dv.device_id) }"
                   draggable="true"
                   @dragstart="onMountedDeviceDragStart(dv, cab, $event)"
                   @dragend="onDeviceDragEnd"
@@ -198,7 +209,13 @@
                 <div
                   v-if="row.device"
                   class="u-device"
-                  :class="[deviceColorClass(row.device), { 'single-u': row.span === 1 }]"
+                  :class="[
+                    deviceColorClass(row.device),
+                    {
+                      'single-u': row.span === 1,
+                      'tag-dimmed': !matchesRackHighlight(row.device.device_id)
+                    }
+                  ]"
                   draggable="true"
                   :title="`${row.device.hostname} (${row.device.model}) · 拖拽可调U位或拖回待落柜池下架`"
                   @dragstart="onMountedDeviceDragStart(row.device, cab, $event)"
@@ -363,7 +380,10 @@ import { Plus, Search, Server, AlertTriangle } from 'lucide-vue-next'
 import RackUHeightPicker from '@/components/RackUHeightPicker.vue'
 import { useWorkspaceStore } from '@/stores/workspace'
 import { api } from '@/api/client'
-import type { ProjectCabinet, ProjectDevice, RackDeviceSlot } from '@/types/models'
+import { matchesDeviceTags, projectTagOptions } from '@/utils/device_tags'
+import DeviceTagFilter from '@/components/common/DeviceTagFilter.vue'
+import DeviceTagBadges from '@/components/common/DeviceTagBadges.vue'
+import type { ProjectCabinet, ProjectDevice, RackDeviceSlot, TagFilterMode } from '@/types/models'
 
 const store = useWorkspaceStore()
 const message = useMessage()
@@ -372,6 +392,15 @@ const notification = useNotification()
 
 const selectedRoom = ref('')
 const poolSearch = ref('')
+const poolTags = ref<string[]>([])
+const poolTagMode = ref<TagFilterMode>('any')
+const highlightTags = ref<string[]>([])
+const highlightTagMode = ref<TagFilterMode>('any')
+const tagOptions = computed(() => projectTagOptions(store.devices))
+const devicesById = computed(() => new Map(store.devices.map((device) => [device.id, device])))
+function matchesRackHighlight(deviceId: string) {
+  return matchesDeviceTags(devicesById.value.get(deviceId)?.tags, highlightTags.value, highlightTagMode.value)
+}
 const highlightedCabinetId = ref('')
 const cabinetElMap = new Map<string, HTMLElement>()
 const hasHeadlessPDF = computed(() => Boolean(store.systemInfo?.headless_pdf))
@@ -419,14 +448,10 @@ const unmountedDevices = computed(() =>
 )
 const filteredUnmountedDevices = computed(() => {
   const kw = poolSearch.value.trim().toLowerCase()
-  if (!kw) return unmountedDevices.value
-  return unmountedDevices.value.filter(
-    (d) =>
-      d.hostname.toLowerCase().includes(kw) ||
-      d.model.toLowerCase().includes(kw) ||
-      d.room.toLowerCase().includes(kw) ||
-      d.cabinet.toLowerCase().includes(kw)
-  )
+  return unmountedDevices.value.filter((d) => {
+    if (!matchesDeviceTags(d.tags, poolTags.value, poolTagMode.value)) return false
+    return !kw || [d.hostname, d.model, d.room, d.cabinet, ...(d.tags || [])].some((value) => value.toLowerCase().includes(kw))
+  })
 })
 
 function focusCabinet(cab: ProjectCabinet) {
@@ -538,6 +563,14 @@ function onMountedDeviceDragStart(dv: RackDeviceSlot, cab: ProjectCabinet, ev: D
   }
 }
 
+watch([() => store.currentProject?.id, () => store.projectEpoch], () => {
+  poolTags.value = []
+  poolTagMode.value = 'any'
+  highlightTags.value = []
+  highlightTagMode.value = 'any'
+  onDeviceDragEnd()
+})
+
 function onDeviceDragEnd() {
   draggingDeviceId.value = null
   draggingFromCab.value = null
@@ -553,18 +586,20 @@ function onFreeDragOver(cabId: string, u: number) {
 async function onFreeDrop(cab: ProjectCabinet, uStart: number) {
   const devId = draggingDeviceId.value
   onDeviceDragEnd()
-  if (!devId || !store.currentProject) return
+  const context = store.captureProjectContext()
+  if (!devId || !context) return
   try {
-    await api.moveDeviceRackSlot(store.currentProject.id, devId, {
+    await api.moveDeviceRackSlot(context.projectId, devId, {
       region: cab.region || '',
       room: cab.room,
       cabinet: cab.cabinet,
       u_start: uStart
     })
-    await store.reloadProjectAll()
-    message.success(`已上架/调整至 ${cab.room} · ${cab.cabinet} 机柜 U${uStart}`)
+    if (!store.isProjectContextCurrent(context)) return
+    await store.reloadProjectAll(context.projectId)
+    if (store.isProjectContextCurrent(context)) message.success(`已上架/调整至 ${cab.room} · ${cab.cabinet} 机柜 U${uStart}`)
   } catch (e: any) {
-    message.error(e.message)
+    if (store.isProjectContextCurrent(context)) message.error(e.message)
   }
 }
 
@@ -579,14 +614,17 @@ async function onDropToPool() {
   const devId = draggingDeviceId.value
   const prevLoc = draggingFromCab.value
   onDeviceDragEnd()
-  const pid = store.currentProject?.id
-  if (!pid || !devId || !prevLoc) return
+  const context = store.captureProjectContext()
+  if (!context || !devId || !prevLoc) return
+  const pid = context.projectId
   try {
     await api.batchUpdateDevices(pid, {
       device_ids: [devId],
       clear_rack: true
     })
-    await store.reloadProjectAll()
+    if (!store.isProjectContextCurrent(context)) return
+    await store.reloadProjectAll(pid)
+    if (!store.isProjectContextCurrent(context)) return
     const nRef = notification.info({
       title: '已移出机柜（保留台账与连线）',
       content: `已将 [${prevLoc.hostname}] 从 ${prevLoc.room}/${prevLoc.cabinet} U${prevLoc.u_start} 移入待落柜池。`,
@@ -601,6 +639,7 @@ async function onDropToPool() {
             size: 'small',
             onClick: async () => {
               nRef.destroy()
+              if (!store.isProjectContextCurrent(context)) return
               try {
                 await api.moveDeviceRackSlot(pid, devId, {
                   region: prevLoc.region,
@@ -608,10 +647,11 @@ async function onDropToPool() {
                   cabinet: prevLoc.cabinet,
                   u_start: prevLoc.u_start
                 })
-                await store.reloadProjectAll()
-                message.success(`已撤销下架 [${prevLoc.hostname}]`)
+                if (!store.isProjectContextCurrent(context)) return
+                await store.reloadProjectAll(pid)
+                if (store.isProjectContextCurrent(context)) message.success(`已撤销下架 [${prevLoc.hostname}]`)
               } catch (err2: any) {
-                message.error(err2?.message || '撤销下架失败')
+                if (store.isProjectContextCurrent(context)) message.error(err2?.message || '撤销下架失败')
               }
             }
           },
@@ -619,7 +659,7 @@ async function onDropToPool() {
         )
     })
   } catch (e: any) {
-    message.error(e?.message || '移出机柜失败')
+    if (store.isProjectContextCurrent(context)) message.error(e?.message || '移出机柜失败')
   }
 }
 
@@ -862,9 +902,9 @@ watch(() => [store.activeView, store.pendingIntent] as const, () => applyIntentN
   overflow: hidden;
 }
 .rack-toolbar {
-  height: 44px;
   min-height: 44px;
-  padding: 0 12px;
+  padding: 6px 12px;
+  flex-wrap: wrap;
   background: #ffffff;
   border-bottom: 1px solid #e2e8f0;
   display: flex;
@@ -1056,6 +1096,9 @@ watch(() => [store.activeView, store.pendingIntent] as const, () => applyIntentN
 }
 .pool-search-wrap {
   padding: 6px 8px 4px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
 }
 .pool-hint {
   padding: 0 8px 6px;
@@ -1234,6 +1277,10 @@ watch(() => [store.activeView, store.pendingIntent] as const, () => applyIntentN
   cursor: pointer;
   overflow: hidden;
   border-bottom: 1px solid rgba(15, 23, 42, 0.08);
+}
+.u-device.tag-dimmed,
+.oob-chip.tag-dimmed {
+  opacity: 0.35;
 }
 .u-device:hover {
   filter: brightness(0.95);

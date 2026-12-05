@@ -69,6 +69,28 @@ type starterDeviceSpec struct {
 	cards    []SlotCardConfigInput
 }
 
+// Shared infrastructure demonstrates overlapping subnet tags, while storage and
+// office access devices remain easy to isolate in the starter topology.
+func starterDeviceTags(starterID, hostname string) []string {
+	switch starterID {
+	case "dc_spine_leaf":
+		if strings.HasPrefix(hostname, "SPINE-") {
+			return []string{"生产网", "存储网", "管理网"}
+		}
+		if hostname == "LEAF-03" || hostname == "LEAF-04" {
+			return []string{"存储网", "管理网"}
+		}
+		return []string{"生产网", "管理网"}
+	case "campus_mlag":
+		if strings.HasPrefix(hostname, "CORE-") || strings.HasPrefix(hostname, "EGW-") {
+			return []string{"办公网", "生产网", "管理网"}
+		}
+		return []string{"办公网", "管理网"}
+	default:
+		return []string{"办公网", "管理网"}
+	}
+}
+
 type starterLinkSpec struct {
 	srcHost  string
 	srcPort  string
@@ -217,6 +239,7 @@ func (s *StarterTemplateService) CreateProjectFromStarter(starterID string, req 
 			Hostname:   ds.hostname,
 			TemplateID: ds.tplID,
 			Tier:       ds.tier,
+			Tags:       starterDeviceTags(starterID, ds.hostname),
 			Role:       ds.role,
 			MgmtIP:     ds.mgmtIP,
 			Region:     region,

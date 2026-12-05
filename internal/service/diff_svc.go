@@ -3,6 +3,7 @@ package service
 import (
 	"bytes"
 	"database/sql"
+	"encoding/json"
 	"fmt"
 	"os"
 	"sort"
@@ -46,6 +47,8 @@ type diffDeviceSnap struct {
 	PowerW   string
 	WeightKg string
 	Remark   string
+	Tags     string
+	TagsJSON string
 }
 
 type diffLinkSnap struct {
@@ -108,8 +111,8 @@ func loadSnapshotState(dbPath string) (map[string]diffDeviceSnap, map[string]dif
 	}
 	defer tx.Rollback()
 
-	// Check optional columns for backward compatibility with pre-v4 backups.
-	hasPW, hasWK := false, false
+	// Probe optional columns so pre-v4 and pre-v7 backups remain readable.
+	hasPW, hasWK, hasTags := false, false, false
 	colRows, err := tx.Query(`PRAGMA table_info(project_devices)`)
 	if err != nil {
 		return nil, nil, err
@@ -124,6 +127,7 @@ func loadSnapshotState(dbPath string) (map[string]diffDeviceSnap, map[string]dif
 		}
 		hasPW = hasPW || name == "power_w"
 		hasWK = hasWK || name == "weight_kg"
+		hasTags = hasTags || name == "tags_json"
 	}
 	if err := colRows.Err(); err != nil {
 		colRows.Close()
@@ -138,7 +142,11 @@ func loadSnapshotState(dbPath string) (map[string]diffDeviceSnap, map[string]dif
 	if hasWK {
 		weightExpr = "COALESCE(weight_kg,0)"
 	}
-	devSQL := `SELECT hostname, model, role, tier, status, region, room, cabinet, u_start, u_height, mgmt_ip, COALESCE(serial_no,''), remark, ` + powerExpr + `, ` + weightExpr + ` FROM project_devices`
+	tagsExpr := "'[]'"
+	if hasTags {
+		tagsExpr = "tags_json"
+	}
+	devSQL := `SELECT hostname, model, role, tier, status, region, room, cabinet, u_start, u_height, mgmt_ip, COALESCE(serial_no,''), remark, ` + powerExpr + `, ` + weightExpr + `, ` + tagsExpr + ` FROM project_devices`
 	dRows, err := tx.Query(devSQL)
 	if err != nil {
 		return nil, nil, fmt.Errorf("读取快照设备表失败: %w", err)
@@ -151,8 +159,22 @@ func loadSnapshotState(dbPath string) (map[string]diffDeviceSnap, map[string]dif
 		var uStart sql.NullInt64
 		var uH int
 		var pw, wk float64
-		if err := dRows.Scan(&d.Hostname, &d.Model, &d.Role, &d.Tier, &d.Status, &d.Region, &d.Room, &d.Cabinet, &uStart, &uH, &d.MgmtIP, &d.SerialNo, &d.Remark, &pw, &wk); err != nil {
+		var tagsJSON string
+		if err := dRows.Scan(&d.Hostname, &d.Model, &d.Role, &d.Tier, &d.Status, &d.Region, &d.Room, &d.Cabinet, &uStart, &uH, &d.MgmtIP, &d.SerialNo, &d.Remark, &pw, &wk, &tagsJSON); err != nil {
 			return nil, nil, err
+		}
+		tags, err := model.DecodeDeviceTagsJSON(tagsJSON)
+		if err != nil {
+			return nil, nil, fmt.Errorf("读取快照设备 [%s] 标签失败: %w", d.Hostname, err)
+		}
+		encodedTags, _ := json.Marshal(tags)
+		d.TagsJSON = string(encodedTags)
+		d.Tags = strings.Join(tags, "、")
+		for _, tag := range tags {
+			if strings.Contains(tag, "、") {
+				d.Tags = d.TagsJSON
+				break
+			}
 		}
 		var uPtr *int
 		if uStart.Valid {
@@ -318,6 +340,9 @@ func (s *DesignDiffService) CompareSnapshots(projectID, baseID, targetID string)
 		addField("u_range", "U位", b.URange, t.URange)
 		addField("mgmt_ip", "管理IP", b.MgmtIP, t.MgmtIP)
 		addField("serial_no", "序列号", b.SerialNo, t.SerialNo)
+		if b.TagsJSON != t.TagsJSON {
+			changes = append(changes, model.FieldDiff{Field: "tags", Label: "标签", Before: b.Tags, After: t.Tags})
+		}
 		addField("power_w", "功耗", b.PowerW, t.PowerW)
 		addField("weight_kg", "重量", b.WeightKg, t.WeightKg)
 		addField("remark", "备注", b.Remark, t.Remark)

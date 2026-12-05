@@ -60,6 +60,12 @@
         </n-form-item-gi>
       </n-grid>
 
+      <n-grid :cols="1">
+        <n-form-item-gi label="整批设备标签">
+          <device-tag-input v-model="cfg.tags" :options="tagOptions" :disabled="saving" />
+        </n-form-item-gi>
+      </n-grid>
+
       <div class="opt-bar">
         <n-checkbox v-model:checked="cfg.on_canvas">创建后自动排布并放入拓扑画布</n-checkbox>
         <span class="preview-summary">
@@ -118,6 +124,9 @@ import {
 import { api } from '@/api/client'
 import { useWorkspaceStore } from '@/stores/workspace'
 import type { BatchCreateDeviceItem, BatchCreateDevicesPreview, DeviceStatus } from '@/types/models'
+import DeviceTagInput from './common/DeviceTagInput.vue'
+import DeviceTagBadges from './common/DeviceTagBadges.vue'
+import { normalizeDeviceTags, projectTagOptions } from '@/utils/device_tags'
 
 const props = defineProps<{ modelValue: boolean }>()
 const emit = defineEmits<{ (e: 'update:modelValue', v: boolean): void }>()
@@ -129,6 +138,7 @@ const previewLoading = ref(false)
 const serverPreview = ref<BatchCreateDevicesPreview | null>(null)
 let previewTimer: ReturnType<typeof setTimeout> | null = null
 let previewSeq = 0
+let batchSession = 0
 
 interface PreviewRow extends BatchCreateDeviceItem {
   idx: number
@@ -137,6 +147,7 @@ interface PreviewRow extends BatchCreateDeviceItem {
 
 const cfg = reactive<{
   template_id: string
+  tags: string[]
   prefix: string
   startNum: number
   count: number
@@ -154,6 +165,7 @@ const cfg = reactive<{
   on_canvas: boolean
 }>({
   template_id: '',
+  tags: [],
   prefix: 'ACC-SW-',
   startNum: 1,
   count: 8,
@@ -176,6 +188,20 @@ const templateOptions = computed(() =>
 )
 const regionOptions = computed(() => store.uniqueRegions.map((r) => ({ label: r, value: r })))
 const roomOptions = computed(() => store.uniqueRooms.map((r) => ({ label: r, value: r })))
+const tagOptions = computed(() => projectTagOptions(store.devices))
+
+watch(
+  () => [props.modelValue, store.currentProject?.id, store.loadingProject] as const,
+  () => {
+    batchSession++
+    previewSeq++
+    saving.value = false
+    previewLoading.value = false
+    serverPreview.value = null
+    cfg.tags = []
+  },
+  { flush: 'sync' }
+)
 
 const roleOptions = [
   { label: '核心交换机', value: '核心交换机' },
@@ -255,6 +281,7 @@ const baseGeneratedRows = computed<PreviewRow[]>(() => {
     rows.push({
       idx: i + 1,
       hostname,
+      tags: [...cfg.tags],
       region: cfg.region || '',
       room: cfg.room || '',
       cabinet: cab,
@@ -280,14 +307,18 @@ const previewRows = computed<PreviewRow[]>(() => {
 })
 
 async function refreshServerPreview() {
-  if (!props.modelValue || !store.currentProject || !cfg.template_id || baseGeneratedRows.value.length === 0) {
+  const context = store.captureProjectContext()
+  const owner = batchSession
+  if (!props.modelValue || !context || !cfg.template_id || baseGeneratedRows.value.length === 0) {
     serverPreview.value = null
     return
   }
   const seq = ++previewSeq
+  const isCurrent = () => seq === previewSeq && owner === batchSession && props.modelValue && store.isProjectContextCurrent(context)
   previewLoading.value = true
   try {
-    const res = await api.previewBatchCreateDevices(store.currentProject.id, {
+    const res = await api.previewBatchCreateDevices(context.projectId, {
+      tags: normalizeDeviceTags(cfg.tags),
       template_id: cfg.template_id,
       role: cfg.role || '',
       tier: cfg.tier || '',
@@ -295,25 +326,27 @@ async function refreshServerPreview() {
       on_canvas: cfg.on_canvas,
       items: baseGeneratedRows.value.map(({ idx: _idx, issue: _issue, ...rest }) => rest)
     })
-    if (seq === previewSeq) {
+    if (isCurrent()) {
       serverPreview.value = res
     }
   } catch {
-    if (seq === previewSeq) {
+    if (isCurrent()) {
       serverPreview.value = null
     }
   } finally {
-    if (seq === previewSeq) {
+    if (isCurrent()) {
       previewLoading.value = false
     }
   }
 }
 
 watch(
-  [() => props.modelValue, () => cfg.template_id, baseGeneratedRows],
+  [() => props.modelValue, () => [cfg.template_id, cfg.role, cfg.tier, cfg.status, cfg.on_canvas], baseGeneratedRows, () => store.currentProject?.id, () => store.loadingProject],
   ([open]) => {
     if (previewTimer) clearTimeout(previewTimer)
-    if (!open) {
+    previewSeq++
+    previewLoading.value = false
+    if (!open || store.loadingProject) {
       serverPreview.value = null
       return
     }
@@ -325,6 +358,8 @@ watch(
 )
 
 onBeforeUnmount(() => {
+  batchSession++
+  previewSeq++
   if (previewTimer) clearTimeout(previewTimer)
 })
 
@@ -333,6 +368,7 @@ const conflictCount = computed(() => previewRows.value.filter((r) => Boolean(r.i
 const previewColumns: DataTableColumns<PreviewRow> = [
   { title: '#', key: 'idx', width: 46, align: 'center' },
   { title: '设备名称', key: 'hostname', minWidth: 150, className: 'mono' },
+  { title: '标签', key: 'tags', minWidth: 140, render: (row) => h(DeviceTagBadges, { tags: row.tags }) },
   { title: '机房', key: 'room', width: 120 },
   { title: '机柜', key: 'cabinet', width: 85, align: 'center' },
   {
@@ -356,7 +392,11 @@ const previewColumns: DataTableColumns<PreviewRow> = [
 ]
 
 async function submitBatch() {
-  if (!store.currentProject || !cfg.template_id) {
+  const context = store.captureProjectContext()
+  const owner = batchSession
+  const isCurrent = () => Boolean(context && owner === batchSession && props.modelValue && store.isProjectContextCurrent(context))
+  if (!context || !props.modelValue || saving.value) return
+  if (!cfg.template_id) {
     message.warning('请选择设备型号模板')
     return
   }
@@ -364,9 +404,15 @@ async function submitBatch() {
     message.warning('请填写设备命名前缀')
     return
   }
+  let tags: string[]
+  try { tags = normalizeDeviceTags(cfg.tags) } catch (cause) {
+    message.warning(cause instanceof Error ? cause.message : '标签格式不正确')
+    return
+  }
   saving.value = true
   try {
-    const res = await api.batchCreateDevices(store.currentProject.id, {
+    const res = await api.batchCreateDevices(context.projectId, {
+      tags,
       template_id: cfg.template_id,
       role: cfg.role || '',
       tier: cfg.tier || '',
@@ -374,13 +420,15 @@ async function submitBatch() {
       on_canvas: cfg.on_canvas,
       items: previewRows.value.map(({ idx: _idx, issue: _issue, ...rest }) => rest)
     })
-    await store.reloadProjectAll()
+    if (!isCurrent()) return
+    await store.reloadProjectAll(context.projectId)
+    if (!isCurrent()) return
     message.success(`成功批量创建 ${res.created_count} 台设备（已入画布 ${res.auto_placed_count} 台）`)
     emit('update:modelValue', false)
   } catch (e: any) {
-    message.error(e.message)
+    if (isCurrent()) message.error(e.message)
   } finally {
-    saving.value = false
+    if (isCurrent()) saving.value = false
   }
 }
 </script>

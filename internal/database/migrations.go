@@ -192,20 +192,21 @@ func MigrateProjectDB(db *sql.DB, dbPath string) error {
 		}
 	}
 
+	// Also repair an interrupted/partial v7 schema idempotently.
+	if err := addColumnIfMissing(tx, "project_devices", "tags_json", "TEXT NOT NULL DEFAULT '[]'"); err != nil {
+		return err
+	}
+
 	// Keep the same invariants on normal open, direct migration, import and
 	// recovery paths, including databases already at the current schema version.
 	if err := EnsureProjectDataInvariants(tx); err != nil {
 		return fmt.Errorf("建立工程名称与媒体确认约束失败: %w", err)
 	}
 
-	if err := tx.Commit(); err != nil {
-		return err
-	}
-
-	if _, err := db.Exec(fmt.Sprintf(`PRAGMA user_version = %d;`, config.ProjectSchemaVersion)); err != nil {
+	if _, err := tx.Exec(fmt.Sprintf(`PRAGMA user_version = %d;`, config.ProjectSchemaVersion)); err != nil {
 		return fmt.Errorf("更新工程 user_version 失败: %w", err)
 	}
-	return nil
+	return tx.Commit()
 }
 
 func readUserVersion(db *sql.DB) (int, error) {

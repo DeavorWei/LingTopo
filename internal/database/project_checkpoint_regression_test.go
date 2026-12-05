@@ -193,7 +193,7 @@ func TestExistingSQLiteNeverCreatesMissingFiles(t *testing.T) {
 func TestMigrationSnapshotFailurePreventsVersionAdvance(t *testing.T) {
 	_, db, path := newCheckpointFixture(t)
 	oldVersion := config.ProjectSchemaVersion - 1
-	if _, err := db.Exec(`PRAGMA user_version=5`); err != nil {
+	if _, err := db.Exec(fmt.Sprintf(`PRAGMA user_version=%d`, oldVersion)); err != nil {
 		t.Fatal(err)
 	}
 	blockedDir := filepath.Join(filepath.Dir(path), "_migrations")

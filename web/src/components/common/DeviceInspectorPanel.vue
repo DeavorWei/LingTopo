@@ -101,6 +101,9 @@
                   <n-input v-model:value="draft.serial_no" placeholder="选填 SN" />
                 </n-form-item-gi>
               </n-grid>
+              <n-form-item label="设备标签">
+                <device-tag-input v-model="draft.tags" :options="tagOptions" :disabled="saving" />
+              </n-form-item>
               <n-form-item label="节点画布底色">
                 <div class="insp-color-row">
                   <button
@@ -398,6 +401,8 @@ import { X, Save, AlertTriangle } from 'lucide-vue-next'
 import { useWorkspaceStore, type InspectorTabKey } from '@/stores/workspace'
 import { api } from '@/api/client'
 import { NODE_COLOR_PRESETS } from '@/utils/canvas_theme'
+import DeviceTagInput from './DeviceTagInput.vue'
+import { normalizeDeviceTags, projectTagOptions } from '@/utils/device_tags'
 import {
   INSPECTOR_FIELD_LABELS,
   cloneInspectorSnapshot,
@@ -445,6 +450,7 @@ const slotRows = ref<SlotRow[]>([])
 const batchCardId = ref<string | null>(null)
 const loadingPorts = ref(false)
 const ports = ref<DeviceInterface[]>([])
+let portsRequestSequence = 0
 const portStatusFilter = ref<'all' | 'free' | 'occupied'>('all')
 const portKeyword = ref('')
 const activePort = ref<DeviceInterface | null>(null)
@@ -491,6 +497,59 @@ const baseSnap = ref<DeviceInspectorFormModel>(
 )
 const draft = reactive<DeviceInspectorFormModel>(cloneInspectorSnapshot(baseSnap.value))
 const conflictFields = ref<InspectorTrackedField[]>([])
+let inspectorSession = 0
+let inspectorDisposed = false
+type InspectorContext = {
+  project: NonNullable<ReturnType<typeof store.captureProjectContext>>
+  deviceId: string
+  session: number
+}
+const unsavedModalVisible = ref(false)
+let pendingLeavePromise: Promise<boolean> | null = null
+let leavePromiseResolver: ((ok: boolean) => void) | null = null
+let pendingLeaveContext: InspectorContext | null = null
+
+function settlePendingLeave(ok: boolean) {
+  const resolver = leavePromiseResolver
+  unsavedModalVisible.value = false
+  pendingLeavePromise = null
+  leavePromiseResolver = null
+  pendingLeaveContext = null
+  resolver?.(ok)
+}
+
+function captureInspectorContext(): InspectorContext | null {
+  const project = store.captureProjectContext()
+  const deviceId = store.inspectorDevice?.id
+  if (inspectorDisposed || !project || !deviceId || !store.inspectorVisible) return null
+  return { project, deviceId, session: inspectorSession }
+}
+
+function isInspectorContextCurrent(owner: InspectorContext): boolean {
+  return !inspectorDisposed && inspectorSession === owner.session && store.inspectorVisible &&
+    store.inspectorDevice?.id === owner.deviceId && store.isProjectContextCurrent(owner.project)
+}
+
+function invalidateInspectorSession() {
+  inspectorSession++
+  portsRequestSequence++
+  settlePendingLeave(false)
+  saving.value = false
+  deleting.value = false
+  savingChassis.value = false
+  loadingPorts.value = false
+  loadedDeviceId.value = ''
+  ports.value = []
+  activePort.value = null
+  slotRows.value = []
+  batchCardId.value = null
+}
+
+watch(
+  () => [store.currentProject?.id, store.loadingProject, store.inspectorVisible, store.inspectorDeviceId] as const,
+  invalidateInspectorSession,
+  { flush: 'sync' }
+)
 
 const panelWidth = computed(() => {
   if (props.widthOverride && props.widthOverride > 0) return props.widthOverride
@@ -540,6 +599,7 @@ const tierOptions = [
 
 const regionOptions = computed(() => store.uniqueRegions.map((r) => ({ label: r, value: r })))
 const roomOptions = computed(() => store.uniqueRooms.map((r) => ({ label: r, value: r })))
+const tagOptions = computed(() => projectTagOptions(store.devices))
 
 const normalizedDraftRegion = computed(() => (draft.region || '').trim() || '默认区域')
 const racksInCurrentRoom = computed(() => {
@@ -608,9 +668,9 @@ function applySnapshotToDraftAndBase(snap: DeviceInspectorFormModel) {
 }
 
 watch(
-  () => [store.inspectorVisible, store.inspectorDevice] as const,
-  ([visible, dev]) => {
-    if (!visible || !dev) {
+  () => [store.inspectorVisible, store.inspectorDevice, store.currentProject?.id, store.loadingProject] as const,
+  ([visible, dev, , loading]) => {
+    if (!visible || !dev || loading) {
       loadedDeviceId.value = ''
       conflictFields.value = []
       return
@@ -636,7 +696,8 @@ watch(
 
 function adoptRemoteConflicts() {
   for (const field of conflictFields.value) {
-    ;(draft as any)[field] = (baseSnap.value as any)[field]
+    if (field === 'tags') draft.tags = [...baseSnap.value.tags]
+    else (draft as any)[field] = (baseSnap.value as any)[field]
   }
   conflictFields.value = []
 }
@@ -653,14 +714,22 @@ function onTabChange(val: InspectorTabKey) {
 }
 
 async function saveDeviceInfo(): Promise<boolean> {
-  if (!store.currentProject || !store.inspectorDevice) return false
+  const owner = captureInspectorContext()
+  if (!owner || saving.value) return false
+  const isCurrent = () => isInspectorContextCurrent(owner)
   if (!draft.hostname.trim()) {
     message.warning('设备名称不能为空')
     return false
   }
+  let tags: string[]
+  try { tags = normalizeDeviceTags(draft.tags) } catch (cause) {
+    message.warning(cause instanceof Error ? cause.message : '标签格式不正确')
+    return false
+  }
   saving.value = true
   try {
-    const res = await api.updateDevice(store.currentProject.id, store.inspectorDevice.id, {
+    const res = await api.updateDevice(owner.project.projectId, owner.deviceId, {
+      tags,
       hostname: draft.hostname.trim(),
       role: draft.role.trim(),
       tier: draft.tier.trim(),
@@ -677,11 +746,13 @@ async function saveDeviceInfo(): Promise<boolean> {
       mgmt_ip: draft.mgmt_ip.trim(),
       remark: draft.remark.trim()
     })
+    if (!isCurrent()) return false
     if (res.device) {
       applySnapshotToDraftAndBase(extractInspectorSnapshot(res.device))
       conflictFields.value = []
     }
-    await store.reloadProjectAll()
+    await store.reloadProjectAll(owner.project.projectId)
+    if (!isCurrent()) return false
     message.success('设备信息已保存，关联连线空间与 BOM 已重算')
     if (res.media_warnings?.length) {
       notification.warning({
@@ -692,24 +763,35 @@ async function saveDeviceInfo(): Promise<boolean> {
     }
     return true
   } catch (e: any) {
-    message.error(e.message)
+    if (isCurrent()) message.error(e.message)
     return false
   } finally {
-    saving.value = false
+    if (isCurrent()) saving.value = false
   }
 }
 
 async function deleteDeviceDirect() {
-  const pid = store.currentProject?.id
-  const dev = store.inspectorDevice
-  if (!pid || !dev) return
+  const owner = captureInspectorContext()
+  const hostname = store.inspectorDevice?.hostname
+  if (!owner || deleting.value) return
+  let closedSession: number | null = null
+  const isCurrent = () => closedSession === null
+    ? isInspectorContextCurrent(owner)
+    : !inspectorDisposed && inspectorSession === closedSession && !store.inspectorVisible &&
+      store.inspectorDeviceId === null && store.isProjectContextCurrent(owner.project)
   deleting.value = true
   try {
-    const res = await api.deleteDevice(pid, dev.id)
-    await store.closeInspector(true)
-    await store.reloadProjectAll()
+    const res = await api.deleteDevice(owner.project.projectId, owner.deviceId)
+    if (!isCurrent()) return
+    // Forced close is synchronous; retain only the session it closes itself.
+    const closing = store.closeInspector(true)
+    closedSession = inspectorSession
+    if (!await closing || !isCurrent()) return
+    await store.reloadProjectAll(owner.project.projectId)
+    if (!isCurrent()) return
+    let undoStarted = false
     const notif = notification.success({
-      title: `已删除 ${res.hostname || dev.hostname}`,
+      title: `已删除 ${res.hostname || hostname}`,
       content: res.deleted_link_count > 0 ? `已清理 ${res.deleted_link_count} 条关联连线，移入回收站。` : '设备已移入回收站。',
       duration: 6000,
       keepAliveOnHover: true,
@@ -721,13 +803,16 @@ async function deleteDeviceDirect() {
                 text: true,
                 type: 'primary',
                 onClick: async () => {
+                  if (undoStarted || !isCurrent()) return
+                  undoStarted = true
                   notif.destroy()
                   try {
-                    await api.restoreRecycleBinItem(pid, res.recycle_id)
-                    await store.reloadProjectAll()
-                    message.success(`已撤销删除并恢复 [${dev.hostname}]`)
+                    await api.restoreRecycleBinItem(owner.project.projectId, res.recycle_id)
+                    if (!isCurrent()) return
+                    await store.reloadProjectAll(owner.project.projectId)
+                    if (isCurrent()) message.success(`已撤销删除并恢复 [${hostname}]`)
                   } catch (e: any) {
-                    message.error(e.message)
+                    if (isCurrent()) message.error(e.message)
                   }
                 }
               },
@@ -736,20 +821,19 @@ async function deleteDeviceDirect() {
         : undefined
     })
   } catch (e: any) {
-    message.error(e.message)
+    if (isCurrent()) message.error(e.message)
   } finally {
-    deleting.value = false
+    if (isCurrent()) deleting.value = false
   }
 }
 
 // --- Unsaved Changes Leave Guard (concurrent-safe) ---
-const unsavedModalVisible = ref(false)
-let pendingLeavePromise: Promise<boolean> | null = null
-let leavePromiseResolver: ((ok: boolean) => void) | null = null
-
 function leaveGuardFn(): Promise<boolean> {
+  const owner = captureInspectorContext()
+  if (!owner) return Promise.resolve(false)
   if (!isDirty.value) return Promise.resolve(true)
   if (pendingLeavePromise) return pendingLeavePromise
+  pendingLeaveContext = owner
   unsavedModalVisible.value = true
   pendingLeavePromise = new Promise<boolean>((resolve) => {
     leavePromiseResolver = resolve
@@ -758,14 +842,13 @@ function leaveGuardFn(): Promise<boolean> {
 }
 
 async function resolveLeaveGuard(choice: 'save' | 'discard' | 'cancel') {
+  const owner = pendingLeaveContext
   const resolver = leavePromiseResolver
+  if (!owner || !resolver) return
   const finish = (ok: boolean) => {
-    unsavedModalVisible.value = false
-    pendingLeavePromise = null
-    leavePromiseResolver = null
-    resolver?.(ok)
+    if (leavePromiseResolver === resolver && pendingLeaveContext === owner) settlePendingLeave(ok)
   }
-  if (choice === 'cancel') {
+  if (!isInspectorContextCurrent(owner) || choice === 'cancel') {
     finish(false)
     return
   }
@@ -776,9 +859,8 @@ async function resolveLeaveGuard(choice: 'save' | 'discard' | 'cancel') {
     return
   }
   const ok = await saveDeviceInfo()
-  if (ok) {
-    finish(true)
-  }
+  if (!isInspectorContextCurrent(owner)) finish(false)
+  else if (ok) finish(true)
 }
 
 async function requestClose() {
@@ -798,6 +880,8 @@ onMounted(() => {
 })
 
 onBeforeUnmount(() => {
+  inspectorDisposed = true
+  invalidateInspectorSession()
   store.registerInspectorLeaveGuard(null)
   window.removeEventListener('keydown', onEscKey)
 })
@@ -861,20 +945,23 @@ function applyBatchToAllSlots() {
 }
 
 async function saveChassisConfig() {
-  if (!store.currentProject || !store.inspectorDevice) return
+  const owner = captureInspectorContext()
+  if (!owner || savingChassis.value) return
   savingChassis.value = true
   try {
     const slots = slotRows.value
       .filter((r) => Boolean(r.card_template_id))
       .map((r) => ({ slot_no: r.slot_no, card_template_id: r.card_template_id! }))
-    const updated = await api.configureChassisCards(store.currentProject.id, store.inspectorDevice.id, slots)
-    await store.reloadProjectAll()
+    const updated = await api.configureChassisCards(owner.project.projectId, owner.deviceId, slots)
+    if (!isInspectorContextCurrent(owner)) return
+    await store.reloadProjectAll(owner.project.projectId)
+    if (!isInspectorContextCurrent(owner)) return
     initChassisSlots(updated)
     message.success(`框式设备 [${updated.hostname}] 板卡配置完成，共 ${updated.total_ports} 个物理端口可用`)
   } catch (e: any) {
-    message.error(e.message)
+    if (isInspectorContextCurrent(owner)) message.error(e.message)
   } finally {
-    savingChassis.value = false
+    if (isInspectorContextCurrent(owner)) savingChassis.value = false
   }
 }
 
@@ -900,16 +987,21 @@ const activePortPeerName = computed(() => {
 })
 
 async function loadPorts() {
-  if (!store.currentProject || !store.inspectorDevice) return
+  const owner = captureInspectorContext()
+  if (!owner) return
+  const request = ++portsRequestSequence
+  const isCurrent = () => isInspectorContextCurrent(owner) && request === portsRequestSequence
   loadingPorts.value = true
   activePort.value = null
   try {
-    ports.value = (await api.listDeviceInterfaces(store.currentProject.id, store.inspectorDevice.id)) || []
+    const result = await api.listDeviceInterfaces(owner.project.projectId, owner.deviceId)
+    if (!isCurrent()) return
+    ports.value = result || []
     if (ports.value.length > 0) activePort.value = ports.value[0]
   } catch (e: any) {
-    message.error(`加载端口列表失败: ${e.message}`)
+    if (isCurrent()) message.error(`加载端口列表失败: ${e.message}`)
   } finally {
-    loadingPorts.value = false
+    if (isCurrent()) loadingPorts.value = false
   }
 }
 
@@ -985,12 +1077,17 @@ function portTooltip(p: DeviceInterface): string {
 }
 
 async function switchPortRate(p: DeviceInterface, rate: string) {
-  if (!store.currentProject) return
-  const pid = store.currentProject.id
+  const owner = captureInspectorContext()
+  if (!owner || p.device_id !== owner.deviceId || !ports.value.some((port) => port.id === p.id && port.device_id === owner.deviceId)) return
+  const interfaceId = p.id
+  const portName = p.port_name
   const runSwitch = async (confirmLinked: boolean) => {
-    const res = await api.switchInterfaceRate(pid, p.id, rate, confirmLinked)
-    await Promise.all([loadPorts(), store.reloadProjectAll()])
-    message.success(`${p.port_name} 已切换为 ${rate}`)
+    if (!isInspectorContextCurrent(owner)) return
+    const res = await api.switchInterfaceRate(owner.project.projectId, interfaceId, rate, confirmLinked)
+    if (!isInspectorContextCurrent(owner)) return
+    await Promise.all([loadPorts(), store.reloadProjectAll(owner.project.projectId)])
+    if (!isInspectorContextCurrent(owner)) return
+    message.success(`${portName} 已切换为 ${rate}`)
     if (res?.warnings?.length) {
       message.warning(`速率变更提示：${res.warnings[0]}`)
     }
@@ -998,6 +1095,7 @@ async function switchPortRate(p: DeviceInterface, rate: string) {
   try {
     await runSwitch(false)
   } catch (e: any) {
+    if (!isInspectorContextCurrent(owner)) return
     if (e?.status === 409 && e?.data?.requires_confirm) {
       dialog.warning({
         title: '已连线端口速率切换保护',
@@ -1005,10 +1103,11 @@ async function switchPortRate(p: DeviceInterface, rate: string) {
         positiveText: '确认切换并复核链路',
         negativeText: '取消',
         onPositiveClick: async () => {
+          if (!isInspectorContextCurrent(owner)) return
           try {
             await runSwitch(true)
           } catch (err2: any) {
-            message.error(err2.message)
+            if (isInspectorContextCurrent(owner)) message.error(err2.message)
           }
         }
       })

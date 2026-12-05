@@ -554,7 +554,8 @@ describe('TopologyCanvas.vue keep-alive & lifecycle guards', () => {
     expect(graph.getCellById('ann_node_shared')).not.toBe(previousAnnotationNode)
     expect(graph.getCellById('shared').getPosition()).toEqual({ x: 10, y: 20 })
     expect(graph.getCellById('shared').getSize().width).toBe(CARD_NODE_W)
-    expect(graph.translate).toHaveBeenLastCalledWith(70, 80)
+    // Dirty-view snapshots also call the zero-argument getter; assert every viewport write.
+    expect(graph.translate.mock.calls.filter((args: unknown[]) => args.length > 0)).toEqual([[70, 80]])
     expect(graph.zoomTo).toHaveBeenLastCalledWith(1.4)
   })
 

@@ -330,6 +330,9 @@
           <n-form-item-gi label="管理 IP">
             <n-input v-model:value="createForm.mgmt_ip" placeholder="选填，如 10.10.1.1" />
           </n-form-item-gi>
+          <n-form-item-gi label="设备标签" :span="2">
+            <DeviceTagInput v-model="createForm.tags" :options="tagOptions" />
+          </n-form-item-gi>
           <n-form-item-gi v-if="!createForm.isChassis" :span="2">
             <n-checkbox v-model:checked="createForm.on_canvas">创建后立即放入拓扑画布</n-checkbox>
           </n-form-item-gi>
@@ -485,6 +488,8 @@ import ExcelImportPreviewModal from '@/components/ExcelImportPreviewModal.vue'
 import ChangeDeviceTemplateModal from '@/components/ChangeDeviceTemplateModal.vue'
 import ExportCenterModal from '@/components/ExportCenterModal.vue'
 import { NODE_COLOR_PRESETS } from '@/utils/canvas_theme'
+import DeviceTagInput from '@/components/common/DeviceTagInput.vue'
+import { normalizeDeviceTags, projectTagOptions } from '@/utils/device_tags'
 import type {
   DeviceStatus,
   DeviceTemplate,
@@ -699,6 +704,7 @@ const allTemplateOptions = computed(() =>
   }))
 )
 
+const tagOptions = computed(() => projectTagOptions(store.devices))
 const createDevModalVisible = ref(false)
 const creatingDevice = ref(false)
 const useAutoSpotOnCreate = ref(false)
@@ -719,6 +725,7 @@ const createForm = reactive<{
   weight_kg: number
   canvas_color: string
   mgmt_ip: string
+  tags: string[]
   remark: string
   on_canvas: boolean
   canvas_x: number
@@ -740,10 +747,37 @@ const createForm = reactive<{
   weight_kg: 0,
   canvas_color: '',
   mgmt_ip: '',
+  tags: [],
   remark: '',
   on_canvas: true,
   canvas_x: 200,
   canvas_y: 160
+})
+
+let createDeviceRequest = 0
+let createDeviceSession = 0
+watch(
+  createDevModalVisible,
+  () => {
+    ++createDeviceSession
+    ++createDeviceRequest
+    creatingDevice.value = false
+  },
+  { flush: 'sync' }
+)
+watch(
+  [() => store.currentProject?.id, () => store.projectEpoch],
+  () => {
+    ++createDeviceRequest
+    createDevModalVisible.value = false
+    creatingDevice.value = false
+    createForm.tags = []
+  },
+  { flush: 'sync' }
+)
+onBeforeUnmount(() => {
+  ++createDeviceSession
+  ++createDeviceRequest
 })
 
 watch(
@@ -828,6 +862,7 @@ function openCreateDeviceModal(
   createForm.status = 'new'
   createForm.serial_no = ''
   createForm.mgmt_ip = ''
+  createForm.tags = []
   createForm.remark = ''
   createForm.on_canvas = chosenTpl.form_factor === 'chassis' ? false : onCanvas
   createForm.canvas_x = x
@@ -861,13 +896,22 @@ function computeSmartCanvasSpot(region: string, room: string): { x: number; y: n
 }
 
 async function submitCreateDevice() {
-  if (!store.currentProject) return
+  const context = store.captureProjectContext()
+  if (!context || !createDevModalVisible.value || creatingDevice.value) return
   if (!createForm.hostname.trim()) {
     message.warning('请输入设备名称')
     return
   }
+  const request = ++createDeviceRequest
+  const session = createDeviceSession
+  const isCurrentSession = () =>
+    request === createDeviceRequest &&
+    session === createDeviceSession &&
+    createDevModalVisible.value &&
+    store.isProjectContextCurrent(context)
   creatingDevice.value = true
   try {
+    const tags = normalizeDeviceTags(createForm.tags)
     let cx = createForm.canvas_x
     let cy = createForm.canvas_y
     if (useAutoSpotOnCreate.value) {
@@ -875,7 +919,7 @@ async function submitCreateDevice() {
       cx = spot.x
       cy = spot.y
     }
-    const created = await api.createDevice(store.currentProject.id, {
+    const created = await api.createDevice(context.projectId, {
       hostname: createForm.hostname.trim(),
       template_id: createForm.template_id,
       role: createForm.role || '',
@@ -891,22 +935,26 @@ async function submitCreateDevice() {
       weight_kg: createForm.weight_kg ?? 0,
       canvas_color: createForm.canvas_color || '',
       mgmt_ip: createForm.mgmt_ip.trim(),
+      tags,
       on_canvas: !createForm.isChassis && createForm.on_canvas,
       canvas_x: cx,
       canvas_y: cy,
       remark: createForm.remark.trim()
     })
-    await store.reloadProjectAll()
-    createDevModalVisible.value = false
+    if (!isCurrentSession()) return
+    await store.reloadProjectAll(context.projectId)
+    if (!isCurrentSession()) return
     if (created.form_factor === 'chassis') {
       await store.openInspector(created.id, 'chassis')
+      if (!isCurrentSession()) return
     } else {
       message.success(`已创建设备 [${created.hostname}]`)
     }
+    createDevModalVisible.value = false
   } catch (e: any) {
-    message.error(e.message)
+    if (isCurrentSession()) message.error(e.message)
   } finally {
-    creatingDevice.value = false
+    if (isCurrentSession()) creatingDevice.value = false
   }
 }
 

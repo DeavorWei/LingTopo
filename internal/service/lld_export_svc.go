@@ -294,9 +294,9 @@ func (s *LLDExportService) buildSheet1Overview(
 func (s *LLDExportService) buildSheet2Devices(f *excelize.File, sheet string, st lldStyleBundle, devices []model.ProjectDevice) {
 	headers := []string{
 		"序号", "区域", "机房", "机柜", "起始U位", "占用U高", "U位区间",
-		"设备名称", "设备角色", "厂商", "设备形态", "设备型号", "框式已配板卡摘要", "管理IP", "设备状态", "序列号", "网络层级", "备注",
+		"设备名称", "设备角色", "厂商", "设备形态", "设备型号", "框式已配板卡摘要", "管理IP", "设备状态", "序列号", "网络层级", "标签", "备注",
 	}
-	widths := []float64{7, 16, 18, 12, 10, 10, 13, 24, 16, 12, 12, 32, 34, 16, 12, 22, 12, 26}
+	widths := []float64{7, 16, 18, 12, 10, 10, 13, 24, 16, 12, 12, 32, 34, 16, 12, 22, 12, 22, 26}
 	_ = f.SetRowHeight(sheet, 1, 28)
 	for i, h := range headers {
 		col, _ := excelize.ColumnNumberToName(i + 1)
@@ -326,7 +326,7 @@ func (s *LLDExportService) buildSheet2Devices(f *excelize.File, sheet string, st
 
 		vals := []any{
 			idx + 1, d.Region, d.Room, d.Cabinet, uStartVal, d.UHeight, d.URangeText,
-			d.Hostname, d.Role, d.Vendor, ffLabel, d.Model, d.CardsSummary, d.MgmtIP, deviceStatusLabel(d.Status), d.SerialNo, d.Tier, remark,
+			d.Hostname, d.Role, d.Vendor, ffLabel, d.Model, d.CardsSummary, d.MgmtIP, deviceStatusLabel(d.Status), d.SerialNo, d.Tier, formatExcelDeviceTags(d.Tags), remark,
 		}
 		rowStyle := st.tdNormal
 		if d.UConflict {
@@ -1399,6 +1399,16 @@ type TableExportFilter struct {
 	Keyword           string
 	UsageFilter       string
 	OOBOnlyMissing    bool
+	OOBOnlyMissingIP  bool
+	Tags              []string
+	TagMode           string
+	LinkTagScope      string
+	DeviceID          string
+	Role              string
+	PortRate          string
+	Connector         string
+	PortRole          string
+	Occupied          string
 	Region            string
 	Room              string
 	Cabinet           string
@@ -1412,6 +1422,79 @@ type TableExportFilter struct {
 	FiberType         string
 	OnlyMissingLength bool
 	OnlyMediaWarning  bool
+}
+
+// The export predicate mirrors matchesDeviceTags in the table UI. Tags are whole
+// values, normalized once; only keyword search performs substring matching.
+type lldDeviceTagFilter struct {
+	wanted   []string
+	mode     string
+	untagged bool
+}
+
+func newLLDDeviceTagFilter(raw []string, mode string) (lldDeviceTagFilter, error) {
+	mode = strings.ToLower(strings.TrimSpace(mode))
+	if mode == "" {
+		mode = "any"
+	}
+	out := lldDeviceTagFilter{mode: mode}
+	if mode != "any" && mode != "all" && mode != "exclude" {
+		return out, fmt.Errorf("标签匹配模式仅支持 any、all 或 exclude")
+	}
+	tags, err := model.NormalizeDeviceTagFilter(raw)
+	if err != nil {
+		return out, err
+	}
+	for _, tag := range tags {
+		key := model.DeviceTagKey(tag)
+		if key == "__untagged__" {
+			out.untagged = true
+		} else {
+			out.wanted = append(out.wanted, key)
+		}
+	}
+	return out, nil
+}
+
+func (flt lldDeviceTagFilter) active() bool { return flt.untagged || len(flt.wanted) > 0 }
+
+func (flt lldDeviceTagFilter) matches(tags []string) bool {
+	if !flt.active() {
+		return true
+	}
+	if len(flt.wanted) == 0 {
+		return len(tags) == 0
+	}
+	if len(tags) == 0 {
+		return flt.mode == "exclude" || flt.untagged
+	}
+	keys := make(map[string]bool, len(tags))
+	for _, tag := range tags {
+		keys[model.DeviceTagKey(tag)] = true
+	}
+	hits := 0
+	for _, tag := range flt.wanted {
+		if keys[tag] {
+			hits++
+		}
+	}
+	switch flt.mode {
+	case "all":
+		return hits == len(flt.wanted)
+	case "exclude":
+		return hits == 0
+	default:
+		return hits > 0
+	}
+}
+
+func lldContainsKeyword(keyword string, fields ...string) bool {
+	for _, value := range fields {
+		if strings.Contains(model.DeviceTagKey(value), keyword) {
+			return true
+		}
+	}
+	return false
 }
 
 // ExportTableXLSX exports a single BottomTablesDrawer tab ("devices" | "links" | "optics" | "cables" | "oob") as a formatted .xlsx file (C5).
@@ -1429,7 +1512,15 @@ func (s *LLDExportService) ExportTableXLSXFiltered(projectID, tab string, flt Ta
 	defer func() { _ = f.Close() }()
 	st := buildLLDStyles(f)
 
-	kw := strings.ToLower(strings.TrimSpace(flt.Keyword))
+	kw := model.DeviceTagKey(strings.TrimSpace(flt.Keyword))
+	tab = strings.ToLower(strings.TrimSpace(tab))
+	var tagFilter lldDeviceTagFilter
+	if tab == "devices" || tab == "links" || tab == "oob" || tab == "ports" || tab == "" {
+		tagFilter, err = newLLDDeviceTagFilter(flt.Tags, flt.TagMode)
+		if err != nil {
+			return nil, "", err
+		}
+	}
 	usageFlt := strings.ToLower(strings.TrimSpace(flt.UsageFilter))
 
 	var sheetName, tabLabel string
@@ -1442,15 +1533,39 @@ func (s *LLDExportService) ExportTableXLSXFiltered(projectID, tab string, flt Ta
 		if lErr != nil {
 			return nil, "", lErr
 		}
+		var deviceTagMatches map[string]bool
+		if tagFilter.active() {
+			devices, dErr := s.devSvc.ListDevices(projectID)
+			if dErr != nil {
+				return nil, "", dErr
+			}
+			deviceTagMatches = make(map[string]bool, len(devices))
+			for _, d := range devices {
+				deviceTagMatches[d.ID] = tagFilter.matches(d.Tags)
+			}
+		}
+		scope := strings.ToLower(strings.TrimSpace(flt.LinkTagScope))
+		if scope == "" {
+			scope = "either"
+		}
+		if scope != "either" && scope != "both" {
+			return nil, "", fmt.Errorf("链路标签范围仅支持 either 或 both")
+		}
 		roomFlt := strings.TrimSpace(flt.Room)
 		spaceFlt := strings.ToLower(strings.TrimSpace(flt.SpaceType))
 		fiberFlt := strings.TrimSpace(flt.FiberType)
 		hasLinkFlt := kw != "" || (usageFlt != "" && usageFlt != "all") || roomFlt != "" ||
 			(spaceFlt != "" && spaceFlt != "all") || fiberFlt != "" ||
-			flt.OnlyMissingLength || flt.OnlyMediaWarning
+			flt.OnlyMissingLength || flt.OnlyMediaWarning || tagFilter.active()
 		if hasLinkFlt {
 			filtered := make([]model.ProjectLink, 0, len(links))
 			for _, l := range links {
+				if tagFilter.active() {
+					src, dst := deviceTagMatches[l.SrcDeviceID], deviceTagMatches[l.DstDeviceID]
+					if (scope == "both" && !(src && dst)) || (scope == "either" && !(src || dst)) {
+						continue
+					}
+				}
 				if usageFlt != "" && usageFlt != "all" && strings.ToLower(l.LinkUsage) != usageFlt {
 					continue
 				}
@@ -1470,12 +1585,8 @@ func (s *LLDExportService) ExportTableXLSXFiltered(projectID, tab string, flt Ta
 					continue
 				}
 				if kw != "" {
-					hay := strings.ToLower(strings.Join([]string{
-						l.SrcHostname, l.DstHostname, l.SrcPortName, l.DstPortName,
-						l.SrcOpticType, l.DstOpticType, l.FiberType, l.LinkGroup, l.Remark,
-						l.SrcRoom, l.DstRoom, l.SrcCabinet, l.DstCabinet,
-					}, " "))
-					if !strings.Contains(hay, kw) {
+					if !lldContainsKeyword(kw, l.SrcHostname, l.DstHostname, l.SrcPortName, l.DstPortName,
+						l.SrcOpticType, l.DstOpticType, l.LinkUsage, l.LinkGroup, l.SrcRoom, l.DstRoom) {
 						continue
 					}
 				}
@@ -1511,6 +1622,12 @@ func (s *LLDExportService) ExportTableXLSXFiltered(projectID, tab string, flt Ta
 			return nil, "", bErr
 		}
 		s.buildSheet5CablesBOM(f, sheetName, st, bom, 0)
+	case "ports":
+		sheetName, tabLabel = "全量端口分配矩阵", "全量端口分配矩阵"
+		f.SetSheetName("Sheet1", sheetName)
+		if err := s.buildFilteredPortsSheet(f, sheetName, st, projectID, flt); err != nil {
+			return nil, "", err
+		}
 	case "oob":
 		sheetName = "带外管理覆盖明细"
 		tabLabel = "带外管理覆盖明细"
@@ -1523,7 +1640,7 @@ func (s *LLDExportService) ExportTableXLSXFiltered(projectID, tab string, flt Ta
 		if lErr != nil {
 			return nil, "", lErr
 		}
-		if flt.OOBOnlyMissing || kw != "" {
+		if flt.OOBOnlyMissing || flt.OOBOnlyMissingIP || kw != "" || tagFilter.active() {
 			oobSet := make(map[string]bool)
 			for _, l := range links {
 				if l.LinkUsage == "mgmt" || l.LinkUsage == "console" {
@@ -1533,12 +1650,14 @@ func (s *LLDExportService) ExportTableXLSXFiltered(projectID, tab string, flt Ta
 			}
 			filteredDevs := make([]model.ProjectDevice, 0, len(devices))
 			for _, d := range devices {
+				if !tagFilter.matches(d.Tags) || (flt.OOBOnlyMissingIP && strings.TrimSpace(d.MgmtIP) != "") {
+					continue
+				}
 				if flt.OOBOnlyMissing && oobSet[d.ID] {
 					continue
 				}
 				if kw != "" {
-					hay := strings.ToLower(strings.Join([]string{d.Hostname, d.MgmtIP, d.Tier, d.Room, d.Cabinet}, " "))
-					if !strings.Contains(hay, kw) {
+					if !lldContainsKeyword(kw, d.Hostname, d.MgmtIP, d.Room) {
 						continue
 					}
 				}
@@ -1555,21 +1674,21 @@ func (s *LLDExportService) ExportTableXLSXFiltered(projectID, tab string, flt Ta
 		if dErr != nil {
 			return nil, "", dErr
 		}
-		regFlt := strings.TrimSpace(flt.Region)
-		rmFlt := strings.TrimSpace(flt.Room)
-		cabFlt := strings.TrimSpace(flt.Cabinet)
-		catFlt := strings.ToLower(strings.TrimSpace(flt.Category))
-		ffFlt := strings.ToLower(strings.TrimSpace(flt.FormFactor))
-		tierFlt := strings.ToLower(strings.TrimSpace(flt.Tier))
-		stFlt := strings.ToLower(strings.TrimSpace(flt.Status))
+		// Select values use the ledger UI's exact comparisons. Only stored
+		// location text is trimmed there; free-form tier remains case-sensitive.
+		regFlt, rmFlt, cabFlt := flt.Region, flt.Room, flt.Cabinet
+		catFlt, ffFlt, tierFlt, stFlt := flt.Category, flt.FormFactor, flt.Tier, flt.Status
 		ocFlt := strings.ToLower(strings.TrimSpace(flt.OnCanvas))
 		kpiFlt := strings.ToLower(strings.TrimSpace(flt.KPIPreset))
 		hasDevFlt := kw != "" || regFlt != "" || rmFlt != "" || cabFlt != "" ||
-			catFlt != "" || ffFlt != "" || tierFlt != "" || stFlt != "" || ocFlt != "" || kpiFlt != ""
+			catFlt != "" || ffFlt != "" || tierFlt != "" || stFlt != "" || ocFlt != "" || kpiFlt != "" || tagFilter.active()
 		if hasDevFlt {
 			filteredDevs := make([]model.ProjectDevice, 0, len(devices))
 			for _, d := range devices {
-				if regFlt != "" && emptyFallback(strings.TrimSpace(d.Region), "默认区域") != emptyFallback(regFlt, "默认区域") {
+				if !tagFilter.matches(d.Tags) {
+					continue
+				}
+				if regFlt != "" && emptyFallback(strings.TrimSpace(d.Region), "默认区域") != regFlt {
 					continue
 				}
 				if rmFlt != "" && strings.TrimSpace(d.Room) != rmFlt {
@@ -1578,16 +1697,16 @@ func (s *LLDExportService) ExportTableXLSXFiltered(projectID, tab string, flt Ta
 				if cabFlt != "" && strings.TrimSpace(d.Cabinet) != cabFlt {
 					continue
 				}
-				if catFlt != "" && strings.ToLower(strings.TrimSpace(d.Category)) != catFlt {
+				if catFlt != "" && d.Category != catFlt {
 					continue
 				}
-				if ffFlt != "" && strings.ToLower(strings.TrimSpace(d.FormFactor)) != ffFlt {
+				if ffFlt != "" && d.FormFactor != ffFlt {
 					continue
 				}
-				if tierFlt != "" && strings.ToLower(strings.TrimSpace(d.Tier)) != tierFlt {
+				if tierFlt != "" && d.Tier != tierFlt {
 					continue
 				}
-				if stFlt != "" && strings.ToLower(strings.TrimSpace(d.Status)) != stFlt {
+				if stFlt != "" && d.Status != stFlt {
 					continue
 				}
 				if ocFlt == "true" && !d.OnCanvas {
@@ -1623,10 +1742,9 @@ func (s *LLDExportService) ExportTableXLSXFiltered(projectID, tab string, flt Ta
 					}
 				}
 				if kw != "" {
-					hay := strings.ToLower(strings.Join([]string{
-						d.Hostname, d.Model, d.MgmtIP, d.Region, d.Room, d.Cabinet, d.Tier, d.Role, d.SerialNo, d.Remark,
-					}, " "))
-					if !strings.Contains(hay, kw) {
+					fields := []string{d.Hostname, d.Model, d.MgmtIP, d.Region, d.Room, d.Cabinet, d.Tier, d.Role, d.SerialNo}
+					fields = append(fields, d.Tags...)
+					if !lldContainsKeyword(kw, fields...) {
 						continue
 					}
 				}
@@ -1643,6 +1761,66 @@ func (s *LLDExportService) ExportTableXLSXFiltered(projectID, tab string, flt Ta
 	}
 	dlName := fmt.Sprintf("%s_%s_%s.xlsx", sanitizeFilename(proj.Name), tabLabel, time.Now().Format("20060102"))
 	return buf.Bytes(), dlName, nil
+}
+
+// Export every matching page, rather than the one currently visible in the UI.
+func (s *LLDExportService) buildFilteredPortsSheet(f *excelize.File, sheet string, st lldStyleBundle, projectID string, flt TableExportFilter) error {
+	filter := model.ProjectInterfacesFilter{
+		Tags: flt.Tags, TagMode: flt.TagMode, Keyword: flt.Keyword,
+		DeviceID: flt.DeviceID, Room: flt.Room, Role: flt.Role,
+		PortRate: flt.PortRate, Connector: flt.Connector, PortRole: flt.PortRole,
+		Occupied: flt.Occupied, Page: 1, PageSize: 200,
+	}
+	devices, err := s.devSvc.ListDevices(projectID)
+	if err != nil {
+		return err
+	}
+	tagsByDevice := make(map[string]string, len(devices))
+	for _, d := range devices {
+		tagsByDevice[d.ID] = formatExcelDeviceTags(d.Tags)
+	}
+	headers := []string{"序号", "设备名称", "设备型号", "标签", "区域", "机房", "机柜", "槽位", "端口名称", "连接器", "端口速率", "支持速率", "端口角色", "占用状态", "对端", "链路用途", "线缆类型", "长度(m)"}
+	widths := []float64{8, 22, 30, 22, 16, 18, 12, 10, 20, 14, 14, 22, 16, 14, 36, 20, 28, 14}
+	for i, header := range headers {
+		col, _ := excelize.ColumnNumberToName(i + 1)
+		_ = f.SetCellValue(sheet, col+"1", header)
+		_ = f.SetCellStyle(sheet, col+"1", col+"1", st.thNavy)
+		_ = f.SetColWidth(sheet, col, col, widths[i])
+	}
+	_ = f.SetRowHeight(sheet, 1, 28)
+	count := 0
+	for {
+		page, err := s.devSvc.ListProjectInterfaces(projectID, filter)
+		if err != nil {
+			return err
+		}
+		for _, p := range page.Items {
+			count++
+			occupied := "空闲"
+			if p.OccupiedLinkID != nil {
+				occupied = "已占用"
+			}
+			var length any = ""
+			if p.CableLength != nil {
+				length = *p.CableLength
+			}
+			values := []any{count, p.Hostname, p.DeviceModel, tagsByDevice[p.DeviceID], p.Region, p.Room, p.Cabinet, p.SlotNo, p.PortName, p.Connector, p.PortRate, strings.Join(p.SupportedRates, ", "), p.PortRole, occupied, p.PeerSummary, UsageDisplayLabel(p.LinkUsage), p.FiberType, length}
+			for i, value := range values {
+				col, _ := excelize.ColumnNumberToName(i + 1)
+				cell := fmt.Sprintf("%s%d", col, count+1)
+				_ = f.SetCellValue(sheet, cell, value)
+				_ = f.SetCellStyle(sheet, cell, cell, st.tdNormal)
+			}
+		}
+		if len(page.Items) == 0 || count >= page.Total {
+			break
+		}
+		filter.Page++
+	}
+	lastCol, _ := excelize.ColumnNumberToName(len(headers))
+	_ = f.AutoFilter(sheet, fmt.Sprintf("A1:%s%d", lastCol, maxInt(2, count+1)), nil)
+	freezeTopRow(f, sheet)
+	return nil
 }
 
 func buildOOBCoverageSheet(f *excelize.File, sheet string, st lldStyleBundle, devices []model.ProjectDevice, links []model.ProjectLink) {

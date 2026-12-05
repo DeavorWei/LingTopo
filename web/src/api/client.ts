@@ -246,6 +246,10 @@ export const api = {
 
   // Project Devices & Chassis Linecards
   listDevices: (pid: string) => http.get<any, ProjectDevice[]>(`/projects/${pid}/devices`),
+  renameProjectTag: (pid: string, oldTag: string, newTag: string) =>
+    http.put<any, { updated_count: number }>(`/projects/${pid}/tags/rename`, { old_tag: oldTag, new_tag: newTag }),
+  removeProjectTag: (pid: string, tag: string) =>
+    http.delete<any, { updated_count: number }>(`/projects/${pid}/tags`, { params: { tag } }),
   createDevice: (
     pid: string,
     payload: {
@@ -263,6 +267,7 @@ export const api = {
       power_w?: number
       weight_kg?: number
       mgmt_ip?: string
+      tags?: string[]
       on_canvas?: boolean
       canvas_x?: number
       canvas_y?: number
@@ -287,6 +292,7 @@ export const api = {
       power_w?: number
       weight_kg?: number
       mgmt_ip?: string
+      tags?: string[]
       on_canvas?: boolean
       canvas_x?: number
       canvas_y?: number
@@ -338,7 +344,7 @@ export const api = {
     http.get<any, DeviceInterface[]>(`/projects/${pid}/devices/${deviceId}/interfaces`),
   listProjectInterfaces: (pid: string, filter: import('@/types/models').ProjectInterfacesFilter) =>
     http.get<any, import('@/types/models').ProjectInterfacesPage>(`/projects/${pid}/interfaces`, {
-      params: filter
+      params: { ...filter, ...(filter.tags ? { tags: JSON.stringify(filter.tags) } : {}) }
     }),
   switchInterfaceRate: (pid: string, interfaceId: string, portRate: string, confirmLinked = false) =>
     http.patch<any, import('@/types/models').SwitchInterfaceRateResult>(`/projects/${pid}/interfaces/${interfaceId}`, {
@@ -441,7 +447,7 @@ export const api = {
     if (filters) {
       for (const [k, v] of Object.entries(filters)) {
         if (v !== undefined && v !== null && v !== '' && v !== false) {
-          params[k] = v
+          params[k] = Array.isArray(v) ? JSON.stringify(v) : v
         }
       }
     }
@@ -496,6 +502,8 @@ export const api = {
     http.put<any, { saved: boolean }>(`/projects/${pid}/canvas/viewport`, vp),
   saveCanvasPrefs: (pid: string, prefs: Record<string, any>) =>
     http.put<any, { saved: boolean }>(`/projects/${pid}/canvas/prefs`, prefs),
+  clearActiveCanvasLayout: (pid: string) =>
+    http.delete<any, { cleared: boolean }>(`/projects/${pid}/canvas/active-layout`),
   listCanvasLayouts: (pid: string) =>
     http.get<any, { layouts: import('@/types/models').CanvasLayoutSummary[]; active_layout_id: string }>(
       `/projects/${pid}/canvas/layouts`

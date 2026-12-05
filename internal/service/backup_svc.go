@@ -289,34 +289,72 @@ func (s *BackupService) DeleteBackup(projectID, backupID string) error {
 // --- Recycle Bin (Soft-Deleted Devices & Links) ---
 
 type recycleDeviceRow struct {
-	ID                   string  `json:"id"`
-	Hostname             string  `json:"hostname"`
-	TemplateID           string  `json:"template_id"`
-	TemplateSnapshotJSON string  `json:"template_snapshot_json"`
-	Vendor               string  `json:"vendor"`
-	Category             string  `json:"category"`
-	FormFactor           string  `json:"form_factor"`
-	Model                string  `json:"model"`
-	Role                 string  `json:"role"`
-	Tier                 string  `json:"tier"`
-	Status               string  `json:"status"`
-	SerialNo             string  `json:"serial_no"`
-	Region               string  `json:"region"`
-	Room                 string  `json:"room"`
-	Cabinet              string  `json:"cabinet"`
-	UStart               *int    `json:"u_start"`
-	UHeight              int     `json:"u_height"`
-	PowerW               float64 `json:"power_w"`
-	WeightKg             float64 `json:"weight_kg"`
-	MgmtIP               string  `json:"mgmt_ip"`
-	ChassisReady         int     `json:"chassis_ready"`
-	OnCanvas             int     `json:"on_canvas"`
-	CanvasX              float64 `json:"canvas_x"`
-	CanvasY              float64 `json:"canvas_y"`
-	CanvasColor          string  `json:"canvas_color"`
-	Remark               string  `json:"remark"`
-	CreatedAt            string  `json:"created_at"`
-	UpdatedAt            string  `json:"updated_at"`
+	ID                   string   `json:"id"`
+	Hostname             string   `json:"hostname"`
+	TemplateID           string   `json:"template_id"`
+	TemplateSnapshotJSON string   `json:"template_snapshot_json"`
+	Vendor               string   `json:"vendor"`
+	Category             string   `json:"category"`
+	FormFactor           string   `json:"form_factor"`
+	Model                string   `json:"model"`
+	Role                 string   `json:"role"`
+	Tier                 string   `json:"tier"`
+	Status               string   `json:"status"`
+	SerialNo             string   `json:"serial_no"`
+	Tags                 []string `json:"tags"`
+	Region               string   `json:"region"`
+	Room                 string   `json:"room"`
+	Cabinet              string   `json:"cabinet"`
+	UStart               *int     `json:"u_start"`
+	UHeight              int      `json:"u_height"`
+	PowerW               float64  `json:"power_w"`
+	WeightKg             float64  `json:"weight_kg"`
+	MgmtIP               string   `json:"mgmt_ip"`
+	ChassisReady         int      `json:"chassis_ready"`
+	OnCanvas             int      `json:"on_canvas"`
+	CanvasX              float64  `json:"canvas_x"`
+	CanvasY              float64  `json:"canvas_y"`
+	CanvasColor          string   `json:"canvas_color"`
+	Remark               string   `json:"remark"`
+	CreatedAt            string   `json:"created_at"`
+	UpdatedAt            string   `json:"updated_at"`
+}
+
+// Missing tags belongs to old snapshots. An explicit malformed tags value must
+// fail before restoration, preserving the recycle item and any batch rollback.
+func (d *recycleDeviceRow) UnmarshalJSON(data []byte) error {
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(data, &fields); err != nil {
+		return err
+	}
+	if err := model.RejectDeviceTagFieldAliases(fields); err != nil {
+		return err
+	}
+	tags := []string{}
+	if raw, present := fields["tags"]; present {
+		var err error
+		tags, err = model.DecodeDeviceTagsJSON(string(raw))
+		if err != nil {
+			return fmt.Errorf("设备回收站标签损坏: %w", err)
+		}
+	}
+	type plain recycleDeviceRow
+	var value plain
+	if err := json.Unmarshal(data, &value); err != nil {
+		return err
+	}
+	value.Tags = tags
+	*d = recycleDeviceRow(value)
+	return nil
+}
+
+func (d recycleDeviceRow) restoreTagsJSON() (string, error) {
+	tags, err := model.NormalizeDeviceTags(d.Tags)
+	if err != nil {
+		return "", err
+	}
+	raw, err := json.Marshal(tags)
+	return string(raw), err
 }
 
 type recycleChassisCardRow struct {
@@ -405,22 +443,27 @@ func SnapshotDeviceToRecycleBinWithBatchTx(tx *sql.Tx, deviceID, batchID string)
 // SnapshotDeviceToRecycleBinDetailTx captures full device + cards + interfaces + attached links and returns the recycle row metadata.
 func SnapshotDeviceToRecycleBinDetailTx(tx *sql.Tx, deviceID, batchID string) (string, string, int, error) {
 	var d recycleDeviceRow
+	var tagsJSON string
 	var uStart sql.NullInt64
 	err := tx.QueryRow(`
 		SELECT id, hostname, template_id, template_snapshot_json, vendor, category, form_factor, model,
 		       role, tier, status, serial_no, region, room, cabinet, u_start, u_height, power_w, weight_kg, mgmt_ip,
-		       chassis_ready, on_canvas, canvas_x, canvas_y, canvas_color, remark, created_at, updated_at
+		       chassis_ready, on_canvas, canvas_x, canvas_y, canvas_color, tags_json, remark, created_at, updated_at
 		FROM project_devices WHERE id = ?
 	`, deviceID).Scan(
 		&d.ID, &d.Hostname, &d.TemplateID, &d.TemplateSnapshotJSON, &d.Vendor, &d.Category, &d.FormFactor, &d.Model,
 		&d.Role, &d.Tier, &d.Status, &d.SerialNo, &d.Region, &d.Room, &d.Cabinet, &uStart, &d.UHeight, &d.PowerW, &d.WeightKg, &d.MgmtIP,
-		&d.ChassisReady, &d.OnCanvas, &d.CanvasX, &d.CanvasY, &d.CanvasColor, &d.Remark, &d.CreatedAt, &d.UpdatedAt,
+		&d.ChassisReady, &d.OnCanvas, &d.CanvasX, &d.CanvasY, &d.CanvasColor, &tagsJSON, &d.Remark, &d.CreatedAt, &d.UpdatedAt,
 	)
 	if err == sql.ErrNoRows {
 		return "", "", 0, nil
 	}
 	if err != nil {
 		return "", "", 0, err
+	}
+	d.Tags, err = model.DecodeDeviceTagsJSON(tagsJSON)
+	if err != nil {
+		return "", "", 0, fmt.Errorf("保存设备 [%s] 标签快照失败: %w", d.Hostname, err)
 	}
 	if uStart.Valid {
 		v := int(uStart.Int64)
@@ -517,7 +560,9 @@ func SnapshotDeviceToRecycleBinDetailTx(tx *sql.Tx, deviceID, batchID string) (s
 	}
 	lRows.Close()
 	for i := range snap.Links {
-		if err := enrichRecycleLinkSnapshotTx(tx, &snap.Links[i]); err != nil { return "", "", 0, err }
+		if err := enrichRecycleLinkSnapshotTx(tx, &snap.Links[i]); err != nil {
+			return "", "", 0, err
+		}
 	}
 
 	payload, err := json.Marshal(snap)
@@ -581,7 +626,9 @@ func SnapshotLinkToRecycleBinDetailTx(tx *sql.Tx, linkID, batchID string) (strin
 		v := cl.Float64
 		lk.CableLength = &v
 	}
-	if err := enrichRecycleLinkSnapshotTx(tx, &lk); err != nil { return "", "", err }
+	if err := enrichRecycleLinkSnapshotTx(tx, &lk); err != nil {
+		return "", "", err
+	}
 
 	payload, err := json.Marshal(lk)
 	if err != nil {
@@ -730,7 +777,9 @@ func (s *BackupService) ListRecycleBin(projectID string) ([]model.RecycleBinItem
 // RestoreRecycleBinItem restores a deleted device (and any still-free links) or a deleted link.
 func (s *BackupService) RestoreRecycleBinItem(projectID, itemID string) (*model.RestoreRecycleResult, error) {
 	opticMap, fiberMap, err := NewDeviceCenterService(s.globalDB).GetMediaDicts()
-	if err != nil { return nil,fmt.Errorf("读取回收恢复介质字典失败: %w",err) }
+	if err != nil {
+		return nil, fmt.Errorf("读取回收恢复介质字典失败: %w", err)
+	}
 	pdb, err := s.projMgr.GetProjectDB(projectID)
 	if err != nil {
 		return nil, err
@@ -765,6 +814,10 @@ func (s *BackupService) RestoreRecycleBinItem(projectID, itemID string) (*model.
 			return nil, fmt.Errorf("解析设备回收站快照失败: %w", err)
 		}
 		d := snap.Device
+		tagsJSON, err := d.restoreTagsJSON()
+		if err != nil {
+			return nil, fmt.Errorf("恢复设备 [%s] 标签失败: %w", d.Hostname, err)
+		}
 		var dup int
 		if err := tx.QueryRow(`SELECT COUNT(*) FROM project_devices WHERE LOWER(hostname) = LOWER(?) OR id = ?`, d.Hostname, d.ID).Scan(&dup); err != nil {
 			return nil, err
@@ -777,11 +830,11 @@ func (s *BackupService) RestoreRecycleBinItem(projectID, itemID string) (*model.
 			INSERT INTO project_devices (
 				id, hostname, template_id, template_snapshot_json, vendor, category, form_factor, model,
 				role, tier, status, serial_no, region, room, cabinet, u_start, u_height, power_w, weight_kg, mgmt_ip,
-				chassis_ready, on_canvas, canvas_x, canvas_y, canvas_color, remark, created_at, updated_at
-			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+				chassis_ready, on_canvas, canvas_x, canvas_y, canvas_color, tags_json, remark, created_at, updated_at
+			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		`, d.ID, d.Hostname, d.TemplateID, d.TemplateSnapshotJSON, d.Vendor, d.Category, d.FormFactor, d.Model,
 			d.Role, d.Tier, emptyFallback(d.Status, "new"), d.SerialNo, d.Region, d.Room, d.Cabinet, d.UStart, maxIntLocal(1, d.UHeight), d.PowerW, d.WeightKg, d.MgmtIP,
-			d.ChassisReady, d.OnCanvas, d.CanvasX, d.CanvasY, d.CanvasColor, d.Remark, d.CreatedAt, now); err != nil {
+			d.ChassisReady, d.OnCanvas, d.CanvasX, d.CanvasY, d.CanvasColor, tagsJSON, d.Remark, d.CreatedAt, now); err != nil {
 			return nil, fmt.Errorf("恢复设备记录失败: %w", err)
 		}
 		for _, c := range snap.Cards {
@@ -889,7 +942,9 @@ func (s *BackupService) RestoreRecycleBinItem(projectID, itemID string) (*model.
 // Phase A restores all devices/cards/interfaces first; Phase B deduplicates and restores all links.
 func (s *BackupService) RestoreRecycleBatch(projectID, batchID string) (*model.RestoreRecycleResult, error) {
 	opticMap, fiberMap, err := NewDeviceCenterService(s.globalDB).GetMediaDicts()
-	if err != nil { return nil,fmt.Errorf("读取回收恢复介质字典失败: %w",err) }
+	if err != nil {
+		return nil, fmt.Errorf("读取回收恢复介质字典失败: %w", err)
+	}
 	cleanBatch := strings.TrimSpace(batchID)
 	if cleanBatch == "" {
 		return nil, fmt.Errorf("批次编号不能为空")
@@ -969,6 +1024,10 @@ func (s *BackupService) RestoreRecycleBatch(projectID, batchID string) (*model.R
 				return nil, fmt.Errorf("解析设备回收站快照失败: %w", err)
 			}
 			d := snap.Device
+			tagsJSON, err := d.restoreTagsJSON()
+			if err != nil {
+				return nil, fmt.Errorf("恢复设备 [%s] 标签失败: %w", d.Hostname, err)
+			}
 			var dup int
 			if err := tx.QueryRow(`SELECT COUNT(*) FROM project_devices WHERE LOWER(hostname) = LOWER(?) OR id = ?`, d.Hostname, d.ID).Scan(&dup); err != nil {
 				return nil, err
@@ -980,11 +1039,11 @@ func (s *BackupService) RestoreRecycleBatch(projectID, batchID string) (*model.R
 				INSERT INTO project_devices (
 					id, hostname, template_id, template_snapshot_json, vendor, category, form_factor, model,
 					role, tier, status, serial_no, region, room, cabinet, u_start, u_height, power_w, weight_kg, mgmt_ip,
-					chassis_ready, on_canvas, canvas_x, canvas_y, canvas_color, remark, created_at, updated_at
-				) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+					chassis_ready, on_canvas, canvas_x, canvas_y, canvas_color, tags_json, remark, created_at, updated_at
+				) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 			`, d.ID, d.Hostname, d.TemplateID, d.TemplateSnapshotJSON, d.Vendor, d.Category, d.FormFactor, d.Model,
 				d.Role, d.Tier, emptyFallback(d.Status, "new"), d.SerialNo, d.Region, d.Room, d.Cabinet, d.UStart, maxIntLocal(1, d.UHeight), d.PowerW, d.WeightKg, d.MgmtIP,
-				d.ChassisReady, d.OnCanvas, d.CanvasX, d.CanvasY, d.CanvasColor, d.Remark, d.CreatedAt, now); err != nil {
+				d.ChassisReady, d.OnCanvas, d.CanvasX, d.CanvasY, d.CanvasColor, tagsJSON, d.Remark, d.CreatedAt, now); err != nil {
 				return nil, fmt.Errorf("恢复设备 [%s] 失败: %w", d.Hostname, err)
 			}
 			for _, c := range snap.Cards {
@@ -1140,7 +1199,9 @@ func (s *BackupService) EmptyRecycleBin(projectID string) error {
 			maintenanceWarning = bErr
 		}
 	}
-	if _, err = pdb.Exec(`DELETE FROM recycle_bin_items`); err != nil { return err }
+	if _, err = pdb.Exec(`DELETE FROM recycle_bin_items`); err != nil {
+		return err
+	}
 	return maintenanceWarning
 }
 
@@ -1348,33 +1409,50 @@ func pruneProjectBackupsWithFS(projDir string, keep int, readDir func(string) ([
 		return fmt.Errorf("读取快照保留目录 %s 失败: %w", projDir, err)
 	}
 	type bkFile struct {
-		name string
-		modTime time.Time
+		name      string
+		modTime   time.Time
 		protected bool
 	}
 	var files []bkFile
 	var infoErrors []error
 	for _, ent := range entries {
-		if ent.IsDir() || !strings.HasSuffix(ent.Name(), ".ltopo") { continue }
+		if ent.IsDir() || !strings.HasSuffix(ent.Name(), ".ltopo") {
+			continue
+		}
 		info, err := ent.Info()
 		if err != nil {
 			infoErrors = append(infoErrors, fmt.Errorf("读取快照 %s 信息失败: %w", ent.Name(), err))
 			continue
 		}
 		isProtected := false
-		for _, name := range protected { if ent.Name() == name { isProtected = true; break } }
+		for _, name := range protected {
+			if ent.Name() == name {
+				isProtected = true
+				break
+			}
+		}
 		files = append(files, bkFile{name: ent.Name(), modTime: info.ModTime(), protected: isProtected})
 	}
-	if err := errors.Join(infoErrors...); err != nil { return err }
-	if len(files) <= keep { return nil }
+	if err := errors.Join(infoErrors...); err != nil {
+		return err
+	}
+	if len(files) <= keep {
+		return nil
+	}
 	sort.Slice(files, func(i, j int) bool {
-		if files[i].protected != files[j].protected { return files[i].protected }
-		if !files[i].modTime.Equal(files[j].modTime) { return files[i].modTime.After(files[j].modTime) }
+		if files[i].protected != files[j].protected {
+			return files[i].protected
+		}
+		if !files[i].modTime.Equal(files[j].modTime) {
+			return files[i].modTime.After(files[j].modTime)
+		}
 		return files[i].name > files[j].name
 	})
 	var removeErrors []error
 	for _, f := range files[keep:] {
-		if f.protected { continue }
+		if f.protected {
+			continue
+		}
 		if err := remove(filepath.Join(projDir, f.name)); err != nil && !os.IsNotExist(err) {
 			removeErrors = append(removeErrors, fmt.Errorf("删除过期快照 %s 失败: %w", f.name, err))
 		}

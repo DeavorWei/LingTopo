@@ -63,8 +63,8 @@ func (s *ExcelImportService) GenerateDeviceImportTemplate() ([]byte, error) {
 		},
 	})
 
-	headers := []string{"序号", "区域", "机房", "机柜", "起始U位", "占用U高", "设备名称", "设备角色", "设备型号", "设备状态", "序列号", "网络层级", "管理IP", "备注"}
-	widths := []float64{8, 16, 18, 12, 12, 10, 24, 16, 36, 12, 22, 12, 18, 28}
+	headers := []string{"序号", "区域", "机房", "机柜", "起始U位", "占用U高", "设备名称", "设备角色", "设备型号", "设备状态", "序列号", "网络层级", "管理IP", "标签", "备注"}
+	widths := []float64{8, 16, 18, 12, 12, 10, 24, 16, 36, 12, 22, 12, 18, 22, 28}
 	for i, h := range headers {
 		col, _ := excelize.ColumnNumberToName(i + 1)
 		cell := col + "1"
@@ -76,9 +76,9 @@ func (s *ExcelImportService) GenerateDeviceImportTemplate() ([]byte, error) {
 
 	// Sample example rows
 	samples := [][]any{
-		{1, "生产核心区", "3F-A机房", "A01", 40, 1, "DC-Core-SW01", "核心交换机", "S6730-H48X6C-TV2", "新增", "", "核心", "10.0.0.11", "M-LAG主设备"},
-		{2, "生产核心区", "3F-A机房", "A02", 40, 1, "DC-Core-SW02", "核心交换机", "S6730-H48X6C-TV2", "新增", "", "核心", "10.0.0.12", "M-LAG备设备"},
-		{3, "生产核心区", "3F-A机房", "A01", 20, 2, "App-Server-01", "业务服务器", "2U通用机架服务器 (port1-9)", "利旧", "SN20260001", "服务器", "10.0.1.21", ""},
+		{1, "生产核心区", "3F-A机房", "A01", 40, 1, "DC-Core-SW01", "核心交换机", "S6730-H48X6C-TV2", "新增", "", "核心", "10.0.0.11", "生产网,核心", "M-LAG主设备"},
+		{2, "生产核心区", "3F-A机房", "A02", 40, 1, "DC-Core-SW02", "核心交换机", "S6730-H48X6C-TV2", "新增", "", "核心", "10.0.0.12", "生产网,管理网", "M-LAG备设备"},
+		{3, "生产核心区", "3F-A机房", "A01", 20, 2, "App-Server-01", "业务服务器", "2U通用机架服务器 (port1-9)", "利旧", "SN20260001", "服务器", "10.0.1.21", "生产网,服务器", ""},
 	}
 	for rIdx, row := range samples {
 		rowNum := rIdx + 2
@@ -144,9 +144,37 @@ func (s *ExcelImportService) GenerateDeviceImportTemplate() ([]byte, error) {
 }
 
 var (
-	uRangeParseRegex  = regexp.MustCompile(`(?i)^(?:U\s*(\d+)|(\d+)\s*U?)(?:\s*[-~至]\s*(?:U\s*(\d+)|(\d+)\s*U?))?$`)
-	uHeightParseRegex = regexp.MustCompile(`(?i)^(\d+)\s*U?$`)
+	excelDeviceTagSeparators = regexp.MustCompile(`[,，;；、|\r\n]+`)
+	uRangeParseRegex         = regexp.MustCompile(`(?i)^(?:U\s*(\d+)|(\d+)\s*U?)(?:\s*[-~至]\s*(?:U\s*(\d+)|(\d+)\s*U?))?$`)
+	uHeightParseRegex        = regexp.MustCompile(`(?i)^(\d+)\s*U?$`)
 )
+
+// A missing/blank cell preserves existing tags; only an explicit value replaces them.
+func parseExcelDeviceTags(raw string) ([]string, bool, error) {
+	switch strings.TrimSpace(raw) {
+	case "":
+		return []string{}, false, nil
+	case "-", "清空":
+		return []string{}, true, nil
+	}
+	if strings.HasPrefix(strings.TrimSpace(raw), "[") {
+		tags, err := model.DecodeDeviceTagsJSON(strings.TrimSpace(raw))
+		return tags, true, err
+	}
+	tags, err := model.NormalizeDeviceTags(excelDeviceTagSeparators.Split(raw, -1))
+	return tags, true, err
+}
+
+// Preserve legal punctuation and explicit-clear words when a workbook is reimported.
+func formatExcelDeviceTags(tags []string) string {
+	for _, tag := range tags {
+		if excelDeviceTagSeparators.MatchString(tag) || strings.HasPrefix(tag, "[") || tag == "-" || tag == "清空" {
+			encoded, _ := json.Marshal(tags)
+			return string(encoded)
+		}
+	}
+	return strings.Join(tags, ", ")
+}
 
 // ParseUText parses "1", "1U", "1u", "U40", "U40-U41", "40U-41U", "40-43" (case-insensitive) into uStart and optional inferred height.
 func ParseUText(raw string) (uStart *int, inferredHeight int, err error) {
@@ -226,6 +254,14 @@ func (s *ExcelImportService) importDevicesExcel(projectID string, fileBytes []by
 		}
 	}
 	if sheetName == "" {
+		for _, name := range f.GetSheetList() {
+			if strings.Contains(name, "设备部署与机柜台账") || strings.Contains(name, "设备位置台账") {
+				sheetName = name
+				break
+			}
+		}
+	}
+	if sheetName == "" {
 		sheets := f.GetSheetList()
 		if len(sheets) == 0 {
 			return nil, fmt.Errorf("Excel 文件不包含任何工作表")
@@ -251,7 +287,7 @@ func (s *ExcelImportService) importDevicesExcel(projectID string, fileBytes []by
 			if clean == "设备名称" {
 				headerRowIdx = rIdx
 			}
-			colMap[clean] = cIdx
+			colMap[strings.ToLower(clean)] = cIdx
 		}
 		if headerRowIdx >= 0 {
 			break
@@ -285,7 +321,7 @@ func (s *ExcelImportService) importDevicesExcel(projectID string, fileBytes []by
 
 	getCell := func(row []string, names ...string) string {
 		for _, n := range names {
-			if idx, ok := colMap[n]; ok && idx < len(row) {
+			if idx, ok := colMap[strings.ToLower(n)]; ok && idx < len(row) {
 				if val := strings.TrimSpace(row[idx]); val != "" {
 					return val
 				}
@@ -314,6 +350,7 @@ func (s *ExcelImportService) importDevicesExcel(projectID string, fileBytes []by
 			RowNo: excelRowNo, Hostname: hostname, Model: modelName,
 			Location: strings.TrimSpace(fmt.Sprintf("%s %s %s", getCell(row, "机房"), getCell(row, "机柜"), getCell(row, "起始U位", "U位", "U位区间", "U位区间(如U40-U41)"))),
 			Status:   emptyFallback(getCell(row, "设备状态", "状态"), "新增"),
+			Tags:     []string{},
 		}
 		processRow := func() {
 			if hostname == "" {
@@ -332,6 +369,21 @@ func (s *ExcelImportService) importDevicesExcel(projectID string, fileBytes []by
 			serialNo := getCell(row, "序列号", "SN", "设备序列号")
 			mgmtIPRaw := getCell(row, "管理IP")
 			remark := getCell(row, "备注")
+			var tagsRaw string
+			for _, alias := range []string{"标签", "设备标签", "子网标签", "所属子网", "tags", "tag"} {
+				if idx, ok := colMap[alias]; ok {
+					if idx < len(row) {
+						tagsRaw = row[idx]
+					}
+					break
+				}
+			}
+			tags, tagsSupplied, tagsErr := parseExcelDeviceTags(tagsRaw)
+			if tagsErr != nil {
+				report.RowErrors = append(report.RowErrors, fmt.Sprintf("第 %d 行 [%s] 标签校验失败: %v", excelRowNo, hostname, tagsErr))
+				return
+			}
+			previewRow.Tags = tags
 
 			mgmtIP, ipErr := ValidateOptionalMgmtIP(mgmtIPRaw)
 			if ipErr != nil {
@@ -361,15 +413,27 @@ func (s *ExcelImportService) importDevicesExcel(projectID string, fileBytes []by
 			}
 
 			// Check if hostname already exists in project -> Upsert (preserve coordinates, chassis cards, and links!)
-			var existingID, existingStatus, existingSN, existingTier, existingModel string
+			var existingID, existingStatus, existingSN, existingTier, existingModel, existingTagsJSON string
 			var existingHeight int
-			qErr := tx.QueryRow(`SELECT id, u_height, status, serial_no, tier, model FROM project_devices WHERE LOWER(hostname) = LOWER(?)`, hostname).
-				Scan(&existingID, &existingHeight, &existingStatus, &existingSN, &existingTier, &existingModel)
+			qErr := tx.QueryRow(`SELECT id, u_height, status, serial_no, tier, model, tags_json FROM project_devices WHERE LOWER(hostname) = LOWER(?)`, hostname).
+				Scan(&existingID, &existingHeight, &existingStatus, &existingSN, &existingTier, &existingModel, &existingTagsJSON)
 			if qErr != nil && qErr != sql.ErrNoRows {
 				report.RowErrors = append(report.RowErrors, fmt.Sprintf("第 %d 行 [%s] 读取已有设备失败: %v", excelRowNo, hostname, qErr))
 				return
 			}
 			if qErr == nil {
+				if !tagsSupplied {
+					tags, tagsErr = model.DecodeDeviceTagsJSON(existingTagsJSON)
+					if tagsErr != nil {
+						report.RowErrors = append(report.RowErrors, fmt.Sprintf("第 %d 行 [%s] 读取已有标签失败: %v", excelRowNo, hostname, tagsErr))
+						return
+					}
+				}
+				previewRow.Tags = tags
+				tagsJSON := []byte(existingTagsJSON)
+				if tagsSupplied {
+					tagsJSON, _ = json.Marshal(tags)
+				}
 				previewRow.Model = existingModel
 				finalH := existingHeight
 				if explicitH > 0 {
@@ -408,9 +472,9 @@ func (s *ExcelImportService) importDevicesExcel(projectID string, fileBytes []by
 				_, err = tx.Exec(`
 				UPDATE project_devices SET
 					hostname=?, role=?, tier=?, status=?, serial_no=?, region=?, room=?, cabinet=?, u_start=?, u_height=?,
-					mgmt_ip=?, remark=?, updated_at=?
+					mgmt_ip=?, tags_json=?, remark=?, updated_at=?
 				WHERE id=?
-			`, hostname, role, finalTier, finalStatus, finalSN, region, room, cabinet, uStart, finalH, mgmtIP, remark, now, existingID)
+			`, hostname, role, finalTier, finalStatus, finalSN, region, room, cabinet, uStart, finalH, mgmtIP, string(tagsJSON), remark, now, existingID)
 				if err != nil {
 					report.RowErrors = append(report.RowErrors, fmt.Sprintf("第 %d 行 [%s] 更新失败: %v", excelRowNo, hostname, err))
 					return
@@ -487,15 +551,16 @@ func (s *ExcelImportService) importDevicesExcel(projectID string, fileBytes []by
 			}
 
 			snapBytes, _ := json.Marshal(tpl)
+			tagsJSON, _ := json.Marshal(tags)
 			_, err = tx.Exec(`
 			INSERT INTO project_devices (
 				id, hostname, template_id, template_snapshot_json, vendor, category, form_factor, model,
 				role, tier, status, serial_no, region, room, cabinet, u_start, u_height, power_w, weight_kg, mgmt_ip, chassis_ready, on_canvas,
-				canvas_x, canvas_y, remark, created_at, updated_at
-			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+				canvas_x, canvas_y, tags_json, remark, created_at, updated_at
+			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		`, devID, hostname, tpl.ID, string(snapBytes), tpl.Vendor, tpl.Category, tpl.FormFactor, tpl.Model,
 				role, tier, finalNewStatus, serialNo, region, room, cabinet, uStart, finalH, tpl.PowerW, tpl.WeightKg, mgmtIP, boolToInt(chassisReady), boolToInt(onCanvas),
-				cx, cy, remark, now, now)
+				cx, cy, string(tagsJSON), remark, now, now)
 			if err != nil {
 				report.RowErrors = append(report.RowErrors, fmt.Sprintf("第 %d 行 [%s] 入库失败: %v", excelRowNo, hostname, err))
 				return

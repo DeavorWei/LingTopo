@@ -3,6 +3,7 @@ package database
 import (
 	"database/sql"
 	"database/sql/driver"
+	"encoding/json"
 	"fmt"
 
 	sqlite "github.com/glebarez/go-sqlite"
@@ -21,6 +22,14 @@ func NormalizeName(value string) string {
 }
 
 func init() {
+	sqlite.MustRegisterDeterministicScalarFunction("lingtopo_device_tag_key", 1,
+		func(_ *sqlite.FunctionContext, args []driver.Value) (driver.Value, error) {
+			value, ok := args[0].(string)
+			if !ok {
+				return nil, fmt.Errorf("设备标签必须为文本")
+			}
+			return model.DeviceTagKey(value), nil
+		})
 	sqlite.MustRegisterDeterministicScalarFunction("lingtopo_normalize_name", 1,
 		func(_ *sqlite.FunctionContext, args []driver.Value) (driver.Value, error) {
 			if args[0] == nil {
@@ -37,6 +46,9 @@ func init() {
 // EnsureProjectDataInvariants runs on every project open, even when user_version
 // is already current. Only names/notes change; device IDs and all references stay.
 func EnsureProjectDataInvariants(tx *sql.Tx) error {
+	if err := ensureProjectDeviceTags(tx); err != nil {
+		return err
+	}
 	if err := repairNormalizedNames(tx, "project_devices", "hostname", "id", "id ASC", "主机名"); err != nil {
 		return err
 	}
@@ -48,6 +60,50 @@ func EnsureProjectDataInvariants(tx *sql.Tx) error {
 		payload_json TEXT NOT NULL
 	)`)
 	return err
+}
+
+// Validate every row before canonicalizing any. Invalid tags must fail the open
+// transaction rather than silently erasing data or allowing json_each to fail.
+func ensureProjectDeviceTags(tx *sql.Tx) error {
+	rows, err := tx.Query("SELECT id, tags_json FROM project_devices ORDER BY id")
+	if err != nil {
+		return err
+	}
+	type change struct{ id, raw string }
+	var changes []change
+	for rows.Next() {
+		var id, raw string
+		if err := rows.Scan(&id, &raw); err != nil {
+			rows.Close()
+			return err
+		}
+		tags, err := model.DecodeDeviceTagsJSON(raw)
+		if err != nil {
+			rows.Close()
+			return fmt.Errorf("设备 [%s] tags_json 无效: %w", id, err)
+		}
+		canonical, err := json.Marshal(tags)
+		if err != nil {
+			rows.Close()
+			return err
+		}
+		if raw != string(canonical) {
+			changes = append(changes, change{id, string(canonical)})
+		}
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return err
+	}
+	if err := rows.Close(); err != nil {
+		return err
+	}
+	for _, item := range changes {
+		if _, err := tx.Exec("UPDATE project_devices SET tags_json=? WHERE id=?", item.raw, item.id); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // EnsureGlobalAliasInvariants preserves every ambiguous legacy alias under a
@@ -66,17 +122,28 @@ func repairNormalizedNames(tx *sql.Tx, table, column, key, order, label string) 
 	if err != nil {
 		return err
 	}
-	type entry struct { key any; original, name, note string }
+	type entry struct {
+		key                  any
+		original, name, note string
+	}
 	var entries []entry
 	used := make(map[string]bool)
 	for rows.Next() {
 		var it entry
-		if err := rows.Scan(&it.key, &it.original); err != nil { rows.Close(); return err }
+		if err := rows.Scan(&it.key, &it.original); err != nil {
+			rows.Close()
+			return err
+		}
 		entries = append(entries, it)
 		used[NormalizeName(it.original)] = true
 	}
-	if err := rows.Err(); err != nil { rows.Close(); return err }
-	if err := rows.Close(); err != nil { return err }
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return err
+	}
+	if err := rows.Close(); err != nil {
+		return err
+	}
 	winners := make(map[string]bool)
 	var changes []entry
 	for _, it := range entries {
@@ -84,28 +151,40 @@ func repairNormalizedNames(tx *sql.Tx, table, column, key, order, label string) 
 		normalized := NormalizeName(it.name)
 		if normalized == "" || winners[normalized] {
 			base := it.name
-			if base == "" { base = "Recovered" }
+			if base == "" {
+				base = "Recovered"
+			}
 			base = fmt.Sprintf("%s-Recovered-%v", base, it.key)
 			it.name = base
-			for n := 2; used[NormalizeName(it.name)]; n++ { it.name = fmt.Sprintf("%s-%d", base, n) }
+			for n := 2; used[NormalizeName(it.name)]; n++ {
+				it.name = fmt.Sprintf("%s-%d", base, n)
+			}
 			it.note = fmt.Sprintf("\n[%s消歧] 原%s: %q", label, label, it.original)
 		} else if it.original != it.name {
 			it.note = fmt.Sprintf("\n[%s规范化] 原%s: %q", label, label, it.original)
 		}
 		winners[NormalizeName(it.name)] = true
 		used[NormalizeName(it.name)] = true
-		if it.original != it.name { changes = append(changes, it) }
+		if it.original != it.name {
+			changes = append(changes, it)
+		}
 	}
 	// Temporary names avoid conflicts with both the original UNIQUE column and
 	// an existing expression index while applying a multi-record repair.
 	for i, it := range changes {
 		temp := fmt.Sprintf("__lingtopo_name_repair_%d__", i)
-		for used[NormalizeName(temp)] { temp += "_" }
+		for used[NormalizeName(temp)] {
+			temp += "_"
+		}
 		used[NormalizeName(temp)] = true
-		if _, err := tx.Exec("UPDATE " + table + " SET " + column + "=? WHERE " + key + "=?", temp, it.key); err != nil { return err }
+		if _, err := tx.Exec("UPDATE "+table+" SET "+column+"=? WHERE "+key+"=?", temp, it.key); err != nil {
+			return err
+		}
 	}
 	for _, it := range changes {
-		if _, err := tx.Exec("UPDATE " + table + " SET " + column + "=?, remark=COALESCE(remark,'') || ? WHERE " + key + "=?", it.name, it.note, it.key); err != nil { return err }
+		if _, err := tx.Exec("UPDATE "+table+" SET "+column+"=?, remark=COALESCE(remark,'') || ? WHERE "+key+"=?", it.name, it.note, it.key); err != nil {
+			return err
+		}
 	}
 	return nil
 }

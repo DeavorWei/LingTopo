@@ -1,7 +1,9 @@
 import type { DeviceStatus, ProjectDevice } from '@/types/models'
+import { normalizeDeviceTags } from '@/utils/device_tags'
 
 export interface DeviceInspectorFormModel {
   hostname: string
+  tags: string[]
   role: string
   tier: string
   status: DeviceStatus
@@ -22,6 +24,7 @@ export type InspectorTrackedField = keyof DeviceInspectorFormModel
 
 export const INSPECTOR_TRACKED_FIELDS: readonly InspectorTrackedField[] = [
   'hostname',
+  'tags',
   'role',
   'tier',
   'status',
@@ -40,6 +43,7 @@ export const INSPECTOR_TRACKED_FIELDS: readonly InspectorTrackedField[] = [
 
 export const INSPECTOR_FIELD_LABELS: Record<InspectorTrackedField, string> = {
   hostname: '设备名称',
+  tags: '设备标签',
   role: '设备角色',
   tier: '网络层级',
   status: '设备状态',
@@ -59,6 +63,7 @@ export const INSPECTOR_FIELD_LABELS: Record<InspectorTrackedField, string> = {
 export function extractInspectorSnapshot(dev: ProjectDevice): DeviceInspectorFormModel {
   return {
     hostname: (dev.hostname || '').trim(),
+    tags: normalizeDeviceTags(dev.tags),
     role: (dev.role || '').trim(),
     tier: (dev.tier || '').trim(),
     status: dev.status || 'new',
@@ -77,7 +82,7 @@ export function extractInspectorSnapshot(dev: ProjectDevice): DeviceInspectorFor
 }
 
 export function cloneInspectorSnapshot(snap: DeviceInspectorFormModel): DeviceInspectorFormModel {
-  return { ...snap }
+  return { ...snap, tags: [...snap.tags] }
 }
 
 export function isFieldEqual(
@@ -85,6 +90,11 @@ export function isFieldEqual(
   a: DeviceInspectorFormModel,
   b: DeviceInspectorFormModel
 ): boolean {
+  if (field === 'tags') {
+    const left = normalizeDeviceTags(a.tags).map((tag) => tag.toLowerCase()).sort()
+    const right = normalizeDeviceTags(b.tags).map((tag) => tag.toLowerCase()).sort()
+    return left.length === right.length && left.every((tag, index) => tag === right[index])
+  }
   const va = a[field]
   const vb = b[field]
   if (field === 'u_start') {
@@ -122,7 +132,7 @@ export interface ThreeWayReconcileResult {
 }
 
 /**
- * 15-field 3-way reconciliation against a WebSocket / reload remote snapshot:
+ * Business-field 3-way reconciliation against a WebSocket / reload remote snapshot:
  * 1. If local didn't edit field k (draft[k] == base[k]) and remote changed (remote[k] != base[k]),
  *    silently update both draft[k] and base[k] to remote[k].
  * 2. If local edited field k (draft[k] != base[k]) and remote didn't touch it (remote[k] == base[k]),
@@ -146,7 +156,8 @@ export function reconcileRemoteDeviceUpdate(
     const remoteChanged = !isFieldEqual(field, remote, base)
 
     if (!localChanged && remoteChanged) {
-      ;(nextDraft as any)[field] = (remote as any)[field]
+      if (field === 'tags') nextDraft.tags = [...remote.tags]
+      else (nextDraft as any)[field] = (remote as any)[field]
       silentUpdatedFields.push(field)
     } else if (localChanged && remoteChanged) {
       if (!isFieldEqual(field, draft, remote)) {

@@ -50,7 +50,6 @@
           连线表还原
         </n-button>
         <n-button
-          v-if="activeSubTab !== 'ports'"
           size="small"
           secondary
           :loading="exportingTab"
@@ -126,6 +125,8 @@
           placeholder="空间场景"
           style="width: 118px"
         />
+        <DeviceTagFilter v-model="linkFilters.tags" v-model:mode="linkFilters.tagMode" :options="tagOptions" style="width: 200px" />
+        <n-select v-model:value="linkFilters.tagScope" :options="linkTagScopeOptions" size="small" style="width: 126px" />
         <n-checkbox v-model:checked="linkFilters.onlyMissingLength" size="small">仅缺线长</n-checkbox>
         <n-checkbox v-model:checked="linkFilters.onlyMediaWarning" size="small">仅媒体告警</n-checkbox>
         <n-button v-if="hasLinkFilters" size="small" quaternary @click="resetLinkFilters">重置</n-button>
@@ -188,6 +189,7 @@
           placeholder="占用状态"
           style="width: 100px"
         />
+        <DeviceTagFilter v-model="portFilters.tags" v-model:mode="portFilters.tagMode" :options="tagOptions" style="width: 200px" />
         <n-button v-if="hasPortFilters" size="small" quaternary @click="resetPortFilters">重置</n-button>
       </div>
       <div class="row2-stat tabular-nums">
@@ -207,11 +209,13 @@
         >
           <template #prefix><Search :size="13" class="text-muted" /></template>
         </n-input>
+        <DeviceTagFilter v-model="oobTags" v-model:mode="oobTagMode" :options="tagOptions" style="width: 200px" />
         <n-checkbox v-model:checked="oobOnlyMissing" size="small">仅显示未接入带外</n-checkbox>
         <n-checkbox v-model:checked="oobOnlyMissingIP" size="small">仅缺管理 IP</n-checkbox>
+        <n-button v-if="hasOOBFilters" size="small" quaternary @click="resetOOBFilters">重置</n-button>
       </div>
       <div class="row2-stat tabular-nums">
-        已覆盖 {{ oobCoveredCount }} / {{ store.devices.length }} 台
+        匹配 {{ filteredOOBRows.length }} / {{ store.devices.length }} 台 · 已覆盖 {{ oobCoveredCount }} 台
       </div>
     </div>
 
@@ -327,10 +331,14 @@ import {
 import { Cable, Cpu, ShieldAlert, Search, Plus, Network, Download } from 'lucide-vue-next'
 import { useWorkspaceStore } from '@/stores/workspace'
 import { api } from '@/api/client'
+import { matchesDeviceTags, projectTagOptions } from '@/utils/device_tags'
+import DeviceTagFilter from '@/components/common/DeviceTagFilter.vue'
 import type {
   ProjectDevice,
   ProjectInterfaceRow,
   ProjectInterfacesPage,
+  TagFilterMode,
+  TableExportQuery,
   ProjectLink
 } from '@/types/models'
 
@@ -350,6 +358,12 @@ const notification = useNotification()
 
 const activeSubTab = ref<'links' | 'ports' | 'oob'>('links')
 const exportingTab = ref(false)
+const tagOptions = computed(() => projectTagOptions(store.devices))
+const devicesById = computed(() => new Map(store.devices.map((device) => [device.id, device])))
+const linkTagScopeOptions = [
+  { label: '任一端匹配', value: 'either' },
+  { label: '双端均匹配', value: 'both' }
+]
 
 // ===================== Subview 1: Links Ledger =====================
 const selectedLinkIds = ref<string[]>([])
@@ -360,12 +374,18 @@ const linkFilters = reactive<{
   spaceType: string | null
   onlyMissingLength: boolean
   onlyMediaWarning: boolean
+  tags: string[]
+  tagMode: TagFilterMode
+  tagScope: 'either' | 'both'
 }>({
   keyword: '',
   usage: null,
   spaceType: null,
   onlyMissingLength: false,
-  onlyMediaWarning: false
+  onlyMediaWarning: false,
+  tags: [],
+  tagMode: 'any',
+  tagScope: 'either'
 })
 const linkPagination = reactive({ page: 1, pageSize: 50 })
 
@@ -390,7 +410,9 @@ const hasLinkFilters = computed(
         linkFilters.usage ||
         linkFilters.spaceType ||
         linkFilters.onlyMissingLength ||
-        linkFilters.onlyMediaWarning
+        linkFilters.onlyMediaWarning ||
+        linkFilters.tags.length ||
+        linkFilters.tagScope !== 'either'
     )
 )
 
@@ -400,6 +422,9 @@ function resetLinkFilters() {
   linkFilters.spaceType = null
   linkFilters.onlyMissingLength = false
   linkFilters.onlyMediaWarning = false
+  linkFilters.tags = []
+  linkFilters.tagMode = 'any'
+  linkFilters.tagScope = 'either'
 }
 
 const filteredLinks = computed(() => {
@@ -409,6 +434,11 @@ const filteredLinks = computed(() => {
     if (linkFilters.spaceType && l.space_type !== linkFilters.spaceType) return false
     if (linkFilters.onlyMissingLength && l.cable_length !== null) return false
     if (linkFilters.onlyMediaWarning && !l.media_warning) return false
+    if (linkFilters.tags.length) {
+      const srcMatches = matchesDeviceTags(devicesById.value.get(l.src_device_id)?.tags, linkFilters.tags, linkFilters.tagMode)
+      const dstMatches = matchesDeviceTags(devicesById.value.get(l.dst_device_id)?.tags, linkFilters.tags, linkFilters.tagMode)
+      if (linkFilters.tagScope === 'both' ? !(srcMatches && dstMatches) : !(srcMatches || dstMatches)) return false
+    }
     if (!kw) return true
     return (
       l.src_hostname.toLowerCase().includes(kw) ||
@@ -733,6 +763,8 @@ const portFilters = reactive<{
   port_rate: string | null
   connector: string | null
   occupied: '' | 'free' | 'used' | null
+  tags: string[]
+  tagMode: TagFilterMode
   page: number
   page_size: number
 }>({
@@ -742,6 +774,8 @@ const portFilters = reactive<{
   port_rate: null,
   connector: null,
   occupied: null,
+  tags: [],
+  tagMode: 'any',
   page: 1,
   page_size: 50
 })
@@ -784,7 +818,8 @@ const hasPortFilters = computed(
         portFilters.room ||
         portFilters.port_rate ||
         portFilters.connector ||
-        portFilters.occupied
+        portFilters.occupied ||
+        portFilters.tags.length
     )
 )
 
@@ -796,6 +831,8 @@ function resetPortFilters() {
   portFilters.port_rate = null
   portFilters.connector = null
   portFilters.occupied = null
+  portFilters.tags = []
+  portFilters.tagMode = 'any'
   portFilters.page = 1
 }
 
@@ -810,7 +847,15 @@ watch(portKeywordInput, (val) => {
 })
 
 watch(
-  () => [portFilters.device_id, portFilters.room, portFilters.port_rate, portFilters.connector, portFilters.occupied],
+  () => [
+    portFilters.device_id,
+    portFilters.room,
+    portFilters.port_rate,
+    portFilters.connector,
+    portFilters.occupied,
+    portFilters.tags.slice(),
+    portFilters.tagMode
+  ],
   () => {
     portFilters.page = 1
     if (activeSubTab.value === 'ports') void fetchProjectPorts()
@@ -825,35 +870,42 @@ watch(
 )
 
 watch(
-  () => [store.devices.length, store.links.length, store.currentProject?.id],
+  () => [store.devices, store.links, store.loadingProject],
   () => {
     if (activeSubTab.value === 'ports') void fetchProjectPorts()
   }
 )
 
+let portRequest = 0
 onBeforeUnmount(() => {
+  ++portRequest
   if (portSearchTimer) clearTimeout(portSearchTimer)
 })
 
 async function fetchProjectPorts() {
-  const pid = store.currentProject?.id
-  if (!pid) return
+  const context = store.captureProjectContext()
+  if (!context) return
+  const request = ++portRequest
   loadingPorts.value = true
   try {
-    portPage.value = await api.listProjectInterfaces(pid, {
+    const result = await api.listProjectInterfaces(context.projectId, {
       keyword: portFilters.keyword || undefined,
       device_id: portFilters.device_id || undefined,
       room: portFilters.room || undefined,
       port_rate: portFilters.port_rate || undefined,
       connector: portFilters.connector || undefined,
       occupied: (portFilters.occupied || undefined) as '' | 'free' | 'used' | undefined,
+      tags: portFilters.tags.length ? [...portFilters.tags] : undefined,
+      tag_mode: portFilters.tags.length ? portFilters.tagMode : undefined,
       page: portFilters.page,
       page_size: portFilters.page_size
     })
+    if (request !== portRequest || !store.isProjectContextCurrent(context)) return
+    portPage.value = result
   } catch (e: any) {
-    message.error(e?.message || '加载端口矩阵失败')
+    if (request === portRequest && store.isProjectContextCurrent(context)) message.error(e?.message || '加载端口矩阵失败')
   } finally {
-    loadingPorts.value = false
+    if (request === portRequest) loadingPorts.value = false
   }
 }
 
@@ -1045,9 +1097,20 @@ interface OOBRow {
   peersSummary: string
 }
 const oobKeyword = ref('')
+const oobTags = ref<string[]>([])
+const oobTagMode = ref<TagFilterMode>('any')
 const oobOnlyMissing = ref(false)
 const oobOnlyMissingIP = ref(false)
 const oobPagination = reactive({ page: 1, pageSize: 50 })
+const hasOOBFilters = computed(() => Boolean(oobKeyword.value.trim() || oobOnlyMissing.value || oobOnlyMissingIP.value || oobTags.value.length))
+function resetOOBFilters() {
+  oobKeyword.value = ''
+  oobOnlyMissing.value = false
+  oobOnlyMissingIP.value = false
+  oobTags.value = []
+  oobTagMode.value = 'any'
+  oobPagination.page = 1
+}
 
 const oobRows = computed<OOBRow[]>(() => {
   const peerMap = new Map<string, string[]>()
@@ -1077,6 +1140,7 @@ const filteredOOBRows = computed(() => {
   return oobRows.value.filter((r) => {
     if (oobOnlyMissing.value && r.mgmtCount > 0) return false
     if (oobOnlyMissingIP.value && r.device.mgmt_ip.trim() !== '') return false
+    if (!matchesDeviceTags(r.device.tags, oobTags.value, oobTagMode.value)) return false
     if (!kw) return true
     return (
       r.device.hostname.toLowerCase().includes(kw) ||
@@ -1090,6 +1154,33 @@ const pagedOOBRows = computed(() => {
   const start = (oobPagination.page - 1) * oobPagination.pageSize
   return filteredOOBRows.value.slice(start, start + oobPagination.pageSize)
 })
+
+watch(() => [filteredOOBRows.value.length, oobPagination.pageSize], () => {
+  const maxPage = Math.max(1, Math.ceil(filteredOOBRows.value.length / oobPagination.pageSize))
+  if (oobPagination.page > maxPage) oobPagination.page = maxPage
+})
+
+watch([() => store.currentProject?.id, () => store.projectEpoch], () => {
+  ++portRequest
+  if (portSearchTimer) clearTimeout(portSearchTimer)
+  linkFilters.tags = []
+  linkFilters.tagMode = 'any'
+  linkFilters.tagScope = 'either'
+  selectedLinkIds.value = []
+  resetPortFilters()
+  oobTags.value = []
+  oobTagMode.value = 'any'
+  loadingPorts.value = false
+  portPage.value = {
+    items: [],
+    total: 0,
+    free_count: 0,
+    page: 1,
+    page_size: portFilters.page_size,
+    available_rates: [],
+    available_connectors: []
+  }
+}, { flush: 'sync' })
 
 const oobColumns: DataTableColumns<OOBRow> = [
   {
@@ -1141,15 +1232,39 @@ const oobColumns: DataTableColumns<OOBRow> = [
 
 // ===================== Export & Intent Consumption =====================
 async function exportCurrentTabXLSX() {
-  if (!store.currentProject || activeSubTab.value === 'ports') return
+  if (!store.currentProject) return
   exportingTab.value = true
   try {
-    const flt: { keyword?: string; usage?: string; oob_only_missing?: boolean } = {}
+    const flt: TableExportQuery = {}
     if (activeSubTab.value === 'links') {
       if (linkFilters.keyword.trim()) flt.keyword = linkFilters.keyword.trim()
       if (linkFilters.usage) flt.usage = linkFilters.usage
+      if (linkFilters.spaceType) flt.space_type = linkFilters.spaceType
+      if (linkFilters.onlyMissingLength) flt.only_missing_length = true
+      if (linkFilters.onlyMediaWarning) flt.only_media_warning = true
+      if (linkFilters.tags.length) {
+        flt.tags = [...linkFilters.tags]
+        flt.tag_mode = linkFilters.tagMode
+        flt.link_tag_scope = linkFilters.tagScope
+      }
+    } else if (activeSubTab.value === 'ports') {
+      if (portFilters.keyword.trim()) flt.keyword = portFilters.keyword.trim()
+      if (portFilters.device_id) flt.device_id = portFilters.device_id
+      if (portFilters.room) flt.room = portFilters.room
+      if (portFilters.port_rate) flt.port_rate = portFilters.port_rate
+      if (portFilters.connector) flt.connector = portFilters.connector
+      if (portFilters.occupied) flt.occupied = portFilters.occupied
+      if (portFilters.tags.length) {
+        flt.tags = [...portFilters.tags]
+        flt.tag_mode = portFilters.tagMode
+      }
     } else if (activeSubTab.value === 'oob') {
       if (oobOnlyMissing.value) flt.oob_only_missing = true
+      if (oobOnlyMissingIP.value) flt.oob_only_missing_ip = true
+      if (oobTags.value.length) {
+        flt.tags = [...oobTags.value]
+        flt.tag_mode = oobTagMode.value
+      }
       if (oobKeyword.value.trim()) flt.keyword = oobKeyword.value.trim()
     }
     await api.exportTableXLSX(store.currentProject.id, activeSubTab.value, flt)
@@ -1238,9 +1353,9 @@ onMounted(() => {
   overflow: hidden;
 }
 .lm-row1 {
-  height: 44px;
   min-height: 44px;
-  padding: 0 12px;
+  padding: 6px 12px;
+  flex-wrap: wrap;
   background: #f8fafc;
   border-bottom: 1px solid #e2e8f0;
   display: flex;
@@ -1304,9 +1419,9 @@ onMounted(() => {
   flex-shrink: 0;
 }
 .lm-row2 {
-  height: 40px;
   min-height: 40px;
-  padding: 0 12px;
+  padding: 6px 12px;
+  flex-wrap: wrap;
   background: #ffffff;
   border-bottom: 1px solid #e2e8f0;
   display: flex;
@@ -1325,6 +1440,9 @@ onMounted(() => {
   align-items: center;
   gap: 8px;
   min-width: 0;
+}
+.filter-controls {
+  flex-wrap: wrap;
 }
 .batch-count {
   color: #1d4ed8;

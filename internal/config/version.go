@@ -6,5 +6,5 @@ const AppVersion = "v2.0.0"
 // Database schema versions tracked via SQLite PRAGMA user_version.
 const (
 	GlobalSchemaVersion  = 4
-	ProjectSchemaVersion = 6
+	ProjectSchemaVersion = 7
 )

@@ -77,6 +77,7 @@ func (s *DeviceService) SetBackupService(b *BackupService) {
 
 // CreateDeviceRequest defines parameters to instantiate a device inside a project.
 type CreateDeviceRequest struct {
+	Tags        []string `json:"tags"`
 	Hostname    string   `json:"hostname"`
 	TemplateID  string   `json:"template_id"`
 	Role        string   `json:"role"`
@@ -98,8 +99,33 @@ type CreateDeviceRequest struct {
 	Remark      string   `json:"remark"`
 }
 
+func (r *CreateDeviceRequest) UnmarshalJSON(data []byte) error {
+	type plain CreateDeviceRequest
+	var value plain
+	if err := json.Unmarshal(data, &value); err != nil {
+		return err
+	}
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(data, &fields); err != nil {
+		return err
+	}
+	if err := model.RejectDeviceTagFieldAliases(fields); err != nil {
+		return err
+	}
+	if raw, ok := fields["tags"]; ok {
+		tags, err := model.DecodeDeviceTagsJSON(string(raw))
+		if err != nil {
+			return err
+		}
+		value.Tags = tags
+	}
+	*r = CreateDeviceRequest(value)
+	return nil
+}
+
 // UpdateDeviceRequest defines editable fields of a ProjectDevice.
 type UpdateDeviceRequest struct {
+	Tags        []string `json:"tags"`
 	Hostname    string   `json:"hostname"`
 	Role        string   `json:"role"`
 	Tier        string   `json:"tier"`
@@ -132,6 +158,16 @@ func (r *UpdateDeviceRequest) UnmarshalJSON(data []byte) error {
 	var fields map[string]json.RawMessage
 	if err := json.Unmarshal(data, &fields); err != nil {
 		return err
+	}
+	if err := model.RejectDeviceTagFieldAliases(fields); err != nil {
+		return err
+	}
+	if raw, ok := fields["tags"]; ok {
+		tags, err := model.DecodeDeviceTagsJSON(string(raw))
+		if err != nil {
+			return err
+		}
+		decoded.Tags = tags
 	}
 	*r = UpdateDeviceRequest(decoded)
 	r.present = fields
@@ -188,7 +224,7 @@ func (s *DeviceService) ListDevices(projectID string) ([]model.ProjectDevice, er
 		SELECT d.id, d.hostname, d.template_id, d.template_snapshot_json, d.vendor, d.category,
 		       d.form_factor, d.model, d.role, d.tier, d.status, d.serial_no, d.region, d.room, d.cabinet, d.u_start, d.u_height,
 		       d.power_w, d.weight_kg, d.mgmt_ip, d.chassis_ready, d.on_canvas, d.canvas_x, d.canvas_y, d.canvas_color, d.remark,
-		       d.created_at, d.updated_at,
+		       d.tags_json, d.created_at, d.updated_at,
 		       (SELECT COUNT(*) FROM device_interfaces i WHERE i.device_id = d.id) AS total_ports,
 		       (SELECT COUNT(*) FROM device_interfaces i WHERE i.device_id = d.id AND i.occupied_link_id IS NOT NULL) AS used_ports
 		FROM project_devices d
@@ -204,14 +240,19 @@ func (s *DeviceService) ListDevices(projectID string) ([]model.ProjectDevice, er
 	for rows.Next() {
 		var d model.ProjectDevice
 		var uStart sql.NullInt64
+		var tagsJSON string
 		var chassisReady, onCanvas int
 		if err := rows.Scan(
 			&d.ID, &d.Hostname, &d.TemplateID, &d.TemplateSnapshotJSON, &d.Vendor, &d.Category,
 			&d.FormFactor, &d.Model, &d.Role, &d.Tier, &d.Status, &d.SerialNo, &d.Region, &d.Room, &d.Cabinet, &uStart, &d.UHeight,
 			&d.PowerW, &d.WeightKg, &d.MgmtIP, &chassisReady, &onCanvas, &d.CanvasX, &d.CanvasY, &d.CanvasColor, &d.Remark,
-			&d.CreatedAt, &d.UpdatedAt, &d.TotalPorts, &d.UsedPorts,
+			&tagsJSON, &d.CreatedAt, &d.UpdatedAt, &d.TotalPorts, &d.UsedPorts,
 		); err != nil {
 			return nil, err
+		}
+		d.Tags, err = model.DecodeDeviceTagsJSON(tagsJSON)
+		if err != nil {
+			return nil, fmt.Errorf("设备 [%s] tags_json 无效: %w", d.ID, err)
 		}
 		if d.Status == "" {
 			d.Status = "new"
@@ -287,6 +328,10 @@ func (s *DeviceService) GetDevice(projectID, deviceID string) (*model.ProjectDev
 
 // CreateDevice instantiates a device from global Device Center into the project's .ltopo DB.
 func (s *DeviceService) CreateDevice(projectID string, req CreateDeviceRequest) (*model.ProjectDevice, error) {
+	tagsJSON, err := encodeDeviceTags(req.Tags)
+	if err != nil {
+		return nil, err
+	}
 	req.Hostname = strings.TrimSpace(req.Hostname)
 	if req.Hostname == "" {
 		return nil, fmt.Errorf("设备名称不能为空")
@@ -375,13 +420,13 @@ func (s *DeviceService) CreateDevice(projectID string, req CreateDeviceRequest) 
 		INSERT INTO project_devices (
 			id, hostname, template_id, template_snapshot_json, vendor, category, form_factor, model,
 			role, tier, status, serial_no, region, room, cabinet, u_start, u_height, power_w, weight_kg, mgmt_ip, chassis_ready, on_canvas,
-			canvas_x, canvas_y, canvas_color, remark, created_at, updated_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+			canvas_x, canvas_y, canvas_color, remark, tags_json, created_at, updated_at
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 	`, devID, req.Hostname, tpl.ID, string(snapBytes), tpl.Vendor, tpl.Category, tpl.FormFactor, tpl.Model,
 		strings.TrimSpace(req.Role), strings.TrimSpace(req.Tier), devStatus, strings.TrimSpace(req.SerialNo),
 		strings.TrimSpace(req.Region), strings.TrimSpace(req.Room), strings.TrimSpace(req.Cabinet),
 		req.UStart, uHeight, powerW, weightKg, mgmtIP, boolToInt(chassisReady), boolToInt(onCanvas),
-		req.CanvasX, req.CanvasY, canvasColor, strings.TrimSpace(req.Remark), now, now)
+		req.CanvasX, req.CanvasY, canvasColor, strings.TrimSpace(req.Remark), tagsJSON, now, now)
 	if err != nil {
 		return nil, fmt.Errorf("写入设备实例失败: %w", err)
 	}
@@ -641,14 +686,15 @@ func (s *DeviceService) UpdateDevice(projectID, deviceID string, req UpdateDevic
 	defer func() { _ = tx.Rollback() }()
 
 	var d model.ProjectDevice
+	var tagsJSON string
 	var uStartSQL sql.NullInt64
 	var chassisReady, onCanvas int
 	err = tx.QueryRow(`SELECT hostname, form_factor, chassis_ready, on_canvas, canvas_x, canvas_y, canvas_color,
-		u_start, u_height, status, power_w, weight_kg, role, tier, serial_no, region, room, cabinet, mgmt_ip, remark
+		u_start, u_height, status, power_w, weight_kg, role, tier, serial_no, region, room, cabinet, mgmt_ip, remark, tags_json
 		FROM project_devices WHERE id = ?`, deviceID).Scan(
 		&d.Hostname, &d.FormFactor, &chassisReady, &onCanvas, &d.CanvasX, &d.CanvasY, &d.CanvasColor,
 		&uStartSQL, &d.UHeight, &d.Status, &d.PowerW, &d.WeightKg, &d.Role, &d.Tier, &d.SerialNo,
-		&d.Region, &d.Room, &d.Cabinet, &d.MgmtIP, &d.Remark)
+		&d.Region, &d.Room, &d.Cabinet, &d.MgmtIP, &d.Remark, &tagsJSON)
 	if err == sql.ErrNoRows {
 		return nil, fmt.Errorf("设备不存在")
 	}
@@ -660,6 +706,20 @@ func (s *DeviceService) UpdateDevice(projectID, deviceID string, req UpdateDevic
 		d.UStart = &v
 	}
 	d.OnCanvas = onCanvas == 1
+	d.Tags, err = model.DecodeDeviceTagsJSON(tagsJSON)
+	if err != nil {
+		return nil, err
+	}
+	if req.hasField("tags", req.Tags != nil) {
+		d.Tags, err = model.NormalizeDeviceTags(req.Tags)
+		if err != nil {
+			return nil, err
+		}
+	}
+	tagsJSON, err = encodeDeviceTags(d.Tags)
+	if err != nil {
+		return nil, err
+	}
 
 	setText := func(name, value string, target *string) {
 		if req.hasField(name, value != "") {
@@ -756,9 +816,9 @@ func (s *DeviceService) UpdateDevice(projectID, deviceID string, req UpdateDevic
 	now := time.Now().Format("2006-01-02 15:04:05")
 	_, err = tx.Exec(`UPDATE project_devices SET
 		hostname=?, role=?, tier=?, status=?, serial_no=?, region=?, room=?, cabinet=?, u_start=?, u_height=?,
-		power_w=?, weight_kg=?, mgmt_ip=?, on_canvas=?, canvas_x=?, canvas_y=?, canvas_color=?, remark=?, updated_at=?
+		power_w=?, weight_kg=?, mgmt_ip=?, on_canvas=?, canvas_x=?, canvas_y=?, canvas_color=?, remark=?, tags_json=?, updated_at=?
 		WHERE id=?`, d.Hostname, d.Role, d.Tier, d.Status, d.SerialNo, d.Region, d.Room, d.Cabinet, d.UStart, d.UHeight,
-		d.PowerW, d.WeightKg, d.MgmtIP, boolToInt(d.OnCanvas), d.CanvasX, d.CanvasY, d.CanvasColor, d.Remark, now, deviceID)
+		d.PowerW, d.WeightKg, d.MgmtIP, boolToInt(d.OnCanvas), d.CanvasX, d.CanvasY, d.CanvasColor, d.Remark, tagsJSON, now, deviceID)
 	if err != nil {
 		return nil, err
 	}
@@ -1313,6 +1373,14 @@ func (s *DeviceService) ListProjectInterfaces(projectID string, filter model.Pro
 
 	whereParts := []string{"1=1"}
 	args := []any{}
+	tagSQL, tagArgs, err := projectInterfaceTagsSQL(filter)
+	if err != nil {
+		return nil, err
+	}
+	if tagSQL != "" {
+		whereParts = append(whereParts, tagSQL)
+		args = append(args, tagArgs...)
+	}
 	kw := strings.ToLower(strings.TrimSpace(filter.Keyword))
 
 	if id := strings.TrimSpace(filter.DeviceID); id != "" {
@@ -1764,17 +1832,21 @@ func cloneSingleDeviceInTx(
 	if duplicates > 0 {
 		return "", fmt.Errorf("设备名称 [%s] 已存在", newHost)
 	}
+	tagsJSON, err := encodeDeviceTags(src.Tags)
+	if err != nil {
+		return "", err
+	}
 	devID := "dev_" + strings.ReplaceAll(uuid.NewString()[:12], "-", "")
-	_, err := tx.Exec(`
+	_, err = tx.Exec(`
 		INSERT INTO project_devices (
 			id, hostname, template_id, template_snapshot_json, vendor, category, form_factor, model,
 			role, tier, status, serial_no, region, room, cabinet, u_start, u_height, power_w, weight_kg, mgmt_ip,
-			chassis_ready, on_canvas, canvas_x, canvas_y, canvas_color, remark, created_at, updated_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', ?, ?, ?, NULL, ?, ?, ?, '', ?, ?, ?, ?, ?, ?, ?, ?)
+			chassis_ready, on_canvas, canvas_x, canvas_y, canvas_color, remark, tags_json, created_at, updated_at
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', ?, ?, ?, NULL, ?, ?, ?, '', ?, ?, ?, ?, ?, ?, ?, ?, ?)
 	`, devID, newHost, src.TemplateID, snapJSON, src.Vendor, src.Category, src.FormFactor, src.Model,
 		src.Role, src.Tier, emptyFallback(src.Status, "new"), src.Region, src.Room, src.Cabinet, maxInt(1, src.UHeight),
 		src.PowerW, src.WeightKg, boolToInt(src.ChassisReady), boolToInt(placeOnCanvas && src.ChassisReady), canvasX, canvasY,
-		src.CanvasColor, src.Remark, now, now)
+		src.CanvasColor, src.Remark, tagsJSON, now, now)
 	if err != nil {
 		return "", fmt.Errorf("复制设备 [%s] 失败: %w", newHost, err)
 	}
@@ -1815,17 +1887,22 @@ func cloneSingleDeviceInTx(
 func (s *DeviceService) loadCloneSourceTx(tx *sql.Tx, deviceID string) (*model.ProjectDevice, error) {
 	var d model.ProjectDevice
 	var ready, onCanvas int
+	var tagsJSON string
 	err := tx.QueryRow(`SELECT id, hostname, template_id, template_snapshot_json, vendor, category, form_factor, model,
-		role, tier, status, region, room, cabinet, u_height, power_w, weight_kg, chassis_ready, on_canvas, canvas_x, canvas_y, canvas_color, remark
+		role, tier, status, region, room, cabinet, u_height, power_w, weight_kg, chassis_ready, on_canvas, canvas_x, canvas_y, canvas_color, remark, tags_json
 		FROM project_devices WHERE id = ?`, deviceID).Scan(
 		&d.ID, &d.Hostname, &d.TemplateID, &d.TemplateSnapshotJSON, &d.Vendor, &d.Category, &d.FormFactor, &d.Model,
 		&d.Role, &d.Tier, &d.Status, &d.Region, &d.Room, &d.Cabinet, &d.UHeight, &d.PowerW, &d.WeightKg,
-		&ready, &onCanvas, &d.CanvasX, &d.CanvasY, &d.CanvasColor, &d.Remark)
+		&ready, &onCanvas, &d.CanvasX, &d.CanvasY, &d.CanvasColor, &d.Remark, &tagsJSON)
 	if err == sql.ErrNoRows {
 		return nil, fmt.Errorf("所选设备 [%s] 不存在或已被删除", deviceID)
 	}
 	if err != nil {
 		return nil, err
+	}
+	d.Tags, err = model.DecodeDeviceTagsJSON(tagsJSON)
+	if err != nil {
+		return nil, fmt.Errorf("源设备标签损坏: %w", err)
 	}
 	d.ChassisReady, d.OnCanvas = ready == 1, onCanvas == 1
 	if s.devCenter == nil {
@@ -2028,6 +2105,10 @@ func generateNextCloneHostname(base string, existingLower map[string]bool) strin
 // PreviewBatchCreateDevices performs read-only validation on rule-generated device rows against
 // existing project hostnames, batch duplicates, IPv4 syntax, actual cabinet total_u heights, and U-slot overlaps.
 func (s *DeviceService) PreviewBatchCreateDevices(projectID string, req model.BatchCreateDevicesRequest) (*model.BatchCreateDevicesPreview, error) {
+	defaultTags, err := model.NormalizeDeviceTags(req.Tags)
+	if err != nil {
+		return nil, err
+	}
 	if len(req.Items) == 0 {
 		return &model.BatchCreateDevicesPreview{CanCreate: false, Rows: []model.BatchCreatePreviewRow{}}, nil
 	}
@@ -2126,6 +2207,10 @@ func (s *DeviceService) PreviewBatchCreateDevices(projectID string, req model.Ba
 		}
 
 		var issues []string
+		tags, tagErr := batchCreateTags(defaultTags, it.Tags)
+		if tagErr != nil {
+			issues = append(issues, tagErr.Error())
+		}
 		lowerHost := strings.ToLower(host)
 		if host == "" {
 			issues = append(issues, "设备名称空")
@@ -2177,6 +2262,7 @@ func (s *DeviceService) PreviewBatchCreateDevices(projectID string, req model.Ba
 			conflictCount++
 		}
 		rowsOut = append(rowsOut, model.BatchCreatePreviewRow{
+			Tags:          tags,
 			Idx:           idx + 1,
 			Hostname:      host,
 			Region:        reg,
@@ -2201,6 +2287,10 @@ func (s *DeviceService) PreviewBatchCreateDevices(projectID string, req model.Ba
 
 // BatchCreateDevices creates multiple devices from one template atomically with U-slot validation and canvas auto-placement (C1).
 func (s *DeviceService) BatchCreateDevices(projectID string, req model.BatchCreateDevicesRequest) (*model.BatchCreateDevicesResult, error) {
+	defaultTags, err := model.NormalizeDeviceTags(req.Tags)
+	if err != nil {
+		return nil, err
+	}
 	if len(req.Items) == 0 {
 		return nil, fmt.Errorf("请至少提供 1 条待创建设备记录")
 	}
@@ -2259,6 +2349,14 @@ func (s *DeviceService) BatchCreateDevices(projectID string, req model.BatchCrea
 	createdIDs := make([]string, 0, len(req.Items))
 
 	for idx, it := range req.Items {
+		tags, tagErr := batchCreateTags(defaultTags, it.Tags)
+		if tagErr != nil {
+			return nil, fmt.Errorf("第 %d 条标签无效: %w", idx+1, tagErr)
+		}
+		tagsJSON, tagErr := encodeDeviceTags(tags)
+		if tagErr != nil {
+			return nil, tagErr
+		}
 		host := strings.TrimSpace(it.Hostname)
 		if host == "" {
 			return nil, fmt.Errorf("第 %d 条设备名称不能为空", idx+1)
@@ -2305,12 +2403,12 @@ func (s *DeviceService) BatchCreateDevices(projectID string, req model.BatchCrea
 			INSERT INTO project_devices (
 				id, hostname, template_id, template_snapshot_json, vendor, category, form_factor, model,
 				role, tier, status, serial_no, region, room, cabinet, u_start, u_height, power_w, weight_kg, mgmt_ip,
-				chassis_ready, on_canvas, canvas_x, canvas_y, canvas_color, remark, created_at, updated_at
-			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', ?, ?, ?)
+				chassis_ready, on_canvas, canvas_x, canvas_y, canvas_color, remark, tags_json, created_at, updated_at
+			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', ?, ?, ?, ?)
 		`, devID, host, tpl.ID, string(snapBytes), tpl.Vendor, tpl.Category, tpl.FormFactor, tpl.Model,
 			strings.TrimSpace(req.Role), strings.TrimSpace(req.Tier), devStatus, strings.TrimSpace(it.SerialNo),
 			reg, rm, cab, it.UStart, uHeight, tpl.PowerW, tpl.WeightKg, mgmtIP,
-			boolToInt(chassisReady), boolToInt(placeOnCanvas), cx, cy, strings.TrimSpace(it.Remark), now, now); err != nil {
+			boolToInt(chassisReady), boolToInt(placeOnCanvas), cx, cy, strings.TrimSpace(it.Remark), tagsJSON, now, now); err != nil {
 			return nil, fmt.Errorf("批量创建第 %d 条 [%s] 失败: %w", idx+1, host, err)
 		}
 		if err := insertExpandedInterfacesTx(tx, devID, expandedPorts); err != nil {
@@ -2331,6 +2429,17 @@ func (s *DeviceService) BatchCreateDevices(projectID string, req model.BatchCrea
 // BatchUpdateDevices updates location/role/tier/status/u_height/power_w/weight_kg/canvas_color/rack-clear attributes
 // for selected devices atomically and recalculates link spaces.
 func (s *DeviceService) BatchUpdateDevices(projectID string, req model.BatchUpdateDevicesRequest) (*model.BatchUpdateDevicesResult, error) {
+	requestedTags, err := model.NormalizeDeviceTags(req.Tags)
+	if err != nil {
+		return nil, err
+	}
+	if req.TagOp != "" && req.TagOp != "append" && req.TagOp != "remove" && req.TagOp != "replace" {
+		return nil, fmt.Errorf("tag_op 必须为 append、remove 或 replace")
+	}
+	// Missing tags always preserves labels; clearing requires an explicit [].
+	if req.Tags == nil {
+		req.TagOp = ""
+	}
 	if len(req.DeviceIDs) == 0 {
 		return &model.BatchUpdateDevicesResult{MediaWarnings: []string{}}, nil
 	}
@@ -2378,16 +2487,31 @@ func (s *DeviceService) BatchUpdateDevices(projectID string, req model.BatchUpda
 	updated := 0
 
 	for _, id := range req.DeviceIDs {
-		var hostname, curReg, curRm, curCab, curRole, curTier, curStatus, curColor string
+		var hostname, curReg, curRm, curCab, curRole, curTier, curStatus, curColor, tagsJSON string
 		var curUStart sql.NullInt64
 		var curUH int
 		var curPowerW, curWeightKg float64
 		err := tx.QueryRow(`
-			SELECT hostname, region, room, cabinet, u_start, u_height, role, tier, status, power_w, weight_kg, canvas_color
+			SELECT hostname, region, room, cabinet, u_start, u_height, role, tier, status, power_w, weight_kg, canvas_color, tags_json
 			FROM project_devices WHERE id = ?
-		`, id).Scan(&hostname, &curReg, &curRm, &curCab, &curUStart, &curUH, &curRole, &curTier, &curStatus, &curPowerW, &curWeightKg, &curColor)
-		if err != nil {
+		`, id).Scan(&hostname, &curReg, &curRm, &curCab, &curUStart, &curUH, &curRole, &curTier, &curStatus, &curPowerW, &curWeightKg, &curColor, &tagsJSON)
+		if err == sql.ErrNoRows {
 			continue
+		}
+		if err != nil {
+			return nil, err
+		}
+		currentTags, err := model.DecodeDeviceTagsJSON(tagsJSON)
+		if err != nil {
+			return nil, fmt.Errorf("设备 [%s] 标签无效: %w", hostname, err)
+		}
+		nextTags, err := applyDeviceTagOperation(currentTags, requestedTags, req.TagOp)
+		if err != nil {
+			return nil, fmt.Errorf("设备 [%s] 标签更新失败: %w", hostname, err)
+		}
+		tagsJSON, err = encodeDeviceTags(nextTags)
+		if err != nil {
+			return nil, err
 		}
 		origReg, origRm, origCab := curReg, curRm, curCab
 		if req.Region != nil {
@@ -2468,9 +2592,9 @@ func (s *DeviceService) BatchUpdateDevices(projectID string, req model.BatchUpda
 
 		if _, err := tx.Exec(`
 			UPDATE project_devices
-			SET region=?, room=?, cabinet=?, u_start=?, u_height=?, role=?, tier=?, status=?, power_w=?, weight_kg=?, canvas_color=?, updated_at=?
+			SET region=?, room=?, cabinet=?, u_start=?, u_height=?, role=?, tier=?, status=?, power_w=?, weight_kg=?, canvas_color=?, tags_json=?, updated_at=?
 			WHERE id=?
-		`, curReg, curRm, curCab, finalUStart, curUH, curRole, curTier, curStatus, curPowerW, curWeightKg, curColor, now, id); err != nil {
+		`, curReg, curRm, curCab, finalUStart, curUH, curRole, curTier, curStatus, curPowerW, curWeightKg, curColor, tagsJSON, now, id); err != nil {
 			return nil, err
 		}
 		updated++
@@ -2837,10 +2961,11 @@ func (s *DeviceService) ChangeDeviceTemplate(projectID, deviceID string, req mod
 	var hostname, region, room, cabinet string
 	var uStartSQL sql.NullInt64
 	var oldUHeight, curOnCanvas int
+	var tagsJSON string
 	err = tx.QueryRow(`
-		SELECT hostname, region, room, cabinet, u_start, u_height, on_canvas
+		SELECT hostname, region, room, cabinet, u_start, u_height, on_canvas, tags_json
 		FROM project_devices WHERE id = ?
-	`, deviceID).Scan(&hostname, &region, &room, &cabinet, &uStartSQL, &oldUHeight, &curOnCanvas)
+	`, deviceID).Scan(&hostname, &region, &room, &cabinet, &uStartSQL, &oldUHeight, &curOnCanvas, &tagsJSON)
 	if err == sql.ErrNoRows {
 		return nil, fmt.Errorf("设备不存在")
 	}
@@ -2848,6 +2973,9 @@ func (s *DeviceService) ChangeDeviceTemplate(projectID, deviceID string, req mod
 		return nil, err
 	}
 
+	if _, err := model.DecodeDeviceTagsJSON(tagsJSON); err != nil {
+		return nil, fmt.Errorf("源设备标签无效: %w", err)
+	}
 	var uStart *int
 	if uStartSQL.Valid {
 		v := int(uStartSQL.Int64)

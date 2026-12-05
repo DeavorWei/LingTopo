@@ -1,4 +1,5 @@
-import type { ProjectDevice } from '@/types/models'
+import type { CanvasFilterState, ProjectDevice } from '@/types/models'
+import { normalizeCanvasFilterState } from '@/utils/canvas_filter'
 
 export type CanvasNodeStyle = 'compact' | 'card'
 export type CanvasThemePreset = 'light_grid' | 'pure_white' | 'eye_care' | 'dark_tech' | 'custom'
@@ -14,6 +15,7 @@ export interface CanvasLabelFields {
   role: boolean
   tier: boolean
   status: boolean
+  tags: boolean
 }
 
 export interface CanvasPreferences {
@@ -28,6 +30,7 @@ export interface CanvasPreferences {
   neighborHighlight: boolean
   frameGroupMode: CanvasGroupMode
   aggregateLinksMode?: boolean
+  filter: CanvasFilterState
 }
 
 export const CANVAS_PREFS_STORAGE_KEY = 'lingtopo_canvas_prefs_v1'
@@ -42,7 +45,8 @@ export const DEFAULT_CANVAS_PREFS: CanvasPreferences = {
     mgmt_ip: false,
     role: false,
     tier: false,
-    status: true
+    status: true,
+    tags: false
   },
   canvasTheme: 'light_grid',
   customBgColor: '#f8fafc',
@@ -51,7 +55,8 @@ export const DEFAULT_CANVAS_PREFS: CanvasPreferences = {
   showDomainFrames: true,
   showMiniMap: true,
   neighborHighlight: false,
-  frameGroupMode: 'room'
+  frameGroupMode: 'room',
+  filter: normalizeCanvasFilterState(null)
 }
 
 export function loadCanvasPreferences(projectId?: string): CanvasPreferences {
@@ -68,7 +73,8 @@ export function loadCanvasPreferences(projectId?: string): CanvasPreferences {
       labelFields: {
         ...DEFAULT_CANVAS_PREFS.labelFields,
         ...(parsed?.labelFields || {})
-      }
+      },
+      filter: normalizeCanvasFilterState(parsed?.filter)
     }
   } catch {
     return structuredClone(DEFAULT_CANVAS_PREFS)
@@ -380,6 +386,27 @@ export function estimateFrameMinWidth(title: string, fontSize: number, refX: num
   return Math.max(baseMinW, Math.ceil(titleW + refX + 18))
 }
 
+/** SVG chip geometry shared by node rendering, frames and automatic layout. */
+export function canvasTagRowLayout(dev: ProjectDevice, prefs: CanvasPreferences, cardTotalHeight: number) {
+  const tags = [...new Map((dev.tags || []).map((tag) => [tag.trim().toLowerCase(), tag.trim()])).values()].filter(Boolean)
+  const chips = prefs.labelFields.tags ? tags.slice(0, 2).map((tag) => {
+    let text = tag
+    const letters = Array.from(tag)
+    while (letters.length > 1 && measureCanvasTextWidth(text, 10, 600) > 60) {
+      letters.pop()
+      text = letters.join('') + '…'
+    }
+    return { tag, text, title: tag, width: Math.min(72, Math.max(24, measureCanvasTextWidth(text, 10, 600) + 12)) }
+  }) : []
+  if (chips.length && tags.length > 2) chips.push({ tag: '', text: '+' + (tags.length - 2), title: tags.slice(2).join(' / '), width: 34 })
+  const width = chips.reduce((sum, chip) => sum + chip.width, 0) + Math.max(0, chips.length - 1) * 4
+  const bodyWidth = prefs.nodeStyle === 'compact' ? COMPACT_ICON_W : CARD_NODE_W
+  const baseExtra = prefs.nodeStyle === 'compact' ? (buildCompactExternalLines(dev, prefs.labelFields).length * 15 + 10) : 4
+  let x = (bodyWidth - width) / 2
+  const y = (prefs.nodeStyle === 'compact' ? COMPACT_ICON_H : cardTotalHeight) + baseExtra
+  return { width, y, height: chips.length ? 18 : 0, chips: chips.map((chip) => { const item = { ...chip, x, y }; x += chip.width + 4; return item }) }
+}
+
 /**
  * Estimates total vertical & horizontal extent (icon + external labels below) so frames & exports never clip text.
  */
@@ -388,11 +415,12 @@ export function computeNodeTotalBounds(
   prefs: CanvasPreferences,
   cardTotalHeight: number
 ): { width: number; topHeight: number; bottomExtra: number; sidePad: number } {
+  const tagRow = canvasTagRowLayout(dev, prefs, cardTotalHeight)
   if (prefs.nodeStyle === 'card') {
     return {
       width: CARD_NODE_W,
       topHeight: cardTotalHeight,
-      bottomExtra: 4,
+      bottomExtra: tagRow.height ? tagRow.y + tagRow.height + 4 - cardTotalHeight : 4,
       sidePad: 4
     }
   }
@@ -407,11 +435,12 @@ export function computeNodeTotalBounds(
     const w = measureCanvasTextWidth(line, fontSize, fontWeight, fontFamily) + 8
     if (w > maxLineW) maxLineW = w
   })
+  maxLineW = Math.max(maxLineW, tagRow.width)
   const halfExtra = Math.ceil((maxLineW - COMPACT_ICON_W) / 2)
   return {
     width: COMPACT_ICON_W,
     topHeight: COMPACT_ICON_H,
-    bottomExtra: lineCount > 0 ? 10 + lineCount * 15 : 4,
+    bottomExtra: tagRow.height ? tagRow.y + tagRow.height + 4 - COMPACT_ICON_H : lineCount > 0 ? 10 + lineCount * 15 : 4,
     sidePad: Math.max(6, halfExtra + 4)
   }
 }

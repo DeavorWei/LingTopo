@@ -1,0 +1,684 @@
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest'
+import { mount, flushPromises } from '@vue/test-utils'
+import { createPinia, setActivePinia } from 'pinia'
+import { defineComponent, h, nextTick, ref } from 'vue'
+import { NDialogProvider, NMessageProvider, NNotificationProvider } from 'naive-ui'
+import TopologyCanvas from '@/components/TopologyCanvas.vue'
+import { useWorkspaceStore } from '@/stores/workspace'
+import { api } from '@/api/client'
+import { setAuthSession } from '@/api/auth_session'
+import type { CanvasAnnotation, ProjectDevice } from '@/types/models'
+import { canvasTagRowLayout, computeNodeTotalBounds, DEFAULT_CANVAS_PREFS, measureCanvasTextWidth } from '@/utils/canvas_theme'
+
+const { mockDialogWarning, mockMessage } = vi.hoisted(() => ({
+  mockDialogWarning: vi.fn(),
+  mockMessage: { success: vi.fn(), info: vi.fn(), warning: vi.fn(), error: vi.fn() }
+}))
+vi.mock('naive-ui', async (original) => ({
+  ...await original<typeof import('naive-ui')>(),
+  useDialog: () => ({ warning: mockDialogWarning }),
+  useMessage: () => mockMessage
+}))
+const mockGraphInstances: any[] = []
+const mockResizeCallbacks: ResizeObserverCallback[] = []
+
+vi.mock('@antv/x6', async (original) => {
+  const actual = await original<typeof import('@antv/x6')>()
+  class MockGraph {
+    opts: any
+    handlers: Record<string, Function[]> = {}
+    nodesById = new Map<string, any>()
+    edgesById = new Map<string, any>()
+    resize = vi.fn()
+    use = vi.fn()
+    dispose = vi.fn()
+    clearCells = vi.fn()
+    resetCells = vi.fn(() => {
+      this.nodesById.clear()
+      this.edgesById.clear()
+    })
+    batchUpdate = vi.fn((_name: string, fn: Function) => fn())
+    addNode = vi.fn((cfg: any) => {
+      let curX = cfg?.x ?? 0
+      let curY = cfg?.y ?? 0
+      let curW = cfg?.width ?? 68
+      let curH = cfg?.height ?? 50
+      const ports: any[] = Array.isArray(cfg?.ports?.items) ? [...cfg.ports.items] : []
+      const node = {
+        id: cfg?.id || 'n1',
+        cfg,
+        isNode: () => true,
+        getData: () => cfg?.data || {},
+        getPosition: () => ({ x: curX, y: curY }),
+        getSize: () => ({ width: curW, height: curH }),
+        getBBox: () => ({
+          x: curX,
+          y: curY,
+          width: curW,
+          height: curH,
+          center: { x: curX + curW / 2, y: curY + curH / 2 }
+        }),
+        attr: vi.fn((path: string, value: unknown) => {
+          const [selector, name] = path.split('/')
+          if (name) cfg.attrs[selector] = { ...cfg.attrs[selector], [name]: value }
+        }),
+        setAttrs: vi.fn((patch: Record<string, any>) => {
+          for (const [selector, attrs] of Object.entries(patch)) cfg.attrs[selector] = { ...cfg.attrs[selector], ...attrs }
+        }),
+        resize: vi.fn((w: number, h: number) => {
+          curW = w
+          curH = h
+        }),
+        position: vi.fn((x: number, y: number) => {
+          curX = x
+          curY = y
+        }),
+        setData: vi.fn(),
+        getPorts: vi.fn(() => ports),
+        addPorts: vi.fn((items: any[]) => {
+          ports.push(...items)
+          return node
+        }),
+        portProp: vi.fn()
+      }
+      this.nodesById.set(node.id, node)
+      return node
+    })
+    removeNode = vi.fn((cell: any) => {
+      const id = typeof cell === 'string' ? cell : cell?.id
+      if (id) this.nodesById.delete(id)
+    })
+    addEdge = vi.fn((cfg: any) => {
+      const edge = {
+        id: cfg?.id || 'e1',
+        cfg,
+        isNode: () => false,
+        getData: () => cfg?.data || {},
+        attr: vi.fn(),
+        setAttrs: vi.fn(),
+        setLabels: vi.fn()
+      }
+      this.edgesById.set(edge.id, edge)
+      return edge
+    })
+    getNodes = vi.fn(() => Array.from(this.nodesById.values()))
+    getEdges = vi.fn(() => Array.from(this.edgesById.values()))
+    getConnectedEdges = vi.fn(() => [])
+    getCellById = vi.fn((id: string) => this.nodesById.get(id) || null)
+    enablePanning = vi.fn()
+    disablePanning = vi.fn()
+    enableRubberband = vi.fn()
+    disableRubberband = vi.fn()
+    enableSelection = vi.fn()
+    disableSelection = vi.fn()
+    cleanSelection = vi.fn()
+    select = vi.fn()
+    resetSelection = vi.fn()
+    cleanHistory = vi.fn()
+    canUndo = vi.fn(() => true)
+    canRedo = vi.fn(() => false)
+    undo = vi.fn()
+    redo = vi.fn()
+    translate = vi.fn(() => ({ tx: 0, ty: 0 }))
+    zoom = vi.fn(() => 1)
+    zoomTo = vi.fn()
+    zoomToFit = vi.fn()
+    getContentBBox = vi.fn(() => {
+      const boxes = [...this.nodesById.values()].map((node) => node.getBBox())
+      const x = Math.min(...boxes.map((box) => box.x))
+      const y = Math.min(...boxes.map((box) => box.y))
+      return { x, y, width: Math.max(...boxes.map((box) => box.x + box.width)) - x, height: Math.max(...boxes.map((box) => box.y + box.height)) - y }
+    })
+    graphToLocal = vi.fn((box: any) => box)
+    toSVG = vi.fn((callback: (svg: string) => void, _options: any) => callback('<svg/>'))
+    toPNG = vi.fn((callback: (uri: string) => void, _options: any) => callback('data:image/png;base64,test'))
+    clientToLocal = vi.fn(({ x, y }: { x: number; y: number }) => ({ x, y }))
+    localToGraph = vi.fn((x: number, y: number) => ({ x, y }))
+    centerPoint = vi.fn()
+    centerCell = vi.fn()
+    drawBackground = vi.fn()
+    drawGrid = vi.fn()
+    showGrid = vi.fn()
+    hideGrid = vi.fn()
+    on = vi.fn((evt: string, fn: Function) => {
+      if (!this.handlers[evt]) this.handlers[evt] = []
+      this.handlers[evt].push(fn)
+    })
+    emitMock(evt: string, payload: any) {
+      for (const fn of this.handlers[evt] || []) fn(payload)
+    }
+    constructor(opts: any) {
+      this.opts = opts
+      mockGraphInstances.push(this)
+    }
+  }
+  return { ...actual, Graph: MockGraph }
+})
+
+vi.mock('@antv/x6-plugin-export', () => ({ Export: class {} }))
+vi.mock('@antv/x6-plugin-snapline', () => ({ Snapline: class {} }))
+vi.mock('@antv/x6-plugin-history', () => ({ History: class {} }))
+vi.mock('@antv/x6-plugin-selection', () => ({ Selection: class {} }))
+
+vi.mock('@/utils/fe_logger', () => ({ feLogger: { info: vi.fn(), error: vi.fn() } }))
+
+vi.mock('@/api/client', async (original) => ({
+  ...await original<typeof import('@/api/client')>(),
+  CLIENT_ID: 'test-client',
+  api: {
+    cloneDevice: vi.fn(),
+    getSystemInfo: vi.fn(),
+    getProject: vi.fn(),
+    updateAnnotation: vi.fn(),
+    listProjects: vi.fn(),
+    getProjectSnapshot: vi.fn().mockResolvedValue({ devices: [], links: [], racks: [] }),
+    patchPositions: vi.fn().mockResolvedValue({ updated: 1 }),
+    saveCanvasViewport: vi.fn().mockResolvedValue({ saved: true }),
+    saveCanvasPrefs: vi.fn().mockResolvedValue({ saved: true }),
+    getCanvasState: vi.fn().mockResolvedValue({ viewport: null, annotations: [], layouts: [], active_layout_id: '' }),
+    saveCanvasLayout: vi.fn(),
+    updateCanvasLayout: vi.fn(),
+    applyCanvasLayout: vi.fn(),
+    deleteCanvasLayout: vi.fn(),
+    clearActiveCanvasLayout: vi.fn().mockResolvedValue({ cleared: true }),
+    batchUpdateDevices: vi.fn().mockResolvedValue({ updated: 1 }),
+    listDevices: vi.fn().mockResolvedValue([]),
+    listDeviceInterfaces: vi.fn().mockResolvedValue([])
+  }
+}))
+
+function makeDevice(id: string, hostname: string, x = 120, y = 120): ProjectDevice {
+  return {
+    id,
+    hostname,
+    template_id: 'tpl_1',
+    vendor: 'Huawei',
+    category: 'Switch',
+    form_factor: 'fixed',
+    model: 'CE6881',
+    role: '核心交换机',
+    tier: '核心',
+    status: 'new',
+    serial_no: '',
+    region: '',
+    room: '',
+    cabinet: '',
+    u_start: null,
+    u_height: 1,
+    u_range_text: '',
+    power_w: 100,
+    weight_kg: 5,
+    mgmt_ip: '',
+    chassis_ready: true,
+    on_canvas: true,
+    canvas_x: x,
+    canvas_y: y,
+    canvas_color: '',
+    remark: '',
+    total_ports: 48,
+    used_ports: 0,
+    cards_summary: '',
+    chassis_cards: [],
+    lpu_slots: [],
+    u_conflict: false,
+    u_conflict_detail: '',
+    created_at: '',
+    updated_at: ''
+  }
+}
+
+function deferred<T = any>() {
+  let resolve!: (value: T) => void
+  let reject!: (reason: unknown) => void
+  const promise = new Promise<T>((res, rej) => { resolve = res; reject = rej })
+  return { promise, resolve, reject }
+}
+
+function makeAnnotation(id: string, x = 10, y = 20): CanvasAnnotation {
+  return {
+    id, kind: 'text', title: id, content: '', x, y, width: 140, height: 60,
+    bg_color: '', border_color: '', text_color: '', linked_device_id: '', link_label: '',
+    z_index: 1, created_at: '', updated_at: ''
+  }
+}
+
+const layout = (id: string) => ({ id, name: id, description: '', device_count: 1, created_at: '', updated_at: '' })
+
+function showProject(id: string, savedPrefs: Record<string, any> | null = null) {
+  const store = useWorkspaceStore()
+  store.currentProject = { id, name: id, db_filename: id + '.ltopo' } as any
+  store.devices = [makeDevice('shared', id, 10, 20)]
+  store.annotations = [makeAnnotation('shared')]
+  store.savedCanvasPrefs = savedPrefs
+  store.canvasLayouts = [layout(id + '-layout')]
+  store.activeCanvasLayoutId = id + '-layout'
+  return store
+}
+
+describe('TopologyCanvas view and filter regressions', () => {
+  const mounted: ReturnType<typeof mount>[] = []
+  afterEach(async () => {
+    for (const wrapper of mounted.splice(0)) if (wrapper.exists()) wrapper.unmount()
+    await flushPromises()
+    vi.unstubAllGlobals()
+  })
+  beforeEach(() => {
+    setActivePinia(createPinia())
+    vi.resetAllMocks()
+    setAuthSession({ enabled: false, authenticated: false })
+    localStorage.clear()
+    vi.mocked(api.clearActiveCanvasLayout).mockResolvedValue({ cleared: true })
+    vi.mocked(api.batchUpdateDevices).mockResolvedValue({ updated_count: 1, media_warnings: [] })
+    vi.mocked(api.patchPositions).mockResolvedValue({ updated: 1 })
+    vi.mocked(api.saveCanvasViewport).mockResolvedValue({ saved: true })
+    vi.mocked(api.saveCanvasPrefs).mockResolvedValue({ saved: true })
+    vi.mocked(api.getCanvasState).mockResolvedValue({ viewport: null, annotations: [], layouts: [], active_layout_id: '' })
+    vi.mocked(api.listDevices).mockResolvedValue([])
+    vi.mocked(api.listDeviceInterfaces).mockResolvedValue([])
+    vi.mocked(api.getProjectSnapshot).mockResolvedValue({ devices: [], links: [], racks: [] } as any)
+    mockGraphInstances.length = 0
+    mockResizeCallbacks.length = 0
+
+    vi.stubGlobal(
+      'ResizeObserver',
+      class {
+        cb: ResizeObserverCallback
+        constructor(cb: ResizeObserverCallback) {
+          this.cb = cb
+          mockResizeCallbacks.push(cb)
+        }
+        observe() {}
+        disconnect() {}
+        unobserve() {}
+      }
+    )
+  })
+
+  function mountCanvas(initialActive = true, attachToBody = false) {
+    const active = ref(initialActive)
+    const canvasRef = ref<any>(null)
+    const Wrapper = defineComponent({
+      setup() {
+        return () =>
+          h(NMessageProvider, null, {
+            default: () =>
+              h(NDialogProvider, null, {
+                default: () =>
+                  h(NNotificationProvider, null, {
+                    default: () => h(TopologyCanvas, { ref: canvasRef, active: active.value })
+                  })
+              })
+          })
+      }
+    })
+    const wrapper = mount(Wrapper, attachToBody ? { attachTo: document.body } : undefined)
+    mounted.push(wrapper)
+    return { wrapper, active, canvasRef }
+  }
+
+  async function setup(savedPrefs: Record<string, any> | null = null) {
+    const store = showProject('A', savedPrefs)
+    const mountedCanvas = mountCanvas()
+    await flushPromises()
+    const state = (mountedCanvas.wrapper.findComponent(TopologyCanvas).vm as any).$.setupState
+    return { store, state, graph: mockGraphInstances[0], ...mountedCanvas }
+  }
+
+  it('flushes an outstanding drag before clearing the persisted active view', async () => {
+    const { store, state, graph } = await setup({ filter: { enabled: true, keyword: 'A' } })
+    const saving = deferred()
+    vi.mocked(api.patchPositions).mockImplementationOnce(() => saving.promise)
+    const node = graph.getCellById('shared')
+    node.position(150, 160)
+    graph.emitMock('node:change:position', { node })
+    const switching = state.switchToRealtimeView(true)
+    await flushPromises()
+    expect(api.patchPositions).toHaveBeenCalledWith('A', [expect.objectContaining({ id: 'shared', canvas_x: 150, canvas_y: 160 })])
+    expect(api.clearActiveCanvasLayout).not.toHaveBeenCalled()
+    expect(store.activeCanvasLayoutId).toBe('A-layout')
+    saving.resolve({ updated: 1 })
+    await switching
+    expect(api.clearActiveCanvasLayout).toHaveBeenCalledExactlyOnceWith('A')
+    expect(store.activeCanvasLayoutId).toBe('')
+    expect(state.prefs.filter).toEqual(DEFAULT_CANVAS_PREFS.filter)
+    expect(store.devices[0]).toMatchObject({ canvas_x: 150, canvas_y: 160 })
+    expect(store.annotations).toHaveLength(1)
+  })
+
+  it('keeps the named view and its filter intact if persisted realtime clear fails', async () => {
+    const { store, state } = await setup({ filter: { enabled: true, keyword: 'A', pinnedHiddenIds: ['missing'] } })
+    const before = structuredClone(JSON.parse(JSON.stringify(state.prefs.filter)))
+    vi.mocked(api.clearActiveCanvasLayout).mockRejectedValueOnce(new Error('clear failed'))
+    await state.switchToRealtimeView(true)
+    expect(store.activeCanvasLayoutId).toBe('A-layout')
+    expect(state.prefs.filter).toEqual(before)
+    expect(state.switchingLayoutId).toBe('')
+    expect(mockMessage.error).toHaveBeenCalledWith('clear failed')
+  })
+
+  it('isolates old realtime responses from the new project and its own pending operation', async () => {
+    const { store, state } = await setup()
+    const first = deferred()
+    const second = deferred()
+    vi.mocked(api.clearActiveCanvasLayout).mockImplementationOnce(() => first.promise).mockImplementationOnce(() => second.promise)
+    const oldSwitch = state.switchToRealtimeView(true)
+    await flushPromises()
+    showProject('B', { filter: { enabled: true, keyword: 'B' } })
+    await flushPromises()
+    const newSwitch = state.switchToRealtimeView(true)
+    await flushPromises()
+    first.resolve({ cleared: true })
+    await oldSwitch
+    expect(store.activeCanvasLayoutId).toBe('B-layout')
+    expect(state.prefs.filter.keyword).toBe('B')
+    expect(state.switchingLayoutId).toBe('__realtime__')
+    second.resolve({ cleared: true })
+    await newSwitch
+    expect(store.activeCanvasLayoutId).toBe('')
+    expect(vi.mocked(api.clearActiveCanvasLayout).mock.calls.map(([pid]) => pid)).toEqual(['A', 'B'])
+  })
+
+  it.each(['success', 'failure'])('keeps a reopened batch-tag draft and busy state after old %s', async (outcome) => {
+    const { store, state } = await setup()
+    store.selectedDeviceIds = ['shared']
+    const first = deferred()
+    const second = deferred()
+    vi.mocked(api.batchUpdateDevices).mockImplementationOnce(() => first.promise).mockImplementationOnce(() => second.promise)
+    state.openBatchTagModal('append')
+    state.batchTags = ['A-draft']
+    const oldSubmit = state.submitCanvasBatchTags()
+    await flushPromises()
+    state.batchTagModalVisible = false
+    state.openBatchTagModal('remove')
+    state.batchTags = ['B-draft']
+    expect(state.batchTagsSaving).toBe(false)
+    const newSubmit = state.submitCanvasBatchTags()
+    await flushPromises()
+    expect(state.batchTagsSaving).toBe(true)
+    if (outcome === 'success') first.resolve({ updated: 1 })
+    else first.reject(new Error('old modal failed'))
+    await oldSubmit
+    expect(state.batchTagModalVisible).toBe(true)
+    expect(state.batchTagsSaving).toBe(true)
+    expect(state.batchTags).toEqual(['B-draft'])
+    expect(mockMessage.error).not.toHaveBeenCalled()
+    expect(mockMessage.success).not.toHaveBeenCalled()
+    vi.mocked(api.listDevices).mockResolvedValueOnce([{ ...makeDevice('shared', 'A', 10, 20), tags: [] }])
+    second.resolve({ updated: 1 })
+    await newSubmit
+    expect(state.batchTagModalVisible).toBe(false)
+    expect(state.batchTagsSaving).toBe(false)
+    expect(vi.mocked(api.batchUpdateDevices).mock.calls.map(([, payload]) => payload)).toEqual([
+      { device_ids: ['shared'], tags: ['A-draft'], tag_op: 'append' },
+      { device_ids: ['shared'], tags: ['B-draft'], tag_op: 'remove' }
+    ])
+  })
+
+  it('keeps annotations and hidden coordinates when rules change, and search reveals only on-canvas devices', async () => {
+    const { store, state, graph, canvasRef } = await setup()
+    const other = { ...makeDevice('other', 'other', 400, 500), tags: ['Other'] }
+    const offCanvas = { ...makeDevice('off', 'off', 600, 700), on_canvas: false, tags: ['Other'] }
+    store.devices[0].tags = ['Core']
+    store.devices.push(other, offCanvas)
+    store.annotations[0].linked_device_id = 'shared'
+    await flushPromises()
+    graph.cleanHistory.mockClear()
+    state.prefs.filter = { ...structuredClone(DEFAULT_CANVAS_PREFS.filter), enabled: true, tags: ['other'] }
+    await flushPromises()
+    expect(graph.getCellById('shared')).toBeNull()
+    expect(graph.getCellById('ann_node_shared')).toBeNull()
+    expect(store.annotations).toHaveLength(1)
+    expect(store.annotations[0].linked_device_id).toBe('shared')
+    expect(store.devices[0]).toMatchObject({ canvas_x: 10, canvas_y: 20, on_canvas: true })
+    expect(graph.cleanHistory).not.toHaveBeenCalled()
+    expect(api.updateAnnotation).not.toHaveBeenCalled()
+    expect(api.patchPositions).not.toHaveBeenCalled()
+    expect(state.searchDeviceOptions.find((option: any) => option.value === 'shared').label).toContain('Core')
+    expect(state.searchDeviceOptions.some((option: any) => option.value === 'off')).toBe(false)
+    state.prefs.filter.pinnedHiddenIds = ['shared']
+    canvasRef.value.focusDevice('shared')
+    await flushPromises()
+    expect(state.prefs.filter.pinnedHiddenIds).toEqual([])
+    expect(state.prefs.filter.pinnedVisibleIds).toContain('shared')
+    expect(graph.getCellById('shared')).not.toBeNull()
+    expect(graph.getCellById('ann_node_shared')).not.toBeNull()
+    expect(graph.centerCell).toHaveBeenCalled()
+    canvasRef.value.focusDevice('off')
+    expect(graph.getCellById('off')).toBeNull()
+  })
+
+  it('hydrates filtered device and annotation cells for undo without showing them or dropping history', async () => {
+    const { store, state, graph, canvasRef } = await setup()
+    store.annotations[0].linked_device_id = 'shared'
+    state.prefs.filter = { ...structuredClone(DEFAULT_CANVAS_PREFS.filter), pinnedHiddenIds: ['shared'] }
+    await flushPromises()
+    graph.cleanHistory.mockClear()
+    graph.undo.mockImplementationOnce(() => {
+      expect(graph.getCellById('shared')).not.toBeNull()
+      expect(graph.getCellById('ann_node_shared')).not.toBeNull()
+      graph.getCellById('shared').position(30, 40)
+      graph.getCellById('ann_node_shared').position(50, 60)
+    })
+    vi.mocked(api.updateAnnotation).mockResolvedValueOnce({ ...makeAnnotation('shared', 50, 60), linked_device_id: 'shared' })
+    state.doUndo()
+    await canvasRef.value.flushPendingSaves()
+    expect(graph.undo).toHaveBeenCalledOnce()
+    expect(graph.cleanHistory).not.toHaveBeenCalled()
+    expect(graph.getCellById('shared')).toBeNull()
+    expect(graph.getCellById('ann_node_shared')).toBeNull()
+    expect(store.devices[0]).toMatchObject({ canvas_x: 30, canvas_y: 40 })
+    expect(store.annotations[0]).toMatchObject({ x: 50, y: 60, linked_device_id: 'shared' })
+    expect(state.prefs.filter.pinnedHiddenIds).toEqual(['shared'])
+  })
+
+  it('does not round or persist an unrelated filtered device during undo and redo', async () => {
+    const { store, state, graph, canvasRef } = await setup()
+    store.devices.push(makeDevice('untouched', 'Untouched', -3200.25, 4700.75))
+    state.prefs.filter = { ...structuredClone(DEFAULT_CANVAS_PREFS.filter), pinnedHiddenIds: ['untouched'] }
+    await flushPromises()
+    vi.mocked(api.patchPositions).mockClear()
+    graph.canRedo.mockReturnValue(true)
+    for (const [direction, position] of [['undo', { x: 30, y: 40 }], ['redo', { x: 10, y: 20 }]] as const) {
+      graph[direction].mockImplementationOnce(() => {
+        expect(graph.getCellById('untouched').getPosition()).toEqual({ x: -3200.25, y: 4700.75 })
+        graph.getCellById('shared').position(position.x, position.y)
+      })
+      if (direction === 'undo') state.doUndo()
+      else state.doRedo()
+      await canvasRef.value.flushPendingSaves()
+      expect(store.devices.find((dev) => dev.id === 'untouched')).toMatchObject({ canvas_x: -3200.25, canvas_y: 4700.75 })
+      expect(graph.getCellById('untouched')).toBeNull()
+      expect(api.patchPositions).toHaveBeenLastCalledWith('A', [
+        { id: 'shared', on_canvas: true, canvas_x: position.x, canvas_y: position.y }
+      ])
+    }
+    expect(api.patchPositions).toHaveBeenCalledTimes(2)
+  })
+
+  it('marks canvas color edits dirty and honors cancel, direct switch and save-before-switch choices', async () => {
+    const { store, state } = await setup()
+    state.setCanvasViewBaseline()
+    expect(state.canvasViewDirty).toBe(false)
+    store.devices[0].canvas_color = '#123456'
+    expect(state.canvasViewDirty).toBe(true)
+    await state.switchToRealtimeView()
+    expect(mockDialogWarning).toHaveBeenCalledOnce()
+    expect(api.clearActiveCanvasLayout).not.toHaveBeenCalled()
+    expect(store.activeCanvasLayoutId).toBe('A-layout')
+    const direct = mockDialogWarning.mock.calls[0][0]
+    direct.onNegativeClick()
+    await flushPromises()
+    expect(api.clearActiveCanvasLayout).toHaveBeenCalledOnce()
+    store.activeCanvasLayoutId = 'A-layout'
+    state.setCanvasViewBaseline()
+    state.prefs.filter.keyword = 'changed'
+    await state.switchToRealtimeView()
+    const saveFirst = mockDialogWarning.mock.calls[1][0]
+    vi.mocked(api.updateCanvasLayout).mockResolvedValueOnce(layout('A-layout'))
+    await saveFirst.onPositiveClick()
+    await flushPromises()
+    expect(api.updateCanvasLayout).toHaveBeenCalledWith('A', 'A-layout', expect.objectContaining({ update_snapshot: true, prefs: expect.objectContaining({ filter: expect.objectContaining({ keyword: 'changed' }) }) }))
+    expect(api.clearActiveCanvasLayout).toHaveBeenCalledTimes(2)
+  })
+
+  it.each(['compact', 'card'] as const)('renders %s tag chips with real X6 SVG markup and updates their state in place', async (nodeStyle) => {
+    const { store, state, graph, canvasRef } = await setup({ nodeStyle, labelFields: { tags: false } })
+    store.devices[0].tags = ['Production', '管理网']
+    store.projectSettings.tag_colors = { Production: '#123456', '管理网': '#ab12ef' }
+    await flushPromises()
+    const node = graph.getCellById('shared')
+    expect(node.cfg.attrs.tagGroup0.display).toBe('none')
+    graph.resetCells.mockClear()
+    graph.cleanHistory.mockClear()
+    state.prefs.labelFields.tags = true
+    await flushPromises()
+    expect(graph.getCellById('shared')).toBe(node)
+    expect(node.cfg.attrs.tagGroup0.display).toBe('')
+    expect(node.cfg.attrs.tagBody0).toMatchObject({ fill: '#12345618', stroke: '#12345645' })
+    expect(node.cfg.attrs.tagText1).toMatchObject({ text: '管理网', fill: '#ab12ef' })
+
+    // Consume the production node configuration with the actual X6 renderer and
+    // exporter: attribute-only mock assertions cannot catch invalid SVG markup.
+    const { Graph: RealGraph } = await vi.importActual<typeof import('@antv/x6')>('@antv/x6')
+    const { Export: RealExport } = await vi.importActual<typeof import('@antv/x6-plugin-export')>('@antv/x6-plugin-export')
+    const className = vi.spyOn(SVGElement.prototype, 'className', 'get').mockImplementation(function (this: SVGElement) {
+      const element = this
+      return { get baseVal() { return element.getAttribute('class') || '' }, set baseVal(value: string) { element.setAttribute('class', value) }, get animVal() { return element.getAttribute('class') || '' } }
+    })
+    const point = vi.spyOn(SVGSVGElement.prototype, 'createSVGPoint').mockImplementation(() => {
+      const result = new DOMPoint()
+      result.matrixTransform = (matrix = {}) => {
+        const { a = 1, b = 0, c = 0, d = 1, e = 0, f = 0 } = matrix
+        return new DOMPoint(a * result.x + c * result.y + e, b * result.x + d * result.y + f)
+      }
+      return result
+    })
+    const error = vi.spyOn(console, 'error')
+    const container = document.createElement('div')
+    document.body.appendChild(container)
+    const realGraph = new RealGraph({ container, width: 640, height: 480, async: false })
+    try {
+      realGraph.addNode(node.cfg)
+      const exporter = new RealExport()
+      exporter.init(realGraph)
+      // Happy DOM does not implement SVG matrix math; reproduce the viewport
+      // attribute observed in Chrome after fitting and panning the live graph.
+      const liveTransform = 'matrix(1.2,0,0,1.2,116.2,39)'
+      realGraph.view.viewport.setAttribute('transform', liveTransform)
+      await canvasRef.value.exportSVGString()
+      await canvasRef.value.exportPNGDataURL(2)
+      // Exercise both production export options through the real X6 SVG
+      // serializer used by SVG and PNG. Pan/zoom must affect only the live graph.
+      for (const options of [graph.toSVG.mock.calls.at(-1)[1], graph.toPNG.mock.calls.at(-1)[1]]) {
+        const svg = await new Promise<string>((resolve) => exporter.toSVG(resolve, { ...options, preserveDimensions: true }))
+        const rendered = new DOMParser().parseFromString(svg, 'image/svg+xml')
+        expect(rendered.querySelector('.x6-graph-svg-viewport')?.getAttribute('transform')).toBeNull()
+        expect(realGraph.view.viewport.getAttribute('transform')).toBe(liveTransform)
+        const groups = [...rendered.querySelectorAll('g')].filter((group) => group.querySelector(':scope > title'))
+        expect(groups).toHaveLength(3)
+        for (const group of groups.slice(0, 2)) {
+          // Rect shapes give all text a default center reference. Tag text
+          // already has absolute x/y and must not inherit that extra offset.
+          expect(group.querySelector('text')?.getAttribute('transform')).toBe('matrix(1,0,0,1,0,0)')
+        }
+        expect(groups[0].querySelector('rect')?.getAttribute('fill')).toBe('#12345618')
+        expect(groups[1].querySelector('text')?.textContent).toBe('管理网')
+        expect(groups[0].querySelector('title')?.textContent).toBe('Production')
+      }
+      expect(error).not.toHaveBeenCalled()
+    } finally {
+      realGraph.dispose()
+      container.remove()
+      className.mockRestore()
+      point.mockRestore()
+      error.mockRestore()
+    }
+
+    store.projectSettings.tag_colors.Production = '#654321'
+    await flushPromises()
+    expect(node.cfg.attrs.tagBody0.fill).toBe('#65432118')
+    state.prefs.labelFields.tags = false
+    await flushPromises()
+    expect(node.cfg.attrs.tagGroup0.display).toBe('none')
+    expect(node.getPosition()).toEqual({ x: 10, y: 20 })
+    expect(graph.resetCells).not.toHaveBeenCalled()
+    expect(graph.cleanHistory).not.toHaveBeenCalled()
+    expect(api.patchPositions).not.toHaveBeenCalled()
+  })
+
+  it('defers inactive tag visibility and palette changes without rebuilding nodes or clearing history', async () => {
+    const { store, state, graph, active } = await setup({ labelFields: { tags: false } })
+    store.devices[0].tags = ['Production']
+    await flushPromises()
+    const node = graph.getCellById('shared')
+    graph.resetCells.mockClear()
+    graph.cleanHistory.mockClear()
+    active.value = false
+    await flushPromises()
+    state.prefs.labelFields.tags = true
+    store.projectSettings.tag_colors = { Production: '#bc1234' }
+    await flushPromises()
+    active.value = true
+    await flushPromises()
+    expect(graph.getCellById('shared')).toBe(node)
+    expect(node.cfg.attrs.tagGroup0.display).toBe('')
+    expect(node.cfg.attrs.tagBody0.fill).toBe('#bc123418')
+    expect(graph.resetCells).not.toHaveBeenCalled()
+    expect(graph.cleanHistory).not.toHaveBeenCalled()
+  })
+
+  it.each(['compact', 'card'] as const)('keeps 20 long %s tags inside layout bounds and both export view boxes', async (nodeStyle) => {
+    const { store, state, graph, canvasRef } = await setup({ nodeStyle, labelFields: { tags: true }, showRoomFrames: false, showDomainFrames: false })
+    store.annotations = []
+    store.devices[0].tags = Array.from({ length: 20 }, (_, i) => '很长的生产管理标签-WWWWWWWW-' + i)
+    store.devices.push({ ...makeDevice('hidden', 'hidden', 9000, 9000), tags: ['hidden'] })
+    state.prefs.filter.pinnedHiddenIds = ['hidden']
+    await flushPromises()
+    const node = graph.getCellById('shared')
+    const row = canvasTagRowLayout(store.devices[0], state.prefs, node.getSize().height)
+    const bounds = computeNodeTotalBounds(store.devices[0], state.prefs, node.getSize().height)
+    expect(row.chips.map((chip) => chip.text).at(-1)).toBe('+18')
+    expect(row.chips[2].title.split(' / ')).toHaveLength(18)
+    expect(row.width).toBeLessThanOrEqual(190)
+    for (const chip of row.chips) {
+      expect(measureCanvasTextWidth(chip.text, 10, 600) + 12).toBeLessThanOrEqual(chip.width)
+      expect(chip.x).toBeGreaterThanOrEqual(-bounds.sidePad)
+      expect(chip.x + chip.width).toBeLessThanOrEqual(bounds.width + bounds.sidePad)
+      expect(chip.y + row.height).toBeLessThanOrEqual(bounds.topHeight + bounds.bottomExtra)
+    }
+    const planned = state.measureAndLayoutSubRows([[store.devices[0], store.devices[0]], [store.devices[0]]], 10, 10)
+    expect(planned.items[1].relX - planned.items[0].relX).toBeGreaterThanOrEqual(bounds.width + bounds.sidePad * 2 + 24)
+    expect(planned.items[2].relY).toBeGreaterThanOrEqual(bounds.topHeight + bounds.bottomExtra + 10)
+    // X6's default content bbox is cell geometry: these external chips extend
+    // beyond the icon/card and must explicitly enlarge SVG and PNG view boxes.
+    await canvasRef.value.exportSVGString()
+    await canvasRef.value.exportPNGDataURL(2)
+    for (const options of [graph.toSVG.mock.calls.at(-1)[1], graph.toPNG.mock.calls.at(-1)[1]]) {
+      expect(options.viewBox.x).toBeLessThanOrEqual(10 - bounds.sidePad)
+      expect(options.viewBox.x + options.viewBox.width).toBeGreaterThanOrEqual(10 + bounds.width + bounds.sidePad)
+      expect(options.viewBox.y + options.viewBox.height).toBeGreaterThanOrEqual(20 + bounds.topHeight + bounds.bottomExtra)
+      expect(options.viewBox.x + options.viewBox.width).toBeLessThan(1000)
+      expect(options.viewBox.y + options.viewBox.height).toBeLessThan(1000)
+    }
+    expect(graph.toPNG.mock.calls.at(-1)[1]).toMatchObject({ padding: 64, ratio: '2' })
+  })
+
+  it('shares exact tag and untagged semantics across chips and the filter dropdown', async () => {
+    const { store, state } = await setup()
+    store.devices[0].tags = ['Core']
+    store.devices.push({ ...makeDevice('untagged', 'empty'), tags: [] }, { ...makeDevice('partial', 'partial'), tags: ['Core-X'] })
+    await flushPromises()
+    state.toggleCanvasTag('core')
+    expect([...state.visibleCanvasDeviceIdSet]).toEqual(['shared'])
+    state.toggleCanvasUntagged()
+    expect([...state.visibleCanvasDeviceIdSet]).toEqual(['shared', 'untagged'])
+    state.prefs.filter.tags = ['__untagged__']
+    state.prefs.filter.includeUntagged = false
+    expect([...state.visibleCanvasDeviceIdSet]).toEqual(['untagged'])
+    expect(state.canvasUntaggedSelected).toBe(true)
+    state.toggleCanvasUntagged()
+    expect(state.prefs.filter.tags).toEqual([])
+    expect(state.prefs.filter.includeUntagged).toBe(false)
+    expect(state.canvasUntaggedSelected).toBe(false)
+  })
+})

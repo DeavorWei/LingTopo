@@ -665,11 +665,17 @@ func (s *ProjectService) readProjectSettingsDB(pdb projectSettingsReader) (*mode
 		Regions: []string{}, Rooms: []model.ProjectRoomItem{},
 		SuggestedRegions: []string{}, SuggestedRooms: []model.ProjectRoomItem{},
 		DefaultRegion: strings.TrimSpace(meta["settings_default_region"]),
-		DefaultRoom: strings.TrimSpace(meta["settings_default_room"]),
-		DefaultRackU: defaultU, HealthDisabledRules: []string{},
-		HostnameRegex: strings.TrimSpace(meta["settings_hostname_regex"]),
-		MgmtSubnetCIDR: strings.TrimSpace(meta["settings_mgmt_subnet_cidr"]),
+		DefaultRoom:   strings.TrimSpace(meta["settings_default_room"]),
+		DefaultRackU:  defaultU, HealthDisabledRules: []string{},
+		HostnameRegex:        strings.TrimSpace(meta["settings_hostname_regex"]),
+		MgmtSubnetCIDR:       strings.TrimSpace(meta["settings_mgmt_subnet_cidr"]),
 		StandardCableLengths: DefaultStandardCableLengths(),
+	}
+	if raw, exists := meta["settings_tag_colors_json"]; exists {
+		settings.TagColors, err = decodeDeviceTagColors(raw)
+		if err != nil {
+			return nil, err
+		}
 	}
 	if raw, exists := meta["settings_auto_round_cable_length"]; exists {
 		settings.AutoRoundCableLength, err = strconv.ParseBool(strings.TrimSpace(raw))
@@ -826,11 +832,15 @@ func decodeProjectSettingsJSON(key, raw string, out any, root byte) error {
 			return true
 		case []any:
 			for _, item := range v {
-				if containsNull(item) { return true }
+				if containsNull(item) {
+					return true
+				}
 			}
 		case map[string]any:
 			for _, item := range v {
-				if containsNull(item) { return true }
+				if containsNull(item) {
+					return true
+				}
 			}
 		}
 		return false
@@ -864,6 +874,39 @@ func validateProjectStandardCableLengths(lengths map[string][]float64) error {
 // UpdateProjectSettings persists project-level region/room definitions and cascades renames to devices, cabinets, and links.
 func (s *ProjectService) UpdateProjectSettings(projectID string, req model.UpdateProjectSettingsRequest) (*model.ProjectSettings, error) {
 	pdb, err := s.projMgr.GetProjectDB(projectID)
+	if err != nil {
+		return nil, err
+	}
+	tx, err := pdb.Begin()
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = tx.Rollback() }()
+	// Retain omitted metadata by not writing it. Decode a retained registry only
+	// when an explicitly supplied default needs validation against that registry.
+	// Reading all old settings here would prevent explicit repairs of bad JSON.
+	for _, registry := range []struct {
+		field, defaultField, key string
+		out                      any
+	}{
+		{"regions", "default_region", "settings_regions_json", &req.Regions},
+		{"rooms", "default_room", "settings_rooms_json", &req.Rooms},
+	} {
+		if req.HasField(registry.field) || !req.HasField(registry.defaultField) {
+			continue
+		}
+		var raw string
+		err := tx.QueryRow("SELECT value FROM project_meta WHERE key=?", registry.key).Scan(&raw)
+		if err != nil && err != sql.ErrNoRows {
+			return nil, err
+		}
+		if err == nil {
+			if err := decodeProjectSettingsJSON(registry.key, raw, registry.out, '['); err != nil {
+				return nil, err
+			}
+		}
+	}
+	tagColors, err := normalizeDeviceTagColors(req.TagColors)
 	if err != nil {
 		return nil, err
 	}
@@ -919,11 +962,6 @@ func (s *ProjectService) UpdateProjectSettings(projectID string, req model.Updat
 		return nil, err
 	}
 
-	tx, err := pdb.Begin()
-	if err != nil {
-		return nil, err
-	}
-	defer func() { _ = tx.Rollback() }()
 	oldDefaultRackU, err := GetProjectDefaultRackU(tx)
 	if err != nil {
 		return nil, err
@@ -1020,6 +1058,13 @@ func (s *ProjectService) UpdateProjectSettings(projectID string, req model.Updat
 		"settings_auto_round_cable_length":     autoRoundStr,
 		"settings_standard_cable_lengths_json": string(stdLengthsJSON),
 	}
+	if tagColors != nil {
+		encoded, err := json.Marshal(tagColors)
+		if err != nil {
+			return nil, err
+		}
+		pairs["settings_tag_colors_json"] = string(encoded)
+	}
 	if req.TitleBlock != nil {
 		cleanTB := sanitizeTitleBlockConfig(*req.TitleBlock)
 		tbBytes, err := json.Marshal(cleanTB)
@@ -1027,6 +1072,18 @@ func (s *ProjectService) UpdateProjectSettings(projectID string, req model.Updat
 			return nil, fmt.Errorf("编码项目图签失败: %w", err)
 		}
 		pairs["settings_title_block_json"] = string(tbBytes)
+	}
+	for key, field := range map[string]string{
+		"settings_regions_json": "regions", "settings_rooms_json": "rooms",
+		"settings_default_region": "default_region", "settings_default_room": "default_room",
+		"settings_default_rack_u": "default_rack_u", "settings_setup_completed": "setup_completed",
+		"settings_health_disabled_rules_json": "health_disabled_rules", "settings_hostname_regex": "hostname_regex",
+		"settings_mgmt_subnet_cidr": "mgmt_subnet_cidr", "settings_auto_round_cable_length": "auto_round_cable_length",
+		"settings_standard_cable_lengths_json": "standard_cable_lengths",
+	} {
+		if !req.HasField(field) {
+			delete(pairs, key)
+		}
 	}
 	for k, v := range pairs {
 		if _, err := tx.Exec(`INSERT INTO project_meta(key, value) VALUES(?, ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value`, k, v); err != nil {

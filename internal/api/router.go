@@ -790,7 +790,7 @@ func NewRouter(deps *ServerDeps) *gin.Engine {
 				okResp(c, prev)
 			})
 
-			proj.POST("/devices/batch", func(c *gin.Context) {
+			batchCreateDevices := func(c *gin.Context) {
 				var req model.BatchCreateDevicesRequest
 				if err := c.ShouldBindJSON(&req); err != nil {
 					errResp(c, http.StatusBadRequest, err)
@@ -804,9 +804,11 @@ func NewRouter(deps *ServerDeps) *gin.Engine {
 				}
 				deps.WSHub.BroadcastProjectUpdate(pid, c.GetHeader("X-Client-ID"), "devices_batch_created", "devices", "racks", "health")
 				okResp(c, res)
-			})
+			}
+			proj.POST("/devices/batch", batchCreateDevices)
+			proj.POST("/devices/batch-create", batchCreateDevices)
 
-			proj.PATCH("/devices/batch-update", func(c *gin.Context) {
+			batchUpdateDevices := func(c *gin.Context) {
 				var req model.BatchUpdateDevicesRequest
 				if err := c.ShouldBindJSON(&req); err != nil {
 					errResp(c, http.StatusBadRequest, err)
@@ -820,7 +822,10 @@ func NewRouter(deps *ServerDeps) *gin.Engine {
 				}
 				deps.WSHub.BroadcastProjectUpdate(pid, c.GetHeader("X-Client-ID"), "devices_batch_updated", "devices", "links", "bom", "racks", "health")
 				okResp(c, res)
-			})
+			}
+			proj.PATCH("/devices/batch-update", batchUpdateDevices)
+			proj.PUT("/devices/batch-update", batchUpdateDevices)
+			registerProjectTagRoutes(proj, deps)
 
 			// Sequential management IP auto-allocation (supports dry_run preview)
 			proj.POST("/devices/allocate-mgmt-ip", func(c *gin.Context) {
@@ -1067,6 +1072,11 @@ func NewRouter(deps *ServerDeps) *gin.Engine {
 			})
 
 			proj.GET("/interfaces", func(c *gin.Context) {
+				tags, err := parseTagQuery(c)
+				if err != nil {
+					errResp(c, http.StatusBadRequest, err)
+					return
+				}
 				page, _ := strconv.Atoi(c.Query("page"))
 				pageSize, _ := strconv.Atoi(c.Query("page_size"))
 				flt := model.ProjectInterfacesFilter{
@@ -1078,6 +1088,8 @@ func NewRouter(deps *ServerDeps) *gin.Engine {
 					Connector: c.Query("connector"),
 					PortRole:  c.Query("port_role"),
 					Occupied:  c.Query("occupied"),
+					Tags:      tags,
+					TagMode:   c.Query("tag_mode"),
 					Page:      page,
 					PageSize:  pageSize,
 				}
@@ -1535,14 +1547,33 @@ func NewRouter(deps *ServerDeps) *gin.Engine {
 				c.Data(http.StatusOK, "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", b)
 			})
 
-			proj.GET("/export/table", func(c *gin.Context) {
+			exportTable := func(c *gin.Context) {
+				tags, err := parseTagQuery(c)
+				if err != nil {
+					errResp(c, http.StatusBadRequest, err)
+					return
+				}
+				tab := c.Param("tab")
+				if tab == "" {
+					tab = c.Query("tab")
+				}
 				isBoolTrue := func(v string) bool {
 					return strings.EqualFold(v, "1") || strings.EqualFold(v, "true")
 				}
-				b, dlName, err := deps.LLDExpSvc.ExportTableXLSXFiltered(c.Param("pid"), c.Query("tab"), service.TableExportFilter{
+				b, dlName, err := deps.LLDExpSvc.ExportTableXLSXFiltered(c.Param("pid"), tab, service.TableExportFilter{
+					Tags:              tags,
+					TagMode:           c.Query("tag_mode"),
+					LinkTagScope:      c.Query("link_tag_scope"),
+					DeviceID:          c.Query("device_id"),
+					Role:              c.Query("role"),
+					PortRate:          c.Query("port_rate"),
+					Connector:         c.Query("connector"),
+					PortRole:          c.Query("port_role"),
+					Occupied:          c.Query("occupied"),
 					Keyword:           c.Query("keyword"),
 					UsageFilter:       c.Query("usage"),
 					OOBOnlyMissing:    isBoolTrue(c.Query("oob_only_missing")),
+					OOBOnlyMissingIP:  isBoolTrue(c.Query("oob_only_missing_ip")),
 					Region:            c.Query("region"),
 					Room:              c.Query("room"),
 					Cabinet:           c.Query("cabinet"),
@@ -1563,7 +1594,9 @@ func NewRouter(deps *ServerDeps) *gin.Engine {
 				}
 				c.Header("Content-Disposition", fmt.Sprintf(`attachment; filename*=UTF-8''%s`, urlEncodeFilename(dlName)))
 				c.Data(http.StatusOK, "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", b)
-			})
+			}
+			proj.GET("/export/table", exportTable)
+			proj.GET("/export/table/:tab", exportTable)
 
 			// A5: Full Port Allocation XLSX
 			proj.GET("/export/port-allocation", func(c *gin.Context) {
@@ -1943,6 +1976,16 @@ func NewRouter(deps *ServerDeps) *gin.Engine {
 					return
 				}
 				okResp(c, gin.H{"saved": true})
+			})
+
+			proj.DELETE("/canvas/active-layout", func(c *gin.Context) {
+				pid := c.Param("pid")
+				if err := deps.CanvasSvc.ClearActiveCanvasLayout(pid); err != nil {
+					errResp(c, http.StatusBadRequest, err)
+					return
+				}
+				deps.WSHub.BroadcastProjectUpdate(pid, c.GetHeader("X-Client-ID"), "canvas_realtime_selected", "canvas")
+				okResp(c, gin.H{"cleared": true})
 			})
 
 			proj.GET("/canvas/layouts", func(c *gin.Context) {

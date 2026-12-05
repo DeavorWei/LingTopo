@@ -108,16 +108,27 @@
             :loading="placingAll"
             @click="placeAllReadyToCanvas"
           >
-            一键全入图 ({{ placeableOffCanvasDevices.length }})
+            {{ hasPendingFilters ? '筛选入图' : '一键全入图' }} ({{ placeableOffCanvasDevices.length }})
           </n-button>
         </div>
 
+        <div class="pending-filters">
+          <n-input v-model:value="pendingSearch" size="small" clearable placeholder="搜索主机 / 型号 / IP / 标签...">
+            <template #prefix><Search :size="13" class="text-muted" /></template>
+          </n-input>
+          <DeviceTagFilter v-model="pendingTags" v-model:mode="pendingTagMode" :options="tagOptions" style="width: 100%" />
+          <div class="pending-filter-stat">
+            <span>匹配 {{ filteredOffCanvasDevices.length }} / {{ offCanvasDevices.length }} 台</span>
+            <n-button v-if="hasPendingFilters" text size="tiny" @click="resetPendingFilters">重置</n-button>
+          </div>
+        </div>
+
         <div class="tpl-list" style="margin-top: 8px">
-          <div v-if="offCanvasDevices.length === 0" class="empty-chassis">
-            所有设备均已入拓扑画布
+          <div v-if="filteredOffCanvasDevices.length === 0" class="empty-chassis">
+            {{ offCanvasDevices.length === 0 ? '所有设备均已入拓扑画布' : '无匹配待入图设备' }}
           </div>
           <div
-            v-for="cd in offCanvasDevices"
+            v-for="cd in filteredOffCanvasDevices"
             :key="cd.id"
             class="tpl-card"
             :class="[cd.form_factor === 'chassis' ? 'cat-border-chassis' : `cat-border-${cd.category.toLowerCase()}`, { locked: cd.form_factor === 'chassis' && !cd.chassis_ready }]"
@@ -130,6 +141,7 @@
               <n-tag v-else type="info" size="tiny" :bordered="false">待入画布</n-tag>
             </div>
             <div class="tpl-desc">{{ cd.category }} · {{ cd.model }} · {{ cd.total_ports }}口</div>
+            <DeviceTagBadges v-if="cd.tags?.length" :tags="cd.tags" :max="2" />
             <div class="chassis-btns">
               <n-button
                 v-if="cd.form_factor === 'chassis'"
@@ -180,8 +192,11 @@ import { NInput, NButton, NTag, useMessage } from 'naive-ui'
 import { Search, Plus } from 'lucide-vue-next'
 import { useWorkspaceStore } from '@/stores/workspace'
 import { api } from '@/api/client'
+import { matchesDeviceTags, projectTagOptions } from '@/utils/device_tags'
+import DeviceTagFilter from '@/components/common/DeviceTagFilter.vue'
+import DeviceTagBadges from '@/components/common/DeviceTagBadges.vue'
 import TopologyCanvas from '@/components/TopologyCanvas.vue'
-import type { DeviceTemplate, ProjectDevice, ProjectLink } from '@/types/models'
+import type { DeviceTemplate, ProjectDevice, ProjectLink, TagFilterMode } from '@/types/models'
 
 const props = defineProps<{ active: boolean }>()
 
@@ -207,6 +222,28 @@ const paletteSearch = ref('')
 const paletteCategory = ref('')
 const paletteFormFactor = ref<'' | 'fixed' | 'chassis'>('')
 const placingAll = ref(false)
+const pendingSearch = ref('')
+const pendingTags = ref<string[]>([])
+const pendingTagMode = ref<TagFilterMode>('any')
+const tagOptions = computed(() => projectTagOptions(store.devices))
+const hasPendingFilters = computed(() => Boolean(pendingSearch.value.trim() || pendingTags.value.length))
+let placementRequest = 0
+let placementFitTimer: ReturnType<typeof setTimeout> | null = null
+function resetPendingFilters() {
+  pendingSearch.value = ''
+  pendingTags.value = []
+  pendingTagMode.value = 'any'
+}
+watch([() => store.currentProject?.id, () => store.projectEpoch], () => {
+  resetPendingFilters()
+  ++placementRequest
+  placingAll.value = false
+  if (placementFitTimer) clearTimeout(placementFitTimer)
+})
+onBeforeUnmount(() => {
+  ++placementRequest
+  if (placementFitTimer) clearTimeout(placementFitTimer)
+})
 const PALETTE_PAGE_SIZE = 40
 const paletteVisibleCount = ref(PALETTE_PAGE_SIZE)
 const tplListRef = ref<HTMLElement | null>(null)
@@ -282,8 +319,22 @@ function onPaletteListScroll(ev: Event) {
 }
 
 const offCanvasDevices = computed(() => store.devices.filter((d) => !d.on_canvas))
+const filteredOffCanvasDevices = computed(() => {
+  const keyword = pendingSearch.value.trim().toLowerCase()
+  return offCanvasDevices.value.filter((device) => {
+    if (!matchesDeviceTags(device.tags, pendingTags.value, pendingTagMode.value)) return false
+    return !keyword || [
+      device.hostname,
+      device.model,
+      device.mgmt_ip,
+      device.room,
+      device.cabinet,
+      ...(device.tags || [])
+    ].some((value) => value.toLowerCase().includes(keyword))
+  })
+})
 const placeableOffCanvasDevices = computed(() =>
-  offCanvasDevices.value.filter((d) => d.form_factor !== 'chassis' || d.chassis_ready)
+  filteredOffCanvasDevices.value.filter((d) => d.form_factor !== 'chassis' || d.chassis_ready)
 )
 
 function onDragStartTemplate(ev: DragEvent, tpl: DeviceTemplate) {
@@ -291,7 +342,7 @@ function onDragStartTemplate(ev: DragEvent, tpl: DeviceTemplate) {
 }
 
 function onDragStartExistingDevice(ev: DragEvent, dev: ProjectDevice) {
-  if (!dev.chassis_ready) {
+  if (dev.form_factor === 'chassis' && !dev.chassis_ready) {
     ev.preventDefault()
     return
   }
@@ -306,9 +357,10 @@ function emitDropTemplate(templateId: string, x: number, y: number) {
 }
 
 async function placeAllReadyToCanvas() {
-  const pid = store.currentProject?.id
-  const ready = placeableOffCanvasDevices.value
-  if (!pid || ready.length === 0) return
+  const context = store.captureProjectContext()
+  const ready = [...placeableOffCanvasDevices.value]
+  if (!context || ready.length === 0 || placingAll.value) return
+  const request = ++placementRequest
   placingAll.value = true
   try {
     const startIdx = store.devices.filter((d) => d.on_canvas).length
@@ -321,14 +373,18 @@ async function placeAllReadyToCanvas() {
         canvas_y: d.canvas_y > 0 ? d.canvas_y : 120 + Math.floor(idx / 6) * 145
       }
     })
-    await api.patchPositions(pid, patches)
-    await store.reloadProjectAll()
-    setTimeout(() => canvasRef.value?.fitView(), 80)
-    message.success(`已一键智能放入 ${patches.length} 台设备到画布`)
+    await api.patchPositions(context.projectId, patches)
+    if (request !== placementRequest || !store.isProjectContextCurrent(context)) return
+    await store.reloadProjectAll(context.projectId)
+    if (request !== placementRequest || !store.isProjectContextCurrent(context)) return
+    placementFitTimer = setTimeout(() => {
+      if (request === placementRequest && store.isProjectContextCurrent(context)) canvasRef.value?.fitView()
+    }, 80)
+    message.success(`已智能放入 ${patches.length} 台设备到画布`)
   } catch (e: any) {
-    message.error(e.message)
+    if (request === placementRequest && store.isProjectContextCurrent(context)) message.error(e.message)
   } finally {
-    placingAll.value = false
+    if (request === placementRequest) placingAll.value = false
   }
 }
 
@@ -392,6 +448,19 @@ defineExpose({
 }
 .text-muted {
   color: #94a3b8;
+}
+.pending-filters {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-top: 8px;
+}
+.pending-filter-stat {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  color: #64748b;
+  font-size: 11px;
 }
 .ff-filter-row {
   display: grid;

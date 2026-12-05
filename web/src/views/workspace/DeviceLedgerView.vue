@@ -16,6 +16,7 @@
       </div>
 
       <div class="row1-actions">
+        <n-button size="small" secondary @click="tagManagerVisible = true">标签管理</n-button>
         <n-button size="small" type="primary" @click="$emit('create-device')">
           <template #icon><Plus :size="14" /></template>
           新增设备
@@ -43,7 +44,7 @@
           v-model:value="filters.keyword"
           size="small"
           clearable
-          placeholder="搜索主机名 / IP / 型号 / 机柜 / SN (Ctrl+F)..."
+          placeholder="搜索主机名 / IP / 型号 / 标签 / SN (Ctrl+F)..."
           style="width: 245px"
         >
           <template #prefix><Search :size="13" class="text-muted" /></template>
@@ -80,6 +81,7 @@
           placeholder="硬件形态"
           style="width: 108px"
         />
+        <DeviceTagFilter v-model="filters.tags" v-model:mode="filters.tagMode" :options="tagOptions" style="width: 200px" />
         <n-popover trigger="click" placement="bottom-end" :width="260">
           <template #trigger>
             <n-button size="small" secondary :type="hasMoreFilters ? 'primary' : 'default'">
@@ -162,7 +164,7 @@
         size="small"
         striped
         :bordered="true"
-        :scroll-x="1480"
+        :scroll-x="1630"
         flex-height
         style="height: 100%"
       />
@@ -245,6 +247,17 @@
             </div>
           </n-form-item-gi>
         </n-grid>
+
+        <n-form-item label="设备标签">
+          <div class="batch-tags-field">
+            <n-checkbox v-model:checked="batchAttr.applyTags">修改标签</n-checkbox>
+            <template v-if="batchAttr.applyTags">
+              <n-select v-model:value="batchAttr.tagOp" :options="tagOpOptions" style="width: 130px" />
+              <DeviceTagInput v-model="batchAttr.tags" :options="tagOptions" style="flex: 1; min-width: 180px" />
+              <span class="batch-tags-hint">{{ batchAttr.tagOp === 'replace' ? '替换会覆盖现有标签；留空将清空所选设备标签' : '输入要追加或移除的标签' }}</span>
+            </template>
+          </div>
+        </n-form-item>
 
         <n-form-item label="画布节点底色">
           <div class="chk-field">
@@ -400,6 +413,7 @@
         </div>
       </template>
     </n-modal>
+    <ProjectTagManager v-model:show="tagManagerVisible" />
   </div>
 </template>
 
@@ -431,10 +445,17 @@ import { Plus, Search, ChevronDown } from 'lucide-vue-next'
 import { useWorkspaceStore } from '@/stores/workspace'
 import { api } from '@/api/client'
 import { NODE_COLOR_PRESETS } from '@/utils/canvas_theme'
+import { matchesDeviceTags, projectTagOptions } from '@/utils/device_tags'
+import DeviceTagBadges from '@/components/common/DeviceTagBadges.vue'
+import DeviceTagInput from '@/components/common/DeviceTagInput.vue'
+import DeviceTagFilter from '@/components/common/DeviceTagFilter.vue'
+import ProjectTagManager from '@/components/common/ProjectTagManager.vue'
 import type {
   AllocateMgmtIPItem,
   AllocateMgmtIPResult,
   DeviceStatus,
+  BatchUpdateDevicesRequest,
+  TagFilterMode,
   ProjectDevice
 } from '@/types/models'
 
@@ -458,6 +479,8 @@ const page = ref(1)
 const pageSize = ref(100)
 const exporting = ref(false)
 const batchDeleting = ref(false)
+const tagManagerVisible = ref(false)
+const tagOptions = computed(() => projectTagOptions(store.devices))
 
 type KPIKey = 'all' | 'new' | 'reused_relocated' | 'chassis_unready' | 'unracked' | 'u_conflict' | 'off_canvas'
 const kpiFilter = ref<KPIKey>('all')
@@ -470,7 +493,9 @@ const filters = reactive({
   form_factor: null as string | null,
   tier: null as string | null,
   cabinet: null as string | null,
-  status: null as DeviceStatus | null
+  status: null as DeviceStatus | null,
+  tags: [] as string[],
+  tagMode: 'any' as TagFilterMode
 })
 
 const kpiPills = computed(() => {
@@ -546,6 +571,7 @@ const hasAnyFilter = computed(
         filters.room ||
         filters.category ||
         filters.form_factor ||
+        filters.tags.length ||
         hasMoreFilters.value
     )
 )
@@ -560,6 +586,8 @@ function resetFilters() {
   filters.tier = null
   filters.cabinet = null
   filters.status = null
+  filters.tags = []
+  filters.tagMode = 'any'
   page.value = 1
 }
 
@@ -580,6 +608,7 @@ const filteredDevices = computed(() => {
     if (filters.tier && d.tier !== filters.tier) return false
     if (filters.cabinet && d.cabinet.trim() !== filters.cabinet) return false
     if (filters.status && d.status !== filters.status) return false
+    if (!matchesDeviceTags(d.tags, filters.tags, filters.tagMode)) return false
 
     if (!kw) return true
     return (
@@ -591,7 +620,8 @@ const filteredDevices = computed(() => {
       d.room.toLowerCase().includes(kw) ||
       d.cabinet.toLowerCase().includes(kw) ||
       d.role.toLowerCase().includes(kw) ||
-      (d.tier || '').toLowerCase().includes(kw)
+      (d.tier || '').toLowerCase().includes(kw) ||
+      (d.tags || []).some((tag) => tag.toLowerCase().includes(kw))
     )
   })
 })
@@ -843,6 +873,7 @@ const columns: DataTableColumns<ProjectDevice> = [
   },
   { title: '厂商', key: 'vendor', width: 78, ellipsis: { tooltip: true } },
   { title: '设备型号', key: 'model', width: 145, ellipsis: { tooltip: true } },
+  { title: '标签', key: 'tags', width: 150, render: (row) => h(DeviceTagBadges, { tags: row.tags, max: 2 }) },
   { title: '层级 / 角色', key: 'tier', width: 120, ellipsis: { tooltip: true }, render: (r) => [r.tier, r.role].filter(Boolean).join(' · ') || '-' },
   {
     title: '状态',
@@ -936,7 +967,9 @@ async function handleIOCommand(key: string) {
         form_factor: filters.form_factor || undefined,
         tier: filters.tier || undefined,
         status: filters.status || undefined,
-        kpi_preset: kpiFilter.value !== 'all' ? kpiFilter.value : undefined
+        kpi_preset: kpiFilter.value !== 'all' ? kpiFilter.value : undefined,
+        tags: filters.tags.length ? [...filters.tags] : undefined,
+        tag_mode: filters.tags.length ? filters.tagMode : undefined
       })
       message.success('已按当前筛选条件导出设备台账 .xlsx')
     } catch (e: any) {
@@ -1016,7 +1049,30 @@ async function confirmBatchDelete() {
 // 2. Batch Update Attributes
 const batchAttrVisible = ref(false)
 const savingBatchAttr = ref(false)
+let batchAttrRequest = 0
+let batchAttrSession = 0
+watch(
+  batchAttrVisible,
+  () => {
+    ++batchAttrSession
+    ++batchAttrRequest
+    savingBatchAttr.value = false
+  },
+  { flush: 'sync' }
+)
+onBeforeUnmount(() => {
+  ++batchAttrSession
+  ++batchAttrRequest
+})
+const tagOpOptions = [
+  { label: '追加', value: 'append' },
+  { label: '移除', value: 'remove' },
+  { label: '替换', value: 'replace' }
+]
 const batchAttr = reactive({
+  applyTags: false,
+  tags: [] as string[],
+  tagOp: 'append' as 'append' | 'remove' | 'replace',
   applyRegion: false,
   region: null as string | null,
   applyRoom: false,
@@ -1043,6 +1099,9 @@ const batchAttr = reactive({
 })
 
 function openBatchAttrModal() {
+  batchAttr.applyTags = false
+  batchAttr.tags = []
+  batchAttr.tagOp = 'append'
   batchAttr.applyRegion = false
   batchAttr.applyRoom = false
   batchAttr.applyCabinet = false
@@ -1060,9 +1119,26 @@ function openBatchAttrModal() {
 }
 
 async function submitBatchAttr() {
-  if (!store.currentProject) return
-  const payload: any = {
-    device_ids: selectedRowKeys.value,
+  const context = store.captureProjectContext()
+  if (
+    !context ||
+    !batchAttrVisible.value ||
+    savingBatchAttr.value ||
+    !selectedRowKeys.value.length
+  ) return
+  if (batchAttr.applyTags && batchAttr.tagOp !== 'replace' && !batchAttr.tags.length) {
+    message.warning('请选择要追加或移除的标签')
+    return
+  }
+  const request = ++batchAttrRequest
+  const session = batchAttrSession
+  const isCurrentSession = () =>
+    request === batchAttrRequest &&
+    session === batchAttrSession &&
+    batchAttrVisible.value &&
+    store.isProjectContextCurrent(context)
+  const payload: BatchUpdateDevicesRequest = {
+    device_ids: [...selectedRowKeys.value],
     clear_rack: batchAttr.clearRack,
     clear_u_start: batchAttr.clearUStart,
     clear_u_start_on_move: batchAttr.clearUStartOnMove
@@ -1077,22 +1153,38 @@ async function submitBatchAttr() {
   if (batchAttr.applyPower) payload.power_w = batchAttr.powerW || 0
   if (batchAttr.applyWeight) payload.weight_kg = batchAttr.weightKg || 0
   if (batchAttr.applyColor) payload.canvas_color = batchAttr.canvasColor || ''
+  if (batchAttr.applyTags) {
+    payload.tag_op = batchAttr.tagOp
+    payload.tags = [...batchAttr.tags]
+  }
 
   savingBatchAttr.value = true
   try {
-    const res = await api.batchUpdateDevices(store.currentProject.id, payload)
+    const res = await api.batchUpdateDevices(context.projectId, payload)
+    if (!isCurrentSession()) return
+    await store.reloadProjectAll(context.projectId)
+    if (!isCurrentSession()) return
     batchAttrVisible.value = false
-    await store.reloadProjectAll()
     message.success(`已批量更新 ${res.updated_count} 台设备`)
     if (res.media_warnings?.length) {
       notification.warning({ title: '跨机房介质提示', content: res.media_warnings.join('；'), duration: 8000 })
     }
   } catch (e: any) {
-    message.error(e.message)
+    if (isCurrentSession()) message.error(e.message)
   } finally {
-    savingBatchAttr.value = false
+    if (isCurrentSession()) savingBatchAttr.value = false
   }
 }
+
+watch([() => store.currentProject?.id, () => store.projectEpoch], () => {
+  filters.tags = []
+  filters.tagMode = 'any'
+  tagManagerVisible.value = false
+  selectedRowKeys.value = []
+  batchAttrVisible.value = false
+  ++batchAttrRequest
+  savingBatchAttr.value = false
+})
 
 // 3. Allocate Mgmt IP with Dry-Run Preview
 const ipModalVisible = ref(false)
@@ -1266,9 +1358,9 @@ async function submitBatchClone() {
   overflow: hidden;
 }
 .ledger-row1 {
-  height: 44px;
   min-height: 44px;
-  padding: 0 12px;
+  padding: 6px 12px;
+  flex-wrap: wrap;
   border-bottom: 1px solid #e2e8f0;
   display: flex;
   align-items: center;
@@ -1321,9 +1413,9 @@ async function submitBatchClone() {
   flex-shrink: 0;
 }
 .ledger-row2 {
-  height: 40px;
   min-height: 40px;
-  padding: 0 12px;
+  padding: 6px 12px;
+  flex-wrap: wrap;
   border-bottom: 1px solid #e2e8f0;
   background: #f8fafc;
   display: flex;
@@ -1341,6 +1433,21 @@ async function submitBatchClone() {
   display: flex;
   align-items: center;
   gap: 6px;
+}
+.filter-controls {
+  flex-wrap: wrap;
+}
+.batch-tags-field {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  width: 100%;
+}
+.batch-tags-hint {
+  width: 100%;
+  color: #64748b;
+  font-size: 12px;
 }
 .row2-stat {
   font-size: 12px;

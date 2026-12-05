@@ -107,6 +107,25 @@ export interface DeviceChassisCard {
 
 export type DeviceStatus = 'new' | 'reused' | 'relocated' | 'retired'
 
+export type TagFilterMode = 'any' | 'all' | 'exclude'
+
+export interface CanvasFilterState {
+  enabled: boolean
+  tagMode: TagFilterMode
+  tags: string[]
+  includeUntagged: boolean
+  regions: string[]
+  rooms: string[]
+  tiers: string[]
+  categories: string[]
+  formFactors: ('fixed' | 'chassis')[]
+  statuses: DeviceStatus[]
+  roles: string[]
+  keyword: string
+  pinnedVisibleIds: string[]
+  pinnedHiddenIds: string[]
+}
+
 export interface ProjectDevice {
   id: string
   hostname: string
@@ -117,6 +136,8 @@ export interface ProjectDevice {
   model: string
   role: string
   tier?: string
+  /** Older project mocks may omit tags; normal API responses always contain an array. */
+  tags?: string[]
   status: DeviceStatus
   serial_no: string
   region: string
@@ -434,10 +455,11 @@ export interface ProjectSettings {
   auto_round_cable_length?: boolean
   standard_cable_lengths?: Record<string, number[]>
   title_block?: TitleBlockConfig
+  tag_colors?: Record<string, string>
   media_warnings?: string[]
 }
 
-export interface UpdateProjectSettingsPayload extends ProjectSettings {
+export interface UpdateProjectSettingsPayload extends Partial<ProjectSettings> {
   apply_rack_u_to_all?: boolean
   region_renames?: Record<string, string>
   room_renames?: Record<string, string>
@@ -617,6 +639,9 @@ export interface ProjectInterfaceRow {
 }
 
 export interface ProjectInterfacesFilter {
+  tags?: string[]
+  tag?: string
+  tag_mode?: TagFilterMode
   keyword?: string
   device_id?: string
   room?: string
@@ -807,6 +832,8 @@ export interface CanvasLayoutSummary {
   name: string
   description: string
   device_count: number
+  visible_device_count?: number
+  filter_summary?: string
   created_at: string
   updated_at: string
 }
@@ -844,6 +871,7 @@ export interface CanvasState {
 }
 
 export interface BatchCreateDeviceItem {
+  tags?: string[]
   hostname: string
   region: string
   room: string
@@ -856,6 +884,7 @@ export interface BatchCreateDeviceItem {
 }
 
 export interface BatchCreateDevicesRequest {
+  tags?: string[]
   template_id: string
   role: string
   tier: string
@@ -893,6 +922,8 @@ export interface BatchCreateDevicesPreview {
 
 export interface BatchUpdateDevicesRequest {
   device_ids: string[]
+  tags?: string[]
+  tag_op?: 'append' | 'remove' | 'replace'
   region?: string
   room?: string
   cabinet?: string
@@ -949,6 +980,7 @@ export interface BatchLinkUpdateRequest extends BatchLengthFilter {
 }
 
 export interface ExcelImportPreviewRow {
+  tags?: string[]
   row_no: number
   action: 'create' | 'update' | 'error'
   hostname: string
@@ -1033,9 +1065,19 @@ export interface AllocateMgmtIPResult {
 }
 
 export interface TableExportQuery {
+  device_id?: string
+  port_rate?: string
+  connector?: string
+  occupied?: '' | 'free' | 'used'
+  role?: string
+  port_role?: string
+  tags?: string[]
+  tag_mode?: TagFilterMode
+  link_tag_scope?: 'either' | 'both'
   keyword?: string
   usage?: string
   oob_only_missing?: boolean
+  oob_only_missing_ip?: boolean
   region?: string
   room?: string
   cabinet?: string
