@@ -41,7 +41,7 @@ func (s *StarterTemplateService) ListStarterTemplates() []model.StarterTemplateI
 			ID:          "dc_spine_leaf",
 			Name:        "数据中心 Spine-Leaf 无阻塞双上联架构",
 			Tags:        []string{"数据中心", "Spine-Leaf", "100G"},
-			Description: "2 台 Spine 脊交换机 + 4 台 Leaf 叶交换机 + 2 台业务服务器，全互联 100G QSFP28 光链路与万兆服务器接入，适合数据中心快速起步。",
+			Description: "2 台 Spine 脊交换机 + 4 台 Leaf 叶交换机 + 2 台业务服务器，全互联 100G QSFP28 光链路，服务器经千兆 RJ45 电模块与 Cat6 铜缆接入，适合数据中心快速起步。",
 			DeviceCount: 8,
 			LinkCount:   10,
 		},
@@ -177,8 +177,8 @@ func (s *StarterTemplateService) CreateProjectFromStarter(starterID string, req 
 			{srcHost: "SPINE-02", srcPort: "100GE1/0/2", dstHost: "LEAF-02", dstPort: "100GE1/0/2", srcOptic: "100G-QSFP28-SR4 (MPO多模)", dstOptic: "100G-QSFP28-SR4 (MPO多模)", fiber: "MPO-MPO OM4多模光纤(8/12芯)", partCat: "optic_fiber", usage: "normal", lengthM: 5},
 			{srcHost: "SPINE-02", srcPort: "100GE1/0/3", dstHost: "LEAF-03", dstPort: "100GE1/0/2", srcOptic: "100G-QSFP28-SR4 (MPO多模)", dstOptic: "100G-QSFP28-SR4 (MPO多模)", fiber: "MPO-MPO OM4多模光纤(8/12芯)", partCat: "optic_fiber", usage: "normal", lengthM: 3},
 			{srcHost: "SPINE-02", srcPort: "100GE1/0/4", dstHost: "LEAF-04", dstPort: "100GE1/0/2", srcOptic: "100G-QSFP28-SR4 (MPO多模)", dstOptic: "100G-QSFP28-SR4 (MPO多模)", fiber: "MPO-MPO OM4多模光纤(8/12芯)", partCat: "optic_fiber", usage: "normal", lengthM: 3},
-			{srcHost: "LEAF-01", srcPort: "10GE1/0/1", dstHost: "SRV-APP-01", dstPort: "port1", srcOptic: "10G-SFP+-SR (多模)", dstOptic: "10G-SFP+-SR (多模)", fiber: "LC-LC OM3多模双芯光纤", partCat: "optic_fiber", usage: "normal", lengthM: 3},
-			{srcHost: "LEAF-03", srcPort: "10GE1/0/1", dstHost: "SRV-APP-02", dstPort: "port1", srcOptic: "10G-SFP+-SR (多模)", dstOptic: "10G-SFP+-SR (多模)", fiber: "LC-LC OM3多模双芯光纤", partCat: "optic_fiber", usage: "normal", lengthM: 3},
+			{srcHost: "LEAF-01", srcPort: "10GE1/0/1", dstHost: "SRV-APP-01", dstPort: "port1", srcOptic: "GE-SFP-Copper-RJ45 (千兆光电模块)", fiber: "Cat6非屏蔽网线", partCat: "copper_module", usage: "normal", lengthM: 3},
+			{srcHost: "LEAF-03", srcPort: "10GE1/0/1", dstHost: "SRV-APP-02", dstPort: "port1", srcOptic: "GE-SFP-Copper-RJ45 (千兆光电模块)", fiber: "Cat6非屏蔽网线", partCat: "copper_module", usage: "normal", lengthM: 3},
 		}
 	case "smb_stack":
 		devSpecs = []starterDeviceSpec{
@@ -192,7 +192,7 @@ func (s *StarterTemplateService) CreateProjectFromStarter(starterID string, req 
 			{srcHost: "BR-FW-01", srcPort: "10GE1/0/1", dstHost: "BR-CORE-01", dstPort: "10GE1/0/1", srcOptic: "10G-SFP+-SR (多模)", dstOptic: "10G-SFP+-SR (多模)", fiber: "LC-LC OM3多模双芯光纤", partCat: "optic_fiber", usage: "normal", lengthM: 2},
 			{srcHost: "BR-CORE-01", srcPort: "10GE1/0/2", dstHost: "BR-ACC-01", dstPort: "10GE1/0/1", srcOptic: "10G-SFP+-SR (多模)", dstOptic: "10G-SFP+-SR (多模)", fiber: "LC-LC OM3多模双芯光纤", partCat: "optic_fiber", usage: "normal", lengthM: 2},
 			{srcHost: "BR-CORE-01", srcPort: "10GE1/0/3", dstHost: "BR-ACC-02", dstPort: "10GE1/0/1", srcOptic: "10G-SFP+-SR (多模)", dstOptic: "10G-SFP+-SR (多模)", fiber: "LC-LC OM3多模双芯光纤", partCat: "optic_fiber", usage: "normal", lengthM: 2},
-			{srcHost: "BR-CORE-01", srcPort: "10GE1/0/4", dstHost: "BR-SRV-01", dstPort: "port1", srcOptic: "10G-SFP+-SR (多模)", dstOptic: "10G-SFP+-SR (多模)", fiber: "LC-LC OM3多模双芯光纤", partCat: "optic_fiber", usage: "normal", lengthM: 3},
+			{srcHost: "BR-CORE-01", srcPort: "GE1/0/1", dstHost: "BR-SRV-01", dstPort: "port1", fiber: "Cat6非屏蔽网线", partCat: "rj45_cable", usage: "normal", lengthM: 3},
 		}
 	}
 

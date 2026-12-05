@@ -1,7 +1,9 @@
 package database_test
 
 import (
+	"fmt"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"lingtopo/internal/database"
@@ -121,5 +123,81 @@ func TestSeedBuiltinHuaweiSwitchesAndCards(t *testing.T) {
 		if _, err := service.ExpandPortGroups(c.PortGroups, "1"); err != nil {
 			t.Errorf("linecard %s (%s) ExpandPortGroups failed: %v", c.ID, c.CardModel, err)
 		}
+	}
+}
+
+func TestSeedBuiltinGenericServersLANAndManagement(t *testing.T) {
+	db, err := database.OpenGlobalDB(filepath.Join(t.TempDir(), "global.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	svc := service.NewDeviceCenterService(db)
+	cases := []struct {
+		id, model string
+		height    int
+	}{
+		{"builtin_srv_1u_port1_9", "1U通用机架服务器 (port1-9)", 1},
+		{"builtin_srv_2u_port1_9", "2U通用机架服务器 (port1-9)", 2},
+	}
+	check := func(t *testing.T) {
+		t.Helper()
+		for _, tc := range cases {
+			t.Run(tc.id, func(t *testing.T) {
+				tpl, err := svc.GetTemplate(tc.id)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if tpl.ID != tc.id || tpl.Model != tc.model || tpl.UHeight != tc.height {
+					t.Errorf("template identity changed: id=%q model=%q height=%d", tpl.ID, tpl.Model, tpl.UHeight)
+				}
+				if len(tpl.PortGroups) != 2 || tpl.TotalPorts != 10 {
+					t.Fatalf("want LAN group plus independent meth (10 ports), got %d groups and %d ports", len(tpl.PortGroups), tpl.TotalPorts)
+				}
+				mgmt := tpl.PortGroups[1]
+				if mgmt.Prefix != "meth" || mgmt.Count != 1 || !mgmt.NoIndex {
+					t.Errorf("meth must be one exact unnumbered port: %+v", mgmt)
+				}
+				for _, text := range []string{tpl.DisplayName, tpl.Remark} {
+					if !strings.Contains(text, "LAN") || !strings.Contains(text, "meth") {
+						t.Errorf("display/remark must describe LAN and independent meth: %q", text)
+					}
+				}
+				ports, err := service.ExpandPortGroups(tpl.PortGroups, "")
+				if err != nil {
+					t.Fatal(err)
+				}
+				if len(ports) != 10 {
+					t.Fatalf("want exactly port1..port9 plus meth, got %d ports", len(ports))
+				}
+				for i, port := range ports {
+					name, spec, role := fmt.Sprintf("port%d", i+1), "ETH_RJ45_1G", "service"
+					if i == 9 {
+						name, spec, role = "meth", "MGMT_ETH_RJ45", "mgmt"
+					}
+					if port.PortName != name || port.PortIndex != i+1 || port.InterfaceSpecCode != spec || port.PortRole != role {
+						t.Errorf("port %d identity/role mismatch: %+v", i+1, port)
+					}
+					if port.Connector != "RJ45" || port.PortRate != "1G" || len(port.SupportedRates) != 1 || port.SupportedRates[0] != "1G" {
+						t.Errorf("port %s must be 1G RJ45 without optical capabilities: %+v", name, port)
+					}
+				}
+			})
+		}
+	}
+	t.Run("initial", check)
+
+	// Simulate historical seed rows only in this test's temporary database.
+	legacyGroups := `[{"group_name":"legacy optical ports","interface_spec_code":"OPTIC_SFP_PLUS_10G","connector":"SFP+","default_rate":"10G","supported_rates":["1G","2.5G","10G"],"prefix":"port","start_index":1,"count":9,"port_role":"service"}]`
+	for _, tc := range cases {
+		if _, err := db.Exec(`UPDATE device_templates SET port_groups_json=?, display_name='legacy', remark='legacy' WHERE id=?`, legacyGroups, tc.id); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, phase := range []string{"reseed", "idempotent"} {
+		if err := database.SeedBuiltinData(db); err != nil {
+			t.Fatal(err)
+		}
+		t.Run(phase, check)
 	}
 }

@@ -230,11 +230,39 @@ func TestEndToEndMultiProjectTopologyAndLLD(t *testing.T) {
 	env := setupTestServer(t, 10*1024*1024)
 	defer env.cleanup()
 
-	// 1. Verify builtin S6730-H48X6C-TV2 & Generic Server port1-9 templates
+	// 1. Verify builtin templates, including generic servers' nine LAN ports and independent meth.
 	var tpls []model.DeviceTemplate
 	env.doJSON(http.MethodGet, "/api/v1/device-center/templates", nil, &tpls)
 	if len(tpls) < 10 {
 		t.Fatalf("expected >=10 builtin templates, got %d", len(tpls))
+	}
+	for _, id := range []string{"builtin_srv_1u_port1_9", "builtin_srv_2u_port1_9"} {
+		var tpl *model.DeviceTemplate
+		for i := range tpls {
+			if tpls[i].ID == id {
+				tpl = &tpls[i]
+				break
+			}
+		}
+		if tpl == nil {
+			t.Fatalf("builtin server template %s missing", id)
+		}
+		ports, err := service.ExpandPortGroups(tpl.PortGroups, "")
+		if err != nil {
+			t.Fatalf("expand %s ports: %v", id, err)
+		}
+		if tpl.TotalPorts != 10 || len(ports) != 10 {
+			t.Fatalf("%s must have nine LAN ports plus independent meth, got total=%d expanded=%d", id, tpl.TotalPorts, len(ports))
+		}
+		for i, port := range ports {
+			name, spec, role := fmt.Sprintf("port%d", i+1), "ETH_RJ45_1G", "service"
+			if i == 9 {
+				name, spec, role = "meth", "MGMT_ETH_RJ45", "mgmt"
+			}
+			if port.PortName != name || port.PortIndex != i+1 || port.InterfaceSpecCode != spec || port.PortRole != role || port.Connector != "RJ45" || port.PortRate != "1G" {
+				t.Fatalf("%s port %d must be %s (1G RJ45, %s), got %+v", id, i+1, name, role, port)
+			}
+		}
 	}
 
 	// 2. Create two isolated projects: Project A and Project B
@@ -341,11 +369,26 @@ func TestEndToEndMultiProjectTopologyAndLLD(t *testing.T) {
 		"canvas_y":    120,
 	}, &core2)
 
-	// Add 2U Server (default port1~port9) in same cabinet A01 U20 (occupies U20-U21)
+	// Use an explicit SFP+ server fixture for DAC audits; generic servers have RJ45 LAN ports.
+	var dacServerTpl model.DeviceTemplate
+	if code := env.doJSON(http.MethodPost, "/api/v1/device-center/templates", map[string]any{
+		"vendor":       "Generic",
+		"category":     "Server",
+		"form_factor":  "fixed",
+		"model":        "Audit-DAC-2U-9SFPPlus",
+		"display_name": "DAC审计专用2U服务器 (9×10GE SFP+)",
+		"u_height":     2,
+		"port_groups": []map[string]any{
+			{"interface_spec_code": "OPTIC_SFP_PLUS_10G", "prefix": "port", "start_index": 1, "count": 9},
+		},
+	}, &dacServerTpl); code != http.StatusOK || dacServerTpl.TotalPorts != 9 {
+		t.Fatalf("expected custom DAC server with nine SFP+ ports, got code=%d template=%+v", code, dacServerTpl)
+	}
+	// Add the 2U DAC server in A01 U20 (occupies U20-U21).
 	u20 := 20
 	env.doJSON(http.MethodPost, fmt.Sprintf("/api/v1/projects/%s/devices", projA.ID), map[string]any{
 		"hostname":    "App-Server-01",
-		"template_id": "builtin_srv_2u_port1_9",
+		"template_id": dacServerTpl.ID,
 		"role":        "业务服务器",
 		"region":      "生产核心区",
 		"room":        "3F-A机房",
@@ -356,7 +399,7 @@ func TestEndToEndMultiProjectTopologyAndLLD(t *testing.T) {
 		"canvas_y":    300,
 	}, &srv1)
 	if srv1.TotalPorts != 9 || srv1.URangeText != "U20-U21" {
-		t.Fatalf("expected 2U server with 9 ports and U20-U21, got ports=%d u=%s", srv1.TotalPorts, srv1.URangeText)
+		t.Fatalf("expected custom 2U DAC server with 9 ports and U20-U21, got ports=%d u=%s", srv1.TotalPorts, srv1.URangeText)
 	}
 
 	// (b) Add Modular Chassis Switch -> must block canvas placement until linecards are configured!
@@ -417,9 +460,15 @@ func TestEndToEndMultiProjectTopologyAndLLD(t *testing.T) {
 		return ""
 	}
 
-	// Verify Server ports are port1..port9
-	_ = findPort(srv1Ifs, "port1")
-	_ = findPort(srv1Ifs, "port9")
+	// Verify the DAC fixture has nine 10G SFP+ service ports, port1..port9.
+	if len(srv1Ifs) != 9 {
+		t.Fatalf("expected nine DAC server interfaces, got %d", len(srv1Ifs))
+	}
+	for i, port := range srv1Ifs {
+		if port.PortName != fmt.Sprintf("port%d", i+1) || port.Connector != "SFP+" || port.PortRate != "10G" || port.PortRole != "service" {
+			t.Fatalf("unexpected DAC server interface %d: %+v", i+1, port)
+		}
+	}
 
 	// Switch S6730 QSFP28 port from default 40G to 100G!
 	c1Port100G1 := findPort(core1Ifs, "100GE1/0/1")

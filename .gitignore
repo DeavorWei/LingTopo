@@ -17,3 +17,4 @@ web/tsconfig.tsbuildinfo
 .DS_Store
 Thumbs.db
 .dsh
+.dsh-work

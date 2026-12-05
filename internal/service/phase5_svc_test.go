@@ -304,7 +304,7 @@ func TestPhase5_Exports_A5_A6_A9_A10_A11_A12(t *testing.T) {
 		t.Fatalf("expected Sheet 3 col AA to hold CAB-0001, got row1=%v", s3Rows[1])
 	}
 
-	// Standalone A5 Port Allocation & A12 Cable Labels (smb_stack built-in templates total 137 ports, 8 used by 4 links)
+	// Standalone A5 Port Allocation & A12 Cable Labels (smb_stack built-in templates total 138 ports (including independent meth), 8 used by 4 links)
 	paBytes, _, err := lldSvc.ExportPortAllocationXLSX(proj.ID)
 	if err != nil {
 		t.Fatal(err)
@@ -313,7 +313,7 @@ func TestPhase5_Exports_A5_A6_A9_A10_A11_A12(t *testing.T) {
 	paRows, _ := paWB.GetRows("全量端口分配表")
 	paHeader, _ := paWB.GetCellValue("全量端口分配表", "A1")
 	_ = paWB.Close()
-	const wantSMBPorts = 137
+	const wantSMBPorts = 138
 	if len(paRows) != wantSMBPorts+2 {
 		t.Fatalf("expected %d port allocation rows (+2 headers), got %d", wantSMBPorts+2, len(paRows))
 	}
@@ -331,7 +331,7 @@ func TestPhase5_Exports_A5_A6_A9_A10_A11_A12(t *testing.T) {
 	if usedCnt != 8 || idleCnt != wantSMBPorts-8 {
 		t.Fatalf("unexpected port status counts: used=%d idle=%d (want 8 / %d)", usedCnt, idleCnt, wantSMBPorts-8)
 	}
-	if !strings.Contains(paHeader, "总端口 137 / 已用 8 / 空闲 129") {
+	if !strings.Contains(paHeader, "总端口 138 / 已用 8 / 空闲 130") {
 		t.Fatalf("unexpected Sheet 9 A1 summary header: %q", paHeader)
 	}
 
