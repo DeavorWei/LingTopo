@@ -1903,12 +1903,11 @@ const activeCanvasLayout = computed(
 const layoutBaseline = ref('')
 const layoutBaselineId = ref('')
 function canvasViewFingerprint(): string {
-  void viewportTick.value
+  // Navigation is persisted separately and does not change the saved layout.
   return JSON.stringify({
     devices: store.devices.map((device) => [device.id, device.on_canvas, device.canvas_x, device.canvas_y, device.canvas_color]).sort((a, b) => String(a[0]).localeCompare(String(b[0]))),
     annotations: store.annotations.map(({ created_at, updated_at, ...annotation }) => annotation),
-    prefs: serializeCanvasPrefsPayload(),
-    viewport: getCurrentViewportSnapshot()
+    prefs: serializeCanvasPrefsPayload()
   })
 }
 const canvasViewDirty = computed(() => Boolean(activeCanvasLayout.value && layoutBaselineId.value === activeCanvasLayout.value.id && layoutBaseline.value && canvasViewFingerprint() !== layoutBaseline.value))
@@ -1924,7 +1923,7 @@ function protectCanvasViewSwitch(action: () => void) {
   if (!canvasViewDirty.value || !active) { action(); return }
   dialog.warning({
     title: '当前视图有未保存更改',
-    content: '当前布局、筛选、标注或视角尚未更新到命名视图。可以先保存当前视图再切换，或直接切换；关闭对话框可取消。',
+    content: '当前布局、筛选或标注尚未更新到命名视图。可以先保存当前视图再切换，或直接切换；关闭对话框可取消。',
     positiveText: '先保存并切换',
     negativeText: '直接切换',
     onPositiveClick: async () => {
@@ -3266,6 +3265,16 @@ function applyGraphThemeAndGrid() {
   }
 }
 
+function syncGraphSize() {
+  if (!props.active || !graph || !wrapperRef.value) return
+  // X6 fixes its stage dimensions inline; measure the available layout instead.
+  const width = wrapperRef.value.clientWidth
+  const height = wrapperRef.value.clientHeight
+  if (width <= 0 || height <= 0) return
+  graph.resize(width, height)
+  viewportTick.value++
+}
+
 function initGraph() {
   if (!containerRef.value) return
   const th = themeColors.value
@@ -3649,15 +3658,9 @@ function initGraph() {
     }
   })
 
-  resizeObserver = new ResizeObserver(() => {
-    if (!props.active || !graph || !containerRef.value) return
-    const cw = containerRef.value.clientWidth
-    const ch = containerRef.value.clientHeight
-    if (cw <= 0 || ch <= 0) return
-    graph.resize(cw, ch)
-    viewportTick.value++
-  })
-  resizeObserver.observe(containerRef.value)
+  syncGraphSize()
+  resizeObserver = new ResizeObserver(syncGraphSize)
+  if (wrapperRef.value) resizeObserver.observe(wrapperRef.value)
 
   const initialOnCanvasCount = store.devices.filter((d) => d.on_canvas).length
   if (!props.active) {
@@ -6945,9 +6948,10 @@ function zoomBy(delta: number) {
 }
 
 function fitView() {
-  if (!graph || canvasDevicesCount.value === 0) return
+  if (!graph) return
   flushPendingGraphBuild()
-  graph.zoomToFit({ padding: 56, maxScale: 1.2 })
+  const viewBox = canvasContentViewBox()
+  if (viewBox) graph.zoomToRect(viewBox, { padding: 56, maxScale: 1.2 })
 }
 
 function editSingleFromBundle(lnk: ProjectLink) {
@@ -6978,7 +6982,7 @@ function addMoreLinksBetweenPair() {
 
 // X6's default content bbox covers cell geometry, not external labels/chips.
 // Keep its edge/frame/annotation bounds and extend only visible device nodes.
-function canvasExportViewBox() {
+function canvasContentViewBox() {
   if (!graph) return undefined
   let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity
   for (const cell of graph.getCells()) {
@@ -7042,7 +7046,7 @@ async function exportSVGString(): Promise<string> {
             resolve(svgStr || '')
           }
         },
-        { preserveDimensions: true, copyStyles: false, viewBox: canvasExportViewBox(), beforeSerialize: normalizeCanvasExportSVG }
+        { preserveDimensions: true, copyStyles: false, viewBox: canvasContentViewBox(), beforeSerialize: normalizeCanvasExportSVG }
       )
     } catch {
       if (!settled) {
@@ -7087,7 +7091,7 @@ async function exportPNGDataURL(scale = 2): Promise<string> {
         },
         {
           padding: 64,
-          viewBox: canvasExportViewBox(),
+          viewBox: canvasContentViewBox(),
           beforeSerialize: normalizeCanvasExportSVG,
           backgroundColor: themeColors.value.isDark ? themeColors.value.bg : '#ffffff',
           ratio: String(scale),
@@ -7335,13 +7339,7 @@ watch(
     }
     if (!wasActive && isActive) {
       await nextTick()
-      if (graph && containerRef.value) {
-        const cw = containerRef.value.clientWidth
-        const ch = containerRef.value.clientHeight
-        if (cw > 0 && ch > 0) {
-          graph.resize(cw, ch)
-        }
-      }
+      syncGraphSize()
       if (dirtyGraphSync) {
         dirtyGraphSync = false
         syncGraphIfNeeded()
@@ -7568,6 +7566,8 @@ onBeforeUnmount(() => {
 .canvas-tag-chip span { font-size: 11px; opacity: .8; }
 .canvas-wrapper {
   flex: 1;
+  min-width: 0;
+  min-height: 0;
   position: relative;
   overflow: hidden;
   display: flex;
@@ -7617,6 +7617,8 @@ onBeforeUnmount(() => {
 }
 .x6-stage {
   flex: 1;
+  min-width: 0;
+  min-height: 0;
   width: 100%;
   height: 100%;
 }

@@ -191,7 +191,7 @@ vi.mock('@antv/x6', async (original) => {
     translate = vi.fn(() => ({ tx: 0, ty: 0 }))
     zoom = vi.fn(() => 1)
     zoomTo = vi.fn()
-    zoomToFit = vi.fn()
+    zoomToRect = vi.fn()
     getContentBBox = vi.fn(() => {
       const boxes = [...this.nodesById.values()].map((node) => node.getBBox())
       const x = Math.min(...boxes.map((box) => box.x))

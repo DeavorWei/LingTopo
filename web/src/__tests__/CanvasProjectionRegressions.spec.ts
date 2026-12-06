@@ -90,6 +90,7 @@ function roomLinks() {
 }
 
 const mounted: VueWrapper[] = []
+const resizeObservers: { callback: ResizeObserverCallback; targets: Set<Element>; disconnect: ReturnType<typeof vi.fn> }[] = []
 let restoreSvgGeometry: (() => void) | undefined
 
 async function setup(devices = roomDevices(), links = roomLinks(), savedPrefs: Record<string, unknown> = {}, projectId = 'projection-A') {
@@ -177,7 +178,14 @@ beforeEach(() => {
   localStorage.clear()
   setAuthSession({ enabled: false, authenticated: false })
   graphs.length = 0
-  vi.stubGlobal('ResizeObserver', class { observe() {} disconnect() {} unobserve() {} })
+  resizeObservers.length = 0
+  vi.stubGlobal('ResizeObserver', class {
+    targets = new Set<Element>()
+    disconnect = vi.fn(() => this.targets.clear())
+    constructor(public callback: ResizeObserverCallback) { resizeObservers.push(this) }
+    observe(target: Element) { this.targets.add(target) }
+    unobserve(target: Element) { this.targets.delete(target) }
+  })
   // X6 textWrap needs Canvas2D.measureText; happy-dom has no raster context.
   vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockImplementation((() => ({
     font: '', measureText: (text: string) => ({ width: Array.from(text).length * 7 })
@@ -256,6 +264,118 @@ async function reactivate(fixture: Fixture) {
   fixture.state.flushPendingGraphBuild()
   await flushPromises()
 }
+
+describe('TopologyCanvas viewport navigation regressions with real X6', () => {
+  it('keeps a saved view clean when panning, zooming or fitting while still saving its viewport', async () => {
+    const f = await setup()
+    f.store.canvasLayouts = [{ id: 'saved', name: 'Saved', description: '', device_count: 7, created_at: '', updated_at: '' }]
+    f.store.activeCanvasLayoutId = 'saved'
+    f.state.setCanvasViewBaseline()
+    const before = physicalSnapshot(f)
+    expect(f.state.canvasViewDirty).toBe(false)
+
+    f.graph.translate(340, -180)
+    expect(f.state.canvasViewDirty).toBe(false)
+    f.graph.zoom(0.7, { absolute: true })
+    expect(f.state.canvasViewDirty).toBe(false)
+    f.state.fitView()
+    expect(f.state.canvasViewDirty).toBe(false)
+    await f.state.flushPendingSaves()
+    expect(api.saveCanvasViewport).toHaveBeenLastCalledWith('projection-A', f.state.getCurrentViewportSnapshot())
+    expectPhysicalUnchanged(f, before)
+    await f.state.switchToRealtimeView()
+    expect(api.clearActiveCanvasLayout).toHaveBeenCalledWith('projection-A')
+
+    f.store.activeCanvasLayoutId = 'saved'
+    f.state.setCanvasViewBaseline()
+    f.store.devices[0]!.canvas_x += 20
+    expect(f.state.canvasViewDirty).toBe(true)
+    f.state.setCanvasViewBaseline()
+    f.state.prefs.filter.keyword = 'a1'
+    expect(f.state.canvasViewDirty).toBe(true)
+  })
+
+  it('fits only filtered visible content, excluding hidden geometry, history and transfer previews', async () => {
+    const f = await setup([makeDevice('focus', 8000, 4000), makeDevice('excluded', -20000, -10000)], [], { showRoomFrames: false })
+    f.state.prefs.filter.enabled = true
+    f.state.prefs.filter.keyword = 'focus'
+    await flushPromises()
+    expect(f.graph.getCellById('excluded')).toBeNull()
+    expect(f.graph.getCellById('__canvas_view_history__')).toBeTruthy()
+    f.graph.addNode({ id: 'hidden-geometry', x: -30000, y: -30000, width: 100, height: 100, visible: false })
+    f.graph.addNode({ id: 'transfer-preview', x: -40000, y: -40000, width: 100, height: 100, data: { isTransferGhost: true } })
+    const before = physicalSnapshot(f)
+    f.state.fitView()
+    expect(f.graph.zoom()).toBeCloseTo(1.2)
+    const node = deviceNode(f.graph, 'focus')
+    const position = node.getPosition(), size = node.getSize()
+    const center = f.graph.localToGraph({ x: position.x + size.width / 2, y: position.y + size.height / 2 })
+    expect(Math.abs(center.x - 480)).toBeLessThan(80)
+    expect(Math.abs(center.y - 320)).toBeLessThan(80)
+    expect(physicalSnapshot(f)).toEqual(before)
+    expectNoPhysicalWrites()
+  })
+
+  it('preserves the viewport when filtering leaves no visible content', async () => {
+    const f = await setup([makeDevice('focus', 8000, 4000)], [], { showRoomFrames: false })
+    f.state.prefs.filter.enabled = true
+    f.state.prefs.filter.keyword = 'no-match'
+    await flushPromises()
+    f.graph.zoom(0.7, { absolute: true })
+    f.graph.translate(123, 456)
+    f.state.fitView()
+    expect(f.graph.zoom()).toBeCloseTo(0.7)
+    expect(f.graph.translate()).toEqual({ tx: 123, ty: 456 })
+    expectNoPhysicalWrites()
+  })
+
+  it('resizes from the available wrapper on enlargement, shrink and reactivation without moving content', async () => {
+    const f = await setup()
+    const wrapper = f.canvas.find('.canvas-wrapper').element as HTMLElement
+    const stage = f.canvas.find('.x6-stage').element as HTMLElement
+    let width = 1440, height = 900
+    Object.defineProperties(wrapper, { clientWidth: { get: () => width }, clientHeight: { get: () => height } })
+    // X6 writes fixed inline dimensions to its stage; the wrapper follows layout.
+    Object.defineProperties(stage, {
+      clientWidth: { get: () => parseFloat(stage.style.width) },
+      clientHeight: { get: () => parseFloat(stage.style.height) }
+    })
+    const observer = resizeObservers.find((observer) => observer.targets.has(wrapper) || observer.targets.has(stage))!
+    const notify = () => observer.callback([], observer as unknown as ResizeObserver)
+    const before = physicalSnapshot(f)
+    f.graph.zoom(0.75, { absolute: true })
+    f.graph.translate(120, -80)
+    const undoable = f.graph.canUndo()
+    notify()
+    expect(f.graph.options.width).toBe(1440)
+    expect(f.graph.options.height).toBe(900)
+    expect(observer.targets.has(wrapper)).toBe(true)
+    width = 720; height = 480
+    notify()
+    expect(f.graph.options.width).toBe(720)
+    expect(f.graph.options.height).toBe(480)
+    width = 0; height = 0
+    notify()
+    expect(f.graph.options.width).toBe(720)
+    expect(f.graph.options.height).toBe(480)
+
+    f.active.value = false
+    await flushPromises()
+    width = 1600; height = 1000
+    notify()
+    expect(f.graph.options.width).toBe(720)
+    await reactivate(f)
+    expect(f.graph.options.width).toBe(1600)
+    expect(f.graph.options.height).toBe(1000)
+    expect(f.graph.zoom()).toBeCloseTo(0.75)
+    expect(f.graph.translate()).toEqual({ tx: 120, ty: -80 })
+    expect(f.graph.canUndo()).toBe(undoable)
+    expectPhysicalUnchanged(f, before)
+    f.wrapper.unmount()
+    expect(observer.disconnect).toHaveBeenCalledOnce()
+    mounted.splice(mounted.indexOf(f.wrapper), 1)
+  })
+})
 
 describe('TopologyCanvas projection regressions with real X6 History', () => {
   it('F10 reveals a search hit through both collapsed room and region in one undoable view change', async () => {

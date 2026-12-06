@@ -182,7 +182,7 @@ vi.mock('@antv/x6', async (original) => {
     translate = vi.fn(() => ({ tx: 0, ty: 0 }))
     zoom = vi.fn(() => 1)
     zoomTo = vi.fn()
-    zoomToFit = vi.fn()
+    zoomToRect = vi.fn()
     clientToLocal = vi.fn(({ x, y }: { x: number; y: number }) => ({ x, y }))
     localToGraph = vi.fn((x: number, y: number) => ({ x, y }))
     centerPoint = vi.fn()
@@ -661,10 +661,10 @@ describe('TopologyCanvas.vue keep-alive & lifecycle guards', () => {
     expect(mockGraphInstances.length).toBe(1)
     const graph = mockGraphInstances[0]
 
-    // Set non-zero clientWidth/clientHeight on the stage div
-    const stageEl = wrapper.find('.x6-stage').element as HTMLElement
-    Object.defineProperty(stageEl, 'clientWidth', { configurable: true, value: 1000 })
-    Object.defineProperty(stageEl, 'clientHeight', { configurable: true, value: 600 })
+    // The available wrapper follows layout even when X6 fixes the stage size.
+    const wrapperEl = wrapper.find('.canvas-wrapper').element as HTMLElement
+    Object.defineProperty(wrapperEl, 'clientWidth', { configurable: true, value: 1000 })
+    Object.defineProperty(wrapperEl, 'clientHeight', { configurable: true, value: 600 })
 
     // Simulate node move (queues pendingPositions with 300ms debounce)
     const mockNode = {
@@ -709,7 +709,7 @@ describe('TopologyCanvas.vue keep-alive & lifecycle guards', () => {
     canvasRef.value.prepareOffscreenCapture(1440, 900)
     expect(graph.resetCells).toHaveBeenCalledTimes(1)
     expect(graph.resize).toHaveBeenCalledWith(1440, 900)
-    expect(graph.zoomToFit).toHaveBeenCalled()
+    expect(graph.zoomToRect).toHaveBeenCalled()
 
     // Switch back to active: true -> false -> mutating -> true triggers deferred sync cleanly
     graph.resetCells.mockClear()
