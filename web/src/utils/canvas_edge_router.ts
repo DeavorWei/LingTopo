@@ -1,0 +1,466 @@
+import { Registry, type Edge, type EdgeView, type Graph, type Node } from '@antv/x6'
+import { normalizeCanvasEdgeRoutingPrefs, type CanvasEdgeRoutingPrefs } from './canvas_theme'
+
+export interface RoutingPoint { x: number; y: number }
+export interface RoutingObstacle { id?: string; x: number; y: number; width: number; height: number }
+export interface RoutingFrame extends RoutingObstacle { id: string }
+export interface RoutingNode extends RoutingFrame { frameId?: string; bottomExtra?: number }
+export interface RoutingEdge {
+  id: string
+  sourceId: string
+  targetId: string
+  sourcePortName?: string
+  targetPortName?: string
+  linkUsage?: string
+}
+export type PortDirection = 'top' | 'right' | 'bottom' | 'left'
+export interface DirectionalPort extends RoutingPoint {
+  portId: string
+  direction: PortDirection
+  edgeId: string
+  terminal: 'source' | 'target'
+}
+export interface AllocatedEdgePorts { source: DirectionalPort; target: DirectionalPort }
+export interface DirectionalPortAllocation {
+  edges: Map<string, AllocatedEdgePorts>
+  portsByNode: Map<string, DirectionalPort[]>
+}
+
+const center = (rect: RoutingObstacle): RoutingPoint => ({ x: rect.x + rect.width / 2, y: rect.y + rect.height / 2 })
+const opposite: Record<PortDirection, PortDirection> = { top: 'bottom', bottom: 'top', left: 'right', right: 'left' }
+const SIDES: PortDirection[] = ['top', 'right', 'bottom', 'left']
+const PORT_PREFIX = 'auto_route_'
+const EPSILON = 1e-6
+const copyPoints = (points: readonly RoutingPoint[]): RoutingPoint[] => points.map(({ x, y }) => ({ x, y }))
+const finitePoint = (p: RoutingPoint): boolean => Number.isFinite(p.x) && Number.isFinite(p.y)
+const distance = (a: RoutingPoint, b: RoutingPoint): number => Math.hypot(b.x - a.x, b.y - a.y)
+const same = (a: RoutingPoint, b: RoutingPoint): boolean => Math.abs(a.x - b.x) < EPSILON && Math.abs(a.y - b.y) < EPSILON
+const horizontal = (a: RoutingPoint, b: RoutingPoint): boolean => Math.abs(a.y - b.y) < EPSILON
+
+/** Four-side ports use room axes across rooms and peer order for comb fan-out. */
+export function allocateDirectionalPorts(
+  nodes: readonly RoutingNode[], edges: readonly RoutingEdge[], frames: readonly RoutingFrame[] = []
+): DirectionalPortAllocation {
+  const byNode = new Map(nodes.map((node) => [node.id, node]))
+  const byFrame = new Map(frames.map((frame) => [frame.id, frame]))
+  const result: DirectionalPortAllocation = { edges: new Map(), portsByNode: new Map() }
+  type Candidate = { node: RoutingNode; peer: RoutingNode; portName: string; port: DirectionalPort }
+  const candidates = new Map<string, Map<PortDirection, Candidate[]>>()
+  const add = (node: RoutingNode, peer: RoutingNode, portName: string, port: DirectionalPort) => {
+    let sides = candidates.get(node.id)
+    if (!sides) { sides = new Map(); candidates.set(node.id, sides) }
+    const group = sides.get(port.direction) || []
+    group.push({ node, peer, portName, port }); sides.set(port.direction, group)
+  }
+  for (const edge of edges) {
+    const source = byNode.get(edge.sourceId), target = byNode.get(edge.targetId)
+    if (!source || !target) continue
+    const a = center(source), b = center(target)
+    let direction: PortDirection
+    const usage = (edge.linkUsage || '').toLowerCase().replace(/_/g, '-')
+    if (['peer-link', 'dad', 'stack-link'].includes(usage) && Math.abs(a.y - b.y) < 60) {
+      direction = b.x >= a.x ? 'right' : 'left'
+    } else if (source.frameId && target.frameId && source.frameId !== target.frameId) {
+      const fa = center(byFrame.get(source.frameId) || source), fb = center(byFrame.get(target.frameId) || target)
+      direction = Math.abs(fb.x - fa.x) >= Math.abs(fb.y - fa.y) * 0.85
+        ? (fb.x >= fa.x ? 'right' : 'left') : (fb.y >= fa.y ? 'bottom' : 'top')
+    } else {
+      direction = Math.abs(b.y - a.y) >= 48 ? (b.y >= a.y ? 'bottom' : 'top') : (b.x >= a.x ? 'right' : 'left')
+    }
+    const sourcePort: DirectionalPort = { portId: PORT_PREFIX + encodeURIComponent(edge.id) + '_s', edgeId: edge.id, terminal: 'source', direction, x: 0, y: 0 }
+    const targetPort: DirectionalPort = { portId: PORT_PREFIX + encodeURIComponent(edge.id) + '_t', edgeId: edge.id, terminal: 'target', direction: opposite[direction], x: 0, y: 0 }
+    result.edges.set(edge.id, { source: sourcePort, target: targetPort })
+    add(source, target, edge.sourcePortName || '', sourcePort)
+    add(target, source, edge.targetPortName || '', targetPort)
+  }
+  for (const [nodeId, sides] of candidates) {
+    const ports: DirectionalPort[] = []
+    for (const side of SIDES) {
+      const group = sides.get(side) || []
+      const verticalSide = side === 'left' || side === 'right'
+      group.sort((a, b) => {
+        const pa = center(a.peer), pb = center(b.peer)
+        return (verticalSide ? pa.y - pb.y || pa.x - pb.x : pa.x - pb.x || pa.y - pb.y)
+          || a.portName.localeCompare(b.portName, undefined, { numeric: true }) || a.port.edgeId.localeCompare(b.port.edgeId)
+      })
+      group.forEach(({ node, port }, index) => {
+        const t = group.length === 1 ? 0.5 : 0.18 + 0.64 * index / (group.length - 1)
+        port.x = side === 'left' ? 0 : side === 'right' ? node.width : node.width * t
+        port.y = side === 'top' ? 0 : side === 'bottom' ? node.height + Math.max(0, node.bottomExtra || 0) + 6 : node.height * t
+        ports.push(port)
+      })
+    }
+    result.portsByNode.set(nodeId, ports)
+  }
+  return result
+}
+
+/** Install absolute invisible magnets, retaining the canvas's four manual editing ports. */
+export function installDirectionalPorts(node: Node, ports: readonly DirectionalPort[], options: { async?: boolean } = {}): void {
+  const current = node.getPropByPath<{ groups?: Record<string, unknown>; items?: ReturnType<Node['getPorts']> }>('ports') || {}
+  const groups = { ...current.groups }
+  for (const side of SIDES) {
+    groups['smart-' + side] = {
+      position: { name: 'absolute' }, attrs: { circle: { r: 0, magnet: true, stroke: 'none', fill: 'none' } }
+    }
+  }
+  const existing = (current.items || node.getPorts()).filter((port) => !port.id?.startsWith(PORT_PREFIX))
+  const items = [...existing, ...ports.map((port) => ({
+    id: port.portId, group: 'smart-' + port.direction, args: { x: port.x, y: port.y }
+  }))]
+  if (JSON.stringify(current.groups || {}) === JSON.stringify(groups) && JSON.stringify(current.items || []) === JSON.stringify(items)) return
+  // Each ports mutation rebuilds magnets and reroutes connected edges in X6. Apply
+  // groups and items atomically, and never touch unchanged ports during cache hits.
+  node.setPropByPath(['ports'], { ...current, groups, items }, { ...options, rewrite: true })
+}
+
+export interface RoutingConfigContext {
+  source?: RoutingNode
+  target?: RoutingNode
+  nodes?: readonly RoutingNode[]
+  frames?: readonly RoutingFrame[]
+  sourceDirection?: PortDirection
+  targetDirection?: PortDirection
+}
+export type EdgeRoutingConfig = Pick<Edge.Metadata, 'router' | 'connector'>
+
+/** X6 2.x expects a callable fallbackRouter, NOT the string 'orth'. */
+export function buildX6EdgeRoutingConfig(prefs: unknown, context: RoutingConfigContext = {}): EdgeRoutingConfig {
+  const normalized = normalizeCanvasEdgeRoutingPrefs(prefs)
+  const connector = normalized.connectorMode === 'rounded' ? { name: 'rounded', args: { radius: 8 } }
+    : normalized.connectorMode === 'jumpover' ? { name: 'jumpover', args: { type: 'arc', size: 6, radius: 4 } }
+      : { name: 'normal' }
+  if (normalized.routerMode === 'direct') return { router: { name: 'normal' }, connector }
+  if (normalized.routerMode === 'orth') return { router: { name: 'orth', args: { padding: 16 } }, connector }
+  // ELK is explicit: until its worker supplies vertices, preserve a safe orthogonal route.
+  if (normalized.routerMode === 'elk_orth') return { router: { name: 'orth', args: { padding: 16 } }, connector }
+  const terminalFrames = [context.source?.frameId, context.target?.frameId].filter((id): id is string => !!id)
+  const excludeNodes = normalized.avoidThirdPartyRooms ? terminalFrames : (context.frames || []).map((frame) => frame.id)
+  const maxBottom = Math.max(0, ...(context.nodes || [context.source, context.target]).map((node) => node?.bottomExtra || 0))
+  return {
+    router: {
+      name: 'manhattan',
+      args: {
+        step: 16, maxLoopCount: 800,
+        // Final grid snapping can turn off-grid comb-port terminal segments diagonal.
+        snapToGrid: false, precision: 8,
+        padding: { top: 16, right: 16, bottom: Math.max(16, maxBottom + 10), left: 16 },
+        excludeShapes: ['lingtopo-domain-frame', 'lingtopo-annotation'],
+        excludeNodes: [...new Set(excludeNodes)], excludeTerminals: ['source', 'target'],
+        ...(context.sourceDirection ? { startDirections: [context.sourceDirection] } : {}),
+        ...(context.targetDirection ? { endDirections: [context.targetDirection] } : {}),
+        fallbackRouter: Registry.Router.presets.orth
+      }
+    }, connector
+  }
+}
+
+/** Remove duplicates/straight intermediate points without snapping off-grid port coordinates. */
+export function simplifyRoutePoints(raw: readonly RoutingPoint[]): RoutingPoint[] {
+  const result: RoutingPoint[] = []
+  for (const p of raw) {
+    if (!finitePoint(p)) return []
+    if (result.length && same(result[result.length - 1]!, p)) continue
+    while (result.length >= 2) {
+      const a = result[result.length - 2]!, b = result[result.length - 1]!
+      if ((Math.abs(a.x - b.x) < EPSILON && Math.abs(b.x - p.x) < EPSILON && (b.y - a.y) * (p.y - b.y) >= 0)
+        || (horizontal(a, b) && horizontal(b, p) && (b.x - a.x) * (p.x - b.x) >= 0)) result.pop()
+      else break
+    }
+    result.push({ x: p.x, y: p.y })
+  }
+  return result
+}
+
+export function isOrthogonalRoute(points: readonly RoutingPoint[]): boolean {
+  return points.length >= 2 && points.every(finitePoint) && points.every((p, i) => i === 0 || horizontal(points[i - 1]!, p) || Math.abs(points[i - 1]!.x - p.x) < EPSILON)
+}
+
+/** Test complete segments, including any doglegs introduced near endpoints. */
+export function routeAvoidsObstacles(points: readonly RoutingPoint[], obstacles: readonly RoutingObstacle[], clearance = 0): boolean {
+  if (!isOrthogonalRoute(points)) return false
+  for (let i = 1; i < points.length; i++) {
+    const a = points[i - 1]!, b = points[i]!
+    for (const box of obstacles) {
+      const left = box.x - clearance, right = box.x + box.width + clearance
+      const top = box.y - clearance, bottom = box.y + box.height + clearance
+      if (horizontal(a, b)) {
+        if (a.y > top + EPSILON && a.y < bottom - EPSILON && Math.max(a.x, b.x) > left + EPSILON && Math.min(a.x, b.x) < right - EPSILON) return false
+      } else if (a.x > left + EPSILON && a.x < right - EPSILON && Math.max(a.y, b.y) > top + EPSILON && Math.min(a.y, b.y) < bottom - EPSILON) return false
+    }
+  }
+  return true
+}
+
+export interface RoutingPadding { top: number; right: number; bottom: number; left: number }
+export interface FastOrthogonalRouteOptions {
+  source: RoutingPoint
+  target: RoutingPoint
+  sourceDirection: PortDirection
+  targetDirection: PortDirection
+  /** Exclude source/target devices and every containing terminal frame before calling. */
+  obstacles?: readonly RoutingObstacle[]
+  padding?: number | RoutingPadding
+}
+
+/** Bounded, obstacle-validated corridor candidates; undefined requests native Manhattan. */
+export function buildFastOrthogonalRoute(options: FastOrthogonalRouteOptions): RoutingPoint[] | undefined {
+  const { source, target, sourceDirection, targetDirection } = options
+  if (!finitePoint(source) || !finitePoint(target) || same(source, target)) return undefined
+  const vectors: Record<PortDirection, RoutingPoint> = { top: { x: 0, y: -1 }, right: { x: 1, y: 0 }, bottom: { x: 0, y: 1 }, left: { x: -1, y: 0 } }
+  const sv = vectors[sourceDirection], tv = vectors[targetDirection]
+  if (!sv || !tv) return undefined
+  const rawPadding = options.padding ?? 16
+  const pad = (side: keyof RoutingPadding) => {
+    const value = typeof rawPadding === 'number' ? rawPadding : rawPadding[side]
+    return Number.isFinite(value) ? Math.max(0, value) : 16
+  }
+  const top = pad('top'), right = pad('right'), bottom = pad('bottom'), left = pad('left')
+  const obstacles: RoutingObstacle[] = []
+  for (const box of options.obstacles || []) {
+    if (![box.x, box.y, box.width, box.height].every(Number.isFinite) || box.width < 0 || box.height < 0) return undefined
+    obstacles.push({ x: box.x - left, y: box.y - top, width: box.width + left + right, height: box.height + top + bottom })
+  }
+  const a = { x: source.x + sv.x * 20, y: source.y + sv.y * 20 }
+  const b = { x: target.x + tv.x * 20, y: target.y + tv.y * 20 }
+  const midX = (a.x + b.x) / 2, midY = (a.y + b.y) / 2
+  const baseline = Math.abs(source.x - target.x) + Math.abs(source.y - target.y)
+  let best: RoutingPoint[] | undefined, bestScore = Infinity
+  const seen = new Set<string>()
+  const offer = (raw: readonly RoutingPoint[]) => {
+    const points = simplifyRoutePoints(raw)
+    if (!isOrthogonalRoute(points)) return
+    const key = JSON.stringify(points)
+    if (seen.has(key)) return
+    seen.add(key)
+    const first = points[1]!, last = points[points.length - 2]!
+    if ((first.x - source.x) * sv.x + (first.y - source.y) * sv.y < 20 - EPSILON
+      || (last.x - target.x) * tv.x + (last.y - target.y) * tv.y < 20 - EPSILON) return
+    const length = points.slice(1).reduce((sum, p, i) => sum + distance(points[i]!, p), 0)
+    if (length > baseline * 3 + 160) return
+    const score = length + (points.length - 2) * 12
+    if (score >= bestScore || !routeAvoidsObstacles(points, obstacles)) return
+    best = points; bestScore = score
+  }
+  offer([source, target])
+  offer([source, a, { x: a.x, y: b.y }, b, target])
+  offer([source, a, { x: b.x, y: a.y }, b, target])
+  offer([source, a, { x: midX, y: a.y }, { x: midX, y: b.y }, b, target])
+  offer([source, a, { x: a.x, y: midY }, { x: b.x, y: midY }, b, target])
+  if (best) return best
+  const xs = new Set([a.x, b.x]), ys = new Set([a.y, b.y])
+  for (const box of obstacles) { xs.add(box.x - 1); xs.add(box.x + box.width + 1); ys.add(box.y - 1); ys.add(box.y + box.height + 1) }
+  // At most 32 additional candidates regardless of graph size. Complex mazes use X6.
+  const channels = (values: Set<number>, center: number) => [...values].sort((x, y) => Math.abs(x - center) - Math.abs(y - center) || x - y).slice(0, 16)
+  for (const x of channels(xs, midX)) offer([source, a, { x, y: a.y }, { x, y: b.y }, b, target])
+  for (const y of channels(ys, midY)) offer([source, a, { x: a.x, y }, { x: b.x, y }, b, target])
+  return best
+}
+
+export interface RoutePath { id: string; points: readonly RoutingPoint[]; excludeObstacleIds?: readonly string[] }
+export interface SeparatedRoutePath extends Omit<RoutePath, 'points'> { points: RoutingPoint[] }
+export interface CorridorSeparationOptions { laneSpacing?: number; clearance?: number; maxLaneAttempts?: number }
+interface RouteSegment { route: number; index: number; horizontal: boolean; coordinate: number; min: number; max: number }
+
+function shiftedPath(points: readonly RoutingPoint[], offsets: readonly number[]): RoutingPoint[] {
+  const count = points.length - 1
+  if (count < 1) return copyPoints(points)
+  const lines = offsets.map((offset, i) => ({ horizontal: horizontal(points[i]!, points[i + 1]!), coordinate: (horizontal(points[i]!, points[i + 1]!) ? points[i]!.y : points[i]!.x) + offset }))
+  const first = points[0]!, last = points[count]!
+  const result: RoutingPoint[] = [{ ...first }]
+  const firstLine = lines[0]!, lastLine = lines[count - 1]!
+  if (offsets[0]) {
+    const next = points[1]!, stem = Math.min(20, distance(first, next) / 3)
+    const tip = firstLine.horizontal ? { x: first.x + Math.sign(next.x - first.x) * stem, y: first.y } : { x: first.x, y: first.y + Math.sign(next.y - first.y) * stem }
+    result.push(tip, firstLine.horizontal ? { x: tip.x, y: firstLine.coordinate } : { x: firstLine.coordinate, y: tip.y })
+  }
+  for (let i = 1; i < count; i++) {
+    const previous = lines[i - 1]!, current = lines[i]!
+    // Consecutive collinear segments are removed before calling this helper.
+    result.push(previous.horizontal ? { x: current.coordinate, y: previous.coordinate } : { x: previous.coordinate, y: current.coordinate })
+  }
+  if (offsets[count - 1]) {
+    const previous = points[count - 1]!, stem = Math.min(20, distance(previous, last) / 3)
+    const tip = lastLine.horizontal ? { x: last.x - Math.sign(last.x - previous.x) * stem, y: last.y } : { x: last.x, y: last.y - Math.sign(last.y - previous.y) * stem }
+    result.push(lastLine.horizontal ? { x: tip.x, y: lastLine.coordinate } : { x: lastLine.coordinate, y: tip.y }, tip)
+  }
+  result.push({ ...last })
+  return simplifyRoutePoints(result)
+}
+
+/**
+ * Group collinear segments with an O(M log M) interval sweep, then try 7px lanes.
+ * Geometry validation is deliberately conservative: no safe lane means no movement.
+ * Pass device total bounds + retained third-party frames, excluding each route's own
+ * terminal devices/frames via excludeObstacleIds. Only vertices (slice(1,-1)) go to X6.
+ */
+export function separateCorridorTracks(
+  paths: readonly RoutePath[], obstacles: readonly RoutingObstacle[] = [], options: CorridorSeparationOptions = {}
+): SeparatedRoutePath[] {
+  const spacing = Number.isFinite(options.laneSpacing) && (options.laneSpacing || 0) > 0 ? options.laneSpacing! : 7
+  const clearance = Number.isFinite(options.clearance) ? Math.max(0, options.clearance!) : 2
+  const attempts = Math.max(1, Math.min(64, Math.round(options.maxLaneAttempts || 16)))
+  const originals = paths.map((route) => simplifyRoutePoints(route.points))
+  const result = paths.map((route, i) => ({ ...route, points: copyPoints(originals[i]!) }))
+  const offsets = originals.map((points) => Array.from({ length: Math.max(0, points.length - 1) }, () => 0))
+  const groups = new Map<string, RouteSegment[]>()
+  originals.forEach((points, route) => {
+    if (!isOrthogonalRoute(points)) return
+    for (let index = 0; index < points.length - 1; index++) {
+      const a = points[index]!, b = points[index + 1]!, h = horizontal(a, b)
+      const coordinate = h ? a.y : a.x, min = Math.min(h ? a.x : a.y, h ? b.x : b.y), max = Math.max(h ? a.x : a.y, h ? b.x : b.y)
+      if (max - min < spacing * 2) continue
+      const key = (h ? 'h:' : 'v:') + Math.round(coordinate / EPSILON)
+      const segments = groups.get(key) || []
+      segments.push({ route, index, horizontal: h, coordinate, min, max }); groups.set(key, segments)
+    }
+  })
+  const process = (component: RouteSegment[]) => {
+    if (new Set(component.map((s) => s.route)).size < 2) return
+    const axis = component[0]!.horizontal ? 'x' : 'y', cross = axis === 'x' ? 'y' : 'x'
+    const first = originals[component[0]!.route]!, last = first[first.length - 1]!
+    const flow = first.length === 4 ? Math.sign(first[2]![axis] - first[1]![axis]) : 0, direction = Math.sign(last[cross] - first[0]![cross])
+    const laneDirection = (Math.abs(component[0]!.coordinate - first[0]![cross]) < Math.abs(last[cross] - component[0]!.coordinate) ? -1 : 1) * direction
+    const order = flow * laneDirection * direction
+    // Ordered Z-shaped combs need monotone lanes; alternating +/- lanes cross peers.
+    let comb = !!direction && component.every(({ route, index }) => {
+      const p = originals[route]!
+      return index === 1 && p.length === 4 && Math.abs(p[0]![cross] - first[0]![cross]) < EPSILON && Math.abs(p[3]![cross] - last[cross]) < EPSILON && Math.sign(p[2]![axis] - p[1]![axis]) === flow
+    })
+    if (comb) {
+      component.sort((a, b) => (originals[a.route]![0]![axis] - originals[b.route]![0]![axis]) * order)
+      comb = component.every((s, i) => !i || (originals[s.route]![3]![axis] - originals[component[i - 1]!.route]![3]![axis]) * order >= -EPSILON)
+    }
+    if (!comb) component.sort((a, b) => paths[a.route]!.id.localeCompare(paths[b.route]!.id) || a.index - b.index)
+    const placed: { offset: number; min: number; max: number; route: number }[] = []
+    for (const segment of component) {
+      const currentOffsets = offsets[segment.route]!, original = originals[segment.route]!
+      const excluded = new Set(paths[segment.route]!.excludeObstacleIds || [])
+      const blockers = obstacles.filter((obstacle) => !obstacle.id || !excluded.has(obstacle.id))
+      let accepted = false
+      for (let attempt = 0; attempt <= attempts; attempt++) {
+        const offset = comb ? (placed.length ? placed[placed.length - 1]!.offset - laneDirection * spacing : 0) - laneDirection * spacing * attempt
+          : attempt === 0 ? 0 : Math.ceil(attempt / 2) * spacing * (attempt % 2 ? 1 : -1)
+        if (comb && ((segment.coordinate + offset - first[0]![cross]) * direction < 20 - EPSILON || (last[cross] - segment.coordinate - offset) * direction < 20 - EPSILON)) continue
+        if (placed.some((p) => p.route !== segment.route && Math.min(p.max, segment.max) - Math.max(p.min, segment.min) > EPSILON && Math.abs(p.offset - offset) < spacing - EPSILON)) continue
+        const trial = currentOffsets.slice(); trial[segment.index] = offset
+        const candidate = shiftedPath(original, trial)
+        if (!routeAvoidsObstacles(candidate, blockers, clearance)) continue
+        currentOffsets[segment.index] = offset; result[segment.route]!.points = candidate
+        placed.push({ offset, min: segment.min, max: segment.max, route: segment.route }); accepted = true; break
+      }
+      if (!accepted) placed.push({ offset: currentOffsets[segment.index]!, min: segment.min, max: segment.max, route: segment.route })
+    }
+  }
+  for (const segments of groups.values()) {
+    segments.sort((a, b) => a.min - b.min || a.max - b.max)
+    let component: RouteSegment[] = [], end = -Infinity
+    for (const segment of segments) {
+      if (segment.min >= end - EPSILON) { process(component); component = []; end = -Infinity }
+      component.push(segment); end = Math.max(end, segment.max)
+    }
+    process(component)
+  }
+  return result
+}
+
+export interface RouteLabelPositions { source: Edge.LabelPositionObject; target: Edge.LabelPositionObject; aggregate: Edge.LabelPositionObject }
+/** Label distances are normalized along the complete polyline; text never rotates. */
+export function buildRouteLabelPositions(raw: readonly RoutingPoint[]): RouteLabelPositions {
+  const points = simplifyRoutePoints(raw)
+  const lengths = points.slice(1).map((point, index) => distance(points[index]!, point))
+  const total = lengths.reduce((sum, length) => sum + length, 0)
+  const position = (segment: number, absolute: number): Edge.LabelPositionObject => ({
+    distance: total > 0 ? absolute / total : 0.5,
+    offset: points[segment] && points[segment + 1] && horizontal(points[segment]!, points[segment + 1]!) ? { x: 0, y: -6 } : { x: 8, y: 0 },
+    angle: 0, options: { keepGradient: false, ensureLegibility: true }
+  })
+  if (!lengths.length) return { source: position(0, 0), target: position(0, 0), aggregate: position(0, 0) }
+  const last = lengths.length - 1
+  const sourceDistance = lengths[0]! > 20 ? 20 : lengths[0]! / 2
+  const targetDistance = lengths[last]! > 20 ? 20 : lengths[last]! / 2
+  let longest = lengths.length > 2 ? 1 : 0
+  const end = lengths.length > 2 ? last : lengths.length
+  for (let index = longest + 1; index < end; index++) if (lengths[index]! > lengths[longest]!) longest = index
+  const aggregateDistance = lengths.slice(0, longest).reduce((sum, length) => sum + length, 0) + lengths[longest]! / 2
+  return { source: position(0, sourceDistance), target: position(last, total - targetDistance), aggregate: position(longest, aggregateDistance) }
+}
+
+/** Read the rendered polyline after X6 has calculated the edge view. */
+export function captureX6RoutePath(view: EdgeView): RoutingPoint[] {
+  const source = view.sourcePoint || view.sourceAnchor, target = view.targetPoint || view.targetAnchor
+  if (!source || !target) return []
+  return simplifyRoutePoints([source, ...(view.routePoints || []), target])
+}
+
+export function collectAffectedRouteEdgeIds(edges: readonly RoutingEdge[], movedNodeIds: Iterable<string>): string[] {
+  const ids = new Set(movedNodeIds)
+  return edges.filter((edge) => ids.has(edge.sourceId) || ids.has(edge.targetId)).map((edge) => edge.id)
+}
+
+export function buildDragRoutingConfig(affectedEdgeCount: number): EdgeRoutingConfig {
+  return { router: affectedEdgeCount > 60 ? { name: 'normal' } : { name: 'orth', args: { padding: 12 } }, connector: { name: 'normal' } }
+}
+
+/** Degrade affected edges once per gesture. Restore callback recomputes/caches routes. */
+export function withDragRoutingDegradation(graph: Graph, affectedEdgeIds: Iterable<string>, recompute?: () => void): () => void {
+  const edges = [...new Set(affectedEdgeIds)].map((id) => graph.getCellById(id)).filter((cell): cell is Edge => !!cell?.isEdge())
+  const saved = edges.map((edge) => ({ edge, router: edge.getRouter(), connector: edge.getConnector() }))
+  const config = buildDragRoutingConfig(edges.length)
+  graph.batchUpdate('degrade-smart-routes', () => {
+    for (const edge of edges) { edge.setVertices([]); edge.setRouter(config.router!); edge.setConnector(config.connector!) }
+  })
+  let restored = false
+  return () => {
+    if (restored) return
+    restored = true
+    graph.batchUpdate('restore-smart-routes', () => {
+      for (const { edge, router, connector } of saved) {
+        if (graph.getCellById(edge.id) !== edge) continue
+        edge.setVertices([])
+        if (router) edge.setRouter(router); else edge.removeRouter()
+        if (connector) edge.setConnector(connector); else edge.removeConnector()
+      }
+      recompute?.()
+    })
+  }
+}
+
+export interface RouteCacheKeyInput {
+  nodes: readonly RoutingNode[]
+  edges?: readonly RoutingEdge[]
+  frames?: readonly RoutingFrame[]
+  prefs?: CanvasEdgeRoutingPrefs | unknown
+}
+/** Geometry and routing prefs only: viewport pan/zoom never invalidates paths. */
+export function createRouteCacheKey(input: RouteCacheKeyInput): string {
+  const sorted = <T extends { id: string }>(items: readonly T[]): T[] => [...items].sort((a, b) => a.id.localeCompare(b.id))
+  return JSON.stringify({
+    nodes: sorted(input.nodes).map((n) => [n.id, n.x, n.y, n.width, n.height, n.frameId || '', n.bottomExtra || 0]),
+    edges: sorted(input.edges || []).map((e) => [e.id, e.sourceId, e.targetId, e.sourcePortName || '', e.targetPortName || '', e.linkUsage || '']),
+    frames: sorted(input.frames || []).map((f) => [f.id, f.x, f.y, f.width, f.height]),
+    prefs: normalizeCanvasEdgeRoutingPrefs(input.prefs)
+  })
+}
+
+/** Bounded per-edge cache. No live X6 objects and no mutable references escape. */
+export class EdgeRouteCache {
+  private readonly entries = new Map<string, { key: string; points: RoutingPoint[] }>()
+  constructor(private readonly maxEntries = 2000) {}
+  get size(): number { return this.entries.size }
+  get(edgeId: string, key: string): RoutingPoint[] | undefined {
+    const entry = this.entries.get(edgeId)
+    return entry?.key === key ? copyPoints(entry.points) : undefined
+  }
+  set(edgeId: string, key: string, points: readonly RoutingPoint[]): void {
+    if (this.maxEntries <= 0 || !points.every(finitePoint)) return
+    this.entries.delete(edgeId)
+    this.entries.set(edgeId, { key, points: copyPoints(points) })
+    while (this.entries.size > this.maxEntries) this.entries.delete(this.entries.keys().next().value!)
+  }
+  invalidate(edgeIds?: Iterable<string>): void {
+    if (!edgeIds) this.entries.clear()
+    else for (const id of edgeIds) this.entries.delete(id)
+  }
+  clear(): void { this.entries.clear() }
+}

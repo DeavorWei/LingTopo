@@ -18,6 +18,117 @@ export interface CanvasLabelFields {
   tags: boolean
 }
 
+export interface CanvasArrangePrefs {
+  spacingMode: 'pitch' | 'gap'
+  includeLabelBounds: boolean
+  preventOverlap: boolean
+  anchor: 'start' | 'center' | 'end'
+  orthogonalAlign: 'none' | 'top' | 'center'
+  horizontalValue: number
+  verticalValue: number
+  gridColumns: number
+  gridOrderBy: 'canvas_reading' | 'hostname_natural' | 'cabinet_u' | 'tier_ha'
+  gridLastRowAlign: 'center' | 'left'
+  roomGapX: number
+  roomGapY: number
+  snapToGrid: boolean
+}
+
+export const DEFAULT_ARRANGE_PREFS: CanvasArrangePrefs = {
+  spacingMode: 'pitch',
+  includeLabelBounds: true,
+  preventOverlap: true,
+  anchor: 'start',
+  orthogonalAlign: 'top',
+  horizontalValue: 192,
+  verticalValue: 128,
+  gridColumns: 4,
+  gridOrderBy: 'canvas_reading',
+  gridLastRowAlign: 'center',
+  roomGapX: 80,
+  roomGapY: 64,
+  snapToGrid: false
+}
+
+/** Upgrade partial/old view JSON without coercing malformed values or sharing defaults. */
+export function normalizeCanvasArrangePrefs(raw: unknown): CanvasArrangePrefs {
+  const value = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw as Record<string, unknown> : {}
+  const defaults = DEFAULT_ARRANGE_PREFS
+  const finite = (input: unknown, fallback: number, min = 0, max = 4096): number =>
+    typeof input === 'number' && Number.isFinite(input) ? Math.min(max, Math.max(min, input)) : fallback
+  const boolean = (input: unknown, fallback: boolean): boolean => typeof input === 'boolean' ? input : fallback
+  const spacingMode = value.spacingMode === 'gap' ? 'gap' : 'pitch'
+  return {
+    spacingMode,
+    includeLabelBounds: boolean(value.includeLabelBounds, defaults.includeLabelBounds),
+    preventOverlap: boolean(value.preventOverlap, defaults.preventOverlap),
+    anchor: value.anchor === 'center' || value.anchor === 'end' ? value.anchor : defaults.anchor,
+    orthogonalAlign: value.orthogonalAlign === 'none' || value.orthogonalAlign === 'center' || value.orthogonalAlign === 'top'
+      ? value.orthogonalAlign : defaults.orthogonalAlign,
+    horizontalValue: finite(value.horizontalValue, defaults.horizontalValue, spacingMode === 'pitch' ? 1 : 0),
+    verticalValue: finite(value.verticalValue, defaults.verticalValue, spacingMode === 'pitch' ? 1 : 0),
+    gridColumns: Math.round(finite(value.gridColumns, defaults.gridColumns, 1, 50)),
+    gridOrderBy: value.gridOrderBy === 'hostname_natural' || value.gridOrderBy === 'cabinet_u' || value.gridOrderBy === 'tier_ha'
+      ? value.gridOrderBy : defaults.gridOrderBy,
+    gridLastRowAlign: value.gridLastRowAlign === 'left' ? 'left' : defaults.gridLastRowAlign,
+    roomGapX: finite(value.roomGapX, defaults.roomGapX),
+    roomGapY: finite(value.roomGapY, defaults.roomGapY),
+    snapToGrid: boolean(value.snapToGrid, defaults.snapToGrid)
+  }
+}
+
+export type EdgeRouterMode = 'manhattan' | 'orth' | 'elk_orth' | 'direct'
+export type EdgeConnectorMode = 'rounded' | 'jumpover' | 'normal'
+
+export interface CanvasEdgeRoutingPrefs {
+  routerMode: EdgeRouterMode
+  connectorMode: EdgeConnectorMode
+  avoidThirdPartyRooms: boolean
+  corridorTrackSeparation: boolean
+  crossRoomTrunkBundling: boolean
+  trunkMinLinkCount: number
+}
+
+export const DEFAULT_EDGE_ROUTING_PREFS: CanvasEdgeRoutingPrefs = {
+  routerMode: 'manhattan',
+  connectorMode: 'rounded',
+  avoidThirdPartyRooms: true,
+  corridorTrackSeparation: true,
+  crossRoomTrunkBundling: false,
+  trunkMinLinkCount: 3
+}
+
+/** Accept only view preferences; never coerce imported strings into booleans/numbers. */
+export function normalizeCanvasEdgeRoutingPrefs(raw: unknown): CanvasEdgeRoutingPrefs {
+  const value = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw as Record<string, unknown> : {}
+  const defaults = DEFAULT_EDGE_ROUTING_PREFS
+  return {
+    routerMode: value.routerMode === 'orth' || value.routerMode === 'elk_orth' || value.routerMode === 'direct'
+      ? value.routerMode : defaults.routerMode,
+    connectorMode: value.connectorMode === 'jumpover' || value.connectorMode === 'normal'
+      ? value.connectorMode : defaults.connectorMode,
+    avoidThirdPartyRooms: typeof value.avoidThirdPartyRooms === 'boolean' ? value.avoidThirdPartyRooms : defaults.avoidThirdPartyRooms,
+    corridorTrackSeparation: typeof value.corridorTrackSeparation === 'boolean' ? value.corridorTrackSeparation : defaults.corridorTrackSeparation,
+    crossRoomTrunkBundling: typeof value.crossRoomTrunkBundling === 'boolean' ? value.crossRoomTrunkBundling : defaults.crossRoomTrunkBundling,
+    trunkMinLinkCount: typeof value.trunkMinLinkCount === 'number' && Number.isFinite(value.trunkMinLinkCount)
+      ? Math.min(50, Math.max(2, Math.round(value.trunkMinLinkCount))) : defaults.trunkMinLinkCount
+  }
+}
+
+/** Match the server's 200-key / 128-codepoint bounds without changing frame-key identity. */
+export function normalizeCollapsedFrameKeys(raw: unknown): string[] {
+  if (!Array.isArray(raw)) return []
+  const keys = new Set<string>()
+  for (const entry of raw) {
+    if (typeof entry !== 'string') continue
+    const key = entry.trim()
+    if (!key || Array.from(key).length > 128 || /[\u0000-\u001f\u007f]/.test(key)) continue
+    keys.add(key)
+    if (keys.size === 200) break
+  }
+  return [...keys]
+}
+
 export interface CanvasPreferences {
   nodeStyle: CanvasNodeStyle
   labelFields: CanvasLabelFields
@@ -31,6 +142,9 @@ export interface CanvasPreferences {
   frameGroupMode: CanvasGroupMode
   aggregateLinksMode?: boolean
   filter: CanvasFilterState
+  arrangePrefs: CanvasArrangePrefs
+  edgeRouting: CanvasEdgeRoutingPrefs
+  collapsedFrameKeys: string[]
 }
 
 export const CANVAS_PREFS_STORAGE_KEY = 'lingtopo_canvas_prefs_v1'
@@ -56,7 +170,10 @@ export const DEFAULT_CANVAS_PREFS: CanvasPreferences = {
   showMiniMap: true,
   neighborHighlight: false,
   frameGroupMode: 'room',
-  filter: normalizeCanvasFilterState(null)
+  filter: normalizeCanvasFilterState(null),
+  arrangePrefs: { ...DEFAULT_ARRANGE_PREFS },
+  edgeRouting: { ...DEFAULT_EDGE_ROUTING_PREFS },
+  collapsedFrameKeys: []
 }
 
 export function loadCanvasPreferences(projectId?: string): CanvasPreferences {
@@ -74,7 +191,10 @@ export function loadCanvasPreferences(projectId?: string): CanvasPreferences {
         ...DEFAULT_CANVAS_PREFS.labelFields,
         ...(parsed?.labelFields || {})
       },
-      filter: normalizeCanvasFilterState(parsed?.filter)
+      filter: normalizeCanvasFilterState(parsed?.filter),
+      arrangePrefs: normalizeCanvasArrangePrefs(parsed?.arrangePrefs),
+      edgeRouting: normalizeCanvasEdgeRoutingPrefs(parsed?.edgeRouting),
+      collapsedFrameKeys: normalizeCollapsedFrameKeys(parsed?.collapsedFrameKeys)
     }
   } catch {
     return structuredClone(DEFAULT_CANVAS_PREFS)

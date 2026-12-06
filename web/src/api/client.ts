@@ -513,6 +513,10 @@ export const api = {
     http.get<any, { layouts: import('@/types/models').CanvasLayoutSummary[]; active_layout_id: string }>(
       `/projects/${pid}/canvas/layouts`
     ),
+  getCanvasLayoutDetail: (pid: string, lid: string) =>
+    http.get<any, import('@/types/models').CanvasLayoutDetail>(
+      `/projects/${pid}/canvas/layouts/${encodeURIComponent(lid)}`
+    ),
   saveCanvasLayout: (pid: string, payload: import('@/types/models').SaveCanvasLayoutRequest) =>
     http.post<any, import('@/types/models').CanvasLayoutSummary>(`/projects/${pid}/canvas/layouts`, payload),
   updateCanvasLayout: (pid: string, lid: string, payload: import('@/types/models').UpdateCanvasLayoutRequest) =>

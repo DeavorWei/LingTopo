@@ -3,8 +3,10 @@ package service
 import (
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math"
+	"math/big"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -14,6 +16,9 @@ import (
 	"lingtopo/internal/logger"
 	"lingtopo/internal/model"
 )
+
+// ErrCanvasLayoutNotFound indicates that the requested project does not own the layout.
+var ErrCanvasLayoutNotFound = errors.New("拓扑视图不存在")
 
 // CanvasService manages canvas-only visual state (saved viewport + D5 annotations/external schematic nodes).
 // These objects are intentionally isolated from project_links, BOM, racks, and health checks.
@@ -129,7 +134,7 @@ func (s *CanvasService) readPrefsMetaDB(pdb canvasReader) (json.RawMessage, erro
 	if !strings.HasPrefix(trimmed, "{") || !json.Valid([]byte(trimmed)) {
 		return nil, fmt.Errorf("画布显示配置 JSON 损坏")
 	}
-	if _, err := decodeCanvasFilterPrefs(json.RawMessage(trimmed)); err != nil {
+	if _, err := decodeCanvasPrefs(json.RawMessage(trimmed)); err != nil {
 		return nil, err
 	}
 	return json.RawMessage(trimmed), nil
@@ -157,13 +162,71 @@ func (s *CanvasService) ClearActiveCanvasLayout(projectID string) error {
 	return err
 }
 
+// decodeCanvasPrefs preserves legacy opaque display preferences while validating
+// optional routing/collapse extensions on every persisted read and write path.
+func decodeCanvasPrefs(raw json.RawMessage) (*canvasFilterState, error) {
+	filter, err := decodeCanvasFilterPrefs(raw)
+	if err != nil || len(raw) == 0 {
+		return filter, err
+	}
+	prefs, err := canvasFilterObject(raw)
+	if err != nil {
+		return nil, err
+	}
+	for key := range prefs {
+		for _, canonical := range []string{"collapsedFrameKeys", "edgeRouting"} {
+			if key != canonical && strings.EqualFold(key, canonical) {
+				return nil, fmt.Errorf("画布显示字段名无效: %s", key)
+			}
+		}
+	}
+	if value, exists := prefs["collapsedFrameKeys"]; exists {
+		keys, err := canvasFilterStrings(value)
+		if err != nil {
+			return nil, fmt.Errorf("画布 collapsedFrameKeys 无效: %w", err)
+		}
+		if len(keys) > 200 {
+			return nil, fmt.Errorf("画布 collapsedFrameKeys 最多 200 项")
+		}
+		for _, key := range keys {
+			if utf8.RuneCountInString(key) > 128 {
+				return nil, fmt.Errorf("画布 collapsedFrameKeys 单项最多 128 个字符")
+			}
+		}
+	}
+	if value, exists := prefs["edgeRouting"]; exists {
+		routing, err := canvasFilterObject(value)
+		if err != nil {
+			return nil, fmt.Errorf("画布 edgeRouting 无效: %w", err)
+		}
+		for key := range routing {
+			if key != "trunkMinLinkCount" && strings.EqualFold(key, "trunkMinLinkCount") {
+				return nil, fmt.Errorf("画布 edgeRouting 字段名无效: %s", key)
+			}
+		}
+		if value, exists := routing["trunkMinLinkCount"]; exists {
+			var count float64
+			if err := json.Unmarshal(value, &count); err != nil || count < 2 || count > 50 || math.Trunc(count) != count {
+				return nil, fmt.Errorf("画布 edgeRouting.trunkMinLinkCount 必须为 2..50 的整数")
+			}
+			// Check the exact JSON number, since float64 can round a fractional
+			// value such as 2.0000000000000001 to an integer. Range-check above
+			// first so unbounded exponents cannot allocate a huge rational.
+			if exact, ok := new(big.Rat).SetString(strings.TrimSpace(string(value))); !ok || !exact.IsInt() {
+				return nil, fmt.Errorf("画布 edgeRouting.trunkMinLinkCount 必须为 2..50 的整数")
+			}
+		}
+	}
+	return filter, nil
+}
+
 // SaveCanvasPrefs persists per-project canvas visual preferences in project_meta.
 func (s *CanvasService) SaveCanvasPrefs(projectID string, rawPrefs json.RawMessage) error {
 	trimmed := strings.TrimSpace(string(rawPrefs))
 	if !strings.HasPrefix(trimmed, "{") || !json.Valid([]byte(trimmed)) {
 		return fmt.Errorf("无效的画布显示配置 JSON")
 	}
-	if _, err := decodeCanvasFilterPrefs(json.RawMessage(trimmed)); err != nil {
+	if _, err := decodeCanvasPrefs(json.RawMessage(trimmed)); err != nil {
 		return err
 	}
 	pdb, err := s.projMgr.GetProjectDB(projectID)
@@ -203,7 +266,7 @@ func (s *CanvasService) listCanvasLayoutsDB(pdb canvasReader) ([]model.CanvasLay
 		if err != nil {
 			return nil, fmt.Errorf("解析拓扑视图 %s 数据失败: %w", item.ID, err)
 		}
-		filter, err := decodeCanvasFilterPrefs(payload.Prefs)
+		filter, err := decodeCanvasPrefs(payload.Prefs)
 		if err != nil {
 			return nil, err
 		}
@@ -257,6 +320,47 @@ func (s *CanvasService) ListCanvasLayouts(projectID string) ([]model.CanvasLayou
 		return nil, "", err
 	}
 	return list, activeLayoutID, nil
+}
+
+// GetCanvasLayoutDetail reads one project's saved snapshot without changing the
+// active layout, live device coordinates, annotations, viewport, or preferences.
+func (s *CanvasService) GetCanvasLayoutDetail(projectID, layoutID string) (*model.CanvasLayoutDetail, error) {
+	pdb, err := s.projMgr.GetProjectDB(projectID)
+	if err != nil {
+		return nil, err
+	}
+	tx, err := pdb.Begin()
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	var summary model.CanvasLayoutSummary
+	var raw string
+	err = tx.QueryRow(
+		`SELECT id, name, description, device_count, payload_json, created_at, updated_at
+		FROM canvas_layouts WHERE id = ?`, layoutID,
+	).Scan(&summary.ID, &summary.Name, &summary.Description, &summary.DeviceCount, &raw, &summary.CreatedAt, &summary.UpdatedAt)
+	if err == sql.ErrNoRows {
+		return nil, ErrCanvasLayoutNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+	payload, err := decodeCanvasLayoutPayload(raw)
+	if err != nil {
+		return nil, fmt.Errorf("解析拓扑视图数据失败: %w", err)
+	}
+	if err := summarizeCanvasLayoutDB(tx, &summary, payload); err != nil {
+		return nil, err
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+	return &model.CanvasLayoutDetail{
+		Summary: summary, Positions: payload.Positions, Annotations: payload.Annotations,
+		Viewport: payload.Viewport, Prefs: payload.Prefs,
+	}, nil
 }
 
 func (s *CanvasService) captureCanvasLayoutPayloadDB(
@@ -321,7 +425,7 @@ func (s *CanvasService) captureCanvasLayoutPayloadDB(
 			return model.CanvasLayoutPayload{}, 0, fmt.Errorf("无效的画布显示配置 JSON")
 		}
 		prefs = json.RawMessage(trimmedPrefs)
-		if _, err := decodeCanvasFilterPrefs(prefs); err != nil {
+		if _, err := decodeCanvasPrefs(prefs); err != nil {
 			return model.CanvasLayoutPayload{}, 0, err
 		}
 	} else {
@@ -680,7 +784,7 @@ func decodeCanvasLayoutPayload(raw string) (model.CanvasLayoutPayload, error) {
 		}
 		payload.Viewport = viewport
 	}
-	if _, err := decodeCanvasFilterPrefs(payload.Prefs); err != nil {
+	if _, err := decodeCanvasPrefs(payload.Prefs); err != nil {
 		return model.CanvasLayoutPayload{}, fmt.Errorf("拓扑视图包含损坏的显示配置 JSON: %w", err)
 	}
 	return payload, nil

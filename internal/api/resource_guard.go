@@ -53,6 +53,9 @@ func projectResourceGuard(deps *ServerDeps) gin.HandlerFunc {
 					break
 				}
 			}
+		case c.Param("lid") != "" && c.Request.Method == http.MethodGet && strings.HasSuffix(path, "/canvas/layouts/:lid"):
+			// The detail handler checks ownership with one project-scoped query.
+			// Do not decode unrelated snapshots before serving a read-only detail.
 		case c.Param("lid") != "":
 			items, _, listErr := deps.CanvasSvc.ListCanvasLayouts(pid)
 			err, found = listErr, false

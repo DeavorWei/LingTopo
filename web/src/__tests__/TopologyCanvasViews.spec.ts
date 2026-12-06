@@ -24,7 +24,15 @@ const mockResizeCallbacks: ResizeObserverCallback[] = []
 
 vi.mock('@antv/x6', async (original) => {
   const actual = await original<typeof import('@antv/x6')>()
+  // Keep the model semantics used by routing/history; only DOM rendering is mocked.
+  function writePath(target: any, path: string | string[], value: unknown) {
+    const keys = Array.isArray(path) ? path : path.split('/')
+    let owner = target
+    for (const key of keys.slice(0, -1)) owner = owner[key] ||= {}
+    owner[keys[keys.length - 1]!] = value
+  }
   class MockGraph {
+    static registerNode = vi.fn((...args: Parameters<typeof actual.Graph.registerNode>) => actual.Graph.registerNode(...args))
     opts: any
     handlers: Record<string, Function[]> = {}
     nodesById = new Map<string, any>()
@@ -32,22 +40,40 @@ vi.mock('@antv/x6', async (original) => {
     resize = vi.fn()
     use = vi.fn()
     dispose = vi.fn()
-    clearCells = vi.fn()
+    clearCells = vi.fn(() => {
+      this.nodesById.clear()
+      this.edgesById.clear()
+    })
     resetCells = vi.fn(() => {
       this.nodesById.clear()
       this.edgesById.clear()
     })
     batchUpdate = vi.fn((_name: string, fn: Function) => fn())
+    renderer = { requestViewUpdate: vi.fn() }
     addNode = vi.fn((cfg: any) => {
       let curX = cfg?.x ?? 0
       let curY = cfg?.y ?? 0
       let curW = cfg?.width ?? 68
       let curH = cfg?.height ?? 50
-      const ports: any[] = Array.isArray(cfg?.ports?.items) ? [...cfg.ports.items] : []
+      let ports: any[] = Array.isArray(cfg?.ports?.items) ? [...cfg.ports.items] : []
+      cfg.ports = { ...cfg.ports, items: ports }
+      cfg.attrs ||= {}
       const node = {
         id: cfg?.id || 'n1',
         cfg,
         isNode: () => true,
+        isEdge: () => false,
+        isVisible: () => cfg.visible !== false,
+        show: vi.fn(() => { cfg.visible = true }),
+        hide: vi.fn(() => { cfg.visible = false }),
+        setPropByPath: vi.fn((path: string | string[], value: unknown) => {
+          writePath(cfg, path, value)
+          ports = cfg.ports.items
+        }),
+        setPortProp: vi.fn((id: string, path: string | string[], value: unknown) => {
+          const port = ports.find((item) => item.id === id)
+          if (port) writePath(port, path, value)
+        }),
         getData: () => cfg?.data || {},
         getPosition: () => ({ x: curX, y: curY }),
         getSize: () => ({ width: curW, height: curH }),
@@ -69,11 +95,15 @@ vi.mock('@antv/x6', async (original) => {
           curW = w
           curH = h
         }),
-        position: vi.fn((x: number, y: number) => {
+        position: vi.fn((x?: number, y?: number) => {
+          if (x === undefined) return { x: curX, y: curY }
           curX = x
-          curY = y
+          curY = y ?? curY
+          return node
         }),
-        setData: vi.fn(),
+        setData: vi.fn((data: any, options?: { overwrite?: boolean }) => {
+          cfg.data = options?.overwrite ? { ...data } : { ...cfg.data, ...data }
+        }),
         getPorts: vi.fn(() => ports),
         addPorts: vi.fn((items: any[]) => {
           ports.push(...items)
@@ -93,18 +123,57 @@ vi.mock('@antv/x6', async (original) => {
         id: cfg?.id || 'e1',
         cfg,
         isNode: () => false,
+        isEdge: () => true,
+        isVisible: () => cfg.visible !== false,
+        show: vi.fn(() => { cfg.visible = true }),
+        hide: vi.fn(() => { cfg.visible = false }),
+        getSource: () => typeof cfg.source === 'string' ? { cell: cfg.source } : cfg.source,
+        getTarget: () => typeof cfg.target === 'string' ? { cell: cfg.target } : cfg.target,
+        getSourceCellId: () => typeof cfg.source === 'string' ? cfg.source : cfg.source?.cell,
+        getTargetCellId: () => typeof cfg.target === 'string' ? cfg.target : cfg.target?.cell,
+        getSourcePortId: () => cfg.source?.port,
+        getTargetPortId: () => cfg.target?.port,
+        setSource: vi.fn((value: any) => { cfg.source = value }),
+        setTarget: vi.fn((value: any) => { cfg.target = value }),
+        getVertices: () => cfg.vertices || [],
+        setVertices: vi.fn((value: any[]) => { cfg.vertices = value }),
+        getRouter: () => cfg.router,
+        setRouter: vi.fn((value: any) => { cfg.router = value }),
+        getConnector: () => cfg.connector,
+        setConnector: vi.fn((value: any) => { cfg.connector = value }),
+        getLabels: () => cfg.labels || [],
+        getBBox: () => {
+          const points = [this.terminalPoint(cfg.source), ...(cfg.vertices || []), this.terminalPoint(cfg.target)]
+          const x = Math.min(...points.map((point) => point.x)), y = Math.min(...points.map((point) => point.y))
+          return { x, y, width: Math.max(...points.map((point) => point.x)) - x, height: Math.max(...points.map((point) => point.y)) - y }
+        },
         getData: () => cfg?.data || {},
         attr: vi.fn(),
         setAttrs: vi.fn(),
-        setLabels: vi.fn()
+        setLabels: vi.fn((value: any[]) => { cfg.labels = value })
       }
       this.edgesById.set(edge.id, edge)
       return edge
     })
     getNodes = vi.fn(() => Array.from(this.nodesById.values()))
     getEdges = vi.fn(() => Array.from(this.edgesById.values()))
-    getConnectedEdges = vi.fn(() => [])
-    getCellById = vi.fn((id: string) => this.nodesById.get(id) || null)
+    getCells = vi.fn(() => [...this.nodesById.values(), ...this.edgesById.values()])
+    getConnectedEdges = vi.fn((node: any) => this.getEdges().filter((edge) => edge.getSourceCellId() === node.id || edge.getTargetCellId() === node.id))
+    getCellById = vi.fn((id: string) => this.nodesById.get(id) || this.edgesById.get(id) || null)
+    terminalPoint = (terminal: any) => {
+      if (terminal && Number.isFinite(terminal.x) && Number.isFinite(terminal.y)) return { x: terminal.x, y: terminal.y }
+      const cell = this.nodesById.get(typeof terminal === 'string' ? terminal : terminal?.cell)
+      if (!cell) return { x: 0, y: 0 }
+      const position = cell.getPosition(), size = cell.getSize()
+      const port = cell.getPorts().find((entry: any) => entry.id === terminal?.port)
+      return { x: position.x + (port?.args?.x ?? size.width / 2), y: position.y + (port?.args?.y ?? size.height / 2) }
+    }
+    findViewByCell = vi.fn((cell: any) => {
+      if (typeof cell === 'string') cell = this.getCellById(cell)
+      if (!cell) return null
+      return { cell, getFlag: vi.fn(() => 1), getBBox: () => cell.getBBox(), sourcePoint: this.terminalPoint(cell.cfg.source),
+        targetPoint: this.terminalPoint(cell.cfg.target), routePoints: cell.cfg.vertices || [] }
+    })
     enablePanning = vi.fn()
     disablePanning = vi.fn()
     enableRubberband = vi.fn()

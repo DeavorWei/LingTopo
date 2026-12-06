@@ -848,6 +848,22 @@ export interface CanvasLayoutSummary {
   updated_at: string
 }
 
+export interface CanvasLayoutPosition {
+  device_id: string
+  on_canvas: boolean
+  canvas_x: number
+  canvas_y: number
+  canvas_color: string
+}
+
+export interface CanvasLayoutDetail {
+  summary: CanvasLayoutSummary
+  positions: CanvasLayoutPosition[]
+  annotations: CanvasAnnotation[]
+  viewport: CanvasViewport | null
+  prefs: Record<string, any> | null
+}
+
 export interface SaveCanvasLayoutRequest {
   name: string
   description?: string

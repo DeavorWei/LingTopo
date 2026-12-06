@@ -2043,6 +2043,19 @@ func NewRouter(deps *ServerDeps) *gin.Engine {
 				})
 			})
 
+			proj.GET("/canvas/layouts/:lid", func(c *gin.Context) {
+				detail, err := deps.CanvasSvc.GetCanvasLayoutDetail(c.Param("pid"), c.Param("lid"))
+				if err != nil {
+					status := http.StatusBadRequest
+					if errors.Is(err, service.ErrCanvasLayoutNotFound) {
+						status = http.StatusNotFound
+					}
+					errResp(c, status, err)
+					return
+				}
+				okResp(c, detail)
+			})
+
 			proj.POST("/canvas/layouts", func(c *gin.Context) {
 				var req model.SaveCanvasLayoutRequest
 				if err := c.ShouldBindJSON(&req); err != nil {

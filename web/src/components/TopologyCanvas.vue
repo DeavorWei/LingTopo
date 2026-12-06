@@ -128,6 +128,18 @@
                 <n-radio-button value="mesh">方格</n-radio-button>
                 <n-radio-button value="none">无网格</n-radio-button>
               </n-radio-group>
+              <div class="pop-divider"></div>
+              <div class="pop-title-row"><span>连线路由</span></div>
+              <n-select v-model:value="prefs.edgeRouting.routerMode" size="small" :options="edgeRouterOptions" aria-label="连线路由模式" />
+              <n-select v-model:value="prefs.edgeRouting.connectorMode" size="small" style="margin-top: 8px" :options="edgeConnectorOptions" aria-label="连线转角样式" />
+              <div class="pop-toggle-item" style="margin-top: 8px"><span>避让第三方机房</span><n-switch v-model:value="prefs.edgeRouting.avoidThirdPartyRooms" size="small" /></div>
+              <div class="pop-toggle-item"><span>跨机房干线汇总</span><n-switch v-model:value="prefs.edgeRouting.crossRoomTrunkBundling" size="small" /></div>
+              <div class="pop-toggle-item"><span>干线最少物理链路</span><input v-model.number="prefs.edgeRouting.trunkMinLinkCount" aria-label="干线最少物理链路" type="number" min="2" max="50" style="width: 54px" @change="prefs.edgeRouting = normalizeCanvasEdgeRoutingPrefs(prefs.edgeRouting)" /></div>
+              <n-button v-if="prefs.collapsedFrameKeys.length" size="tiny" secondary @click="expandAllFrames">展开全部分组</n-button>
+              <div class="pop-toggle-item" style="margin-top: 10px">
+                <span>拖拽吸附网格 (16px)</span>
+                <n-switch v-model:value="prefs.arrangePrefs.snapToGrid" size="small" />
+              </div>
             </div>
           </n-popover>
 
@@ -141,6 +153,24 @@
               <ChevronDown :size="12" style="margin-left: 3px" />
             </n-button>
           </n-dropdown>
+
+          <CanvasArrangePopover
+            v-model="prefs.arrangePrefs"
+            v-model:show="arrangePopoverVisible"
+            :selected-count="selectedArrangeCount"
+            :frame-count="arrangeFrameCount"
+            :can-align-baselines="canAlignRoomBaselines"
+            @arrange="applySelectedSpacing"
+            @grid="applySelectedGrid"
+            @sample="sampleSelectedSpacing"
+            @frames="applyFrameSpacing"
+            @baselines="applyRoomBaselines"
+            @preview-start="startSpacingPreview"
+            @preview="previewSelectedSpacing"
+            @preview-end="finishSpacingPreview"
+          />
+
+          <n-button size="tiny" secondary :disabled="canvasDevicesCount === 0" @click="openLayoutTransfer">套用布局</n-button>
 
           <!-- Saved Topology Views & Quick Switcher -->
           <n-popover
@@ -495,9 +525,10 @@
         <n-button title="垂直居中对齐" @click="alignSelectedNodes('centerV')">垂直居中</n-button>
         <n-button title="底对齐" @click="alignSelectedNodes('bottom')">底对齐</n-button>
       </n-button-group>
-      <n-button-group v-if="store.selectedDeviceIds.length >= 3" size="tiny">
-        <n-button @click="distributeSelectedNodes('h')">水平等距</n-button>
-        <n-button @click="distributeSelectedNodes('v')">垂直等距</n-button>
+      <n-button-group size="tiny">
+        <n-button :disabled="selectedArrangeCount < 2" @click="applySelectedSpacing('h')">水平定距 {{ prefs.arrangePrefs.horizontalValue }}px</n-button>
+        <n-button :disabled="selectedArrangeCount < 2" @click="applySelectedSpacing('v')">垂直定距 {{ prefs.arrangePrefs.verticalValue }}px</n-button>
+        <n-button @click="arrangePopoverVisible = !arrangePopoverVisible">间距与矩阵</n-button>
       </n-button-group>
       <div class="hud-sep"></div>
       <n-popover trigger="click" placement="bottom">
@@ -690,6 +721,13 @@
         <button class="ctx-item danger" @click="ctxAction('delete_device')">删除设备（移入回收站）</button>
       </template>
 
+      <template v-else-if="ctxMenu.kind === 'frame'">
+        <div class="ctx-header">{{ contextArrangeFrameTitle }}</div>
+        <button class="ctx-item" @click="selectContextFrameMembers">选中本框全部设备</button>
+        <button class="ctx-item" @click="arrangeContextFrameMembers">框内设备按当前定距排成矩阵</button>
+        <button class="ctx-item" @click="applyFrameSpacing('h'); closeContextMenu()">与其他同级框顶对齐并水平定距</button>
+      </template>
+
       <template v-else-if="ctxMenu.kind === 'annotation' && ctxAnnotation">
         <div class="ctx-header">{{ ctxAnnotation.title || '画布标注' }}</div>
         <button class="ctx-item" @click="ctxEditAnnotation">编辑标注属性</button>
@@ -789,6 +827,21 @@
 
     <ProjectTagManager v-model:show="tagManagerVisible" />
 
+    <LayoutTransferModal
+      v-if="layoutTransferVisible"
+      v-model:show="layoutTransferVisible"
+      :project-id="store.currentProject?.id || ''"
+      :layouts="store.canvasLayouts"
+      :devices="store.devices"
+      :links="store.links"
+      :target-ids="transferTargetIds"
+      :context-key="canvasContextKey"
+      :applying="transferApplying"
+      :current-prefs="serializeCanvasPrefsPayload()"
+      :current-viewport="getCurrentViewportSnapshot()"
+      @preview="renderTransferPreview"
+      @apply="applyLayoutTransfer"
+    />
     <CanvasAnnotationModal
       v-if="annModalMounted || annModalVisible"
       v-model="annModalVisible"
@@ -801,8 +854,8 @@
 </template>
 
 <script setup lang="ts">
-import { ref, reactive, onMounted, onBeforeUnmount, watch, computed, h, nextTick } from 'vue'
-import { Graph, Edge } from '@antv/x6'
+import { ref, reactive, onMounted, onBeforeUnmount, watch, computed, h, nextTick, defineAsyncComponent } from 'vue'
+import { Graph, Edge, type Node } from '@antv/x6'
 import { Export } from '@antv/x6-plugin-export'
 import { Snapline } from '@antv/x6-plugin-snapline'
 import { History } from '@antv/x6-plugin-history'
@@ -860,6 +913,18 @@ import { checkSessionResponse } from '@/api/auth_session'
 import { createCanvasHistoryOptions } from '@/utils/canvasHistory'
 import { feLogger } from '@/utils/fe_logger'
 import CanvasAnnotationModal from '@/components/CanvasAnnotationModal.vue'
+import CanvasArrangePopover from '@/components/CanvasArrangePopover.vue'
+const LayoutTransferModal = defineAsyncComponent(() => import('@/components/LayoutTransferModal.vue'))
+import type { TransferPlan, TransferOptions, LayoutTransferTemplate } from '@/utils/canvas_layout_transfer'
+import { allocateDirectionalPorts, installDirectionalPorts, buildX6EdgeRoutingConfig, buildFastOrthogonalRoute, separateCorridorTracks, buildRouteLabelPositions, captureX6RoutePath, withDragRoutingDegradation, EdgeRouteCache, createRouteCacheKey, type RoutingNode, type RoutingEdge, type RoutePath } from '@/utils/canvas_edge_router'
+import { buildVisualTopology, type VisualTopologyFrameInput } from '@/utils/canvas_visual_topology'
+import type { ElkLayoutController, ElkLayoutResult } from '@/utils/canvas_elk_layout'
+import type { CanvasLayoutDetail } from '@/types/models'
+import {
+  arrangeNodesWithSpacing, arrangeNodesInGrid, measureNodeSpacing,
+  arrangeGroupFrames, alignCrossRoomTierBaselines,
+  type ArrangeNode, type ArrangeFrame, type ArrangePosition
+} from '@/utils/canvas_arrange'
 import DeviceTagInput from '@/components/common/DeviceTagInput.vue'
 import DeviceTagFilter from '@/components/common/DeviceTagFilter.vue'
 import ProjectTagManager from '@/components/common/ProjectTagManager.vue'
@@ -886,6 +951,9 @@ import {
   isLightHex,
   resolveCanvasTheme,
   saveCanvasPreferences,
+  normalizeCanvasArrangePrefs,
+  normalizeCanvasEdgeRoutingPrefs,
+  normalizeCollapsedFrameKeys,
   type CanvasPreferences
 } from '@/utils/canvas_theme'
 import type {
@@ -997,6 +1065,9 @@ function serializeCanvasPrefsPayload(): Record<string, any> {
     neighborHighlight: prefs.neighborHighlight,
     frameGroupMode: prefs.frameGroupMode,
     filter: normalizeCanvasFilterState(prefs.filter),
+    arrangePrefs: { ...prefs.arrangePrefs },
+    edgeRouting: { ...prefs.edgeRouting },
+    collapsedFrameKeys: [...prefs.collapsedFrameKeys],
     aggregateLinksMode: store.aggregateLinksMode
   }
 }
@@ -1024,6 +1095,9 @@ function normalizeSavedCanvasPrefs(raw: Record<string, any> | null | undefined):
   if (typeof saved.neighborHighlight === 'boolean') normalized.neighborHighlight = saved.neighborHighlight
   if (['room', 'region', 'region_room', 'room_only', 'tier'].includes(saved.frameGroupMode)) normalized.frameGroupMode = saved.frameGroupMode
   normalized.filter = normalizeCanvasFilterState(saved.filter)
+  normalized.arrangePrefs = normalizeCanvasArrangePrefs(saved.arrangePrefs)
+  normalized.edgeRouting = normalizeCanvasEdgeRoutingPrefs(saved.edgeRouting)
+  normalized.collapsedFrameKeys = normalizeCollapsedFrameKeys(saved.collapsedFrameKeys)
   return normalized
 }
 
@@ -1040,6 +1114,9 @@ function canvasPrefsFingerprint(value: CanvasPreferences, aggregateLinksMode: bo
     value.neighborHighlight,
     value.frameGroupMode,
     value.filter,
+    value.arrangePrefs,
+    value.edgeRouting,
+    value.collapsedFrameKeys,
     aggregateLinksMode
   ])
 }
@@ -1068,7 +1145,15 @@ function reportCanvasSaveFailure(kind: string, error: unknown) {
   message.error(`保存画布${kind}失败：${detail || '未知错误'}`)
 }
 
+type ArrangeAxis = 'h' | 'v'
+let spacingPreview: {
+  graph: Graph; projectId: string; epoch: number; layoutId: string; axis: ArrangeAxis
+  nodes: ArrangeNode[]; cells: Map<string, any>; final: ArrangePosition[]; prefsDirty: boolean
+} | null = null
+
 function scheduleSaveCanvasPrefs() {
+  // Keep transient slider values out of persisted canvas preferences.
+  if (spacingPreview) { spacingPreview.prefsDirty = true; return }
   const pid = canvasProjectId
   if (!pid || store.currentProject?.id !== pid || prefsProjectId !== pid) return
   const payload = serializeCanvasPrefsPayload()
@@ -1376,12 +1461,15 @@ function updateStorePositionsSilently(patches: { id: string; canvas_x: number; c
   }
 }
 
-const layoutMenuOptions = [
+const layoutMenuOptions = computed(() => [
+  ...(prefs.filter.enabled && store.canvasLayouts.some((layout) => layout.id !== store.activeCanvasLayoutId) ? [{ label: '从已保存拓扑视图套用布局…', key: 'transfer' }, { type: 'divider', key: 'transfer-divider' }] : []),
   { label: '按网络层级自动排版 (逻辑组网图)', key: 'tier' },
   { label: '按区域自动分组排版', key: 'region' },
   { label: '按区域 + 机房自动分组排版', key: 'region_room' },
-  { label: '仅按机房自动分组排版', key: 'room_only' }
-]
+  { label: '仅按机房自动分组排版', key: 'room_only' },
+  { type: 'divider', key: 'advanced-divider' },
+  { label: '智能正交分层排版（ELK）', key: 'elk' }
+])
 
 const usageLegendItems = [
   { key: 'normal', label: '普通', cls: 'normal' },
@@ -1449,10 +1537,12 @@ function toggleUsageFilter(key: string) {
 }
 
 function handleLayoutCommand(key: string) {
-  if (key === 'region') void autoLayoutByRegion()
+  if (key === 'transfer') openLayoutTransfer()
+  else if (key === 'region') void autoLayoutByRegion()
   else if (key === 'region_room') void autoLayoutByRegionThenRoom()
   else if (key === 'room_only') void autoLayoutByRoomOnly()
   else if (key === 'tier') void autoLayoutByTier()
+  else if (key === 'elk') void autoLayoutWithElk()
 }
 
 function onSearchSelectDevice(deviceId: string | null) {
@@ -1488,6 +1578,270 @@ const activeBundleTitle = ref('')
 const activeBundleLinks = ref<ProjectLink[]>([])
 const activeBundlePair = ref<{ a: string; b: string } | null>(null)
 
+// A hidden native cell adds non-coordinate view effects to the same X6 history batch.
+// It never represents a device and is excluded from rendering, routing and exports.
+const VIEW_HISTORY_ID = '__canvas_view_history__'
+let viewHistorySequence = 0
+let viewHistoryToken = 0
+let viewEffectTail: Promise<void> = Promise.resolve()
+let viewHistoryGeneration = 0
+let viewHistoryContextEpoch = 0
+let viewHistoryBusy = false
+let recoveringViewHistory = false
+const VIEW_EFFECT_CANCELLED = Symbol('canvas-view-effect-cancelled')
+const queuedViewHistory: { direction: 'undo' | 'redo'; context: string; generation: number }[] = []
+const viewEffects = new Map<number, (forward: boolean, current: () => boolean) => Promise<void>>()
+function viewHistoryOwnerKey() {
+  // Display preferences are themselves undoable; only external view ownership cancels a write.
+  return JSON.stringify([store.currentProject?.id, store.projectEpoch, store.activeCanvasLayoutId,
+    prefs.filter, props.active, store.loadingProject])
+}
+function viewHistoryContextKey() { return viewHistoryContextEpoch + '|' + viewHistoryOwnerKey() }
+watch(viewHistoryOwnerKey, () => {
+  // A switch away and back during one request still invalidates that request.
+  viewHistoryContextEpoch++
+  queuedViewHistory.length = 0
+}, { flush: 'sync' })
+function drainViewHistoryQueue() {
+  while (!viewHistoryBusy && queuedViewHistory.length) {
+    const request = queuedViewHistory.shift()!
+    if (request.generation === viewHistoryGeneration && request.context === viewHistoryContextKey()) performCanvasHistory(request.direction)
+  }
+}
+function ensureViewHistoryCell() {
+  if (!graph) return null
+  let cell = graph.getCellById(VIEW_HISTORY_ID)
+  if (!cell) {
+    cell = graph.addNode({ id: VIEW_HISTORY_ID, x: 0, y: 0, width: 1, height: 1, visible: false, data: { viewHistoryToken } })
+  }
+  return cell
+}
+function recordViewEffect(effect: (forward: boolean, current: () => boolean) => Promise<void>) {
+  const token = ++viewHistorySequence
+  viewEffects.set(token, effect)
+  ensureViewHistoryCell()?.setData({ viewHistoryToken: token }, { overwrite: true, canvasViewEffect: token })
+  viewHistoryToken = token
+}
+function restoreViewHistoryEffect(cmds: any, forward: boolean) {
+  const commands = Array.isArray(cmds) ? cmds : [cmds]
+  for (const command of commands) {
+    if (command?.data?.id !== VIEW_HISTORY_ID || command.data.key !== 'data') continue
+    const token = command.options?.canvasViewEffect || command.data.next?.data?.viewHistoryToken
+    viewHistoryToken = (forward ? command.data.next : command.data.prev)?.data?.viewHistoryToken || 0
+    const effect = viewEffects.get(token)
+    if (!effect || recoveringViewHistory) continue
+    const effectGraph = graph, generation = viewHistoryGeneration, context = viewHistoryContextKey()
+    const current = () => graph === effectGraph && generation === viewHistoryGeneration && context === viewHistoryContextKey()
+    viewHistoryBusy = true
+    viewEffectTail = viewEffectTail.then(async () => {
+      if (!current()) throw VIEW_EFFECT_CANCELLED
+      await effect(forward, current)
+    }).catch(async (error) => {
+      queuedViewHistory.length = 0
+      if (current()) {
+        // API failure must restore the same native command, including its movement and stack position.
+        recoveringViewHistory = true
+        try { performCanvasHistory(forward ? 'undo' : 'redo', true) }
+        finally { recoveringViewHistory = false }
+        await flushPendingSaves(false, canvasProjectId).catch(() => {})
+      }
+      if (error !== VIEW_EFFECT_CANCELLED && current()) reportCanvasSaveFailure('布局撤销', error)
+    }).finally(() => {
+      viewHistoryBusy = false
+      drainViewHistoryQueue()
+    })
+  }
+}
+function clearTransferPreview() {
+  if (!graph) return
+  const previous = isSyncingGraph
+  isSyncingGraph = true
+  try { graph.getNodes().filter((node) => node.getData()?.isTransferGhost).forEach((node) => graph!.removeNode(node)) }
+  finally { isSyncingGraph = previous }
+}
+function renderTransferPreview(plan: TransferPlan | null) {
+  clearTransferPreview()
+  if (!graph || !plan || !layoutTransferVisible.value || transferOpenContext !== canvasContextKey.value) return
+  const previous = isSyncingGraph
+  isSyncingGraph = true
+  try {
+    for (const match of plan.matches) {
+      if (!visibleCanvasDeviceIdSet.value.has(match.targetId)) continue
+      const cell = graph.getCellById(match.targetId)
+      if (!cell?.isNode()) continue
+      const size = cell.getSize()
+      const device = store.devices.find((row) => row.id === match.targetId)
+      graph.addNode({ id: 'transfer_ghost_' + match.targetId, x: match.x, y: match.y, ...size, zIndex: 30,
+        data: { isTransferGhost: true }, attrs: {
+          body: { fill: '#dbeafe', fillOpacity: 0.3, stroke: match.confidence < 0.5 ? '#d97706' : '#2563eb', strokeWidth: 1.5, strokeDasharray: '6 4', pointerEvents: 'none' },
+          label: { text: device?.hostname || '', fill: '#2563eb', fontSize: 11, pointerEvents: 'none' }
+        } })
+    }
+  } finally { isSyncingGraph = previous }
+}
+const TRANSFER_DISPLAY_KEYS = ['nodeStyle', 'labelFields', 'canvasTheme', 'customBgColor', 'gridMode', 'showRoomFrames', 'showDomainFrames', 'showMiniMap', 'neighborHighlight', 'frameGroupMode', 'arrangePrefs', 'edgeRouting', 'aggregateLinksMode'] as const
+function transferDisplayPrefs(source: Record<string, any> | null | undefined) {
+  if (!source) return null
+  const normalized = normalizeSavedCanvasPrefs(source)
+  return Object.fromEntries(TRANSFER_DISPLAY_KEYS.filter((key) => key in source).map((key) => [key, structuredClone(normalized[key])]))
+}
+function applyTransferDisplayPrefs(values: Record<string, any> | null) {
+  if (!values) return
+  suppressPrefsSaveCount++
+  suppressNextDeviceSyncOnce()
+  try {
+    for (const key of TRANSFER_DISPLAY_KEYS) {
+      if (!(key in values)) continue
+      if (key === 'aggregateLinksMode') store.aggregateLinksMode = values[key]
+      else (prefs as any)[key] = structuredClone(values[key])
+    }
+  } finally { suppressPrefsSaveCount-- }
+  scheduleSaveCanvasPrefs()
+}
+async function persistTransferColors(pid: string, colors: Map<string, string>, current?: () => boolean) {
+  const groups = new Map<string, string[]>()
+  for (const [id, color] of colors) groups.set(color, [...(groups.get(color) || []), id])
+  for (const [color, ids] of groups) {
+    if (current && !current()) throw VIEW_EFFECT_CANCELLED
+    await api.batchUpdateDeviceColors(pid, ids, color)
+    if (current && !current()) throw VIEW_EFFECT_CANCELLED
+  }
+}
+function setTransferColors(colors: Map<string, string>) {
+  suppressNextDeviceSyncOnce()
+  for (const device of store.devices) if (colors.has(device.id)) device.canvas_color = colors.get(device.id)!
+}
+function applyTransferViewport(viewport: { tx: number; ty: number; zoom: number } | null | undefined) {
+  if (!graph || !viewport) return
+  graph.zoomTo(viewport.zoom)
+  graph.translate(viewport.tx, viewport.ty)
+  viewportTick.value++
+  scheduleSaveViewport()
+}
+async function applyLayoutTransfer(payload: { plan: TransferPlan; sourceDetail?: CanvasLayoutDetail; template?: LayoutTransferTemplate; options: TransferOptions & { copyDisplayPrefs: boolean; copyViewport: boolean; copyAnnotations: boolean } }) {
+  const pid = canvasProjectId, contextKey = canvasContextKey.value, ownershipKey = viewHistoryContextKey()
+  if (transferApplying.value || !graph || !pid || store.currentProject?.id !== pid || contextKey !== transferOpenContext || !layoutTransferVisible.value) return
+  const current = () => canvasProjectId === pid && store.currentProject?.id === pid && canvasContextKey.value === contextKey && viewHistoryContextKey() === ownershipKey
+  const allowed = new Set(transferTargetIds.value)
+  const matches = payload.plan.matches.filter((match) => allowed.has(match.targetId) && visibleCanvasDeviceIdSet.value.has(match.targetId) && Number.isFinite(match.x) && Number.isFinite(match.y))
+  if (!matches.length) return
+  const beforeColors = new Map<string, string>(), afterColors = new Map<string, string>()
+  for (const match of matches) {
+    const device = store.devices.find((row) => row.id === match.targetId)
+    if (device && payload.options.copyColors !== false && match.color !== undefined && match.color !== device.canvas_color) {
+      beforeColors.set(device.id, device.canvas_color || '')
+      afterColors.set(device.id, match.color)
+    }
+  }
+  const beforePrefs = transferDisplayPrefs(serializeCanvasPrefsPayload())
+  const afterPrefs = payload.options.copyDisplayPrefs ? transferDisplayPrefs(payload.sourceDetail?.prefs || payload.template?.prefs) : null
+  const beforeViewport = getCurrentViewportSnapshot()
+  let afterViewport = payload.options.copyViewport ? payload.sourceDetail?.viewport || payload.template?.viewport : null
+  const focusTargets = !payload.options.copyViewport && payload.options.mode !== 'in_place' && !!payload.options.mode
+  let cloned: CanvasAnnotation[] = []
+  const clonePayloads: Partial<CanvasAnnotation>[] = []
+  if (payload.options.copyAnnotations && payload.sourceDetail) {
+    const sourcePositions = new Map(payload.sourceDetail.positions.map((position) => [position.device_id, position]))
+    for (const match of matches) {
+      if (!match.sourceId) continue
+      const sourcePosition = sourcePositions.get(match.sourceId)
+      if (!sourcePosition) continue
+      for (const annotation of payload.sourceDetail.annotations.filter((row) => row.linked_device_id === match.sourceId)) {
+        const { id, created_at, updated_at, ...values } = annotation
+        clonePayloads.push({ ...values, linked_device_id: match.targetId, x: annotation.x + match.x - sourcePosition.canvas_x, y: annotation.y + match.y - sourcePosition.canvas_y })
+      }
+    }
+  }
+  transferApplying.value = true
+  let committed = false
+  try {
+    await viewEffectTail
+    const { createTransferHistoryEffect } = await import('@/utils/canvas_transfer_history')
+    await flushPendingSaves(false, pid)
+    if (!current()) return
+    await persistTransferColors(pid, afterColors)
+    for (const values of clonePayloads) {
+      if (!current()) break
+      cloned.push(await api.createAnnotation(pid, values))
+    }
+    if (!current()) {
+      await persistTransferColors(pid, beforeColors)
+      for (const annotation of cloned) await api.deleteAnnotation(pid, annotation.id)
+      return
+    }
+    clearTransferPreview()
+    const owner = store.captureProjectContext()
+    const restoreEffect = createTransferHistoryEffect({
+      pid, initialClones: cloned, clonePayloads, beforeColors, afterColors, beforePrefs, afterPrefs, beforeViewport,
+      getAfterViewport: () => afterViewport,
+      getAnnotations: () => store.annotations,
+      replaceAnnotations: (rows) => { store.annotations = rows },
+      getDisplayPrefs: () => transferDisplayPrefs(serializeCanvasPrefsPayload()),
+      applyDisplayPrefs: applyTransferDisplayPrefs,
+      getViewport: getCurrentViewportSnapshot, applyViewport: applyTransferViewport,
+      ownsProject: () => !!owner && store.isProjectContextCurrent(owner) && canvasProjectId === pid,
+      persistColors: (colors, current) => persistTransferColors(pid, colors, current),
+      setColors: setTransferColors, suppressSync: suppressNextDeviceSyncOnce,
+      rebuild: () => syncGraphFromStore({ immediate: true, preserveHistory: true }),
+      flush: () => flushPendingSaves(false, pid), cancelled: VIEW_EFFECT_CANCELLED,
+      reportFailure: reportCanvasSaveFailure
+    })
+    suppressPosHandler = true
+    try {
+      graph.batchUpdate('apply-layout-transfer', () => {
+        for (const match of matches) {
+          const cell = graph!.getCellById(match.targetId)
+          if (cell?.isNode()) cell.position(match.x, match.y)
+        }
+        recordViewEffect(restoreEffect)
+      })
+    } finally { suppressPosHandler = false }
+    committed = true
+    setTransferColors(afterColors)
+    if (afterPrefs) applyTransferDisplayPrefs(afterPrefs)
+    if (afterViewport) applyTransferViewport(afterViewport)
+    suppressNextDeviceSyncOnce()
+    store.annotations.push(...cloned)
+    queueDevicePatches(pid, matches.map((match) => ({ id: match.targetId, canvas_x: match.x, canvas_y: match.y })))
+    layoutTransferVisible.value = false
+    syncGraphFromStore({ immediate: true, preserveHistory: true })
+    if (focusTargets && graph) {
+      const cells = matches.map((match) => graph!.getCellById(match.targetId)).filter((cell): cell is Node => !!cell?.isNode())
+      const bounds = graph.getCellsBBox(cells)
+      if (bounds) { graph.zoomToRect(bounds, { padding: 56, maxScale: 1.2 }); afterViewport = getCurrentViewportSnapshot(); scheduleSaveViewport() }
+    }
+    updateUndoRedoFlags()
+    await flushPendingSaves(false, pid)
+    if (current()) message.success('已套用布局，可一步撤销')
+  } catch (error: any) {
+    if (!committed) {
+      await persistTransferColors(pid, beforeColors).catch((rollback) => reportCanvasSaveFailure('布局颜色回滚', rollback))
+      for (const annotation of cloned) await api.deleteAnnotation(pid, annotation.id).catch((rollback) => reportCanvasSaveFailure('布局备注回滚', rollback))
+    }
+    if (current()) message.error(error?.message || '套用布局失败')
+  } finally { transferApplying.value = false }
+}
+const edgeRouterOptions = [
+  { label: '智能避障正交（推荐）', value: 'manhattan' }, { label: '基础正交', value: 'orth' },
+  { label: 'ELK 正交路径', value: 'elk_orth' }, { label: '直线', value: 'direct' }
+]
+const edgeConnectorOptions = [{ label: '圆角', value: 'rounded' }, { label: '跨线跳线', value: 'jumpover' }, { label: '直角', value: 'normal' }]
+const layoutTransferVisible = ref(false)
+const transferApplying = ref(false)
+const transferTargetIds = computed(() => {
+  const selected = store.selectedDeviceIds.filter((id) => visibleCanvasDeviceIdSet.value.has(id))
+  return selected.length ? selected : visibleOnCanvasDevs.value.map((d) => d.id)
+})
+const canvasContextKey = computed(() => JSON.stringify([store.currentProject?.id, store.projectEpoch, store.activeCanvasLayoutId, prefs.filter, prefs.nodeStyle, prefs.labelFields, props.active, store.loadingProject]))
+let transferOpenContext = ''
+function openLayoutTransfer() {
+  finishSpacingPreview(false)
+  if (!props.active || store.loadingProject || !graph || canvasProjectId !== store.currentProject?.id) return
+  commitDirtyMovedNodes(true)
+  layoutPopoverVisible.value = false
+  transferOpenContext = canvasContextKey.value
+  layoutTransferVisible.value = true
+}
 const layoutPopoverVisible = ref(false)
 const layoutModalVisible = ref(false)
 const layoutModalMode = ref<'create' | 'edit'>('create')
@@ -1806,7 +2160,7 @@ const ctxMenu = reactive<{
   y: number
   localX: number
   localY: number
-  kind: 'device' | 'annotation' | 'blank'
+  kind: 'device' | 'annotation' | 'frame' | 'blank'
   targetId: string
 }>({
   visible: false,
@@ -1829,7 +2183,7 @@ function closeContextMenu() {
   ctxMenu.visible = false
 }
 
-function openContextMenuAt(clientX: number, clientY: number, kind: 'device' | 'annotation' | 'blank', targetId = '') {
+function openContextMenuAt(clientX: number, clientY: number, kind: 'device' | 'annotation' | 'frame' | 'blank', targetId = '') {
   if (!wrapperRef.value || !graph) return
   const rect = wrapperRef.value.getBoundingClientRect()
   const localPt = graph.clientToLocal({ x: clientX, y: clientY })
@@ -2598,7 +2952,12 @@ function updateUndoRedoFlags() {
   canRedo.value = graph.canRedo?.() || false
 }
 
-function performCanvasHistory(direction: "undo" | "redo") {
+function performCanvasHistory(direction: "undo" | "redo", recovering = false) {
+  if (viewHistoryBusy && !recovering) {
+    queuedViewHistory.push({ direction, context: viewHistoryContextKey(), generation: viewHistoryGeneration })
+    return
+  }
+  finishSpacingPreview(false)
   if (!graph || !(direction === "undo" ? graph.canUndo?.() : graph.canRedo?.())) return
   flushPendingGraphBuild()
   commitDirtyMovedNodes(true)
@@ -2650,7 +3009,12 @@ function syncMovedPositionsAfterHistory() {
 }
 
 function onGlobalKeyDown(ev: KeyboardEvent) {
-  if (!props.active) return
+  if (!props.active || ev.isComposing) return
+  if (ev.key === 'Escape' && spacingPreview) {
+    ev.preventDefault()
+    finishSpacingPreview(false)
+    return
+  }
   const target = ev.target as HTMLElement | null
   if (
     target &&
@@ -2698,6 +3062,23 @@ function onGlobalKeyDown(ev: KeyboardEvent) {
   }
 
   const ctrlOrMeta = ev.ctrlKey || ev.metaKey
+  if (['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown'].includes(ev.key) &&
+      !ctrlOrMeta && !ev.altKey && !spacePanActive.value && interactionMode.value !== 'connect' &&
+      !annModalVisible.value && !bundleDialogVisible.value && !layoutModalVisible.value &&
+      !batchTagModalVisible.value && !tagManagerVisible.value &&
+      !target?.closest('[role="slider"], [role="combobox"], [role="listbox"], [role="menu"], [role="dialog"], .n-popover, .n-base-select-menu') &&
+      !document.querySelector('.n-modal-mask')) {
+    finishSpacingPreview(false)
+    const nodes = collectArrangeNodes(store.selectedDeviceIds)
+    if (nodes.length) {
+      ev.preventDefault()
+      const step = ev.shiftKey ? 16 : 1
+      const dx = ev.key === 'ArrowLeft' ? -step : ev.key === 'ArrowRight' ? step : 0
+      const dy = ev.key === 'ArrowUp' ? -step : ev.key === 'ArrowDown' ? step : 0
+      commitArrangePositions(nodes.map((n) => ({ id: n.id, x: n.x + dx, y: n.y + dy })))
+    }
+    return
+  }
   if (ctrlOrMeta && ev.key.toLowerCase() === 'z') {
     ev.preventDefault()
     if (ev.shiftKey) doRedo()
@@ -2749,6 +3130,8 @@ function onGlobalKeyUp(ev: KeyboardEvent) {
 }
 
 function onWindowBlur() {
+  finishSpacingPreview(false)
+  finishSmartRouteDrag()
   if (activeFrameDrag) {
     if (activeFrameDrag.moved) finalizeFrameDrag()
     else activeFrameDrag = null
@@ -2759,6 +3142,7 @@ function onWindowBlur() {
 }
 
 function onVisibilityChange() {
+  if (document.hidden) finishSpacingPreview(false)
   if (typeof document !== 'undefined' && document.hidden && spacePanActive.value) {
     setSpacePanActive(false)
   }
@@ -2795,15 +3179,24 @@ function makeDevicePortAttrs() {
 function setNodeMagnetsOpacity(node: any, opacity: number) {
   if (!node?.getPorts) return
   const ports = node.getPorts()
-  if (ports.length === 0) {
-    if (opacity > 0 && typeof node.addPorts === 'function') {
-      node.addPorts(DEVICE_PORT_ITEMS.map((item) => ({ ...item, attrs: { circle: { opacity } } })))
+  const manualIds = new Set<string>(DEVICE_PORT_ITEMS.map((item) => item.id))
+  const present = new Set(ports.map((port: any) => port.id))
+  let changed = false
+  const items = ports.map((port: any) => {
+    if (!manualIds.has(port.id) || (port.attrs?.circle?.opacity ?? 0) === opacity) return port
+    changed = true
+    return { ...port, attrs: { ...port.attrs, circle: { ...port.attrs?.circle, opacity } } }
+  })
+  if (opacity > 0) {
+    for (const item of DEVICE_PORT_ITEMS) {
+      if (present.has(item.id)) continue
+      changed = true
+      items.push({ ...item, attrs: { circle: { opacity } } })
     }
-    return
   }
-  for (const pt of ports) {
-    node.portProp(pt.id, 'attrs/circle/opacity', opacity)
-  }
+  // Smart magnets remain invisible. Updating each one would rebuild ports and
+  // reroute all connected edges during every hover, export and cache hit.
+  if (changed) node.setPropByPath(['ports', 'items'], items, { rewrite: true })
 }
 
 function setAllPortMagnetsOpacity(opacity: number) {
@@ -2832,6 +3225,7 @@ function applyGraphThemeAndGrid() {
 function initGraph() {
   if (!containerRef.value) return
   const th = themeColors.value
+  for (const shape of ['lingtopo-room-frame', 'lingtopo-domain-frame', 'lingtopo-annotation']) Graph.registerNode(shape, { inherit: 'rect' }, true)
 
   graph = new Graph({
     container: containerRef.value,
@@ -2856,6 +3250,7 @@ function initGraph() {
       nodeMovable: (cellView?: any) => {
         if (interactionMode.value === 'connect' || spacePanActive.value) return false
         const data = cellView?.cell?.getData?.()
+        if (data?.isVisualNode || data?.isTransferGhost || cellView?.cell?.id === VIEW_HISTORY_ID) return false
         if (data?.isRoomFrame) {
           return Boolean(data.isDraggableFrame) && interactionMode.value === 'select'
         }
@@ -2885,11 +3280,22 @@ function initGraph() {
     }
   })
 
+  // X6 pointer movement reads Graph.getGridSize(), while the painted grid and
+  // Manhattan router read GridManager directly. Keep their 16px grid intact.
+  graph.getGridSize = () => prefs.arrangePrefs.snapToGrid ? 16 : 1
   graph.use(new Export())
   graph.use(new Snapline({ enabled: true }))
-  graph.use(
-    new History(createCanvasHistoryOptions(() => isSyncingGraph))
-  )
+  const movementHistory = createCanvasHistoryOptions(() => isSyncingGraph)
+  graph.use(new History({
+    ...movementHistory,
+    beforeAddCommand: (event, args: any) => {
+      if (args.cell?.id === VIEW_HISTORY_ID && args.key === 'data') return !isSyncingGraph
+      return movementHistory.beforeAddCommand?.call(null as any, event, args) !== false
+    }
+  }))
+  graph.on('history:undo', ({ cmds }: any) => restoreViewHistoryEffect(cmds, false))
+  graph.on('history:redo', ({ cmds }: any) => restoreViewHistoryEffect(cmds, true))
+
   graph.use(
     new Selection({
       enabled: true,
@@ -2939,12 +3345,14 @@ function initGraph() {
   })
 
   graph.on('node:mousedown', ({ node }) => {
+    finishSpacingPreview(false)
     if (isSyncingGraph || spacePanActive.value) return
     if (interactionMode.value !== 'select') return
     const data = node.getData()
     if (data?.isDraggableFrame) {
+      beginSmartRouteDrag(data.memberDeviceIds || [])
       beginFrameDrag(node)
-    }
+    } else if (data?.deviceId) beginSmartRouteDrag([...new Set([node.id, ...store.selectedDeviceIds])])
   })
 
   graph.on('node:click', ({ node }) => {
@@ -2986,9 +3394,14 @@ function initGraph() {
     })
   })
 
+  graph.on('node:toggle-collapse' as any, ({ node, e }: any) => {
+    e?.stopPropagation()
+    toggleFrameCollapse(node.getData()?.frameKey)
+  })
   graph.on('node:dblclick', ({ node }) => {
     if (spacePanActive.value) return
     const data = node.getData()
+    if (data?.isCollapsedFrame) { toggleFrameCollapse(data.frameKey); return }
     if (data?.annotationId) {
       const ann = store.annotations.find((a) => a.id === data.annotationId)
       if (ann) {
@@ -3010,8 +3423,8 @@ function initGraph() {
       openContextMenuAt(e.clientX, e.clientY, 'device', data.deviceId)
     } else if (data?.annotationId) {
       openContextMenuAt(e.clientX, e.clientY, 'annotation', data.annotationId)
-    } else if (data?.isRoomFrame) {
-      openContextMenuAt(e.clientX, e.clientY, 'blank')
+    } else if (data?.isDraggableFrame) {
+      openContextMenuAt(e.clientX, e.clientY, 'frame', node.id)
     }
   })
 
@@ -3118,6 +3531,7 @@ function initGraph() {
 
   graph.on('node:moved', ({ node }) => {
     if (isSyncingGraph) return
+    finishSmartRouteDrag()
     const data = node.getData()
     if (data?.isDraggableFrame) {
       finalizeFrameDrag()
@@ -3135,8 +3549,10 @@ function initGraph() {
 
   // Selection plugin drags (already-selected node or multi-selected group) emit box:mouseup
   // instead of node:moved, so commit all moved nodes on box:mouseup as well.
+  graph.on('box:mousedown', () => { finishSpacingPreview(false); beginSmartRouteDrag(store.selectedDeviceIds) })
   graph.on('box:mouseup', () => {
     if (isSyncingGraph) return
+    finishSmartRouteDrag()
     commitDirtyMovedNodes(false)
   })
 
@@ -3267,7 +3683,7 @@ function finalizeFrameDrag() {
     const devNode = graph.getCellById(devId)
     if (devNode && devNode.isNode()) {
       const p = devNode.getPosition()
-      finalPositions.set(devId, { x: Math.round(p.x), y: Math.round(p.y) })
+      finalPositions.set(devId, { x: p.x, y: p.y })
     }
   }
 
@@ -3340,8 +3756,8 @@ function commitDirtyMovedNodes(immediate = false) {
       const cell = evNode || graph.getCellById(devId)
       if (!cell || (typeof cell.isNode === 'function' && !cell.isNode())) continue
       const pos = cell.getPosition()
-      const rx = Math.round(pos.x)
-      const ry = Math.round(pos.y)
+      const rx = pos.x
+      const ry = pos.y
       const dev = devById.get(devId)
       if (!dev?.on_canvas || queue.membership.get(devId)?.on_canvas === false) continue
       if (!queue.devices.has(devId)) queue.confirmedDevices.set(devId, { x: dev.canvas_x, y: dev.canvas_y })
@@ -3577,44 +3993,201 @@ async function alignSelectedNodes(mode: 'left' | 'centerH' | 'right' | 'top' | '
   try { await flushPendingSaves(false, pid) } catch { /* Persistence reported the failure and restored confirmed coordinates. */ }
 }
 
-async function distributeSelectedNodes(axis: 'h' | 'v') {
-  const pid = canvasProjectId
-  if (!graph || !pid || store.currentProject?.id !== pid) return
-  const nodes = store.selectedDeviceIds
-    .map((id) => graph!.getCellById(id))
-    .filter((c): c is any => Boolean(c && c.isNode()))
-  if (nodes.length < 3) return
+// Keep geometry pure; only this adapter reads X6 cells or persists coordinates.
+const arrangePopoverVisible = ref(false)
 
-  const items = nodes.map((n) => ({ node: n, box: n.getBBox() }))
-  items.sort((a, b) => (axis === 'h' ? a.box.x - b.box.x : a.box.y - b.box.y))
-  const first = items[0].box
-  const last = items[items.length - 1].box
-
-  const patches: { id: string; on_canvas: boolean; canvas_x: number; canvas_y: number }[] = []
-  graph.batchUpdate('distribute-nodes', () => {
-    if (axis === 'h') {
-      const span = last.x - first.x
-      const step = span / (items.length - 1)
-      items.forEach((it, i) => {
-        const nx = Math.round(first.x + i * step)
-        it.node.position(nx, it.box.y)
-        updateParallelEdgesForNode(it.node)
-        patches.push({ id: it.node.id, on_canvas: true, canvas_x: nx, canvas_y: Math.round(it.box.y) })
-      })
-    } else {
-      const span = last.y - first.y
-      const step = span / (items.length - 1)
-      items.forEach((it, i) => {
-        const ny = Math.round(first.y + i * step)
-        it.node.position(it.box.x, ny)
-        updateParallelEdgesForNode(it.node)
-        patches.push({ id: it.node.id, on_canvas: true, canvas_x: Math.round(it.box.x), canvas_y: ny })
-      })
+function collectArrangeNodes(ids?: readonly string[]): ArrangeNode[] {
+  if (!graph) return []
+  const selected = ids ? new Set(ids) : null
+  const visible = visibleCanvasDeviceIdSet.value
+  const devices = new Map(store.devices.map((d) => [d.id, d]))
+  const degree = new Map<string, number>()
+  const peers = new Map<string, string[]>()
+  for (const link of store.links) {
+    if (!visible.has(link.src_device_id) || !visible.has(link.dst_device_id)) continue
+    for (const [a, b] of [[link.src_device_id, link.dst_device_id], [link.dst_device_id, link.src_device_id]]) {
+      degree.set(a, (degree.get(a) || 0) + 1)
+      if (link.link_usage === 'peer-link' || link.link_usage === 'stack-link') peers.set(a, [...(peers.get(a) || []), b])
     }
+  }
+  const result: ArrangeNode[] = []
+  for (const cell of graph.getNodes()) {
+    const id = cell.getData()?.deviceId as string | undefined
+    if (!id || !cell.isVisible() || (selected && !selected.has(id)) || !visible.has(id)) continue
+    const device = devices.get(id)
+    if (!device?.on_canvas) continue
+    const p = cell.getPosition(), size = cell.getSize()
+    const bounds = computeNodeTotalBounds(device, prefs, size.height)
+    const room = (device.room || '').trim()
+    const region = resolveDeviceRegion(device)
+    result.push({ id, x: p.x, y: p.y, width: size.width, height: size.height,
+      sidePad: bounds.sidePad, bottomExtra: bounds.bottomExtra,
+      hostname: device.hostname, cabinet: device.cabinet, uStart: device.u_start ?? undefined,
+      tier: classifyDeviceTier(device, degree.get(id) || 0), haPeerIds: peers.get(id),
+      roomKey: room ? (prefs.frameGroupMode === 'room_only' ? room : region + '::' + room) : undefined })
+  }
+  return result
+}
+
+const selectedArrangeCount = computed(() => {
+  const visible = visibleCanvasDeviceIdSet.value
+  return new Set(store.selectedDeviceIds.filter((id) => visible.has(id))).size
+})
+
+function collectArrangeFrames(kind?: 'room' | 'region'): ArrangeFrame[] {
+  if (!graph || !prefs.showRoomFrames) return []
+  const visible = visibleCanvasDeviceIdSet.value
+  const cells = graph.getNodes().filter((n) => n.isVisible() && n.getData()?.isDraggableFrame)
+  const requestedKind = kind || (cells.filter((n) => n.getData().frameKind === 'room').length >= 2 ? 'room' : 'region')
+  return cells.filter((n) => n.getData().frameKind === requestedKind).map((cell) => {
+    const data = cell.getData(), p = cell.getPosition(), s = cell.getSize()
+    return { id: cell.id, x: p.x, y: p.y, width: s.width, height: s.height,
+      memberDeviceIds: (data.memberDeviceIds as string[] || []).filter((id) => visible.has(id)) }
+  }).filter((frame) => frame.memberDeviceIds.length > 0)
+}
+const arrangeFrameCount = computed(() => {
+  void viewportTick.value; void prefs.showRoomFrames; void prefs.frameGroupMode
+  return collectArrangeFrames().length
+})
+const canAlignRoomBaselines = computed(() => {
+  void viewportTick.value
+  return new Set(collectArrangeNodes().map((n) => n.roomKey).filter(Boolean)).size >= 2
+})
+const contextArrangeFrameTitle = computed(() => {
+  void viewportTick.value
+  return ctxMenu.kind === 'frame' ? graph?.getCellById(ctxMenu.targetId)?.getData()?.frameTitle || '分组框' : ''
+})
+
+function setArrangePositions(positions: ArrangePosition[], preview = false) {
+  if (!graph) return
+  const wasSyncing = isSyncingGraph, wasSuppressed = suppressPosHandler
+  if (preview) isSyncingGraph = true
+  suppressPosHandler = true
+  try {
+    graph.batchUpdate(preview ? 'preview-custom-spacing' : 'apply-custom-spacing', () => {
+      for (const p of positions) {
+        const cell = graph!.getCellById(p.id)
+        if (!cell?.isNode() || !cell.getData()?.deviceId) continue
+        cell.position(p.x, p.y)
+        updateParallelEdgesForNode(cell)
+      }
+    })
+    renderFrameOverlays()
+    viewportTick.value++
+  } finally {
+    isSyncingGraph = wasSyncing
+    suppressPosHandler = wasSuppressed
+  }
+}
+
+function commitArrangePositions(positions: ArrangePosition[]) {
+  const pid = canvasProjectId
+  if (!props.active || !graph || !pid || store.currentProject?.id !== pid || store.loadingProject) return
+  const available = new Map(collectArrangeNodes().map((n) => [n.id, n]))
+  const changed = positions.filter((p) => {
+    const before = available.get(p.id)
+    return before && Number.isFinite(p.x) && Number.isFinite(p.y) && (before.x !== p.x || before.y !== p.y)
   })
-  renderFrameOverlays()
-  queueDevicePatches(pid, patches)
-  try { await flushPendingSaves(false, pid) } catch { /* Persistence reported the failure and restored confirmed coordinates. */ }
+  if (!changed.length) return
+  setArrangePositions(changed)
+  // Avoid enqueueing the same move again through the generic drag path.
+  for (const p of changed) dirtyMovedDeviceIds.delete(p.id)
+  queueDevicePatches(pid, changed.map((p) => ({ id: p.id, canvas_x: p.x, canvas_y: p.y })))
+  updateUndoRedoFlags()
+  scheduleFlushPositions()
+}
+
+function spacingResult(nodes: ArrangeNode[], axis: ArrangeAxis) {
+  return arrangeNodesWithSpacing(nodes, axis, prefs.arrangePrefs)
+}
+function warnIfSpacingExpanded(nodes: ArrangeNode[], positions: ArrangePosition[], axis: ArrangeAxis) {
+  if (prefs.arrangePrefs.spacingMode !== 'pitch' || !prefs.arrangePrefs.preventOverlap) return
+  const original = new Map(nodes.map((n) => [n.id, n]))
+  const centers = positions.map((p) => (axis === 'h' ? p.x + original.get(p.id)!.width / 2 : p.y + original.get(p.id)!.height / 2)).sort((a, b) => a - b)
+  const requested = axis === 'h' ? prefs.arrangePrefs.horizontalValue : prefs.arrangePrefs.verticalValue
+  if (centers.some((c, i) => i > 0 && c - centers[i - 1] > requested + 0.01)) message.info('为避免设备或文字重叠，部分间距已自动撑开')
+}
+function applySelectedSpacing(axis: ArrangeAxis) {
+  finishSpacingPreview(false)
+  const nodes = collectArrangeNodes(store.selectedDeviceIds)
+  if (nodes.length < 2) return
+  const positions = spacingResult(nodes, axis)
+  commitArrangePositions(positions)
+  warnIfSpacingExpanded(nodes, positions, axis)
+}
+function applySelectedGrid() {
+  finishSpacingPreview(false)
+  const nodes = collectArrangeNodes(store.selectedDeviceIds)
+  if (nodes.length >= 3) commitArrangePositions(arrangeNodesInGrid(nodes, prefs.arrangePrefs))
+}
+function sampleSelectedSpacing(axis: ArrangeAxis) {
+  finishSpacingPreview(false)
+  const sample = measureNodeSpacing(collectArrangeNodes(store.selectedDeviceIds), axis, prefs.arrangePrefs.includeLabelBounds)
+  if (!sample) return
+  const value = prefs.arrangePrefs.spacingMode === 'pitch' ? sample.pitch : sample.gap
+  if (value < 0) { message.warning('当前设备有重叠，不能吸取负净距'); return }
+  const key = axis === 'h' ? 'horizontalValue' : 'verticalValue'
+  prefs.arrangePrefs = normalizeCanvasArrangePrefs({ ...prefs.arrangePrefs, [key]: value })
+  message.success('已吸取' + (axis === 'h' ? '水平' : '垂直') + '间距 ' + value.toFixed(1).replace(/\.0$/, '') + 'px')
+}
+function applyFrameSpacing(axis: ArrangeAxis) {
+  finishSpacingPreview(false)
+  const kind = ctxMenu.kind === 'frame' ? graph?.getCellById(ctxMenu.targetId)?.getData()?.frameKind : undefined
+  const frames = collectArrangeFrames(kind)
+  if (frames.length >= 2) commitArrangePositions(arrangeGroupFrames(frames, collectArrangeNodes(), axis, prefs.arrangePrefs))
+}
+function applyRoomBaselines() {
+  finishSpacingPreview(false)
+  const nodes = collectArrangeNodes()
+  commitArrangePositions(alignCrossRoomTierBaselines(nodes, prefs.arrangePrefs, collectArrangeFrames('room')))
+}
+function selectContextFrameMembers() {
+  finishSpacingPreview(false)
+  const ids: string[] = graph?.getCellById(ctxMenu.targetId)?.getData()?.memberDeviceIds || []
+  const nodes = collectArrangeNodes(ids)
+  store.selectedDeviceIds = nodes.map((n) => n.id)
+  graph?.resetSelection?.(nodes.map((n) => graph!.getCellById(n.id)!))
+  closeContextMenu()
+}
+function arrangeContextFrameMembers() {
+  finishSpacingPreview(false)
+  const ids: string[] = graph?.getCellById(ctxMenu.targetId)?.getData()?.memberDeviceIds || []
+  const nodes = collectArrangeNodes(ids)
+  if (nodes.length >= 2) commitArrangePositions(arrangeNodesInGrid(nodes, { ...prefs.arrangePrefs, anchor: 'start', snapToGrid: false }))
+  closeContextMenu()
+}
+
+function startSpacingPreview(axis: ArrangeAxis) {
+  finishSpacingPreview(false)
+  if (!graph || !props.active || store.loadingProject || store.currentProject?.id !== canvasProjectId) return
+  commitDirtyMovedNodes(true)
+  const nodes = collectArrangeNodes(store.selectedDeviceIds)
+  if (nodes.length < 2) return
+  spacingPreview = { graph, projectId: canvasProjectId, epoch: store.projectEpoch, layoutId: store.activeCanvasLayoutId,
+    axis, nodes, cells: new Map(nodes.map((n) => [n.id, graph!.getCellById(n.id)])), final: [], prefsDirty: false }
+}
+function previewSelectedSpacing(axis: ArrangeAxis, value: number) {
+  if (!Number.isFinite(value)) return
+  if (!spacingPreview || spacingPreview.axis !== axis) startSpacingPreview(axis)
+  const session = spacingPreview
+  if (!session || !graph || session.graph !== graph || session.projectId !== canvasProjectId || session.epoch !== store.projectEpoch || store.currentProject?.id !== session.projectId) return
+  const options = normalizeCanvasArrangePrefs({ ...prefs.arrangePrefs, [axis === 'h' ? 'horizontalValue' : 'verticalValue']: value })
+  session.final = arrangeNodesWithSpacing(session.nodes, axis, options)
+  setArrangePositions(session.final, true)
+}
+function finishSpacingPreview(commit: boolean) {
+  const session = spacingPreview
+  if (!session) return
+  spacingPreview = null
+  if (session.prefsDirty && session.projectId === canvasProjectId && session.projectId === store.currentProject?.id && session.epoch === store.projectEpoch) scheduleSaveCanvasPrefs()
+  if (!graph || session.graph !== graph) return
+  // Restore only the exact cells that participated; a replaced project may reuse IDs.
+  const original = session.nodes.filter((n) => graph!.getCellById(n.id) === session.cells.get(n.id))
+  setArrangePositions(original, true)
+  if (commit && session.projectId === canvasProjectId && session.projectId === store.currentProject?.id && session.epoch === store.projectEpoch && session.layoutId === store.activeCanvasLayoutId) {
+    commitArrangePositions(session.final)
+    if (session.final.length) warnIfSpacingExpanded(session.nodes, session.final, session.axis)
+  }
 }
 
 async function applyBatchDeviceColor(color: string) {
@@ -4004,63 +4577,209 @@ function buildAggregatedEdgeLabel(label: string, textColor: string, strokeColor:
 
 const CARD_CONN_POINT = { name: 'model-card-rect', args: { strokePad: 1 } } as const
 
+const edgeRouteCache = new EdgeRouteCache()
+let elkController: ElkLayoutController | null = null
+let elkRequestSequence = 0
+let elkGeometryKey = ""
+let elkRoutePaths = new Map<string, { x: number; y: number }[]>()
+const elkLayoutBusy = ref(false)
+let routingFrame: number | null = null
+let restoreDragRouting: (() => void) | null = null
+let routeRecomputePending = false
+function visibleRoutingGraph() {
+  if (!graph) return { nodes: [] as RoutingNode[], edges: [] as RoutingEdge[], frames: [] as RoutingNode[] }
+  const frameCells = graph.getNodes().filter((node) => node.isVisible() && node.getData()?.isDraggableFrame)
+  const frames = frameCells.map((node) => ({ id: node.id, ...node.getPosition(), ...node.getSize() }))
+  const devById = new Map(store.devices.map((device) => [device.id, device]))
+  const nodes: RoutingNode[] = graph.getNodes().filter((node) => node.isVisible() && (node.getData()?.deviceId || node.getData()?.isVisualNode)).map((node) => {
+    const device = devById.get(node.getData()?.deviceId)
+    const size = node.getSize(), position = node.getPosition()
+    const memberIds = new Set([node.id, ...(node.getData()?.memberDeviceIds || [])])
+    const containing = frameCells.filter((frame) => frame.getData()?.frameKey === node.getData()?.frameKey || (frame.getData()?.memberDeviceIds || []).some((id: string) => memberIds.has(id)))
+      .sort((a, b) => a.getSize().width * a.getSize().height - b.getSize().width * b.getSize().height)[0]
+    return { id: node.id, ...position, ...size, frameId: containing?.id,
+      bottomExtra: device ? computeNodeTotalBounds(device, prefs, size.height).bottomExtra : 0 }
+  })
+  const ids = new Set(nodes.map((node) => node.id))
+  const edges: RoutingEdge[] = graph.getEdges().filter((edge) => edge.isVisible() && edge.getData()?.linkIds?.length)
+    .map((edge) => ({ id: edge.id, sourceId: edge.getSourceCellId(), targetId: edge.getTargetCellId(),
+      sourcePortName: edge.getData()?.srcPortName, targetPortName: edge.getData()?.dstPortName, linkUsage: edge.getData()?.usage }))
+    .filter((edge) => ids.has(edge.sourceId) && ids.has(edge.targetId))
+  return { nodes, edges, frames }
+}
+function refreshSmartRoutes() {
+  if (!graph || restoreDragRouting) { routeRecomputePending = true; return }
+  routeRecomputePending = false
+  if (routingFrame !== null) { cancelAnimationFrame(routingFrame); routingFrame = null }
+  const { nodes, edges, frames } = visibleRoutingGraph()
+  if (!edges.length) return
+  const key = createRouteCacheKey({ nodes, edges, frames, prefs: prefs.edgeRouting })
+  const byNode = new Map(nodes.map((node) => [node.id, node]))
+  const allocation = allocateDirectionalPorts(nodes, edges, frames)
+  const deferred = { async: false }
+  const flushRoutingViews = () => {
+    const edge = edges.map((row) => graph!.getCellById(row.id)).find((cell) => cell?.isEdge())
+    const view = edge && graph!.findViewByCell(edge)
+    if (view) graph!.renderer.requestViewUpdate(view, view.getFlag(['source', 'target', 'update']))
+  }
+  const previous = isSyncingGraph
+  isSyncingGraph = true
+  try {
+    if (prefs.edgeRouting.routerMode === 'direct') {
+      for (const node of nodes) {
+        const cell = graph.getCellById(node.id)
+        if (cell?.isNode()) installDirectionalPorts(cell, [], deferred)
+      }
+      const pairs = new Map<string, RoutingEdge[]>()
+      for (const edge of edges) {
+        const pair = [edge.sourceId, edge.targetId].sort().join('::')
+        pairs.set(pair, [...(pairs.get(pair) || []), edge])
+      }
+      for (const pair of pairs.values()) {
+        pair.sort((a, b) => (a.sourcePortName || '').localeCompare(b.sourcePortName || '') || a.id.localeCompare(b.id))
+        const endpoints = [pair[0]!.sourceId, pair[0]!.targetId].sort()
+        const metrics = computePairParallelMetrics(endpoints[0]!, endpoints[1]!, pair.length)
+        pair.forEach((descriptor, index) => {
+          const edge = graph!.getCellById(descriptor.id)
+          if (!edge?.isEdge()) return
+          const offset = (index - (pair.length - 1) / 2) * metrics.spacing
+          const args = { dx: Math.round(metrics.nx * offset * 10) / 10, dy: Math.round(metrics.ny * offset * 10) / 10 }
+          edge.setSource({ cell: descriptor.sourceId, anchor: { name: 'center', args }, connectionPoint: CARD_CONN_POINT }, deferred)
+          edge.setTarget({ cell: descriptor.targetId, anchor: { name: 'center', args }, connectionPoint: CARD_CONN_POINT }, deferred)
+          edge.setVertices([], deferred)
+          const config = buildX6EdgeRoutingConfig(prefs.edgeRouting)
+          edge.setRouter(config.router!, deferred); edge.setConnector(config.connector!, deferred)
+        })
+      }
+      flushRoutingViews()
+      for (const descriptor of edges) {
+          const edge = graph!.getCellById(descriptor.id)
+          if (!edge?.isEdge()) continue
+          const view = graph!.findViewByCell(edge)
+          const points = view ? captureX6RoutePath(view as any) : []
+          const positions = buildRouteLabelPositions(points)
+          const labels = edge.getLabels()
+          if (edge.getData()?.isIndividual && labels.length === 4) { labels[1]!.position = positions.source; labels[2]!.position = positions.target }
+          else if (labels[0]) labels[0].position = positions.aggregate
+          if (labels.length) edge.setLabels(labels)
+      }
+      return
+    }
+    graph.batchUpdate('smart-route-ports', () => {
+      for (const node of nodes) {
+        const cell = graph!.getCellById(node.id)
+        if (cell?.isNode()) installDirectionalPorts(cell, allocation.portsByNode.get(node.id) || [], deferred)
+      }
+    })
+    const hiddenIds = graph.getNodes().filter((node) => !node.isVisible() || node.getData()?.isTransferGhost).map((node) => node.id)
+    const plannedPaths = new Map<string, RoutePath>()
+    const fallbackEdges: RoutingEdge[] = []
+    const obstacles = [...nodes.map((node) => ({ ...node, height: node.height + (node.bottomExtra || 0) })), ...frames]
+    for (const descriptor of edges) {
+      const edge = graph.getCellById(descriptor.id)
+      const ports = allocation.edges.get(descriptor.id)
+      if (!edge?.isEdge() || !ports) continue
+      edge.setSource({ cell: descriptor.sourceId, port: ports.source.portId, connectionPoint: { name: 'anchor' } }, deferred)
+      edge.setTarget({ cell: descriptor.targetId, port: ports.target.portId, connectionPoint: { name: 'anchor' } }, deferred)
+      const config = buildX6EdgeRoutingConfig(prefs.edgeRouting, { nodes, frames, source: byNode.get(descriptor.sourceId), target: byNode.get(descriptor.targetId),
+        sourceDirection: ports.source.direction, targetDirection: ports.target.direction })
+      const terminals = [graph.getCellById(descriptor.sourceId), graph.getCellById(descriptor.targetId)]
+      const terminalMembers = new Set(terminals.flatMap((node) => node ? [node.id, ...(node.getData()?.memberDeviceIds || [])] : []))
+      const terminalFrameKeys = new Set(terminals.map((node) => node?.getData()?.frameKey).filter(Boolean))
+      const terminalFrames = graph.getNodes().filter((node) => node.getData()?.isRoomFrame &&
+        (terminalFrameKeys.has(node.getData()?.frameKey) || (node.getData().memberDeviceIds || []).some((id: string) => terminalMembers.has(id)))).map((node) => node.id)
+      if (config.router && typeof config.router === 'object' && config.router.name === 'manhattan') {
+        const args = config.router.args as any
+        args.excludeNodes = [...new Set([...(args.excludeNodes || []), ...terminalFrames, ...hiddenIds])]
+      }
+      const elkPoints = prefs.edgeRouting.routerMode === 'elk_orth' && elkGeometryKey === key ? elkRoutePaths.get(edge.id) : undefined
+      if (elkPoints?.length) {
+        const source = byNode.get(descriptor.sourceId)!, target = byNode.get(descriptor.targetId)!
+        const first = elkPoints[0]!, last = elkPoints[elkPoints.length - 1]!
+        const sourceCell = graph.getCellById(source.id), targetCell = graph.getCellById(target.id)
+        if (sourceCell?.isNode()) sourceCell.setPortProp(ports.source.portId, 'args', { x: first.x - source.x, y: first.y - source.y }, deferred)
+        if (targetCell?.isNode()) targetCell.setPortProp(ports.target.portId, 'args', { x: last.x - target.x, y: last.y - target.y }, deferred)
+      }
+      const excluded = new Set([descriptor.sourceId, descriptor.targetId, ...terminalFrames,
+        ...((config.router as any)?.args?.excludeNodes || [])])
+      const source = byNode.get(descriptor.sourceId)!, target = byNode.get(descriptor.targetId)!
+      const cached = elkPoints || edgeRouteCache.get(edge.id, key) ||
+        (prefs.edgeRouting.routerMode === 'manhattan' ? buildFastOrthogonalRoute({
+          // X6 rounds terminal anchors to two decimals before drawing the path.
+          source: { x: Math.round((source.x + ports.source.x) * 100) / 100, y: Math.round((source.y + ports.source.y) * 100) / 100 },
+          target: { x: Math.round((target.x + ports.target.x) * 100) / 100, y: Math.round((target.y + ports.target.y) * 100) / 100 },
+          sourceDirection: ports.source.direction, targetDirection: ports.target.direction,
+          obstacles: obstacles.filter((obstacle) => !excluded.has(obstacle.id)),
+          padding: (config.router as any)?.args?.padding
+        }) : undefined)
+      plannedPaths.set(edge.id, { id: edge.id, points: cached || [],
+        excludeObstacleIds: [descriptor.sourceId, descriptor.targetId, ...terminalFrames] })
+      if (!cached) {
+        fallbackEdges.push(descriptor)
+        edge.setVertices([], deferred)
+        edge.setRouter(config.router!, deferred)
+      }
+      edge.setConnector(config.connector!, deferred)
+    }
+    // Only fallback routes need an intermediate X6 render; known paths commit once below.
+    if (fallbackEdges.length) flushRoutingViews()
+    for (const descriptor of fallbackEdges) {
+      const edge = graph.getCellById(descriptor.id)
+      if (!edge?.isEdge()) continue
+      const view = graph.findViewByCell(edge)
+      const points = view ? captureX6RoutePath(view as any) : []
+      plannedPaths.get(edge.id)!.points = points
+    }
+    const paths = edges.map((edge) => plannedPaths.get(edge.id)).filter((path): path is RoutePath => !!path && path.points.length >= 2)
+    const separated = !prefs.edgeRouting.corridorTrackSeparation || prefs.edgeRouting.routerMode === 'elk_orth' && elkGeometryKey === key ? paths : separateCorridorTracks(paths, obstacles)
+    for (const path of separated) {
+      const edge = graph.getCellById(path.id)
+      if (!edge?.isEdge()) continue
+      edge.setRouter({ name: 'normal' }, deferred)
+      edge.setVertices(path.points.slice(1, -1), deferred)
+      edgeRouteCache.set(edge.id, key, path.points)
+      const positions = buildRouteLabelPositions(path.points)
+      const labels = edge.getLabels()
+      if (edge.getData()?.isIndividual && labels.length === 4) {
+        labels[1]!.position = positions.source
+        labels[2]!.position = positions.target
+      } else if (labels[0]) labels[0].position = positions.aggregate
+      if (labels.length) edge.setLabels(labels, deferred)
+    }
+    flushRoutingViews()
+    setAllPortMagnetsOpacity(0)
+  } finally { isSyncingGraph = previous }
+}
+function scheduleSmartRoutes() {
+  routeRecomputePending = true
+  if (routingFrame !== null || restoreDragRouting || !graph) return
+  routingFrame = requestAnimationFrame(() => { routingFrame = null; refreshSmartRoutes() })
+}
+function beginSmartRouteDrag(nodeIds: readonly string[]) {
+  if (!graph || restoreDragRouting) return
+  const ids = new Set(nodeIds)
+  const affected = graph.getEdges().filter((edge) => edge.isVisible() && (ids.has(edge.getSourceCellId()) || ids.has(edge.getTargetCellId()))).map((edge) => edge.id)
+  edgeRouteCache.invalidate(affected)
+  restoreDragRouting = withDragRoutingDegradation(graph, affected)
+}
+function finishSmartRouteDrag() {
+  const restore = restoreDragRouting
+  restoreDragRouting = null
+  restore?.()
+  if (restore || routeRecomputePending) refreshSmartRoutes()
+}
+function cancelSmartRoutes() {
+  if (routingFrame !== null) cancelAnimationFrame(routingFrame)
+  routingFrame = null
+  restoreDragRouting = null
+  edgeRouteCache.clear()
+  elkGeometryKey = ""
+  elkRoutePaths.clear()
+}
 function updateParallelEdgesForNode(node: any) {
   if (!graph) return
-  const connected = graph.getConnectedEdges(node)
-  if (!connected.length) return
-
-  const byPairKey = new Map<string, Edge[]>()
-  for (const edge of connected) {
-    const pk = edge.getData()?.pairKey
-    if (!pk) continue
-    let arr = byPairKey.get(pk)
-    if (!arr) {
-      arr = []
-      byPairKey.set(pk, arr)
-    }
-    arr.push(edge)
-  }
-  if (byPairKey.size === 0) return
-
-  graph.batchUpdate('drag-parallel-edges', () => {
-    for (const group of byPairKey.values()) {
-      group.sort((a, b) => (a.getData()?.pairIdx ?? 0) - (b.getData()?.pairIdx ?? 0))
-
-      const firstData = group[0].getData()
-      const total = group.length
-      const metrics = computePairParallelMetrics(firstData.pairA, firstData.pairB, total)
-
-      group.forEach((edge, idx) => {
-        const d = edge.getData()
-        const offset = (idx - (total - 1) / 2) * metrics.spacing
-        const ox = Math.round(metrics.nx * offset * 10) / 10
-        const oy = Math.round(metrics.ny * offset * 10) / 10
-
-        edge.setSource({
-          cell: d.nodeA,
-          anchor: { name: 'center', args: { dx: ox, dy: oy } },
-          connectionPoint: CARD_CONN_POINT
-        })
-        edge.setTarget({
-          cell: d.nodeB,
-          anchor: { name: 'center', args: { dx: ox, dy: oy } },
-          connectionPoint: CARD_CONN_POINT
-        })
-        if (d.isIndividual) {
-          edge.setLabels(
-            buildIndividualLinkLabels(
-              d.srcPortName,
-              d.dstPortName,
-              d.strokeColor,
-              d.textColor,
-              metrics.dotDist,
-              metrics.portDist
-            )
-          )
-        }
-      })
-    }
-  })
+  edgeRouteCache.invalidate(graph.getConnectedEdges(node).map((edge) => edge.id))
+  scheduleSmartRoutes()
 }
 
 const COMPACT_NODE_MARKUP: any[] = [
@@ -4583,6 +5302,7 @@ function addAnnotationNodeAndEdge(ann: CanvasAnnotation, onCanvasSet: Set<string
 
   graph.addNode({
     id: `ann_node_${ann.id}`,
+    shape: 'lingtopo-annotation',
     x: ann.x,
     y: ann.y,
     width: w,
@@ -4630,7 +5350,10 @@ function syncGraphFromStore(opts?: { immediate?: boolean; progressiveEdges?: boo
     applyGraphThemeAndGrid()
     // resetCells([]) triggers Scheduler.onModelReseted -> clearJobs + removeZPivots + resetViews,
     // guaranteeing no stale SVG cell views or frame overlays can ever linger on the stage.
+    cancelSmartRoutes()
     graph.resetCells([])
+    if (!opts?.preserveHistory) { viewHistoryGeneration++; queuedViewHistory.length = 0; viewEffects.clear(); viewHistoryToken = 0 }
+    ensureViewHistoryCell()
 
     const onCanvasDevs = visibleOnCanvasDevs.value
     const onCanvasSet = new Set(onCanvasDevs.map((d) => d.id))
@@ -4838,6 +5561,8 @@ function syncGraphFromStore(opts?: { immediate?: boolean; progressiveEdges?: boo
           addEdgesBatch()
         }
 
+        refreshVisualProjection()
+        refreshSmartRoutes()
         const hasExtraHighlight = Boolean(
           (interactionMode.value === 'connect' && hoveredConnectDeviceId.value) ||
           activeHighlightId ||
@@ -5125,7 +5850,112 @@ function measureAndLayoutSubRows(subRows: ProjectDevice[][], colStep: number, ro
   return { width, height, items }
 }
 
+function stableFrameKey(kind: string, title: string, memberDeviceIds: string[]) {
+  const first = store.devices.find((device) => device.id === memberDeviceIds[0])
+  const full = kind === 'region' ? 'region::' + title : prefs.frameGroupMode + '::' + kind + '::' + (prefs.frameGroupMode === 'room_only' ? '' : resolveDeviceRegion(first || {})) + '::' + title
+  if (full.length <= 128) return full
+  let hash = 2166136261
+  for (let index = 0; index < full.length; index++) hash = Math.imul(hash ^ full.charCodeAt(index), 16777619)
+  return full.slice(0, 112) + '::' + (hash >>> 0).toString(16)
+}
+function currentVisualFrames(): VisualTopologyFrameInput[] {
+  if (!graph) return []
+  const frames: VisualTopologyFrameInput[] = graph.getNodes().filter((node) => node.getData()?.isDraggableFrame).map((node) => {
+    const data = node.getData()
+    return { id: node.id, key: data.frameKey, label: data.frameTitle, kind: data.frameKind,
+      ...node.getPosition(), ...node.getSize(), memberDeviceIds: data.memberDeviceIds || [] }
+  })
+  for (const frame of frames) if (frame.kind === 'room') {
+    const parent = frames.find((outer) => outer.kind === 'region' && frame.memberDeviceIds.every((id) => outer.memberDeviceIds.includes(id)))
+    if (parent) frame.parentKey = parent.key
+  }
+  return frames
+}
+function resetVisualProjection() {
+  if (!graph) return
+  for (const node of graph.getNodes()) {
+    const data = node.getData()
+    if (data?.isVisualNode) graph.removeNode(node)
+    else if (data?.deviceId || data?.isRoomFrame || data?.annotationId) node.show()
+  }
+  for (const edge of graph.getEdges()) if (edge.getData()?.linkIds || edge.getData()?.isSchematic) edge.show()
+}
+function refreshVisualProjection() {
+  if (!graph) return
+  const previous = isSyncingGraph
+  isSyncingGraph = true
+  try {
+    resetVisualProjection()
+    if (!prefs.collapsedFrameKeys.length && !prefs.edgeRouting.crossRoomTrunkBundling) return
+    const frames = currentVisualFrames()
+    const devById = new Map(store.devices.map((device) => [device.id, device]))
+    const nodes = graph.getNodes().filter((node) => node.getData()?.deviceId && visibleCanvasDeviceIdSet.value.has(node.id)).map((node) => {
+      const device = devById.get(node.id)!
+      return { id: node.id, ...node.getPosition(), ...node.getSize(), label: device.hostname, tier: device.tier || TIER_GROUP_NAMES[classifyDeviceTier(device, 0)],
+        roomKey: frames.find((frame) => frame.kind === 'room' && frame.memberDeviceIds.includes(node.id))?.key,
+        regionKey: frames.find((frame) => frame.kind === 'region' && frame.memberDeviceIds.includes(node.id))?.key }
+    })
+    const ids = new Set(nodes.map((node) => node.id))
+    const plan = buildVisualTopology({ nodes, frames, links: store.links.filter((link) => ids.has(link.src_device_id) && ids.has(link.dst_device_id)),
+      collapsedFrameKeys: prefs.collapsedFrameKeys, crossRoomTrunkBundling: prefs.edgeRouting.crossRoomTrunkBundling, trunkMinLinkCount: prefs.edgeRouting.trunkMinLinkCount })
+    const hiddenDevices = new Set(plan.hiddenDeviceIds), hiddenLinks = new Set(plan.hiddenLinkIds), hiddenFrames = new Set(plan.hiddenFrameKeys)
+    for (const node of graph.getNodes()) {
+      const data = node.getData()
+      if (hiddenDevices.has(node.id) || hiddenFrames.has(data?.frameKey) || (data?.frameKind === 'domain' && (data.memberDeviceIds || []).every((id: string) => hiddenDevices.has(id)))) node.hide()
+    }
+    for (const edge of graph.getEdges()) {
+      const data = edge.getData()
+      if ((data?.linkIds || []).some((id: string) => hiddenLinks.has(id)) || (data?.isSchematic && hiddenDevices.has(data.linkedDeviceId))) edge.hide()
+    }
+    for (const node of plan.nodes) {
+      if (node.kind === 'device') continue
+      const collapsed = node.kind === 'collapsed'
+      const tierSummary = Object.entries(node.tierCounts || {}).map(([tier, count]) => tier + ' ' + count).join(' · ')
+      graph.addNode({ id: node.id, x: node.x, y: node.y, width: node.width, height: node.height, zIndex: collapsed ? 10 : 7,
+        data: { isVisualNode: true, isCollapsedFrame: collapsed, frameKey: node.frameKey, memberDeviceIds: node.memberDeviceIds || [], linkIds: node.linkIds || [] },
+        attrs: { body: { fill: collapsed ? (themeColors.value.isDark ? '#1e293b' : '#eff6ff') : '#64748b', stroke: '#64748b', rx: collapsed ? 10 : 4, ry: collapsed ? 10 : 4, strokeWidth: collapsed ? 1.5 : 0 },
+          label: { text: collapsed ? '[+] ' + (node.label || '机房') + '\n' + node.deviceCount + ' 台设备\n' + tierSummary : '', fill: themeColors.value.isDark ? '#e2e8f0' : '#334155', fontSize: 11, textWrap: { width: -16, height: -10, ellipsis: true }, style: { cursor: collapsed ? 'pointer' : 'default' } } } })
+    }
+    for (const edge of plan.edges) {
+      if (edge.kind === 'physical') continue
+      const color = edge.kind === 'trunk' ? '#e11d48' : '#64748b'
+      graph.addEdge({ id: edge.id, source: { cell: edge.source }, target: { cell: edge.target }, zIndex: edge.kind === 'trunk' ? 8 : 6,
+        data: { isVisualEdge: true, linkIds: edge.linkIds, title: edge.label || '跨机房物理连线', usage: 'business', isCrossRoom: true, nodeA: edge.source, nodeB: edge.target },
+        attrs: { line: { stroke: color, strokeWidth: edge.strokeWidth, targetMarker: null, sourceMarker: null, style: { cursor: 'pointer' } } },
+        labels: edge.label ? buildAggregatedEdgeLabel(edge.label, color, color) : [] })
+    }
+  } finally { isSyncingGraph = previous }
+}
+function setCollapsedFrames(keys: string[]) {
+  if (!graph) return
+  finishSpacingPreview(false)
+  commitDirtyMovedNodes(true)
+  const before = [...prefs.collapsedFrameKeys]
+  const after = normalizeCollapsedFrameKeys(keys)
+  if (JSON.stringify(before) === JSON.stringify(after)) return
+  const apply = (values: string[]) => {
+    prefs.collapsedFrameKeys = [...values]
+    renderFrameOverlays()
+    refreshSmartRoutes()
+    scheduleSaveCanvasPrefs()
+  }
+  graph.batchUpdate('toggle-frame-collapse', () => recordViewEffect(async (forward) => apply(forward ? after : before)))
+  apply(after)
+  updateUndoRedoFlags()
+}
+function toggleFrameCollapse(key?: string) {
+  if (!key) return
+  setCollapsedFrames(prefs.collapsedFrameKeys.includes(key) ? prefs.collapsedFrameKeys.filter((value) => value !== key) : [...prefs.collapsedFrameKeys, key])
+}
+function expandAllFrames() { setCollapsedFrames([]) }
 function renderFrameOverlays() {
+  if (!graph) return
+  const previous = isSyncingGraph
+  isSyncingGraph = true
+  try { resetVisualProjection(); renderFrameOverlaysBase(); refreshVisualProjection(); scheduleSmartRoutes() }
+  finally { isSyncingGraph = previous }
+}
+function renderFrameOverlaysBase() {
   if (!graph) return
   const existingFrames = graph.getNodes().filter((n) => n.id.startsWith('room_frame_') || n.id.startsWith('domain_frame_'))
   for (const f of existingFrames) graph.removeNode(f)
@@ -5178,6 +6008,7 @@ function renderFrameOverlays() {
       : { pointerEvents: 'none' }
     graph!.addNode({
       id: `${idPrefix}_${idx}`,
+      shape: opts.frameKind === 'domain' ? 'lingtopo-domain-frame' : 'lingtopo-room-frame',
       x: opts.x,
       y: opts.y,
       width: opts.width,
@@ -5189,11 +6020,13 @@ function renderFrameOverlays() {
         isRoomFrame: true,
         isDraggableFrame: isDraggable,
         frameKind: opts.frameKind,
+        frameKey: stableFrameKey(opts.frameKind, opts.title, opts.memberDeviceIds),
         frameTitle: opts.title,
         memberDeviceIds: opts.memberDeviceIds
       },
-      markup: [{ tagName: 'rect', selector: 'box' }, { tagName: 'text', selector: 'title' }],
+      markup: [{ tagName: 'rect', selector: 'box' }, { tagName: 'text', selector: 'title' }, ...(isDraggable ? [{ tagName: 'text', selector: 'collapse' }] : [])],
       attrs: {
+        collapse: { text: '[-]', refX: opts.width - 26, refY: 18, fill: opts.titleColor, fontSize: 13, event: 'node:toggle-collapse', style: { cursor: 'pointer' } },
         box: {
           width: opts.width,
           height: opts.height,
@@ -5543,6 +6376,78 @@ async function applyAutoLayoutPatches(
   syncGraphFromStore()
   setTimeout(() => { if (operation.current()) fitView() }, 60)
   message.success(successMsg)
+}
+
+function cancelElkLayout() {
+  elkRequestSequence++
+  elkController?.cancel()
+  elkLayoutBusy.value = false
+}
+async function autoLayoutWithElk() {
+  if (!graph || !canvasProjectId || !props.active || store.loadingProject) return
+  finishSpacingPreview(false)
+  finishSmartRouteDrag()
+  commitDirtyMovedNodes(true)
+  cancelElkLayout()
+  const request = ++elkRequestSequence, pid = canvasProjectId, contextKey = canvasContextKey.value
+  const allowed = new Set(visibleOnCanvasDevs.value.map((device) => device.id))
+  const frames = currentVisualFrames()
+  const devices = graph.getNodes().filter((node) => node.getData()?.deviceId && allowed.has(node.id))
+  if (!devices.length) return
+  const physicalEdges = graph.getEdges().filter((edge) => !edge.getData()?.isVisualEdge && edge.getData()?.linkIds?.length && allowed.has(edge.getSourceCellId()) && allowed.has(edge.getTargetCellId()))
+  const current = () => !!graph && request === elkRequestSequence && canvasProjectId === pid && canvasContextKey.value === contextKey && props.active
+  elkLayoutBusy.value = true
+  try {
+    const { createElkLayoutController } = await import('@/utils/canvas_elk_layout')
+    if (!current()) return
+    elkController ||= createElkLayoutController()
+    const origin = { x: Math.min(...devices.map((node) => node.getPosition().x)), y: Math.min(...devices.map((node) => node.getPosition().y)) }
+    const devById = new Map(store.devices.map((device) => [device.id, device]))
+    const result = await elkController.layout({
+      nodes: devices.map((node) => ({ id: node.id, width: node.getSize().width,
+        height: node.getSize().height + computeNodeTotalBounds(devById.get(node.id)!, prefs, node.getSize().height).bottomExtra,
+        roomKey: frames.find((frame) => frame.kind === 'room' && frame.memberDeviceIds.includes(node.id))?.key,
+        regionKey: frames.find((frame) => frame.kind === 'region' && frame.memberDeviceIds.includes(node.id))?.key })),
+      frames, edges: physicalEdges.map((edge) => ({ id: edge.id, source: edge.getSourceCellId(), target: edge.getTargetCellId() })), direction: 'RIGHT', origin
+    }, { contextKey, isCurrent: current })
+    if (!current()) return
+    const beforeRouting = structuredClone(serializeCanvasPrefsPayload().edgeRouting)
+    const afterRouting = { ...beforeRouting, routerMode: 'elk_orth' as const }
+    const installPaths = (value?: ElkLayoutResult) => {
+      elkRoutePaths = new Map((value?.edges || []).map((edge) => [edge.id, [edge.sourcePoint, ...edge.vertices, edge.targetPoint]]))
+      const geometry = visibleRoutingGraph()
+      elkGeometryKey = createRouteCacheKey({ ...geometry, prefs: prefs.edgeRouting })
+      edgeRouteCache.clear()
+      refreshSmartRoutes()
+    }
+    suppressPosHandler = true
+    try {
+      graph!.batchUpdate('elk-compound-layout', () => {
+        for (const position of result.positions) {
+          const cell = graph!.getCellById(position.id)
+          if (cell?.isNode()) cell.position(position.x, position.y)
+        }
+        recordViewEffect(async (forward) => {
+          if (canvasProjectId !== pid) return
+          prefs.edgeRouting = normalizeCanvasEdgeRoutingPrefs(forward ? afterRouting : beforeRouting)
+          renderFrameOverlays()
+          installPaths(forward ? result : undefined)
+          scheduleSaveCanvasPrefs()
+        })
+      })
+    } finally { suppressPosHandler = false }
+    const patches = result.positions.map((position) => ({ id: position.id, canvas_x: position.x, canvas_y: position.y }))
+    queueDevicePatches(pid, patches)
+    prefs.edgeRouting = normalizeCanvasEdgeRoutingPrefs(afterRouting)
+    renderFrameOverlays()
+    installPaths(result)
+    updateUndoRedoFlags()
+    scheduleSaveCanvasPrefs()
+    await flushPendingSaves(false, pid)
+    if (canvasProjectId === pid) message.success('已完成智能正交分层排版，可一步撤销')
+  } catch (error: any) {
+    if (current() && error?.name !== 'AbortError') message.error(error?.message || '智能分层排版失败')
+  } finally { if (request === elkRequestSequence) elkLayoutBusy.value = false }
 }
 
 async function autoLayoutByTier() {
@@ -5989,15 +6894,19 @@ function addMoreLinksBetweenPair() {
 // Keep its edge/frame/annotation bounds and extend only visible device nodes.
 function canvasExportViewBox() {
   if (!graph) return undefined
-  const box = graph.graphToLocal(graph.getContentBBox())
-  let minX = box.x
-  let minY = box.y
-  let maxX = box.x + box.width
-  let maxY = box.y + box.height
+  let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity
+  for (const cell of graph.getCells()) {
+    if (!cell.isVisible() || cell.id === VIEW_HISTORY_ID || cell.getData()?.isTransferGhost || cell.getData()?.deviceId) continue
+    const view = graph.findViewByCell(cell)
+    const box = view ? graph.graphToLocal(view.getBBox()) : cell.getBBox()
+    if (![box.x, box.y, box.width, box.height].every(Number.isFinite)) continue
+    minX = Math.min(minX, box.x); minY = Math.min(minY, box.y)
+    maxX = Math.max(maxX, box.x + box.width); maxY = Math.max(maxY, box.y + box.height)
+  }
   const devById = new Map(store.devices.map((dev) => [dev.id, dev]))
   for (const node of graph.getNodes()) {
     const dev = devById.get(node.getData()?.deviceId)
-    if (!dev) continue
+    if (!dev || !node.isVisible() || node.getData()?.isTransferGhost) continue
     const pos = node.getPosition()
     const size = node.getSize()
     const bounds = computeNodeTotalBounds(dev, prefs, size.height)
@@ -6006,7 +6915,8 @@ function canvasExportViewBox() {
     maxX = Math.max(maxX, pos.x + size.width + bounds.sidePad)
     maxY = Math.max(maxY, pos.y + size.height + bounds.bottomExtra)
   }
-  return { x: minX, y: minY, width: maxX - minX, height: maxY - minY }
+  if (!Number.isFinite(minX)) return undefined
+  return { x: minX - 16, y: minY - 16, width: maxX - minX + 32, height: maxY - minY + 32 }
 }
 
 // X6 stores pan/zoom on viewport, while its exporter clears only stage.
@@ -6015,13 +6925,17 @@ function normalizeCanvasExportSVG(svg: SVGSVGElement) {
   svg.querySelector('.x6-graph-svg-viewport')?.removeAttribute('transform')
 }
 
-function exportSVGString(): Promise<string> {
+async function exportSVGString(): Promise<string> {
+  await viewEffectTail
   return new Promise((resolve) => {
     if (!graph || (canvasDevicesCount.value === 0 && visibleAnnotations.value.length === 0)) {
       resolve('')
       return
     }
     flushPendingGraphBuild()
+    clearTransferPreview()
+    finishSmartRouteDrag()
+    refreshSmartRoutes()
     if (dirtyLabelFields) updateDeviceLabelFieldsInPlace(true)
     hoveredConnectDeviceId.value = null
     refreshNodeHighlights()
@@ -6054,13 +6968,17 @@ function exportSVGString(): Promise<string> {
   })
 }
 
-function exportPNGDataURL(scale = 2): Promise<string> {
+async function exportPNGDataURL(scale = 2): Promise<string> {
+  await viewEffectTail
   return new Promise((resolve) => {
     if (!graph || (canvasDevicesCount.value === 0 && visibleAnnotations.value.length === 0)) {
       resolve('')
       return
     }
     flushPendingGraphBuild()
+    clearTransferPreview()
+    finishSmartRouteDrag()
+    refreshSmartRoutes()
     if (dirtyLabelFields) updateDeviceLabelFieldsInPlace(true)
     hoveredConnectDeviceId.value = null
     refreshNodeHighlights()
@@ -6183,10 +7101,10 @@ function syncGraphPositionsOnly() {
         if (data?.deviceId) {
           const dev = devById.get(data.deviceId)
           if (dev?.on_canvas) {
-            const rx = Math.round(dev.canvas_x)
-            const ry = Math.round(dev.canvas_y)
+            const rx = dev.canvas_x
+            const ry = dev.canvas_y
             const cur = node.getPosition()
-            if (Math.round(cur.x) !== rx || Math.round(cur.y) !== ry) {
+            if (cur.x !== rx || cur.y !== ry) {
               node.position(rx, ry)
               updateParallelEdgesForNode(node)
               dirty = true
@@ -6236,6 +7154,7 @@ watch(
 
 function syncGraphIfNeeded() {
   if (!graph) return
+  finishSpacingPreview(false)
   if (cancelPendingStage1) return
   const fingerprint = computeCanvasSyncFingerprint()
   if (fingerprint === lastCanvasSyncFingerprint) syncGraphPositionsOnly()
@@ -6252,6 +7171,8 @@ let canvasProjectWatchSequence = 0
 watch(
   () => store.currentProject?.id,
   async (pid, oldPid) => {
+    finishSpacingPreview(false)
+    arrangePopoverVisible.value = false
     const seq = ++canvasProjectWatchSequence
     cancelPendingGraphBuild()
     // Change ownership before any await: graph and preference watchers may run this same tick.
@@ -6307,6 +7228,8 @@ watch(
   () => props.active,
   async (isActive, wasActive) => {
     if (wasActive && !isActive) {
+      finishSpacingPreview(false)
+      arrangePopoverVisible.value = false
       if (cancelPendingStage1 || cancelPendingStage2) {
         cancelPendingGraphBuild()
         dirtyGraphSync = true
@@ -6412,6 +7335,37 @@ watch(
 )
 
 watch(
+  canvasContextKey,
+  () => {
+    layoutTransferVisible.value = false
+    clearTransferPreview()
+    cancelElkLayout()
+    finishSmartRouteDrag()
+  },
+  { flush: 'sync' }
+)
+watch(layoutTransferVisible, (visible) => { if (!visible) clearTransferPreview() }, { flush: 'sync' })
+watch(
+  () => [prefs.edgeRouting, prefs.collapsedFrameKeys],
+  () => {
+    if (!graph || suppressDeviceSyncCount > 0) return
+    if (!props.active) { dirtyGraphSync = true; return }
+    edgeRouteCache.clear()
+    renderFrameOverlays()
+    refreshSmartRoutes()
+    lastCanvasSyncFingerprint = computeCanvasSyncFingerprint()
+  },
+  { deep: true }
+)
+
+watch(
+  () => [store.currentProject?.id, store.projectEpoch, store.loadingProject, store.activeCanvasLayoutId,
+    store.selectedDeviceIds, prefs.filter, prefs.nodeStyle, prefs.labelFields, prefs.frameGroupMode],
+  () => finishSpacingPreview(false),
+  { deep: true, flush: 'sync' }
+)
+
+watch(
   () => [store.selectedDeviceId, store.selectedDeviceIds, prefs.neighborHighlight, usageFilter.value],
   () => {
     refreshNodeHighlights()
@@ -6432,16 +7386,18 @@ watch(
 )
 
 function onBeforeUnload() {
+  finishSpacingPreview(false)
   void flushPendingSaves(true).catch(() => {})
 }
 
 function onPageHide() {
+  finishSpacingPreview(false)
   void flushPendingSaves(true).catch(() => {})
 }
 
 onMounted(() => {
   store.registerCanvasPersistence({
-    flush: async (pid) => { await flushPendingSaves(false, pid) },
+    flush: async (pid) => { await viewEffectTail; await flushPendingSaves(false, pid) },
     mergeDevices: mergeQueuedDevices,
     mergeAnnotations: mergeQueuedAnnotations
   })
@@ -6455,6 +7411,13 @@ onMounted(() => {
 })
 
 onBeforeUnmount(() => {
+  viewHistoryGeneration++
+  queuedViewHistory.length = 0
+  finishSpacingPreview(false)
+  clearTransferPreview()
+  cancelElkLayout()
+  elkController?.dispose()
+  cancelSmartRoutes()
   cancelPendingGraphBuild()
   const pid = store.currentProject?.id
   void flushPendingSaves(false, pid).catch(() => {})

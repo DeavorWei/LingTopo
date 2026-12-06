@@ -689,6 +689,15 @@ type CanvasLayoutSummary struct {
 	UpdatedAt          string `json:"updated_at"`
 }
 
+// CanvasLayoutDetail exposes a saved snapshot without applying it to the active canvas.
+type CanvasLayoutDetail struct {
+	Summary     CanvasLayoutSummary    `json:"summary"`
+	Positions   []CanvasLayoutPosition `json:"positions"`
+	Annotations []CanvasAnnotation     `json:"annotations"`
+	Viewport    *CanvasViewport        `json:"viewport"`
+	Prefs       json.RawMessage        `json:"prefs"`
+}
+
 // SaveCanvasLayoutRequest creates or overwrites a named topology layout view from the current canvas.
 type SaveCanvasLayoutRequest struct {
 	Name        string          `json:"name"`
