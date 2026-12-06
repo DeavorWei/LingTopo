@@ -13,380 +13,470 @@
     @drop="onDropToCanvas"
     @mousemove="onWrapperMouseMove"
   >
-    <!-- Floating Glassmorphic Canvas Controls -->
-    <div class="canvas-hud-top">
-      <div class="hud-pill">
-        <!-- Node Style Quick Toggle (#6 + D7) -->
-        <n-tooltip trigger="hover" placement="bottom">
-          <template #trigger>
-            <n-button
-              size="tiny"
-              :type="prefs.nodeStyle === 'compact' ? 'primary' : 'default'"
-              secondary
-              @click="toggleNodeStyle"
-            >
-              <template #icon><Monitor :size="13" /></template>
-              {{ prefs.nodeStyle === 'compact' ? '紧凑图标' : '经典卡片' }}
-            </n-button>
-          </template>
-          切换「紧凑图标(信息外置)」或「经典设备卡片」风格
-        </n-tooltip>
-
-        <!-- Display Fields & Layer Settings Popover (#6 + D7 + D4) -->
-        <n-popover trigger="click" placement="bottom-start" :width="300">
-          <template #trigger>
-            <n-button size="tiny" secondary>
-              <template #icon><SlidersHorizontal :size="13" /></template>
-              显示设置
-            </n-button>
-          </template>
-          <div class="pop-section">
-            <div class="pop-title-row">
-              <span>节点外置信息字段</span>
-              <div class="pop-preset-btns">
-                <button type="button" class="mini-chip" @click="applyFieldPreset('minimal')">极简</button>
-                <button type="button" class="mini-chip" @click="applyFieldPreset('standard')">标准</button>
-                <button type="button" class="mini-chip" @click="applyFieldPreset('full')">全量</button>
-              </div>
-            </div>
-            <div class="pop-check-grid">
-              <n-checkbox v-model:checked="prefs.labelFields.hostname" size="small">设备名称</n-checkbox>
-              <n-checkbox v-model:checked="prefs.labelFields.model" size="small">设备型号</n-checkbox>
-              <n-checkbox v-model:checked="prefs.labelFields.location" size="small">机柜/U位</n-checkbox>
-              <n-checkbox v-model:checked="prefs.labelFields.ports" size="small">端口占用条</n-checkbox>
-              <n-checkbox v-model:checked="prefs.labelFields.mgmt_ip" size="small">管理 IP</n-checkbox>
-              <n-checkbox v-model:checked="prefs.labelFields.role" size="small">设备角色</n-checkbox>
-              <n-checkbox v-model:checked="prefs.labelFields.tier" size="small">网络层级</n-checkbox>
-              <n-checkbox v-model:checked="prefs.labelFields.status" size="small">状态角标</n-checkbox>
-              <n-checkbox v-model:checked="prefs.labelFields.tags" size="small">设备标签</n-checkbox>
-            </div>
-            <div class="pop-divider"></div>
-            <div class="pop-title-row"><span>画布视图与辅助图层</span></div>
-            <div class="pop-toggle-list">
-              <div class="pop-toggle-item">
-                <span>聚合平行多线</span>
-                <n-switch v-model:value="store.aggregateLinksMode" size="small" />
-              </div>
-              <div class="pop-toggle-item">
-                <span>区域 / 机房 / 层级框</span>
-                <n-switch v-model:value="prefs.showRoomFrames" size="small" />
-              </div>
-              <div class="pop-toggle-item">
-                <span>M-LAG / 堆叠高可用域框</span>
-                <n-switch v-model:value="prefs.showDomainFrames" size="small" />
-              </div>
-              <div class="pop-toggle-item">
-                <span>选中设备高亮邻居</span>
-                <n-switch v-model:value="prefs.neighborHighlight" size="small" />
-              </div>
-              <div class="pop-toggle-item">
-                <span>右下角导航小地图</span>
-                <n-switch v-model:value="prefs.showMiniMap" size="small" />
-              </div>
-            </div>
-          </div>
-        </n-popover>
-
-        <!-- Canvas Background Theme & Grid Popover (#6) -->
-        <n-popover trigger="click" placement="bottom-start" :width="268">
-          <template #trigger>
-            <n-button size="tiny" secondary>
-              <template #icon><Palette :size="13" /></template>
-              画布样式
-            </n-button>
-          </template>
-          <div class="pop-section">
-            <div class="pop-title-row"><span>画布底色主题</span></div>
-            <div class="theme-grid">
-              <button
-                v-for="t in themeOptions"
-                :key="t.id"
-                type="button"
-                class="theme-card-btn"
-                :class="{ active: prefs.canvasTheme === t.id }"
-                @click="prefs.canvasTheme = t.id"
-              >
-                <span class="theme-swatch" :style="{ background: t.bg, borderColor: t.gridColor }"></span>
-                <span>{{ t.label }}</span>
-              </button>
-            </div>
-            <div class="custom-bg-row">
-              <span>自定义底色：</span>
-              <input
-                v-model="prefs.customBgColor"
-                type="color"
-                class="color-picker-native"
-                @input="prefs.canvasTheme = 'custom'"
-              />
-              <code class="hex-lbl">{{ prefs.canvasTheme === 'custom' ? prefs.customBgColor : themeColors.bg }}</code>
-            </div>
-            <div class="pop-divider"></div>
-            <div class="pop-title-row"><span>网格样式</span></div>
-            <n-radio-group v-model:value="prefs.gridMode" size="small" style="width: 100%">
-              <n-radio-button value="dot">点阵</n-radio-button>
-              <n-radio-button value="mesh">方格</n-radio-button>
-              <n-radio-button value="none">无网格</n-radio-button>
-            </n-radio-group>
-          </div>
-        </n-popover>
-
-        <div class="hud-sep"></div>
-
-        <!-- Auto Layout Menu -->
-        <n-dropdown trigger="click" :options="layoutMenuOptions" @select="handleLayoutCommand">
-          <n-button size="tiny" secondary type="primary">
-            <template #icon><Layers :size="13" /></template>
-            自动排版
-            <ChevronDown :size="12" style="margin-left: 3px" />
-          </n-button>
-        </n-dropdown>
-
-        <!-- Saved Topology Views & Quick Switcher -->
-        <n-popover
-          v-model:show="layoutPopoverVisible"
-          trigger="click"
-          placement="bottom-start"
-          :width="352"
-        >
-          <template #trigger>
-            <n-button
-              size="tiny"
-              :type="activeCanvasLayout ? 'info' : 'default'"
-              secondary
-              class="layout-switcher-btn"
-            >
-              <template #icon><Bookmark :size="13" /></template>
-              <span class="layout-btn-lbl">
-                {{ activeCanvasLayout ? `视图: ${truncateText(activeCanvasLayout.name, 10)}` : '拓扑视图' }}
-              </span>
-              <span v-if="store.canvasLayouts.length > 0" class="layout-count-pill tabular-nums">
-                {{ store.canvasLayouts.length }}
-              </span>
-              <ChevronDown :size="12" style="margin-left: 2px" />
-            </n-button>
-          </template>
-          <div class="pop-section">
-            <div class="pop-title-row">
-              <span>拓扑视图与快速切换</span>
-              <span v-if="store.canvasLayouts.length > 0" class="layout-pop-count tabular-nums">
-                共 {{ store.canvasLayouts.length }} 套
-              </span>
-            </div>
-            <div class="layout-pop-hint">
-              保存当前画布位置、标注、视角、筛选条件与显示风格，不影响设备台账与连线。
-            </div>
-            <div class="layout-pop-actions">
-              <n-button size="tiny" type="primary" style="flex: 1" @click="openSaveLayoutModal()">
-                <template #icon><Plus :size="13" /></template>
-                保存当前拓扑
-              </n-button>
+    <!-- Normal flow keeps the tools below the HUD, including when its controls wrap. -->
+    <div class="canvas-controls" :class="{ 'has-multi-selection': store.selectedDeviceIds.length >= 2 }">
+      <div class="canvas-hud-top">
+        <div class="hud-pill">
+          <!-- Node Style Quick Toggle (#6 + D7) -->
+          <n-tooltip trigger="hover" placement="bottom">
+            <template #trigger>
               <n-button
-                v-if="activeCanvasLayout"
                 size="tiny"
+                :type="prefs.nodeStyle === 'compact' ? 'primary' : 'default'"
                 secondary
-                type="info"
-                :loading="savingLayout"
-                @click="overwriteCanvasLayout(activeCanvasLayout)"
+                @click="toggleNodeStyle"
               >
-                <template #icon><Save :size="13" /></template>
-                更新「{{ truncateText(activeCanvasLayout.name, 8) }}」
+                <template #icon><Monitor :size="13" /></template>
+                {{ prefs.nodeStyle === 'compact' ? '紧凑图标' : '经典卡片' }}
               </n-button>
-            </div>
-            <div class="pop-divider"></div>
-            <div v-if="store.canvasLayouts.length === 0" class="layout-empty">
-              暂无已保存拓扑视图。调整好当前演示布局后点击上方「保存当前拓扑」即可快速切换。
-            </div>
-            <div v-else class="layout-list">
-              <div
-                v-for="lay in store.canvasLayouts"
-                :key="lay.id"
-                class="layout-item"
-                :class="{ active: lay.id === store.activeCanvasLayoutId }"
-                @click="switchToCanvasLayout(lay)"
-              >
-                <div class="layout-item-main">
-                  <div class="layout-item-title-row">
-                    <span class="layout-item-name">{{ lay.name }}</span>
-                    <n-tag v-if="lay.id === store.activeCanvasLayoutId" size="tiny" type="info" :bordered="false">
-                      当前
-                    </n-tag>
-                  </div>
-                  <div v-if="lay.description" class="layout-item-desc">{{ lay.description }}</div>
-                  <div class="layout-item-meta tabular-nums">
-                    {{ lay.visible_device_count ?? lay.device_count }}/{{ lay.device_count }} 台可见 · {{ lay.filter_summary || '全部设备' }} · 更新于 {{ formatLayoutTime(lay.updated_at) }}
-                  </div>
+            </template>
+            切换「紧凑图标(信息外置)」或「经典设备卡片」风格
+          </n-tooltip>
+
+          <!-- Display Fields & Layer Settings Popover (#6 + D7 + D4) -->
+          <n-popover trigger="click" placement="bottom-start" :width="300">
+            <template #trigger>
+              <n-button size="tiny" secondary>
+                <template #icon><SlidersHorizontal :size="13" /></template>
+                显示设置
+              </n-button>
+            </template>
+            <div class="pop-section">
+              <div class="pop-title-row">
+                <span>节点外置信息字段</span>
+                <div class="pop-preset-btns">
+                  <button type="button" class="mini-chip" @click="applyFieldPreset('minimal')">极简</button>
+                  <button type="button" class="mini-chip" @click="applyFieldPreset('standard')">标准</button>
+                  <button type="button" class="mini-chip" @click="applyFieldPreset('full')">全量</button>
                 </div>
-                <div class="layout-item-actions" @click.stop>
-                  <n-tooltip trigger="hover">
-                    <template #trigger>
-                      <n-button
-                        size="tiny"
-                        quaternary
-                        type="info"
-                        :loading="switchingLayoutId === lay.id"
-                        @click="switchToCanvasLayout(lay)"
-                      >
-                        <template #icon><Check :size="13" /></template>
-                      </n-button>
-                    </template>
-                    切换至此拓扑视图
-                  </n-tooltip>
-                  <n-tooltip trigger="hover">
-                    <template #trigger>
-                      <n-button size="tiny" quaternary @click="overwriteCanvasLayout(lay)">
-                        <template #icon><Save :size="13" /></template>
-                      </n-button>
-                    </template>
-                    用当前画布覆盖此视图
-                  </n-tooltip>
-                  <n-tooltip trigger="hover">
-                    <template #trigger>
-                      <n-button size="tiny" quaternary @click="openEditLayoutModal(lay)">
-                        <template #icon><Pencil :size="13" /></template>
-                      </n-button>
-                    </template>
-                    重命名 / 编辑说明
-                  </n-tooltip>
-                  <n-tooltip trigger="hover">
-                    <template #trigger>
-                      <n-button size="tiny" quaternary type="error" @click="confirmDeleteLayout(lay)">
-                        <template #icon><Trash2 :size="13" /></template>
-                      </n-button>
-                    </template>
-                    删除此视图
-                  </n-tooltip>
+              </div>
+              <div class="pop-check-grid">
+                <n-checkbox v-model:checked="prefs.labelFields.hostname" size="small">设备名称</n-checkbox>
+                <n-checkbox v-model:checked="prefs.labelFields.model" size="small">设备型号</n-checkbox>
+                <n-checkbox v-model:checked="prefs.labelFields.location" size="small">机柜/U位</n-checkbox>
+                <n-checkbox v-model:checked="prefs.labelFields.ports" size="small">端口占用条</n-checkbox>
+                <n-checkbox v-model:checked="prefs.labelFields.mgmt_ip" size="small">管理 IP</n-checkbox>
+                <n-checkbox v-model:checked="prefs.labelFields.role" size="small">设备角色</n-checkbox>
+                <n-checkbox v-model:checked="prefs.labelFields.tier" size="small">网络层级</n-checkbox>
+                <n-checkbox v-model:checked="prefs.labelFields.status" size="small">状态角标</n-checkbox>
+                <n-checkbox v-model:checked="prefs.labelFields.tags" size="small">设备标签</n-checkbox>
+              </div>
+              <div class="pop-divider"></div>
+              <div class="pop-title-row"><span>画布视图与辅助图层</span></div>
+              <div class="pop-toggle-list">
+                <div class="pop-toggle-item">
+                  <span>聚合平行多线</span>
+                  <n-switch v-model:value="store.aggregateLinksMode" size="small" />
+                </div>
+                <div class="pop-toggle-item">
+                  <span>区域 / 机房 / 层级框</span>
+                  <n-switch v-model:value="prefs.showRoomFrames" size="small" />
+                </div>
+                <div class="pop-toggle-item">
+                  <span>M-LAG / 堆叠高可用域框</span>
+                  <n-switch v-model:value="prefs.showDomainFrames" size="small" />
+                </div>
+                <div class="pop-toggle-item">
+                  <span>选中设备高亮邻居</span>
+                  <n-switch v-model:value="prefs.neighborHighlight" size="small" />
+                </div>
+                <div class="pop-toggle-item">
+                  <span>右下角导航小地图</span>
+                  <n-switch v-model:value="prefs.showMiniMap" size="small" />
                 </div>
               </div>
             </div>
-          </div>
-        </n-popover>
+          </n-popover>
 
-        <n-popover trigger="click" placement="bottom-start" :width="420">
-          <template #trigger>
-            <n-button size="tiny" secondary :type="prefs.filter.enabled ? 'primary' : 'default'">
-              筛选 {{ canvasDevicesCount }}/{{ totalCanvasDevicesCount }}
+          <!-- Canvas Background Theme & Grid Popover (#6) -->
+          <n-popover trigger="click" placement="bottom-start" :width="268">
+            <template #trigger>
+              <n-button size="tiny" secondary>
+                <template #icon><Palette :size="13" /></template>
+                画布样式
+              </n-button>
+            </template>
+            <div class="pop-section">
+              <div class="pop-title-row"><span>画布底色主题</span></div>
+              <div class="theme-grid">
+                <button
+                  v-for="t in themeOptions"
+                  :key="t.id"
+                  type="button"
+                  class="theme-card-btn"
+                  :class="{ active: prefs.canvasTheme === t.id }"
+                  @click="prefs.canvasTheme = t.id"
+                >
+                  <span class="theme-swatch" :style="{ background: t.bg, borderColor: t.gridColor }"></span>
+                  <span>{{ t.label }}</span>
+                </button>
+              </div>
+              <div class="custom-bg-row">
+                <span>自定义底色：</span>
+                <input
+                  v-model="prefs.customBgColor"
+                  type="color"
+                  class="color-picker-native"
+                  @input="prefs.canvasTheme = 'custom'"
+                />
+                <code class="hex-lbl">{{ prefs.canvasTheme === 'custom' ? prefs.customBgColor : themeColors.bg }}</code>
+              </div>
+              <div class="pop-divider"></div>
+              <div class="pop-title-row"><span>网格样式</span></div>
+              <n-radio-group v-model:value="prefs.gridMode" size="small" style="width: 100%">
+                <n-radio-button value="dot">点阵</n-radio-button>
+                <n-radio-button value="mesh">方格</n-radio-button>
+                <n-radio-button value="none">无网格</n-radio-button>
+              </n-radio-group>
+            </div>
+          </n-popover>
+
+          <div class="hud-sep"></div>
+
+          <!-- Auto Layout Menu -->
+          <n-dropdown trigger="click" :options="layoutMenuOptions" @select="handleLayoutCommand">
+            <n-button size="tiny" secondary type="primary">
+              <template #icon><Layers :size="13" /></template>
+              自动排版
+              <ChevronDown :size="12" style="margin-left: 3px" />
             </n-button>
-          </template>
-          <div class="pop-section canvas-filter-panel">
-            <div class="pop-title-row"><span>当前画布筛选</span><n-switch v-model:value="prefs.filter.enabled" size="small" /></div>
-            <small>隐藏的设备仍在台账中；关闭筛选会暂时绕过规则，手动隐藏除外。</small>
-            <div class="canvas-filter-actions"><n-button size="tiny" @click="resetCanvasFilter">清除筛选</n-button><n-button size="tiny" @click="restoreCanvasHidden">恢复手动隐藏</n-button></div>
-            <div class="canvas-filter-tag-header"><label class="canvas-filter-label">标签</label><n-button size="tiny" quaternary @click="tagManagerVisible = true">管理标签</n-button></div>
-            <n-radio-group v-model:value="prefs.filter.tagMode" size="small" @update:value="enableCanvasRules">
-              <n-radio-button value="any">任一</n-radio-button>
-              <n-radio-button value="all">同时</n-radio-button>
-              <n-radio-button value="exclude">排除</n-radio-button>
-            </n-radio-group>
-            <div class="canvas-tag-shortcuts" aria-label="标签快捷筛选">
-              <button v-for="tag in filterTagOptions" :key="tag.value" type="button" class="canvas-tag-chip" :class="{ active: isCanvasTagSelected(tag.value) }" :aria-pressed="isCanvasTagSelected(tag.value)" :style="canvasTagChipStyle(tag.value)" @click="toggleCanvasTag(tag.value)">{{ tag.label }} <span>{{ tag.count }}</span></button>
-              <button type="button" class="canvas-tag-chip" :class="{ active: canvasUntaggedSelected }" :aria-pressed="canvasUntaggedSelected" @click="toggleCanvasUntagged">未打标签 <span>{{ untaggedDeviceCount }}</span></button>
-            </div>
-            <DeviceTagFilter @update:model-value="enableCanvasRules" @update:mode="enableCanvasRules" v-model="prefs.filter.tags" v-model:mode="prefs.filter.tagMode" :options="filterTagOptions" />
-            <n-checkbox v-model:checked="prefs.filter.includeUntagged" @update:checked="enableCanvasRules" size="small">同时包含未打标签</n-checkbox>
-            <label class="canvas-filter-label">区域 / 机房 / 层级 / 类别 / 形态 / 状态 / 角色</label>
-            <div class="canvas-filter-grid">
-              <n-select @update:value="enableCanvasRules" v-model:value="prefs.filter.regions" multiple clearable size="small" placeholder="区域" :options="filterOptions('region')" />
-              <n-select @update:value="enableCanvasRules" v-model:value="prefs.filter.rooms" multiple clearable size="small" placeholder="机房" :options="filterOptions('room')" />
-              <n-select @update:value="enableCanvasRules" v-model:value="prefs.filter.tiers" multiple clearable size="small" placeholder="层级" :options="filterOptions('tier')" />
-              <n-select @update:value="enableCanvasRules" v-model:value="prefs.filter.categories" multiple clearable size="small" placeholder="类别" :options="filterOptions('category')" />
-              <n-select @update:value="enableCanvasRules" v-model:value="prefs.filter.formFactors" multiple clearable size="small" placeholder="形态" :options="formFactorOptions" />
-              <n-select @update:value="enableCanvasRules" v-model:value="prefs.filter.statuses" multiple clearable size="small" placeholder="状态" :options="statusOptions" />
-              <n-select @update:value="enableCanvasRules" v-model:value="prefs.filter.roles" multiple clearable size="small" placeholder="角色" :options="filterOptions('role')" />
-            </div>
-            <n-input @update:value="enableCanvasRules" v-model:value="prefs.filter.keyword" size="small" clearable placeholder="名称 / 管理 IP / 型号 / 机柜" />
-            <small>手动隐藏 {{ prefs.filter.pinnedHiddenIds.length }} · 强制显示 {{ prefs.filter.pinnedVisibleIds.length }}</small>
-          </div>
-        </n-popover>
-      </div>
+          </n-dropdown>
 
-      <!-- Right HUD: Search, Usage Filter Legend, Save Status, Undo/Redo, Zoom -->
-      <div class="hud-pill">
-        <span v-if="saveStatus !== 'idle'" class="save-status-chip" :class="saveStatus">
-          {{ saveStatus === 'saving' ? '正在保存位置...' : '位置已保存' }}
-        </span>
-        <n-select
-          ref="searchSelectRef"
-          :value="null"
-          :options="searchDeviceOptions"
-          filterable
-          clearable
-          size="tiny"
-          placeholder="定位设备 (Ctrl+F)"
-          class="hud-search-select"
-          @update:value="onSearchSelectDevice"
-        >
-          <template #arrow><Search :size="12" /></template>
-        </n-select>
-
-        <div class="hud-sep"></div>
-
-        <span class="usage-legend">
-          <button
-            v-for="lg in usageLegendItems"
-            :key="lg.key"
-            type="button"
-            class="legend-btn"
-            :class="{ active: usageFilter === lg.key, dimmed: usageFilter && usageFilter !== lg.key }"
-            :title="`点击仅高亮「${lg.label}」连线`"
-            @click="toggleUsageFilter(lg.key)"
+          <!-- Saved Topology Views & Quick Switcher -->
+          <n-popover
+            v-model:show="layoutPopoverVisible"
+            trigger="click"
+            placement="bottom-start"
+            :width="352"
           >
-            <i class="dot" :class="lg.cls"></i>{{ lg.label }}
+            <template #trigger>
+              <n-button
+                size="tiny"
+                :type="activeCanvasLayout ? 'info' : 'default'"
+                secondary
+                class="layout-switcher-btn"
+              >
+                <template #icon><Bookmark :size="13" /></template>
+                <span class="layout-btn-lbl">
+                  {{ activeCanvasLayout ? `视图: ${truncateText(activeCanvasLayout.name, 10)}` : '拓扑视图' }}
+                </span>
+                <span v-if="store.canvasLayouts.length > 0" class="layout-count-pill tabular-nums">
+                  {{ store.canvasLayouts.length }}
+                </span>
+                <ChevronDown :size="12" style="margin-left: 2px" />
+              </n-button>
+            </template>
+            <div class="pop-section">
+              <div class="pop-title-row">
+                <span>拓扑视图与快速切换</span>
+                <span v-if="store.canvasLayouts.length > 0" class="layout-pop-count tabular-nums">
+                  共 {{ store.canvasLayouts.length }} 套
+                </span>
+              </div>
+              <div class="layout-pop-hint">
+                保存当前画布位置、标注、视角、筛选条件与显示风格，不影响设备台账与连线。
+              </div>
+              <div class="layout-pop-actions">
+                <n-button size="tiny" type="primary" style="flex: 1" @click="openSaveLayoutModal()">
+                  <template #icon><Plus :size="13" /></template>
+                  保存当前拓扑
+                </n-button>
+                <n-button
+                  v-if="activeCanvasLayout"
+                  size="tiny"
+                  secondary
+                  type="info"
+                  :loading="savingLayout"
+                  @click="overwriteCanvasLayout(activeCanvasLayout)"
+                >
+                  <template #icon><Save :size="13" /></template>
+                  更新「{{ truncateText(activeCanvasLayout.name, 8) }}」
+                </n-button>
+              </div>
+              <div class="pop-divider"></div>
+              <div v-if="store.canvasLayouts.length === 0" class="layout-empty">
+                暂无已保存拓扑视图。调整好当前演示布局后点击上方「保存当前拓扑」即可快速切换。
+              </div>
+              <div v-else class="layout-list">
+                <div
+                  v-for="lay in store.canvasLayouts"
+                  :key="lay.id"
+                  class="layout-item"
+                  :class="{ active: lay.id === store.activeCanvasLayoutId }"
+                  @click="switchToCanvasLayout(lay)"
+                >
+                  <div class="layout-item-main">
+                    <div class="layout-item-title-row">
+                      <span class="layout-item-name">{{ lay.name }}</span>
+                      <n-tag v-if="lay.id === store.activeCanvasLayoutId" size="tiny" type="info" :bordered="false">
+                        当前
+                      </n-tag>
+                    </div>
+                    <div v-if="lay.description" class="layout-item-desc">{{ lay.description }}</div>
+                    <div class="layout-item-meta tabular-nums">
+                      {{ lay.visible_device_count ?? lay.device_count }}/{{ lay.device_count }} 台可见 · {{ lay.filter_summary || '全部设备' }} · 更新于 {{ formatLayoutTime(lay.updated_at) }}
+                    </div>
+                  </div>
+                  <div class="layout-item-actions" @click.stop>
+                    <n-tooltip trigger="hover">
+                      <template #trigger>
+                        <n-button
+                          size="tiny"
+                          quaternary
+                          type="info"
+                          :loading="switchingLayoutId === lay.id"
+                          @click="switchToCanvasLayout(lay)"
+                        >
+                          <template #icon><Check :size="13" /></template>
+                        </n-button>
+                      </template>
+                      切换至此拓扑视图
+                    </n-tooltip>
+                    <n-tooltip trigger="hover">
+                      <template #trigger>
+                        <n-button size="tiny" quaternary @click="overwriteCanvasLayout(lay)">
+                          <template #icon><Save :size="13" /></template>
+                        </n-button>
+                      </template>
+                      用当前画布覆盖此视图
+                    </n-tooltip>
+                    <n-tooltip trigger="hover">
+                      <template #trigger>
+                        <n-button size="tiny" quaternary @click="openEditLayoutModal(lay)">
+                          <template #icon><Pencil :size="13" /></template>
+                        </n-button>
+                      </template>
+                      重命名 / 编辑说明
+                    </n-tooltip>
+                    <n-tooltip trigger="hover">
+                      <template #trigger>
+                        <n-button size="tiny" quaternary type="error" @click="confirmDeleteLayout(lay)">
+                          <template #icon><Trash2 :size="13" /></template>
+                        </n-button>
+                      </template>
+                      删除此视图
+                    </n-tooltip>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </n-popover>
+
+          <n-popover trigger="click" placement="bottom-start" :width="420">
+            <template #trigger>
+              <n-button size="tiny" secondary :type="prefs.filter.enabled ? 'primary' : 'default'">
+                筛选 {{ canvasDevicesCount }}/{{ totalCanvasDevicesCount }}
+              </n-button>
+            </template>
+            <div class="pop-section canvas-filter-panel">
+              <div class="pop-title-row"><span>当前画布筛选</span><n-switch v-model:value="prefs.filter.enabled" size="small" /></div>
+              <small>隐藏的设备仍在台账中；关闭筛选会暂时绕过规则，手动隐藏除外。</small>
+              <div class="canvas-filter-actions"><n-button size="tiny" @click="resetCanvasFilter">清除筛选</n-button><n-button size="tiny" @click="restoreCanvasHidden">恢复手动隐藏</n-button></div>
+              <div class="canvas-filter-tag-header"><label class="canvas-filter-label">标签</label><n-button size="tiny" quaternary @click="tagManagerVisible = true">管理标签</n-button></div>
+              <n-radio-group v-model:value="prefs.filter.tagMode" size="small" @update:value="enableCanvasRules">
+                <n-radio-button value="any">任一</n-radio-button>
+                <n-radio-button value="all">同时</n-radio-button>
+                <n-radio-button value="exclude">排除</n-radio-button>
+              </n-radio-group>
+              <div class="canvas-tag-shortcuts" aria-label="标签快捷筛选">
+                <button v-for="tag in filterTagOptions" :key="tag.value" type="button" class="canvas-tag-chip" :class="{ active: isCanvasTagSelected(tag.value) }" :aria-pressed="isCanvasTagSelected(tag.value)" :style="canvasTagChipStyle(tag.value)" @click="toggleCanvasTag(tag.value)">{{ tag.label }} <span>{{ tag.count }}</span></button>
+                <button type="button" class="canvas-tag-chip" :class="{ active: canvasUntaggedSelected }" :aria-pressed="canvasUntaggedSelected" @click="toggleCanvasUntagged">未打标签 <span>{{ untaggedDeviceCount }}</span></button>
+              </div>
+              <DeviceTagFilter @update:model-value="enableCanvasRules" @update:mode="enableCanvasRules" v-model="prefs.filter.tags" v-model:mode="prefs.filter.tagMode" :options="filterTagOptions" />
+              <n-checkbox v-model:checked="prefs.filter.includeUntagged" @update:checked="enableCanvasRules" size="small">同时包含未打标签</n-checkbox>
+              <label class="canvas-filter-label">区域 / 机房 / 层级 / 类别 / 形态 / 状态 / 角色</label>
+              <div class="canvas-filter-grid">
+                <n-select @update:value="enableCanvasRules" v-model:value="prefs.filter.regions" multiple clearable size="small" placeholder="区域" :options="filterOptions('region')" />
+                <n-select @update:value="enableCanvasRules" v-model:value="prefs.filter.rooms" multiple clearable size="small" placeholder="机房" :options="filterOptions('room')" />
+                <n-select @update:value="enableCanvasRules" v-model:value="prefs.filter.tiers" multiple clearable size="small" placeholder="层级" :options="filterOptions('tier')" />
+                <n-select @update:value="enableCanvasRules" v-model:value="prefs.filter.categories" multiple clearable size="small" placeholder="类别" :options="filterOptions('category')" />
+                <n-select @update:value="enableCanvasRules" v-model:value="prefs.filter.formFactors" multiple clearable size="small" placeholder="形态" :options="formFactorOptions" />
+                <n-select @update:value="enableCanvasRules" v-model:value="prefs.filter.statuses" multiple clearable size="small" placeholder="状态" :options="statusOptions" />
+                <n-select @update:value="enableCanvasRules" v-model:value="prefs.filter.roles" multiple clearable size="small" placeholder="角色" :options="filterOptions('role')" />
+              </div>
+              <n-input @update:value="enableCanvasRules" v-model:value="prefs.filter.keyword" size="small" clearable placeholder="名称 / 管理 IP / 型号 / 机柜" />
+              <small>手动隐藏 {{ prefs.filter.pinnedHiddenIds.length }} · 强制显示 {{ prefs.filter.pinnedVisibleIds.length }}</small>
+            </div>
+          </n-popover>
+        </div>
+
+        <!-- Right HUD: Search, Usage Filter Legend, Save Status, Undo/Redo, Zoom -->
+        <div class="hud-pill">
+          <span v-if="saveStatus !== 'idle'" class="save-status-chip" :class="saveStatus">
+            {{ saveStatus === 'saving' ? '正在保存位置...' : '位置已保存' }}
+          </span>
+          <n-select
+            ref="searchSelectRef"
+            :value="null"
+            :options="searchDeviceOptions"
+            filterable
+            clearable
+            size="tiny"
+            placeholder="定位设备 (Ctrl+F)"
+            class="hud-search-select"
+            @update:value="onSearchSelectDevice"
+          >
+            <template #arrow><Search :size="12" /></template>
+          </n-select>
+
+          <div class="hud-sep"></div>
+
+          <span class="usage-legend">
+            <button
+              v-for="lg in usageLegendItems"
+              :key="lg.key"
+              type="button"
+              class="legend-btn"
+              :class="{ active: usageFilter === lg.key, dimmed: usageFilter && usageFilter !== lg.key }"
+              :title="`点击仅高亮「${lg.label}」连线`"
+              @click="toggleUsageFilter(lg.key)"
+            >
+              <i class="dot" :class="lg.cls"></i>{{ lg.label }}
+            </button>
+          </span>
+
+          <div class="hud-sep"></div>
+
+          <n-button-group size="tiny">
+            <n-tooltip trigger="hover">
+              <template #trigger>
+                <n-button :disabled="!canUndo" @click="doUndo">
+                  <template #icon><Undo2 :size="13" /></template>
+                </n-button>
+              </template>
+              撤销拖拽移动 (Ctrl+Z)
+            </n-tooltip>
+            <n-tooltip trigger="hover">
+              <template #trigger>
+                <n-button :disabled="!canRedo" @click="doRedo">
+                  <template #icon><Redo2 :size="13" /></template>
+                </n-button>
+              </template>
+              重做移动 (Ctrl+Shift+Z)
+            </n-tooltip>
+          </n-button-group>
+
+          <n-button-group size="tiny">
+            <n-tooltip trigger="hover">
+              <template #trigger>
+                <n-button @click="zoomBy(-0.15)">
+                  <template #icon><ZoomOut :size="14" /></template>
+                </n-button>
+              </template>
+              缩小画布
+            </n-tooltip>
+            <n-button @click="fitView">
+              <template #icon><Maximize2 :size="13" /></template>
+              自适应
+            </n-button>
+            <n-tooltip trigger="hover">
+              <template #trigger>
+                <n-button @click="zoomBy(0.15)">
+                  <template #icon><ZoomIn :size="14" /></template>
+                </n-button>
+              </template>
+              放大画布
+            </n-tooltip>
+          </n-button-group>
+        </div>
+
+        <div class="canvas-view-bar" @mousedown.stop @click.stop>
+          <button type="button" class="canvas-view-chip" :class="{ active: !activeCanvasLayout }" :disabled="!!switchingLayoutId || savingLayout" @click="switchToRealtimeView()">全部 / 实时</button>
+          <button v-for="lay in store.canvasLayouts" :key="lay.id" type="button" class="canvas-view-chip" :class="{ active: lay.id === store.activeCanvasLayoutId }" :disabled="!!switchingLayoutId" @click="switchToCanvasLayout(lay)">
+            {{ lay.name }} <span>{{ lay.visible_device_count ?? lay.device_count }}</span>
           </button>
-        </span>
-
-        <div class="hud-sep"></div>
-
-        <n-button-group size="tiny">
-          <n-tooltip trigger="hover">
-            <template #trigger>
-              <n-button :disabled="!canUndo" @click="doUndo">
-                <template #icon><Undo2 :size="13" /></template>
-              </n-button>
-            </template>
-            撤销拖拽移动 (Ctrl+Z)
-          </n-tooltip>
-          <n-tooltip trigger="hover">
-            <template #trigger>
-              <n-button :disabled="!canRedo" @click="doRedo">
-                <template #icon><Redo2 :size="13" /></template>
-              </n-button>
-            </template>
-            重做移动 (Ctrl+Shift+Z)
-          </n-tooltip>
-        </n-button-group>
-
-        <n-button-group size="tiny">
-          <n-tooltip trigger="hover">
-            <template #trigger>
-              <n-button @click="zoomBy(-0.15)">
-                <template #icon><ZoomOut :size="14" /></template>
-              </n-button>
-            </template>
-            缩小画布
-          </n-tooltip>
-          <n-button @click="fitView">
-            <template #icon><Maximize2 :size="13" /></template>
-            自适应
-          </n-button>
-          <n-tooltip trigger="hover">
-            <template #trigger>
-              <n-button @click="zoomBy(0.15)">
-                <template #icon><ZoomIn :size="14" /></template>
-              </n-button>
-            </template>
-            放大画布
-          </n-tooltip>
-        </n-button-group>
+          <span v-if="canvasViewDirty" class="canvas-view-dirty">未保存更改</span>
+          <n-button size="tiny" @click="openSaveLayoutModal">保存为视图</n-button>
+          <n-button v-if="activeCanvasLayout" size="tiny" :loading="savingLayout" @click="overwriteCanvasLayout(activeCanvasLayout)">更新当前视图</n-button>
+        </div>
       </div>
 
-      <div class="canvas-view-bar" @mousedown.stop @click.stop>
-      <button type="button" class="canvas-view-chip" :class="{ active: !activeCanvasLayout }" :disabled="!!switchingLayoutId || savingLayout" @click="switchToRealtimeView()">全部 / 实时</button>
-      <button v-for="lay in store.canvasLayouts" :key="lay.id" type="button" class="canvas-view-chip" :class="{ active: lay.id === store.activeCanvasLayoutId }" :disabled="!!switchingLayoutId" @click="switchToCanvasLayout(lay)">
-        {{ lay.name }} <span>{{ lay.visible_device_count ?? lay.device_count }}</span>
-      </button>
-      <span v-if="canvasViewDirty" class="canvas-view-dirty">未保存更改</span>
-      <n-button size="tiny" @click="openSaveLayoutModal">保存为视图</n-button>
-      <n-button v-if="activeCanvasLayout" size="tiny" :loading="savingLayout" @click="overwriteCanvasLayout(activeCanvasLayout)">更新当前视图</n-button>
+      <div class="canvas-interaction-controls">
+        <!-- Left Floating Tool Strip -->
+        <div class="canvas-tool-strip">
+          <n-tooltip placement="right" trigger="hover">
+            <template #trigger>
+              <button
+                class="tool-btn"
+                :class="{ active: interactionMode === 'select', 'temp-hand': interactionMode === 'select' && spacePanActive }"
+                @click="setInteractionMode('select')"
+              >
+                <Hand v-if="interactionMode === 'select' && spacePanActive" :size="16" />
+                <MousePointer2 v-else :size="16" />
+                <span>{{ interactionMode === 'select' && spacePanActive ? '抓手' : '选择' }}</span>
+              </button>
+            </template>
+            选择与拖拽节点/区域/机房框（按住 Space 空格键可临时抓手拖动画布）(Esc)
+          </n-tooltip>
+          <n-tooltip placement="right" trigger="hover">
+            <template #trigger>
+              <button
+                class="tool-btn"
+                :class="{ active: interactionMode === 'box_select', 'temp-hand': interactionMode === 'box_select' && spacePanActive }"
+                @click="setInteractionMode(interactionMode === 'box_select' ? 'select' : 'box_select')"
+              >
+                <Hand v-if="interactionMode === 'box_select' && spacePanActive" :size="16" />
+                <BoxSelect v-else :size="16" />
+                <span>{{ interactionMode === 'box_select' && spacePanActive ? '抓手' : '框选' }}</span>
+              </button>
+            </template>
+            拉框多选设备（按住 Space 空格键可临时抓手拖动画布）
+          </n-tooltip>
+          <n-tooltip placement="right" trigger="hover">
+            <template #trigger>
+              <button
+                class="tool-btn"
+                :class="{ active: interactionMode === 'connect' }"
+                @click="setInteractionMode(interactionMode === 'connect' ? 'select' : 'connect')"
+              >
+                <Cable :size="16" />
+                <span>连线</span>
+              </button>
+            </template>
+            点击设备选择端口并创建连线
+          </n-tooltip>
+          <div class="strip-sep"></div>
+          <n-tooltip placement="right" trigger="hover">
+            <template #trigger>
+              <button class="tool-btn" @click="openNewAnnotationModal('text')">
+                <StickyNote :size="16" />
+                <span>标注</span>
+              </button>
+            </template>
+            添加文字标注或说明框（不计入 BOM）
+          </n-tooltip>
+          <n-tooltip placement="right" trigger="hover">
+            <template #trigger>
+              <button class="tool-btn" @click="openNewAnnotationModal('cloud')">
+                <Cloud :size="16" />
+                <span>外部</span>
+              </button>
+            </template>
+            添加云端 / 互联网 / 客户现网外部示意节点
+          </n-tooltip>
+        </div>
+
+        <div class="canvas-interaction-status">
+          <!-- Connect Mode Status Banner -->
+          <div v-if="interactionMode === 'connect'" class="connect-mode-banner">
+            <template v-if="!pendingSrc">
+              <span>连线模式：请点击 <strong>源设备</strong> 选择起始端口</span>
+            </template>
+            <template v-else>
+              <span>
+                已选源端：<strong>{{ pendingSrc.hostname }}</strong> (<code>{{ pendingSrc.portName }}</code>) →
+                请点击 <strong>目标设备</strong> 选择对端端口
+              </span>
+            </template>
+            <n-button text size="tiny" style="color: #93c5fd; margin-left: 10px" @click="cancelConnectFlow(true)">
+              取消 (Esc)
+            </n-button>
+          </div>
+          <div v-if="initialGraphPending" class="canvas-building-pill" role="status" aria-live="polite">
+            <span class="cbp-spinner" aria-hidden="true"></span>
+            <span>正在绘制拓扑画布...</span>
+          </div>
+        </div>
       </div>
     </div>
 
@@ -439,92 +529,7 @@
       </n-button>
     </div>
 
-    <!-- Left Floating Tool Strip -->
-    <div class="canvas-tool-strip">
-      <n-tooltip placement="right" trigger="hover">
-        <template #trigger>
-          <button
-            class="tool-btn"
-            :class="{ active: interactionMode === 'select', 'temp-hand': interactionMode === 'select' && spacePanActive }"
-            @click="setInteractionMode('select')"
-          >
-            <Hand v-if="interactionMode === 'select' && spacePanActive" :size="16" />
-            <MousePointer2 v-else :size="16" />
-            <span>{{ interactionMode === 'select' && spacePanActive ? '抓手' : '选择' }}</span>
-          </button>
-        </template>
-        选择与拖拽节点/区域/机房框（按住 Space 空格键可临时抓手拖动画布）(Esc)
-      </n-tooltip>
-      <n-tooltip placement="right" trigger="hover">
-        <template #trigger>
-          <button
-            class="tool-btn"
-            :class="{ active: interactionMode === 'box_select', 'temp-hand': interactionMode === 'box_select' && spacePanActive }"
-            @click="setInteractionMode(interactionMode === 'box_select' ? 'select' : 'box_select')"
-          >
-            <Hand v-if="interactionMode === 'box_select' && spacePanActive" :size="16" />
-            <BoxSelect v-else :size="16" />
-            <span>{{ interactionMode === 'box_select' && spacePanActive ? '抓手' : '框选' }}</span>
-          </button>
-        </template>
-        拉框多选设备（按住 Space 空格键可临时抓手拖动画布）
-      </n-tooltip>
-      <n-tooltip placement="right" trigger="hover">
-        <template #trigger>
-          <button
-            class="tool-btn"
-            :class="{ active: interactionMode === 'connect' }"
-            @click="setInteractionMode(interactionMode === 'connect' ? 'select' : 'connect')"
-          >
-            <Cable :size="16" />
-            <span>连线</span>
-          </button>
-        </template>
-        点击设备选择端口并创建连线
-      </n-tooltip>
-      <div class="strip-sep"></div>
-      <n-tooltip placement="right" trigger="hover">
-        <template #trigger>
-          <button class="tool-btn" @click="openNewAnnotationModal('text')">
-            <StickyNote :size="16" />
-            <span>标注</span>
-          </button>
-        </template>
-        添加文字标注或说明框（不计入 BOM）
-      </n-tooltip>
-      <n-tooltip placement="right" trigger="hover">
-        <template #trigger>
-          <button class="tool-btn" @click="openNewAnnotationModal('cloud')">
-            <Cloud :size="16" />
-            <span>外部</span>
-          </button>
-        </template>
-        添加云端 / 互联网 / 客户现网外部示意节点
-      </n-tooltip>
-    </div>
-
-    <!-- Connect Mode Status Banner -->
-    <div v-if="interactionMode === 'connect'" class="connect-mode-banner">
-      <template v-if="!pendingSrc">
-        <span>连线模式：请点击 <strong>源设备</strong> 选择起始端口</span>
-      </template>
-      <template v-else>
-        <span>
-          已选源端：<strong>{{ pendingSrc.hostname }}</strong> (<code>{{ pendingSrc.portName }}</code>) →
-          请点击 <strong>目标设备</strong> 选择对端端口
-        </span>
-      </template>
-      <n-button text size="tiny" style="color: #93c5fd; margin-left: 10px" @click="cancelConnectFlow(true)">
-        取消 (Esc)
-      </n-button>
-    </div>
-
     <div ref="containerRef" class="x6-stage"></div>
-
-    <div v-if="initialGraphPending" class="canvas-building-pill" role="status" aria-live="polite">
-      <span class="cbp-spinner" aria-hidden="true"></span>
-      <span>正在绘制拓扑画布...</span>
-    </div>
 
     <!-- Interactive SVG MiniMap (D6) -->
     <div v-if="prefs.showMiniMap && !initialGraphPending && canvasDevicesCount > 0" class="canvas-minimap" @mousedown="onMiniMapMouseDown">
@@ -6562,12 +6567,22 @@ onBeforeUnmount(() => {
   width: 100%;
   height: 100%;
 }
-.canvas-hud-top {
+.canvas-controls {
   position: absolute;
-  top: 12px;
-  left: 12px;
-  right: 12px;
-  z-index: 8;
+  inset: 12px;
+  z-index: 12;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  pointer-events: none;
+}
+.canvas-controls.has-multi-selection {
+  /* Leave room for the 40px batch bar and a 12px gap on short canvases. */
+  bottom: 68px;
+}
+.canvas-hud-top {
+  flex: 0 0 auto;
+  min-width: 0;
   display: flex;
   justify-content: space-between;
   align-items: center;
@@ -6576,6 +6591,8 @@ onBeforeUnmount(() => {
   gap: 8px;
 }
 .hud-pill {
+  min-width: 0;
+  max-width: 100%;
   background: rgba(255, 255, 255, 0.92);
   backdrop-filter: blur(10px);
   border: 1px solid #e2e8f0;
@@ -6781,11 +6798,28 @@ onBeforeUnmount(() => {
   border: 1.5px solid #cbd5e1;
   cursor: pointer;
 }
+.canvas-interaction-controls {
+  display: flex;
+  align-items: flex-start;
+  gap: 12px;
+  flex: 1;
+  min-height: 0;
+}
+.canvas-interaction-status {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 8px;
+  flex: 1;
+  min-width: 0;
+}
 .canvas-tool-strip {
-  position: absolute;
-  top: 56px;
-  left: 12px;
-  z-index: 12;
+  flex-shrink: 0;
+  min-height: 0;
+  max-height: 100%;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  pointer-events: auto;
   background: rgba(255, 255, 255, 0.96);
   border: 1px solid #cbd5e1;
   border-radius: 8px;
@@ -6796,11 +6830,13 @@ onBeforeUnmount(() => {
   box-shadow: 0 3px 10px rgba(15, 23, 42, 0.08);
 }
 .strip-sep {
+  flex-shrink: 0;
   height: 1px;
   background: #e2e8f0;
   margin: 2px 4px;
 }
 .tool-btn {
+  flex-shrink: 0;
   width: 44px;
   height: 44px;
   border: 1px solid transparent;
@@ -6893,19 +6929,22 @@ onBeforeUnmount(() => {
   pointer-events: none;
 }
 .connect-mode-banner {
-  position: absolute;
-  top: 56px;
-  left: 50%;
-  transform: translateX(-50%);
-  z-index: 15;
+  min-width: 0;
+  max-width: 100%;
+  overflow-wrap: anywhere;
+  pointer-events: auto;
   background: rgba(15, 23, 42, 0.9);
   color: #f8fafc;
   padding: 6px 14px;
   border-radius: 999px;
   font-size: 12px;
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   box-shadow: 0 4px 12px rgba(15, 23, 42, 0.25);
+}
+.connect-mode-banner :deep(.n-button) {
+  flex-shrink: 0;
 }
 .connect-mode-banner code {
   color: #38bdf8;
@@ -7314,11 +7353,7 @@ onBeforeUnmount(() => {
   color: #334155;
 }
 .canvas-building-pill {
-  position: absolute;
-  top: 56px;
-  left: 50%;
-  transform: translateX(-50%);
-  z-index: 25;
+  max-width: 100%;
   display: inline-flex;
   align-items: center;
   gap: 8px;
