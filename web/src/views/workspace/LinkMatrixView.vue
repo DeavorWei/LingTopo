@@ -381,7 +381,9 @@ import {
   type DataTableColumns
 } from 'naive-ui'
 import { Cable, Cpu, ShieldAlert, Search, Plus, Network, Download } from 'lucide-vue-next'
+import { storeToRefs } from 'pinia'
 import { useWorkspaceStore } from '@/stores/workspace'
+import { useNavigationStore } from '@/stores/navigation'
 import { api } from '@/api/client'
 import { matchesDeviceTags, projectTagOptions } from '@/utils/device_tags'
 import DeviceTagFilter from '@/components/common/DeviceTagFilter.vue'
@@ -413,7 +415,7 @@ const message = useMessage()
 const dialog = useDialog()
 const notification = useNotification()
 
-const activeSubTab = ref<'links' | 'ports' | 'oob'>('links')
+const { linkTab: activeSubTab } = storeToRefs(useNavigationStore())
 const exportingTab = ref(false)
 const tagOptions = computed(() => projectTagOptions(store.devices))
 const devicesById = computed(() => new Map(store.devices.map((device) => [device.id, device])))

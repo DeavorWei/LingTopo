@@ -205,7 +205,9 @@
 import { ref, computed } from 'vue'
 import { NButton, NDataTable, useMessage, type DataTableColumns } from 'naive-ui'
 import { Package, Cpu, Route, Download } from 'lucide-vue-next'
+import { storeToRefs } from 'pinia'
 import { useWorkspaceStore } from '@/stores/workspace'
+import { useNavigationStore } from '@/stores/navigation'
 import { api } from '@/api/client'
 import type {
   CablePurchaseBOMItem,
@@ -224,7 +226,7 @@ defineEmits<{
 const store = useWorkspaceStore()
 const message = useMessage()
 
-const activeTab = ref<'procurement' | 'optics' | 'cables'>('procurement')
+const { bomTab: activeTab } = storeToRefs(useNavigationStore())
 const exportingTab = ref(false)
 
 const devicePurchaseList = computed(() => store.bom.device_purchase || [])

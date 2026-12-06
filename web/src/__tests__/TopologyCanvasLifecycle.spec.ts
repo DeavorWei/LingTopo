@@ -185,6 +185,8 @@ vi.mock('@antv/x6', async (original) => {
     zoomToRect = vi.fn()
     clientToLocal = vi.fn(({ x, y }: { x: number; y: number }) => ({ x, y }))
     localToGraph = vi.fn((x: number, y: number) => ({ x, y }))
+    // Mock views already return model-space bounds; the viewport transform is identity.
+    graphToLocal = vi.fn((rect: import('@antv/x6').Rectangle.RectangleLike) => actual.Rectangle.create(rect))
     centerPoint = vi.fn()
     centerCell = vi.fn()
     drawBackground = vi.fn()

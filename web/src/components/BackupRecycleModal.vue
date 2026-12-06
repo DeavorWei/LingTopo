@@ -127,7 +127,9 @@
 <script setup lang="ts">
 import { ref, computed, watch, h } from 'vue'
 import { NModal, NTabs, NTab, NButton, NSpin, NDataTable, NTag, NInput, NSelect, useMessage, useDialog, useNotification, type DataTableColumns } from 'naive-ui'
+import { storeToRefs } from 'pinia'
 import { useWorkspaceStore } from '@/stores/workspace'
+import { useNavigationStore } from '@/stores/navigation'
 import { api } from '@/api/client'
 import type { BackupItem, RecycleBinItem, DesignDiffReport, DeviceDiffItem, LinkDiffItem } from '@/types/models'
 
@@ -144,7 +146,7 @@ const message = useMessage()
 const dialog = useDialog()
 const notification = useNotification()
 
-const activeTab = ref<'recycle' | 'backups' | 'diff'>('recycle')
+const { backupTab: activeTab } = storeToRefs(useNavigationStore())
 const loading = ref(false)
 const creatingBackup = ref(false)
 const snapshotLabel = ref('')

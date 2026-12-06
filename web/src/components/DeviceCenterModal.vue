@@ -675,7 +675,9 @@ import {
   type DataTableColumns
 } from 'naive-ui'
 import { Plus, Search, GripVertical } from 'lucide-vue-next'
+import { storeToRefs } from 'pinia'
 import { useWorkspaceStore } from '@/stores/workspace'
+import { useNavigationStore } from '@/stores/navigation'
 import { api } from '@/api/client'
 import { usePromptDialog } from '@/composables/usePromptDialog'
 import type { DeviceTemplate, FiberTypeDict, LinecardTemplate, OpticModuleDict, PortAliasDict, PortGroupDef } from '@/types/models'
@@ -689,8 +691,7 @@ const dialog = useDialog()
 const { prompt } = usePromptDialog()
 
 const packInputRef = ref<HTMLInputElement | null>(null)
-const activeTab = ref<'fixed' | 'chassis' | 'cards' | 'specs' | 'media' | 'aliases'>('fixed')
-const mediaSubTab = ref<'optics' | 'fibers'>('optics')
+const { catalogTab: activeTab, catalogMediaTab: mediaSubTab } = storeToRefs(useNavigationStore())
 const mediaKeyword = ref('')
 const aliasVendorFilter = ref('')
 const aliasKeyword = ref('')

@@ -378,7 +378,9 @@ import {
 } from 'naive-ui'
 import { Plus, Search, Server, AlertTriangle } from 'lucide-vue-next'
 import RackUHeightPicker from '@/components/RackUHeightPicker.vue'
+import { storeToRefs } from 'pinia'
 import { useWorkspaceStore } from '@/stores/workspace'
+import { useNavigationStore } from '@/stores/navigation'
 import { api } from '@/api/client'
 import { matchesDeviceTags, projectTagOptions } from '@/utils/device_tags'
 import DeviceTagFilter from '@/components/common/DeviceTagFilter.vue'
@@ -390,7 +392,7 @@ const message = useMessage()
 const dialog = useDialog()
 const notification = useNotification()
 
-const selectedRoom = ref('')
+const { rackRoom: selectedRoom } = storeToRefs(useNavigationStore())
 const poolSearch = ref('')
 const poolTags = ref<string[]>([])
 const poolTagMode = ref<TagFilterMode>('any')
@@ -417,6 +419,16 @@ const rackRooms = computed(() => {
   }
   return Array.from(s)
 })
+
+// Wait for the project snapshot before validating a deep-linked room.
+watch(
+  [selectedRoom, rackRooms, () => store.currentProject?.id, () => store.loadingProject],
+  () => {
+    if (!store.currentProject || store.loadingProject) return
+    if (selectedRoom.value && !rackRooms.value.includes(selectedRoom.value)) selectedRoom.value = ''
+  },
+  { immediate: true }
+)
 
 const filteredRacks = computed(() =>
   selectedRoom.value ? store.racks.filter((r) => r.room === selectedRoom.value) : store.racks

@@ -468,6 +468,7 @@ import {
   Package
 } from 'lucide-vue-next'
 import { useWorkspaceStore, type WorkspaceViewKey } from '@/stores/workspace'
+import { useNavigationStore } from '@/stores/navigation'
 import { api } from '@/api/client'
 import TopologyStudioView from '@/views/workspace/TopologyStudioView.vue'
 const DeviceLedgerView = defineAsyncComponent(() => import('@/views/workspace/DeviceLedgerView.vue'))
@@ -502,6 +503,7 @@ import type {
 defineEmits<{ (e: 'open-device-center'): void }>()
 
 const store = useWorkspaceStore()
+const navigation = useNavigationStore()
 const message = useMessage()
 const dialog = useDialog()
 const notification = useNotification()
@@ -511,9 +513,21 @@ const inspectorPanelRef = ref<InstanceType<typeof DeviceInspectorPanel> | null>(
 const excelInputRef = ref<HTMLInputElement | null>(null)
 
 const cmdPaletteVisible = ref(false)
-const backupModalVisible = ref(false)
+const backupModalVisible = computed({
+  get: () => navigation.panel === 'backups',
+  set: (visible: boolean) => {
+    if (visible) navigation.panel = 'backups'
+    else if (navigation.panel === 'backups') navigation.panel = ''
+  }
+})
 const batchCreateVisible = ref(false)
-const exportCenterVisible = ref(false)
+const exportCenterVisible = computed({
+  get: () => navigation.panel === 'export',
+  set: (visible: boolean) => {
+    if (visible) navigation.panel = 'export'
+    else if (navigation.panel === 'export') navigation.panel = ''
+  }
+})
 const offscreenCaptureActive = ref(false)
 
 const openedModals = reactive({

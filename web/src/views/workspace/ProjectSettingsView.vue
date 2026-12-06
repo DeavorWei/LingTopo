@@ -363,7 +363,9 @@ import {
   type DataTableColumns
 } from 'naive-ui'
 import RackUHeightPicker from '@/components/RackUHeightPicker.vue'
+import { storeToRefs } from 'pinia'
 import { useWorkspaceStore } from '@/stores/workspace'
+import { useNavigationStore } from '@/stores/navigation'
 import { api } from '@/api/client'
 import type { TitleBlockConfig } from '@/types/models'
 
@@ -390,7 +392,7 @@ const subTabs = [
   { key: 'rules' as const, label: '网段、线缆规格与命名正则' },
   { key: 'health' as const, label: '自检规则开关' }
 ]
-const activeTab = ref<'meta' | 'space' | 'rules' | 'health'>('space')
+const { settingsTab: activeTab } = storeToRefs(useNavigationStore())
 
 const loadingData = ref(false)
 const saving = ref(false)

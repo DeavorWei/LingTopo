@@ -26,6 +26,12 @@ import type {
 export type WorkspaceViewKey = 'topology' | 'devices' | 'links' | 'racks' | 'bom' | 'settings'
 export type InspectorTabKey = 'info' | 'chassis' | 'ports'
 
+export interface WorkspaceNavigationDriver {
+  openProject: (projectId: string) => Promise<boolean>
+  closeCurrentProject: () => Promise<boolean>
+  navigateToView: (view: WorkspaceViewKey, intent?: WorkspaceViewIntent) => Promise<boolean>
+}
+
 export interface WorkspaceProjectContext {
   projectId: string
   epoch: number
@@ -124,6 +130,12 @@ export const useWorkspaceStore = defineStore('workspace', () => {
   const healthCursorIndex = ref<number>(0)
   const healthCursorActive = ref<boolean>(false)
   let inspectorLeaveGuard: (() => Promise<boolean>) | null = null
+  let navigationDriver: WorkspaceNavigationDriver | null = null
+  let viewSequence = 0
+
+  function registerNavigationDriver(driver: WorkspaceNavigationDriver | null) {
+    navigationDriver = driver
+  }
 
   const aggregateLinksMode = ref<boolean>(false)
   const globalLoading = ref<boolean>(true)
@@ -149,11 +161,12 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     inspectorLeaveGuard = fn
   }
 
-  async function openHealthPanel(): Promise<boolean> {
+  async function openHealthPanel(isCurrent: () => boolean = () => true): Promise<boolean> {
     if (inspectorVisible.value && inspectorLeaveGuard) {
       const ok = await inspectorLeaveGuard()
       if (!ok) return false
     }
+    if (!isCurrent()) return false
     inspectorVisible.value = false
     inspectorDeviceId.value = null
     healthCursorActive.value = false
@@ -226,18 +239,21 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     return true
   }
 
-  async function closeInspector(force = false): Promise<boolean> {
+  async function closeInspector(force = false, isCurrent: () => boolean = () => true): Promise<boolean> {
     if (!force && inspectorVisible.value && inspectorLeaveGuard) {
       const ok = await inspectorLeaveGuard()
       if (!ok) return false
     }
+    if (!isCurrent()) return false
     inspectorVisible.value = false
     inspectorDeviceId.value = null
     healthCursorActive.value = false
     return true
   }
 
-  async function navigateToView(view: WorkspaceViewKey, intent?: WorkspaceViewIntent): Promise<boolean> {
+  async function activateView(view: WorkspaceViewKey, intent?: WorkspaceViewIntent, isCurrent: () => boolean = () => true): Promise<boolean> {
+    const seq = ++viewSequence
+    const pid = currentProject.value?.id
     const switchingView = view !== activeView.value
     const targetOpenId = intent?.openInspectorDeviceId
     const changingInspector =
@@ -249,6 +265,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
       if (!ok) return false
     }
 
+    if (seq !== viewSequence || pid !== currentProject.value?.id || !isCurrent()) return false
     activeView.value = view
     pendingIntent.value = intent ? { ...intent } : null
 
@@ -271,6 +288,10 @@ export const useWorkspaceStore = defineStore('workspace', () => {
       healthCursorActive.value = false
     }
     return true
+  }
+
+  function navigateToView(view: WorkspaceViewKey, intent?: WorkspaceViewIntent): Promise<boolean> {
+    return navigationDriver ? navigationDriver.navigateToView(view, intent) : activateView(view, intent)
   }
 
   function consumeViewIntent(): WorkspaceViewIntent | null {
@@ -485,7 +506,8 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     if (accepts('canvas')) applyCanvasState(pid, snap.canvas)
   }
 
-  async function openProject(projectId: string): Promise<boolean> {
+  async function loadProject(projectId: string, isCurrent: () => boolean = () => true): Promise<boolean> {
+    ++viewSequence
     const seq = ++projectSequence
     projectEpoch.value = seq
     const previousId = currentProject.value?.id
@@ -493,17 +515,17 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     openingProjectId.value = projectId
     try {
       if (previousId) await canvasPersistence?.flush(previousId)
-      if (seq !== projectSequence) return false
+      if (seq !== projectSequence || !isCurrent()) return false
       const versions = new Map(resourceSequences)
       const [proj, snap] = await Promise.all([
         api.getProject(projectId, true), api.getProjectSnapshot(projectId)
       ])
-      if (seq !== projectSequence || openingProjectId.value !== projectId) return false
+      if (seq !== projectSequence || openingProjectId.value !== projectId || !isCurrent()) return false
       if (proj.id !== projectId || (snap.project && snap.project.id !== projectId)) throw new Error('工程响应与请求不匹配')
       // The previous canvas remains interactive while the target is loading.
       // Save any edits made during that request before replacing its graph/state.
       if (previousId) await canvasPersistence?.flush(previousId)
-      if (seq !== projectSequence || openingProjectId.value !== projectId) return false
+      if (seq !== projectSequence || openingProjectId.value !== projectId || !isCurrent()) return false
       selectedDeviceId.value = null
       selectedDeviceIds.value = []
       activeView.value = 'topology'
@@ -517,7 +539,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
       feLogger.info('workspace', `Entered project ${proj.name} (${proj.id})`)
       return true
     } catch (e) {
-      if (seq !== projectSequence) return false
+      if (seq !== projectSequence || !isCurrent()) return false
       feLogger.error('workspace', `Open project ${projectId} failed: ${String(e)}`)
       throw e
     } finally {
@@ -529,7 +551,8 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     }
   }
 
-  async function closeCurrentProject(): Promise<boolean> {
+  async function unloadProject(isCurrent: () => boolean = () => true): Promise<boolean> {
+    ++viewSequence
     const seq = ++projectSequence
     projectEpoch.value = seq
     const pid = currentProject.value?.id
@@ -537,7 +560,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     openingProjectId.value = null
     try {
       if (pid) await canvasPersistence?.flush(pid)
-      if (seq !== projectSequence || currentProject.value?.id !== pid) return false
+      if (seq !== projectSequence || currentProject.value?.id !== pid || !isCurrent()) return false
       disconnectWebSocket()
       currentProject.value = null
       selectedDeviceId.value = null
@@ -562,7 +585,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
       void refreshProjects().catch(logBackgroundError)
       return true
     } catch (e) {
-      if (seq !== projectSequence) return false
+      if (seq !== projectSequence || !isCurrent()) return false
       throw e
     } finally {
       if (seq === projectSequence) {
@@ -571,6 +594,38 @@ export const useWorkspaceStore = defineStore('workspace', () => {
         settleProjectUpdates()
       }
     }
+  }
+
+  function openProject(projectId: string): Promise<boolean> {
+    return navigationDriver ? navigationDriver.openProject(projectId) : loadProject(projectId)
+  }
+
+  function closeCurrentProject(): Promise<boolean> {
+    return navigationDriver ? navigationDriver.closeCurrentProject() : unloadProject()
+  }
+
+  // Router-only application entry: reuse the existing save and request-epoch
+  // guards without recursively issuing another navigation command.
+  async function applyNavigationTarget(
+    projectId: string | null,
+    view: WorkspaceViewKey,
+    intent?: WorkspaceViewIntent,
+    isCurrent: () => boolean = () => true
+  ): Promise<boolean> {
+    if (!isCurrent()) return false
+    if (projectId !== currentProject.value?.id && inspectorVisible.value) {
+      if (!await closeInspector(false, isCurrent) || !isCurrent()) return false
+    }
+    if (!projectId) {
+      if (!currentProject.value && !loadingProject.value) return true
+      return await unloadProject(isCurrent)
+    }
+    if (projectId !== currentProject.value?.id || loadingProject.value) {
+      if (!await loadProject(projectId, isCurrent)) return false
+    }
+    if (!isCurrent()) return false
+    if (view !== activeView.value || intent) return await activateView(view, intent, isCurrent)
+    return true
   }
 
   async function refreshCurrentProjectMeta() {
@@ -814,6 +869,8 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     openInspector,
     closeInspector,
     navigateToView,
+    registerNavigationDriver,
+    applyNavigationTarget,
     consumeViewIntent
   }
 })

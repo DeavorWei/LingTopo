@@ -378,7 +378,7 @@ describe('TopologyCanvas viewport navigation regressions with real X6', () => {
 })
 
 describe('TopologyCanvas projection regressions with real X6 History', () => {
-  it('F10 reveals a search hit through both collapsed room and region in one undoable view change', async () => {
+  it('reveals a search hit through both collapsed room and region in one undoable view change', async () => {
     const f = await setup()
     const before = physicalSnapshot(f)
     const filter = JSON.parse(JSON.stringify(f.state.prefs.filter))
@@ -422,7 +422,7 @@ describe('TopologyCanvas projection regressions with real X6 History', () => {
     expectPhysicalUnchanged(f, before)
   })
 
-  it('F10 leaves history and filters unchanged when focusing an already visible device', async () => {
+  it('leaves history and filters unchanged when focusing an already visible device', async () => {
     const f = await setup()
     const before = physicalSnapshot(f)
     const filter = JSON.parse(JSON.stringify(f.state.prefs.filter))
@@ -438,7 +438,7 @@ describe('TopologyCanvas projection regressions with real X6 History', () => {
     expectPhysicalUnchanged(f, before)
   })
 
-  it('F10 retains existing force-visible filter behavior and never revives off-canvas devices', async () => {
+  it('retains existing force-visible filter behavior and never revives off-canvas devices', async () => {
     const f = await setup(undefined, undefined, { filter: { pinnedHiddenIds: ['hidden', 'a1'], pinnedVisibleIds: ['c1'] } })
     const before = physicalSnapshot(f)
     const room = await collapse(f, 'a2')

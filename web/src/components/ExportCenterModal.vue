@@ -163,7 +163,9 @@ import {
   useMessage,
   type DataTableColumns
 } from 'naive-ui'
+import { storeToRefs } from 'pinia'
 import { useWorkspaceStore } from '@/stores/workspace'
+import { useNavigationStore } from '@/stores/navigation'
 import { api } from '@/api/client'
 import type { ExportHistoryItem } from '@/types/models'
 
@@ -181,7 +183,7 @@ defineEmits<{
 const store = useWorkspaceStore()
 const message = useMessage()
 
-const activeTab = ref('package')
+const { exportTab: activeTab } = storeToRefs(useNavigationStore())
 const busy = ref('')
 const paperSize = ref('A3')
 const rackRoom = ref<string | null>(null)
