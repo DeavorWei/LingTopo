@@ -1,0 +1,427 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { flushPromises, mount, type VueWrapper } from '@vue/test-utils'
+import { createPinia, setActivePinia } from 'pinia'
+import { defineComponent, h, nextTick } from 'vue'
+import { NDialogProvider, NMessageProvider, NNotificationProvider } from 'naive-ui'
+import type { Edge, EdgeView, Graph, Node } from '@antv/x6'
+import { installSvgGeometrySupport } from './helpers/svg_geometry'
+import TopologyCanvas from '@/components/TopologyCanvas.vue'
+import { api } from '@/api/client'
+import { setAuthSession } from '@/api/auth_session'
+import { useWorkspaceStore } from '@/stores/workspace'
+import type { ProjectDevice, ProjectLink } from '@/types/models'
+
+const { graphs } = vi.hoisted(() => ({ graphs: [] as Graph[] }))
+
+// Keep the production Graph, renderer, routing, History and Selection real. Only
+// provide the viewport measurement missing from happy-dom and retain the graph.
+vi.mock('@antv/x6', async (original) => {
+  const actual = await original<typeof import('@antv/x6')>()
+  return {
+    ...actual,
+    Graph: class extends actual.Graph {
+      constructor(options: ConstructorParameters<typeof actual.Graph>[0]) {
+        super({ ...options, width: 960, height: 640 })
+        graphs.push(this)
+      }
+    }
+  }
+})
+
+vi.mock('@/utils/fe_logger', () => ({ feLogger: { info: vi.fn(), error: vi.fn() } }))
+vi.mock('@/api/client', async (original) => ({
+  ...await original<typeof import('@/api/client')>(),
+  CLIENT_ID: 'advanced-integration-client',
+  api: {
+    getSystemInfo: vi.fn(), getProject: vi.fn(), listProjects: vi.fn(),
+    getProjectSnapshot: vi.fn().mockResolvedValue({ devices: [], links: [], racks: [] }),
+    patchPositions: vi.fn().mockResolvedValue({ updated: 1 }),
+    saveCanvasViewport: vi.fn().mockResolvedValue({ saved: true }),
+    saveCanvasPrefs: vi.fn().mockResolvedValue({ saved: true }),
+    getCanvasState: vi.fn().mockResolvedValue({ viewport: null, annotations: [], layouts: [], active_layout_id: '' }),
+    clearActiveCanvasLayout: vi.fn().mockResolvedValue({ cleared: true }),
+    applyCanvasLayout: vi.fn(), saveCanvasLayout: vi.fn(), updateCanvasLayout: vi.fn(), deleteCanvasLayout: vi.fn(),
+    batchUpdateDevices: vi.fn().mockResolvedValue({ updated_count: 0, media_warnings: [] }),
+    updateAnnotation: vi.fn(), listDevices: vi.fn().mockResolvedValue([]),
+    listDeviceInterfaces: vi.fn().mockResolvedValue([]),
+    createLinks: vi.fn(), updateLink: vi.fn(), deleteLink: vi.fn(),
+    batchUpdateDeviceColors: vi.fn(), updateDevice: vi.fn()
+  }
+}))
+
+function makeDevice(id: string, x: number, y: number, room = '', extra: Partial<ProjectDevice> = {}): ProjectDevice {
+  return {
+    id, hostname: id, template_id: 'tpl_1', vendor: 'Huawei', category: 'Switch',
+    form_factor: 'fixed', model: 'CE6881', role: '核心交换机', tier: '核心', status: 'new',
+    serial_no: '', region: '', room, cabinet: '', u_start: null, u_height: 1,
+    u_range_text: '', power_w: 100, weight_kg: 5, mgmt_ip: '', chassis_ready: true,
+    on_canvas: true, canvas_x: x, canvas_y: y, canvas_color: '', remark: '',
+    total_ports: 48, used_ports: 0, cards_summary: '', chassis_cards: [], lpu_slots: [],
+    u_conflict: false, u_conflict_detail: '', created_at: '', updated_at: '', ...extra
+  }
+}
+
+function makeLink(id: string, src: string, dst: string): ProjectLink {
+  return {
+    id, src_device_id: src, src_interface_id: src + '-' + id, dst_device_id: dst, dst_interface_id: dst + '-' + id,
+    part_category: '光纤', src_optic_type: '10GBASE-SR', dst_optic_type: '10GBASE-SR', fiber_type: '多模',
+    cable_length: 5, link_group: '', link_usage: 'normal', space_type: 'cross_room', is_cross_room: 'yes', is_cross_cabinet: '',
+    remark: 'physical connection must stay intact', created_at: '', updated_at: '',
+    src_hostname: src, src_model: 'CE6881', src_region: '', src_room: 'A', src_cabinet: '', src_u_text: '',
+    src_port_name: '10GE1/0/1', src_connector: 'SFP+', src_port_rate: '10G', src_supported_rates: ['10G'],
+    dst_hostname: dst, dst_model: 'CE6881', dst_region: '', dst_room: 'B', dst_cabinet: '', dst_u_text: '',
+    dst_port_name: '10GE1/0/1', dst_connector: 'SFP+', dst_port_rate: '10G', dst_supported_rates: ['10G'], media_warning: ''
+  }
+}
+
+function roomDevices() {
+  return [makeDevice('a1', 120, 180, 'A'), makeDevice('a2', 120, 400, 'A'),
+    makeDevice('b1', 880, 180, 'B'), makeDevice('b2', 880, 400, 'B'),
+    makeDevice('off', 9000.25, 9000.5, 'A', { on_canvas: false })]
+}
+
+function roomLinks() {
+  return [makeLink('internal', 'a1', 'a2'), makeLink('cross-1', 'a1', 'b1'),
+    makeLink('cross-2', 'a2', 'b1'), makeLink('cross-3', 'a2', 'b2')]
+}
+
+const mounted: VueWrapper[] = []
+let restoreSvgGeometry: (() => void) | undefined
+
+async function setup(devices = roomDevices(), links = roomLinks(), savedPrefs: Record<string, unknown> = {}, projectId = 'advanced-A') {
+  const store = useWorkspaceStore()
+  store.currentProject = { id: projectId, name: projectId, db_filename: projectId + '.ltopo' } as any
+  store.devices = devices
+  store.links = links
+  store.annotations = []
+  store.savedCanvasPrefs = { nodeStyle: 'card', gridMode: 'none', showRoomFrames: true,
+    showDomainFrames: false, frameGroupMode: 'room', ...savedPrefs }
+  store.canvasLayouts = []
+  store.activeCanvasLayoutId = ''
+  store.selectedDeviceIds = []
+  const Wrapper = defineComponent({
+    setup: () => () => h(NMessageProvider, null, {
+      default: () => h(NDialogProvider, null, {
+        default: () => h(NNotificationProvider, null, {
+          default: () => h(TopologyCanvas, { active: true })
+        })
+      })
+    })
+  })
+  const wrapper = mount(Wrapper, { attachTo: document.body })
+  mounted.push(wrapper)
+  await flushPromises()
+  const canvas = wrapper.findComponent(TopologyCanvas)
+  const state = (canvas.vm as any).$.setupState
+  const graph = graphs.at(-1)!
+  return { store, wrapper, canvas, state, graph }
+}
+
+type Fixture = Awaited<ReturnType<typeof setup>>
+
+function deviceNode(graph: Graph, id: string): Node {
+  const node = graph.getCellById(id)
+  expect(node?.isNode(), 'device node ' + id).toBe(true)
+  return node as Node
+}
+
+function frameFor(graph: Graph, deviceId: string): Node {
+  const node = graph.getNodes().find((node) => node.getData()?.isDraggableFrame
+    && node.getData()?.frameKind === 'room' && node.getData()?.memberDeviceIds?.includes(deviceId))
+  expect(node, 'room frame for ' + deviceId).toBeTruthy()
+  return node!
+}
+
+function physicalEdge(graph: Graph, linkId: string): Edge {
+  const edge = graph.getEdges().find((edge) => !edge.getData()?.isVisualEdge && edge.getData()?.linkIds?.includes(linkId))
+  expect(edge, 'physical edge for ' + linkId).toBeTruthy()
+  return edge!
+}
+
+function expectNativePortAnchors(graph: Graph) {
+  let checked = 0
+  for (const edge of graph.getEdges().filter((edge) => edge.isVisible())) {
+    const view = graph.findViewByCell(edge) as EdgeView
+    for (const side of ['source', 'target'] as const) {
+      const terminal = side === 'source' ? edge.getSource() : edge.getTarget()
+      if (!('cell' in terminal) || !terminal.port) continue
+      const node = graph.getCellById(String(terminal.cell)) as Node
+      const port = node.getPort(terminal.port)
+      expect(port?.args).toBeTruthy()
+      const position = node.getPosition()
+      const anchor = side === 'source' ? view.sourceAnchor : view.targetAnchor
+      expect(anchor.x).toBeCloseTo(position.x + Number(port!.args!.x), 6)
+      expect(anchor.y).toBeCloseTo(position.y + Number(port!.args!.y), 6)
+      checked++
+    }
+  }
+  expect(checked).toBeGreaterThan(0)
+}
+
+function visualNodes(graph: Graph) { return graph.getNodes().filter((node) => node.isVisible() && node.getData()?.isVisualNode) }
+function visualEdges(graph: Graph) { return graph.getEdges().filter((edge) => edge.isVisible() && edge.getData()?.isVisualEdge) }
+function physicalSnapshot(fixture: Fixture) {
+  return JSON.parse(JSON.stringify({ devices: fixture.store.devices, links: fixture.store.links }))
+}
+function expectNoPhysicalWrites() {
+  expect(api.patchPositions).not.toHaveBeenCalled()
+  expect(api.updateDevice).not.toHaveBeenCalled()
+  expect(api.batchUpdateDevices).not.toHaveBeenCalled()
+  expect(api.createLinks).not.toHaveBeenCalled()
+  expect(api.updateLink).not.toHaveBeenCalled()
+  expect(api.deleteLink).not.toHaveBeenCalled()
+}
+
+async function collapse(fixture: Fixture, deviceId: string) {
+  const node = frameFor(fixture.graph, deviceId)
+  const key = node.getData().frameKey as string
+  fixture.graph.trigger('node:toggle-collapse' as any, { node, e: new MouseEvent('click') })
+  await flushPromises()
+  return key
+}
+
+function pressKey(key: string, options: KeyboardEventInit = {}) {
+  document.body.dispatchEvent(new KeyboardEvent('keydown', { bubbles: true, cancelable: true, key, ...options }))
+}
+
+beforeEach(() => {
+  setActivePinia(createPinia())
+  vi.clearAllMocks()
+  localStorage.clear()
+  setAuthSession({ enabled: false, authenticated: false })
+  graphs.length = 0
+  vi.stubGlobal('ResizeObserver', class { observe() {} disconnect() {} unobserve() {} })
+  // X6 textWrap needs Canvas2D.measureText; happy-dom has no raster context.
+  vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockImplementation((() => ({
+    font: '', measureText: (text: string) => ({ width: Array.from(text).length * 7 })
+  })) as any)
+  restoreSvgGeometry = installSvgGeometrySupport()
+  // Browser capability shims match CanvasArrangeIntegration. They do not replace
+  // any graph model, geometry, routing, history, or production event handlers.
+  vi.spyOn(SVGElement.prototype, 'className', 'get').mockImplementation(function (this: SVGElement) {
+    const element = this
+    return {
+      get baseVal() { return element.getAttribute('class') || '' },
+      set baseVal(value: string) { element.setAttribute('class', value) },
+      get animVal() { return element.getAttribute('class') || '' }
+    }
+  })
+  vi.spyOn(SVGSVGElement.prototype, 'createSVGPoint').mockImplementation(() => {
+    const point = new DOMPoint()
+    point.matrixTransform = (matrix = {}) => {
+      const { a = 1, b = 0, c = 0, d = 1, e = 0, f = 0 } = matrix
+      return new DOMPoint(a * point.x + c * point.y + e, b * point.x + d * point.y + f)
+    }
+    return point
+  })
+  vi.spyOn(console, 'log')
+  vi.spyOn(console, 'warn')
+  vi.spyOn(console, 'error')
+})
+
+afterEach(async () => {
+  try {
+    for (const wrapper of mounted.splice(0)) wrapper.unmount()
+    await flushPromises()
+    expect(console.log).not.toHaveBeenCalled()
+    expect(console.warn).not.toHaveBeenCalled()
+    expect(console.error).not.toHaveBeenCalled()
+  } finally {
+    restoreSvgGeometry?.()
+    restoreSvgGeometry = undefined
+    vi.restoreAllMocks()
+    vi.unstubAllGlobals()
+    vi.useRealTimers()
+  }
+})
+
+
+const routingModes = ['direct', 'orth', 'manhattan', 'elk_orth'] as const
+
+function physicalEdges(graph: Graph) {
+  return graph.getEdges().filter((edge) => !edge.getData()?.isVisualEdge && edge.getData()?.linkIds?.length)
+}
+function expectEdgesPreserved(graph: Graph, original: Edge[]) {
+  expect(physicalEdges(graph).map((edge) => edge.id).sort()).toEqual(original.map((edge) => edge.id).sort())
+  for (const edge of original) expect(graph.getCellById(edge.id)).toBe(edge)
+  for (const edge of graph.getEdges()) for (const side of ['source', 'target'] as const) {
+    const terminal = edge.getTerminal(side)
+    if ('cell' in terminal && terminal.port) {
+      const node = graph.getCellById(String(terminal.cell)) as Node
+      expect(node?.getPort(terminal.port), edge.id + ':' + side).toBeTruthy()
+    }
+  }
+}
+async function expectExportedVisibleEdges(fixture: Fixture) {
+  const expected = fixture.graph.getEdges().filter((edge) => edge.isVisible()).map((edge) => edge.id).sort()
+  const svg = await fixture.state.exportSVGString()
+  expect(svg).toContain('<svg')
+  const document = new DOMParser().parseFromString(svg, 'image/svg+xml')
+  const exported = [...document.querySelectorAll('g.x6-edge')]
+  // X6 serializes hidden views too; preserve their IDs but assert that they stay
+  // display:none, while every currently visible edge has a real SVG path.
+  expect(exported.map((edge) => edge.getAttribute('data-cell-id')).sort())
+    .toEqual(fixture.graph.getEdges().map((edge) => edge.id).sort())
+  const visible = exported.filter((edge) => !/(?:^|;)\s*display:\s*none(?:;|$)/.test(edge.getAttribute('style') || ''))
+  expect(visible.map((edge) => edge.getAttribute('data-cell-id')).sort()).toEqual(expected)
+  for (const edge of visible) expect(edge.querySelector('path[d]')?.getAttribute('d')).toMatch(/[ML]/)
+}
+async function setRoutingMode(fixture: Fixture, mode: typeof routingModes[number]) {
+  fixture.state.prefs.edgeRouting.routerMode = mode
+  await nextTick()
+  await flushPromises()
+}
+function mouseGesture(graph: Graph, node: Node) {
+  const view = graph.findViewByCell(node) as any
+  const position = node.getPosition()
+  const x = position.x + 20, y = position.y + 20
+  const event = { target: view.container, currentTarget: view.container, button: 0, which: 1,
+    clientX: x, clientY: y, data: {}, stopPropagation() {}, preventDefault() {} }
+  return { view, event, x, y }
+}
+
+describe('TopologyCanvas routing regressions with real X6', () => {
+  it('keeps initial port labels finite and horizontal at a degenerate rounded tangent', async () => {
+    const { graph, state } = await setup()
+    // Captured from a real Chrome rebuild: X6's rounded connector has a zero
+    // tangent at distance 20 on this short bend, before smart labels are installed.
+    const edge = graph.addEdge({
+      source: { x: 1240, y: 173 }, target: { x: 1168, y: 165 },
+      vertices: [{ x: 1220, y: 173 }, { x: 1220, y: 172 },
+        { x: 1185.3333333333333, y: 172 }, { x: 1185.3333333333333, y: 165 }],
+      router: { name: 'normal' }, connector: { name: 'rounded', args: { radius: 8 } }
+    })
+    const view = graph.findViewByCell(edge) as any
+    const labels = state.buildIndividualLinkLabels('source-port', 'target-port', '#111', '#222', 8, 20)
+    for (const index of [1, 2]) {
+      const matrix = view.getLabelTransformationMatrix(labels[index].position)
+      expect([matrix.a, matrix.b, matrix.c, matrix.d, matrix.e, matrix.f].every(Number.isFinite)).toBe(true)
+      expect([matrix.a, matrix.b, matrix.c, matrix.d]).toEqual([1, 0, 0, 1])
+    }
+  })
+
+  it.each(routingModes)('F01 preserves physical edge objects, IDs and SVG on every mode round-trip from %s', async (routerMode) => {
+    const fixture = await setup(undefined, undefined, { edgeRouting: { routerMode, connectorMode: 'jumpover' } })
+    const edges = physicalEdges(fixture.graph)
+    const original = physicalSnapshot(fixture)
+    expect(edges).toHaveLength(4)
+    for (const mode of [...routingModes, routerMode]) {
+      await setRoutingMode(fixture, mode)
+      expectEdgesPreserved(fixture.graph, edges)
+      if (mode === 'direct') {
+        expect(edges.every((edge) => !edge.getSourcePortId() && !edge.getTargetPortId())).toBe(true)
+      } else expectNativePortAnchors(fixture.graph)
+      expect(edges.every((edge) => edge.getConnector()?.name === 'jumpover')).toBe(true)
+      await expectExportedVisibleEdges(fixture)
+    }
+    expect(physicalSnapshot(fixture)).toEqual(original)
+    expectNoPhysicalWrites()
+  })
+
+  it.each(['collapse', 'trunk'] as const)('F01 retains hidden physical edges through %s, direct/ELK switches and expansion', async (projection) => {
+    const fixture = await setup()
+    const { graph, state } = fixture
+    const edges = physicalEdges(graph)
+    const original = physicalSnapshot(fixture)
+    if (projection === 'collapse') await collapse(fixture, 'a1')
+    else {
+      state.prefs.edgeRouting.crossRoomTrunkBundling = true
+      await flushPromises()
+      expect(visualEdges(graph).some((edge) => edge.getData()?.title?.includes('跨机房光缆'))).toBe(true)
+    }
+    expect(edges.filter((edge) => !edge.isVisible()).length).toBeGreaterThanOrEqual(3)
+    for (const mode of routingModes) {
+      await setRoutingMode(fixture, mode)
+      expectEdgesPreserved(graph, edges)
+      await expectExportedVisibleEdges(fixture)
+    }
+    if (projection === 'collapse') {
+      const summary = visualNodes(graph).find((node) => node.getData()?.isCollapsedFrame)!
+      graph.trigger('node:dblclick', { node: summary } as any)
+    } else state.prefs.edgeRouting.crossRoomTrunkBundling = false
+    await flushPromises()
+    expectEdgesPreserved(graph, edges)
+    expect(edges.every((edge) => edge.isVisible())).toBe(true)
+    expectNativePortAnchors(graph)
+    await expectExportedVisibleEdges(fixture)
+    expect(physicalSnapshot(fixture)).toEqual(original)
+    expectNoPhysicalWrites()
+  })
+
+  it.each(['device', 'frame'] as const)('F08 completes a no-move %s mouseup and restores jumpover without blur or export', async (kind) => {
+    const fixture = await setup(undefined, undefined, { edgeRouting: { connectorMode: 'jumpover' } })
+    const { graph, state } = fixture
+    const node = kind === 'device' ? deviceNode(graph, 'a1') : frameFor(graph, 'a1')
+    const edge = physicalEdge(graph, 'cross-1')
+    const before = physicalSnapshot(fixture)
+    const position = node.getPosition()
+    const { view, event, x, y } = mouseGesture(graph, node)
+    view.onMouseDown(event, x, y)
+    expect(edge.getRouter()?.name).toBe('orth')
+    expect(edge.getConnector()?.name).toBe('normal')
+    view.onMouseUp(event, x, y)
+    await flushPromises()
+    expect(node.getPosition()).toEqual(position)
+    expect(edge.getRouter()?.name).toBe('normal')
+    expect(edge.getConnector()?.name).toBe('jumpover')
+    expect(edge.getVertices().length).toBeGreaterThan(0)
+    state.prefs.edgeRouting.connectorMode = 'rounded'
+    await nextTick()
+    await flushPromises()
+    expect(edge.getConnector()?.name).toBe('rounded')
+    expect(physicalSnapshot(fixture)).toEqual(before)
+    expectNoPhysicalWrites()
+  })
+
+  it.each(['device', 'frame'] as const)('F08 keeps %s routes degraded throughout real movement and restores once on release', async (kind) => {
+    const fixture = await setup(undefined, undefined, { edgeRouting: { connectorMode: 'jumpover' } })
+    const { graph, state } = fixture
+    const node = kind === 'device' ? deviceNode(graph, 'a1') : frameFor(graph, 'a1')
+    const edge = physicalEdge(graph, 'cross-1')
+    const originalPosition = deviceNode(graph, 'a1').getPosition()
+    const { view, event, x, y } = mouseGesture(graph, node)
+    view.onMouseDown(event, x, y)
+    const router = vi.spyOn(edge, 'setRouter')
+    for (let step = 1; step <= 3; step++) {
+      view.onMouseMove(event, x + step * 30, y + step * 20)
+      await flushPromises()
+      expect(edge.getConnector()?.name).toBe('normal')
+      expect(edge.getRouter()?.name).toBe('orth')
+      expect(edge.getVertices()).toEqual([])
+    }
+    expect(deviceNode(graph, 'a1').getPosition()).not.toEqual(originalPosition)
+    expect(router).not.toHaveBeenCalled()
+    view.onMouseUp(event, x + 90, y + 60)
+    await state.flushPositionsNow()
+    await flushPromises()
+    expect(edge.getConnector()?.name).toBe('jumpover')
+    expect(edge.getRouter()?.name).toBe('normal')
+    expect(edge.getVertices().length).toBeGreaterThan(0)
+    expect(api.patchPositions).toHaveBeenCalled()
+    expect(api.deleteLink).not.toHaveBeenCalled()
+  })
+
+  it('F08 retains the over-sixty-edge bulk fallback and restores on selection box mouseup', async () => {
+    const links = Array.from({ length: 61 }, (_, index) => makeLink('bulk-' + index, 'a1', 'b1'))
+    const fixture = await setup(undefined, links, { edgeRouting: { connectorMode: 'jumpover' } })
+    const { graph, store, state } = fixture
+    const edge = physicalEdge(graph, 'bulk-0')
+    store.selectedDeviceIds = ['a1', 'b1']
+    graph.trigger('box:mousedown' as any, {})
+    expect(edge.getRouter()?.name).toBe('normal')
+    expect(edge.getConnector()?.name).toBe('normal')
+    const router = vi.spyOn(edge, 'setRouter')
+    for (let index = 0; index < 3; index++) {
+      deviceNode(graph, 'a1').translate(20, 10)
+      deviceNode(graph, 'b1').translate(20, 10)
+      await flushPromises()
+      expect(edge.getVertices()).toEqual([])
+      expect(edge.getConnector()?.name).toBe('normal')
+    }
+    expect(router).not.toHaveBeenCalled()
+    graph.trigger('box:mouseup' as any, {})
+    await state.flushPositionsNow()
+    expect(edge.getConnector()?.name).toBe('jumpover')
+    expectEdgesPreserved(graph, physicalEdges(graph))
+  })
+})

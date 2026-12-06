@@ -163,7 +163,7 @@
             @arrange="applySelectedSpacing"
             @grid="applySelectedGrid"
             @sample="sampleSelectedSpacing"
-            @frames="applyFrameSpacing"
+            @frames="applyFrameSpacing($event)"
             @baselines="applyRoomBaselines"
             @preview-start="startSpacingPreview"
             @preview="previewSelectedSpacing"
@@ -725,7 +725,7 @@
         <div class="ctx-header">{{ contextArrangeFrameTitle }}</div>
         <button class="ctx-item" @click="selectContextFrameMembers">选中本框全部设备</button>
         <button class="ctx-item" @click="arrangeContextFrameMembers">框内设备按当前定距排成矩阵</button>
-        <button class="ctx-item" @click="applyFrameSpacing('h'); closeContextMenu()">与其他同级框顶对齐并水平定距</button>
+        <button class="ctx-item" @click="applyFrameSpacing('h', graph?.getCellById(ctxMenu.targetId)?.getData()?.frameKind); closeContextMenu()">与其他同级框顶对齐并水平定距</button>
       </template>
 
       <template v-else-if="ctxMenu.kind === 'annotation' && ctxAnnotation">
@@ -912,7 +912,7 @@ import { api, getWriteHeaders } from '@/api/client'
 import { checkSessionResponse } from '@/api/auth_session'
 import { createCanvasHistoryOptions } from '@/utils/canvasHistory'
 import { feLogger } from '@/utils/fe_logger'
-import CanvasAnnotationModal from '@/components/CanvasAnnotationModal.vue'
+const CanvasAnnotationModal = defineAsyncComponent(() => import('@/components/CanvasAnnotationModal.vue'))
 import CanvasArrangePopover from '@/components/CanvasArrangePopover.vue'
 const LayoutTransferModal = defineAsyncComponent(() => import('@/components/LayoutTransferModal.vue'))
 import type { TransferPlan, TransferOptions, LayoutTransferTemplate } from '@/utils/canvas_layout_transfer'
@@ -1356,6 +1356,7 @@ let suppressDeviceSyncCount = 0
 let dirtyGraphSync = false
 let dirtyLabelFields = false
 let lastCanvasSyncFingerprint = ''
+let lastCanvasStructureFingerprint = ''
 let cleanupMiniMapListeners: (() => void) | null = null
 const lastNodeHighlightSig = new Map<string, string>()
 const lastEdgeHighlightSig = new Map<string, string>()
@@ -1562,6 +1563,8 @@ function focusDevice(deviceId: string) {
     flushPendingGraphBuild()
     message.info('已在当前视图强制显示该设备，可在筛选面板中恢复规则')
   }
+  const containingFrames = new Set(currentVisualFrames().filter((frame) => frame.memberDeviceIds.includes(deviceId)).map((frame) => frame.key))
+  setCollapsedFrames(prefs.collapsedFrameKeys.filter((key) => !containingFrames.has(key)))
   store.selectedDeviceId = deviceId
   store.selectedDeviceIds = [deviceId]
   const cell = graph.getCellById(deviceId)
@@ -1587,7 +1590,7 @@ let viewEffectTail: Promise<void> = Promise.resolve()
 let viewHistoryGeneration = 0
 let viewHistoryContextEpoch = 0
 let viewHistoryBusy = false
-let recoveringViewHistory = false
+let transferHistoryController: ReturnType<typeof import('@/utils/canvas_transfer_history').createTransferHistoryController> | null = null
 const VIEW_EFFECT_CANCELLED = Symbol('canvas-view-effect-cancelled')
 const queuedViewHistory: { direction: 'undo' | 'redo'; context: string; generation: number }[] = []
 const viewEffects = new Map<number, (forward: boolean, current: () => boolean) => Promise<void>>()
@@ -1629,25 +1632,29 @@ function restoreViewHistoryEffect(cmds: any, forward: boolean) {
     const token = command.options?.canvasViewEffect || command.data.next?.data?.viewHistoryToken
     viewHistoryToken = (forward ? command.data.next : command.data.prev)?.data?.viewHistoryToken || 0
     const effect = viewEffects.get(token)
-    if (!effect || recoveringViewHistory) continue
+    if (!effect) continue
     const effectGraph = graph, generation = viewHistoryGeneration, context = viewHistoryContextKey()
     const current = () => graph === effectGraph && generation === viewHistoryGeneration && context === viewHistoryContextKey()
+    const transaction = transferHistoryController?.graph === graph ? transferHistoryController.capture(forward) : null
     viewHistoryBusy = true
     viewEffectTail = viewEffectTail.then(async () => {
       if (!current()) throw VIEW_EFFECT_CANCELLED
       await effect(forward, current)
     }).catch(async (error) => {
       queuedViewHistory.length = 0
-      if (current()) {
-        // API failure must restore the same native command, including its movement and stack position.
-        recoveringViewHistory = true
-        try { performCanvasHistory(forward ? 'undo' : 'redo', true) }
-        finally { recoveringViewHistory = false }
+      if (current() && transaction) {
+        // Restore the captured native transaction; never invert whatever command became top later.
+        transaction.rollback()
+        viewHistoryToken = graph?.getCellById(VIEW_HISTORY_ID)?.getData()?.viewHistoryToken || 0
+        syncMovedPositionsAfterHistory()
         await flushPendingSaves(false, canvasProjectId).catch(() => {})
+        updateUndoRedoFlags()
       }
       if (error !== VIEW_EFFECT_CANCELLED && current()) reportCanvasSaveFailure('布局撤销', error)
     }).finally(() => {
+      transaction?.release()
       viewHistoryBusy = false
+      updateUndoRedoFlags()
       drainViewHistoryQueue()
     })
   }
@@ -1721,7 +1728,7 @@ function applyTransferViewport(viewport: { tx: number; ty: number; zoom: number 
 async function applyLayoutTransfer(payload: { plan: TransferPlan; sourceDetail?: CanvasLayoutDetail; template?: LayoutTransferTemplate; options: TransferOptions & { copyDisplayPrefs: boolean; copyViewport: boolean; copyAnnotations: boolean } }) {
   const pid = canvasProjectId, contextKey = canvasContextKey.value, ownershipKey = viewHistoryContextKey()
   if (transferApplying.value || !graph || !pid || store.currentProject?.id !== pid || contextKey !== transferOpenContext || !layoutTransferVisible.value) return
-  const current = () => canvasProjectId === pid && store.currentProject?.id === pid && canvasContextKey.value === contextKey && viewHistoryContextKey() === ownershipKey
+  const current = () => canvasProjectId === pid && store.currentProject?.id === pid && (transaction !== null || canvasContextKey.value === contextKey) && viewHistoryContextKey() === ownershipKey
   const allowed = new Set(transferTargetIds.value)
   const matches = payload.plan.matches.filter((match) => allowed.has(match.targetId) && visibleCanvasDeviceIdSet.value.has(match.targetId) && Number.isFinite(match.x) && Number.isFinite(match.y))
   if (!matches.length) return
@@ -1754,9 +1761,19 @@ async function applyLayoutTransfer(payload: { plan: TransferPlan; sourceDetail?:
   }
   transferApplying.value = true
   let committed = false
+  let transferEffectToken = 0
+  let rollbackPrefs = () => {}
+  let transaction: ReturnType<NonNullable<typeof transferHistoryController>['capture']> | null = null
+  let checkpoint: ReturnType<NonNullable<typeof transferHistoryController>['checkpoint']> | undefined
+  let appliedPrefs: Record<string, any> | null = null
+  let appliedViewport: ReturnType<typeof getCurrentViewportSnapshot> = null
   try {
     await viewEffectTail
-    const { createTransferHistoryEffect } = await import('@/utils/canvas_transfer_history')
+    const { createTransferHistoryController, createTransferHistoryEffect, transferPrefsRollback } = await import('@/utils/canvas_transfer_history')
+    rollbackPrefs = () => applyTransferDisplayPrefs(transferPrefsRollback(beforePrefs, appliedPrefs, transferDisplayPrefs(serializeCanvasPrefsPayload())))
+    if (!graph) return
+    if (transferHistoryController?.graph !== graph) transferHistoryController = createTransferHistoryController(graph)
+    viewHistoryBusy = true
     await flushPendingSaves(false, pid)
     if (!current()) return
     await persistTransferColors(pid, afterColors)
@@ -1784,8 +1801,10 @@ async function applyLayoutTransfer(payload: { plan: TransferPlan; sourceDetail?:
       setColors: setTransferColors, suppressSync: suppressNextDeviceSyncOnce,
       rebuild: () => syncGraphFromStore({ immediate: true, preserveHistory: true }),
       flush: () => flushPendingSaves(false, pid), cancelled: VIEW_EFFECT_CANCELLED,
-      reportFailure: reportCanvasSaveFailure
+      reportFailure: reportCanvasSaveFailure,
+      remapAnnotations: (ids) => transferHistoryController?.remapAnnotations(ids)
     })
+    checkpoint = transferHistoryController!.checkpoint()
     suppressPosHandler = true
     try {
       graph.batchUpdate('apply-layout-transfer', () => {
@@ -1794,9 +1813,10 @@ async function applyLayoutTransfer(payload: { plan: TransferPlan; sourceDetail?:
           if (cell?.isNode()) cell.position(match.x, match.y)
         }
         recordViewEffect(restoreEffect)
+        transferEffectToken = viewHistoryToken
       })
     } finally { suppressPosHandler = false }
-    committed = true
+    transaction = transferHistoryController!.capture(true)
     setTransferColors(afterColors)
     if (afterPrefs) applyTransferDisplayPrefs(afterPrefs)
     if (afterViewport) applyTransferViewport(afterViewport)
@@ -1810,16 +1830,40 @@ async function applyLayoutTransfer(payload: { plan: TransferPlan; sourceDetail?:
       const bounds = graph.getCellsBBox(cells)
       if (bounds) { graph.zoomToRect(bounds, { padding: 56, maxScale: 1.2 }); afterViewport = getCurrentViewportSnapshot(); scheduleSaveViewport() }
     }
+    appliedPrefs = transferDisplayPrefs(serializeCanvasPrefsPayload())
+    appliedViewport = getCurrentViewportSnapshot()
     updateUndoRedoFlags()
     await flushPendingSaves(false, pid)
-    if (current()) message.success('已套用布局，可一步撤销')
+    if (!current()) throw VIEW_EFFECT_CANCELLED
+    committed = true
+    message.success('已套用布局，可一步撤销')
   } catch (error: any) {
     if (!committed) {
       await persistTransferColors(pid, beforeColors).catch((rollback) => reportCanvasSaveFailure('布局颜色回滚', rollback))
       for (const annotation of cloned) await api.deleteAnnotation(pid, annotation.id).catch((rollback) => reportCanvasSaveFailure('布局备注回滚', rollback))
+      if (current() && transaction) {
+        const ids = new Set(cloned.map((annotation) => annotation.id))
+        suppressNextDeviceSyncOnce()
+        store.annotations = store.annotations.filter((annotation) => !ids.has(annotation.id))
+        setTransferColors(beforeColors)
+        if (afterPrefs) rollbackPrefs()
+        if (afterViewport && JSON.stringify(getCurrentViewportSnapshot()) === JSON.stringify(appliedViewport)) applyTransferViewport(beforeViewport)
+        viewEffects.delete(transferEffectToken)
+        transaction.rollback(checkpoint)
+        viewHistoryToken = graph?.getCellById(VIEW_HISTORY_ID)?.getData()?.viewHistoryToken || 0
+        syncMovedPositionsAfterHistory()
+        syncGraphFromStore({ immediate: true, preserveHistory: true })
+        await flushPendingSaves(false, pid).catch((rollback) => reportCanvasSaveFailure('布局状态回滚', rollback))
+        updateUndoRedoFlags()
+      }
     }
-    if (current()) message.error(error?.message || '套用布局失败')
-  } finally { transferApplying.value = false }
+    if (current() && error !== VIEW_EFFECT_CANCELLED) message.error(error?.message || '套用布局失败')
+  } finally {
+    transaction?.release()
+    transferApplying.value = false
+    viewHistoryBusy = false
+    drainViewHistoryQueue()
+  }
 }
 const edgeRouterOptions = [
   { label: '智能避障正交（推荐）', value: 'manhattan' }, { label: '基础正交', value: 'orth' },
@@ -3355,6 +3399,10 @@ function initGraph() {
     } else if (data?.deviceId) beginSmartRouteDrag([...new Set([node.id, ...store.selectedDeviceIds])])
   })
 
+  // X6 does not emit node:moved for a click without displacement. Pair every
+  // node gesture with cleanup; node:moved/box:mouseup remain idempotent fallbacks.
+  graph.on('node:mouseup', () => { if (!isSyncingGraph) finishSmartRouteDrag() })
+
   graph.on('node:click', ({ node }) => {
     if (spacePanActive.value) return
     closeContextMenu()
@@ -4130,9 +4178,8 @@ function sampleSelectedSpacing(axis: ArrangeAxis) {
   prefs.arrangePrefs = normalizeCanvasArrangePrefs({ ...prefs.arrangePrefs, [key]: value })
   message.success('已吸取' + (axis === 'h' ? '水平' : '垂直') + '间距 ' + value.toFixed(1).replace(/\.0$/, '') + 'px')
 }
-function applyFrameSpacing(axis: ArrangeAxis) {
+function applyFrameSpacing(axis: ArrangeAxis, kind?: 'room' | 'region') {
   finishSpacingPreview(false)
-  const kind = ctxMenu.kind === 'frame' ? graph?.getCellById(ctxMenu.targetId)?.getData()?.frameKind : undefined
   const frames = collectArrangeFrames(kind)
   if (frames.length >= 2) commitArrangePositions(arrangeGroupFrames(frames, collectArrangeNodes(), axis, prefs.arrangePrefs))
 }
@@ -4486,6 +4533,7 @@ function buildIndividualLinkLabels(
   portDist: number
 ) {
   const halo = themeColors.value.labelHalo
+  // Initial labels render before smart routing; rounded short bends can have a zero tangent.
   return [
     {
       position: { distance: dotDist },
@@ -4495,7 +4543,7 @@ function buildIndividualLinkLabels(
       }
     },
     {
-      position: { distance: portDist, offset: 0, options: { keepGradient: true, ensureLegibility: true } },
+      position: { distance: portDist, offset: 0, options: { keepGradient: false, ensureLegibility: true } },
       markup: [{ tagName: 'text', selector: 'txt' }],
       attrs: {
         txt: {
@@ -4515,7 +4563,7 @@ function buildIndividualLinkLabels(
       }
     },
     {
-      position: { distance: -portDist, offset: 0, options: { keepGradient: true, ensureLegibility: true } },
+      position: { distance: -portDist, offset: 0, options: { keepGradient: false, ensureLegibility: true } },
       markup: [{ tagName: 'text', selector: 'txt' }],
       attrs: {
         txt: {
@@ -4626,10 +4674,6 @@ function refreshSmartRoutes() {
   isSyncingGraph = true
   try {
     if (prefs.edgeRouting.routerMode === 'direct') {
-      for (const node of nodes) {
-        const cell = graph.getCellById(node.id)
-        if (cell?.isNode()) installDirectionalPorts(cell, [], deferred)
-      }
       const pairs = new Map<string, RoutingEdge[]>()
       for (const edge of edges) {
         const pair = [edge.sourceId, edge.targetId].sort().join('::')
@@ -4651,6 +4695,9 @@ function refreshSmartRoutes() {
           edge.setRouter(config.router!, deferred); edge.setConnector(config.connector!, deferred)
         })
       }
+      // Visible endpoints are now direct; port cleanup also migrates hidden edges
+      // before X6 removes their old smart ports. Keep all physical edge identities.
+      for (const node of graph.getNodes()) installDirectionalPorts(node, [], deferred)
       flushRoutingViews()
       for (const descriptor of edges) {
           const edge = graph!.getCellById(descriptor.id)
@@ -5591,6 +5638,7 @@ function syncGraphFromStore(opts?: { immediate?: boolean; progressiveEdges?: boo
     }
 
     lastCanvasSyncFingerprint = computeCanvasSyncFingerprint()
+    lastCanvasStructureFingerprint = computeCanvasSyncFingerprint(false)
     viewportTick.value++
 
     const shouldDeferEdges =
@@ -6383,6 +6431,37 @@ function cancelElkLayout() {
   elkController?.cancel()
   elkLayoutBusy.value = false
 }
+function elkLayoutInputFingerprint(): string {
+  if (!graph) return ''
+  const deviceById = new Map(store.devices.map((device) => [device.id, device]))
+  const nodes = graph.getNodes().filter((node) => {
+    const data = node.getData()
+    return !!data?.deviceId && !data?.isVisualNode && !data?.isTransferGhost
+  }).map((node) => {
+    const { x, y } = node.getPosition(), { width, height } = node.getSize(), device = deviceById.get(node.id)
+    return { id: node.id, deviceId: node.getData()?.deviceId, x, y, width, height,
+      bottomExtra: device ? computeNodeTotalBounds(device, prefs, height).bottomExtra : 0 }
+  }).sort((a, b) => a.id.localeCompare(b.id))
+  const edges = graph.getEdges().filter((edge) => {
+    const data = edge.getData()
+    return !!data?.linkIds?.length && !data?.isVisualEdge
+  }).map((edge) => {
+    const data = edge.getData()
+    return { id: edge.id, source: edge.getSource(), target: edge.getTarget(), vertices: edge.getVertices(),
+      linkIds: data?.linkIds, sourcePortName: data?.srcPortName, targetPortName: data?.dstPortName,
+      usage: data?.usage, isCrossRoom: data?.isCrossRoom, isIndividual: data?.isIndividual }
+  }).sort((a, b) => a.id.localeCompare(b.id))
+  const devices = store.devices.map((device) => ({ id: device.id, on_canvas: device.on_canvas, canvas_x: device.canvas_x,
+    canvas_y: device.canvas_y, region: device.region, room: device.room })).sort((a, b) => a.id.localeCompare(b.id))
+  const links = store.links.map((link) => ({ id: link.id, source: link.src_device_id, target: link.dst_device_id,
+    sourceInterface: link.src_interface_id, targetInterface: link.dst_interface_id, sourcePortName: link.src_port_name, targetPortName: link.dst_port_name,
+    sourceRate: link.src_port_rate, usage: link.link_usage, group: link.link_group, spaceType: link.space_type }))
+    .sort((a, b) => a.id.localeCompare(b.id))
+  const frames = currentVisualFrames().map(({ id, key, kind, parentKey, memberDeviceIds }) => ({ id, key, kind, parentKey, memberDeviceIds }))
+    .sort((a, b) => a.key.localeCompare(b.key))
+  return JSON.stringify({ nodes, edges, devices, links, frames,
+    grouping: [prefs.showRoomFrames, prefs.showDomainFrames, prefs.frameGroupMode, store.aggregateLinksMode] })
+}
 async function autoLayoutWithElk() {
   if (!graph || !canvasProjectId || !props.active || store.loadingProject) return
   finishSpacingPreview(false)
@@ -6395,7 +6474,9 @@ async function autoLayoutWithElk() {
   const devices = graph.getNodes().filter((node) => node.getData()?.deviceId && allowed.has(node.id))
   if (!devices.length) return
   const physicalEdges = graph.getEdges().filter((edge) => !edge.getData()?.isVisualEdge && edge.getData()?.linkIds?.length && allowed.has(edge.getSourceCellId()) && allowed.has(edge.getTargetCellId()))
-  const current = () => !!graph && request === elkRequestSequence && canvasProjectId === pid && canvasContextKey.value === contextKey && props.active
+  const inputFingerprint = elkLayoutInputFingerprint()
+  let accepted = false
+  const current = () => !!graph && request === elkRequestSequence && canvasProjectId === pid && canvasContextKey.value === contextKey && props.active && (accepted || elkLayoutInputFingerprint() === inputFingerprint)
   elkLayoutBusy.value = true
   try {
     const { createElkLayoutController } = await import('@/utils/canvas_elk_layout')
@@ -6404,7 +6485,7 @@ async function autoLayoutWithElk() {
     const origin = { x: Math.min(...devices.map((node) => node.getPosition().x)), y: Math.min(...devices.map((node) => node.getPosition().y)) }
     const devById = new Map(store.devices.map((device) => [device.id, device]))
     const result = await elkController.layout({
-      nodes: devices.map((node) => ({ id: node.id, width: node.getSize().width,
+      nodes: devices.map((node) => ({ id: node.id, width: node.getSize().width, bodyHeight: node.getSize().height,
         height: node.getSize().height + computeNodeTotalBounds(devById.get(node.id)!, prefs, node.getSize().height).bottomExtra,
         roomKey: frames.find((frame) => frame.kind === 'room' && frame.memberDeviceIds.includes(node.id))?.key,
         regionKey: frames.find((frame) => frame.kind === 'region' && frame.memberDeviceIds.includes(node.id))?.key })),
@@ -6414,12 +6495,17 @@ async function autoLayoutWithElk() {
     const beforeRouting = structuredClone(serializeCanvasPrefsPayload().edgeRouting)
     const afterRouting = { ...beforeRouting, routerMode: 'elk_orth' as const }
     const installPaths = (value?: ElkLayoutResult) => {
-      elkRoutePaths = new Map((value?.edges || []).map((edge) => [edge.id, [edge.sourcePoint, ...edge.vertices, edge.targetPoint]]))
+      // Match X6's two-decimal terminal anchors so fractional ELK sections stay orthogonal.
+      elkRoutePaths = new Map((value?.edges || []).map((edge) => [edge.id, [edge.sourcePoint, ...edge.vertices, edge.targetPoint]
+        .map((point) => ({ x: Math.round(point.x * 100) / 100, y: Math.round(point.y * 100) / 100 }))]))
       const geometry = visibleRoutingGraph()
       elkGeometryKey = createRouteCacheKey({ ...geometry, prefs: prefs.edgeRouting })
       edgeRouteCache.clear()
       refreshSmartRoutes()
     }
+    if (!current()) return
+    // Our own accepted positions change the fingerprint; retain context/error guards afterward.
+    accepted = true
     suppressPosHandler = true
     try {
       graph!.batchUpdate('elk-compound-layout', () => {
@@ -7052,7 +7138,7 @@ function truncateText(s: string, maxLen: number): string {
 // annotation canvas coordinates. If it is unchanged, a store mutation only moved existing
 // nodes and we can patch positions in place - no clearCells() rebuild that would destroy
 // every cell and invalidate the X6 History (undo/redo) stack.
-function computeCanvasSyncFingerprint(includeFilter = true): string {
+function computeCanvasSyncFingerprint(includeView = true): string {
   const projectSig = JSON.stringify(store.currentProject?.id || '')
   const devSig = store.devices
     .map(
@@ -7072,6 +7158,8 @@ function computeCanvasSyncFingerprint(includeFilter = true): string {
         `${a.id}|${a.kind}|${a.title}|${a.content}|${a.width}|${a.height}|${a.bg_color}|${a.border_color}|${a.text_color}|${a.linked_device_id}|${a.link_label}|${a.z_index}`
     )
     .join(';')
+  const structure = `${projectSig}##${devSig}##${linkSig}##${annSig}`
+  if (!includeView) return structure
   const prefsSig = JSON.stringify([
     prefs.nodeStyle,
     prefs.labelFields,
@@ -7081,9 +7169,11 @@ function computeCanvasSyncFingerprint(includeFilter = true): string {
     prefs.showRoomFrames,
     prefs.showDomainFrames,
     prefs.frameGroupMode,
+    prefs.edgeRouting,
+    prefs.collapsedFrameKeys,
     store.aggregateLinksMode
   ])
-  return `${projectSig}##${devSig}##${linkSig}##${annSig}##${prefsSig}##${includeFilter ? JSON.stringify(prefs.filter) : ''}`
+  return `${structure}##${prefsSig}##${JSON.stringify(prefs.filter)}`
 }
 
 // Position-only diff sync: re-position existing nodes from the store without destroying any
@@ -7157,11 +7247,11 @@ function syncGraphIfNeeded() {
   finishSpacingPreview(false)
   if (cancelPendingStage1) return
   const fingerprint = computeCanvasSyncFingerprint()
-  if (fingerprint === lastCanvasSyncFingerprint) syncGraphPositionsOnly()
+  // In-place preference watchers can update the full fingerprint before a queued structural sync.
+  const preserveHistory = computeCanvasSyncFingerprint(false) === lastCanvasStructureFingerprint
+  if (fingerprint === lastCanvasSyncFingerprint && preserveHistory) syncGraphPositionsOnly()
   else {
-    const previousStructure = lastCanvasSyncFingerprint.slice(0, lastCanvasSyncFingerprint.lastIndexOf("##"))
-    const nextStructure = fingerprint.slice(0, fingerprint.lastIndexOf("##"))
-    const preserveHistory = previousStructure === nextStructure
+    // View preferences can race a position write-back; only physical structure invalidates history.
     if (preserveHistory) commitDirtyMovedNodes(true)
     syncGraphFromStore({ preserveHistory })
   }

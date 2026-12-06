@@ -109,8 +109,21 @@ export function installDirectionalPorts(node: Node, ports: readonly DirectionalP
     id: port.portId, group: 'smart-' + port.direction, args: { x: port.x, y: port.y }
   }))]
   if (JSON.stringify(current.groups || {}) === JSON.stringify(groups) && JSON.stringify(current.items || []) === JSON.stringify(items)) return
-  // Each ports mutation rebuilds magnets and reroutes connected edges in X6. Apply
-  // groups and items atomically, and never touch unchanged ports during cache hits.
+  // X6 deletes edges that still reference a removed port, including hidden edges.
+  // Detach only obsolete smart-port references before changing ports; a later visible
+  // routing pass assigns their new ports without recreating the physical edge.
+  const retained = new Set(items.map((port) => port.id))
+  const removed = new Set((current.items || node.getPorts()).filter((port) => port.id?.startsWith(PORT_PREFIX) && !retained.has(port.id)).map((port) => port.id))
+  if (removed.size) for (const edge of node.model?.getConnectedEdges(node) || []) {
+    for (const side of ['source', 'target'] as const) {
+      const terminal = edge.getTerminal(side)
+      if ('cell' in terminal && terminal.cell === node.id && terminal.port && removed.has(terminal.port)) {
+        delete terminal.port
+        edge.setTerminal(side, terminal, {}, options)
+      }
+    }
+  }
+  // Apply groups and items atomically; unchanged ports already returned above.
   node.setPropByPath(['ports'], { ...current, groups, items }, { ...options, rewrite: true })
 }
 

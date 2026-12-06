@@ -72,6 +72,50 @@ describe('four-side routing ports', () => {
     expect(changed).toHaveBeenCalledTimes(3)
     expect(a.getPorts().map((port) => port.id)).toEqual(['p_top'])
   })
+  it('F01 migrates every removed smart-port terminal before X6 can delete visible, hidden or loop edges', () => {
+    const model = new Model()
+    const nodes = [node('a', 0, 0), node('b', 200, 0), node('c', 200, 200)]
+    const descriptors = [edge('keep', 'a', 'b'), edge('hidden-out', 'a', 'c'), edge('hidden-in', 'b', 'a'), edge('loop', 'a', 'a')]
+    const cells = nodes.map((metadata) => new Shape.Rect({ ...metadata,
+      ports: { groups: { top: { position: 'top' } }, items: [{ id: 'manual', group: 'top' }] }
+    }))
+    model.addCells(cells)
+    const allocation = allocateDirectionalPorts(nodes, descriptors)
+    cells.forEach((cell) => installDirectionalPorts(cell, allocation.portsByNode.get(cell.id) || []))
+    const edges = descriptors.map((descriptor) => {
+      const ports = allocation.edges.get(descriptor.id)!
+      return new Shape.Edge({ id: descriptor.id,
+        source: { cell: descriptor.sourceId, port: ports.source.portId, connectionPoint: { name: 'anchor' } },
+        target: { cell: descriptor.targetId, port: ports.target.portId, anchor: { name: 'center' } }
+      })
+    })
+    model.addCells(edges)
+    edges.slice(1).forEach((edge) => edge.hide())
+    const manual = new Shape.Edge({ id: 'manual-edge', source: { cell: 'a', port: 'manual' }, target: { cell: 'b', port: 'manual' } })
+    model.addCell(manual)
+    const removed = vi.fn()
+    model.on('cell:removed', removed)
+    const reduced = allocateDirectionalPorts(nodes, descriptors.slice(0, 1))
+    cells.forEach((cell) => installDirectionalPorts(cell, reduced.portsByNode.get(cell.id) || [], { async: false }))
+    expect(model.getEdges()).toHaveLength(5)
+    expect(removed).not.toHaveBeenCalled()
+    for (const edge of edges) expect(model.getCell(edge.id)).toBe(edge)
+    expect(edges[0]!.getSourcePortId()).toBe(allocation.edges.get('keep')!.source.portId)
+    for (const edge of edges.slice(1)) {
+      expect(edge.isVisible()).toBe(false)
+      expect(edge.getSourcePortId()).toBeUndefined()
+      expect(edge.getTargetPortId()).toBeUndefined()
+      expect(edge.getSource()).toEqual({ cell: edge.getSourceCellId(), connectionPoint: { name: 'anchor' } })
+      expect(edge.getTarget()).toEqual({ cell: edge.getTargetCellId(), anchor: { name: 'center' } })
+    }
+    cells.forEach((cell) => installDirectionalPorts(cell, []))
+    expect(edges[0]!.getSourcePortId()).toBeUndefined()
+    expect(edges[0]!.getTargetPortId()).toBeUndefined()
+    expect(manual.getSourcePortId()).toBe('manual')
+    expect(manual.getTargetPortId()).toBe('manual')
+    expect(removed).not.toHaveBeenCalled()
+    expect(model.getEdges()).toHaveLength(5)
+  })
   it('installs absolute X6 ports without removing manual editing magnets', () => {
     const a = new Shape.Rect({ id: 'a', ports: { groups: { top: { position: 'top' } }, items: [{ id: 'p_top', group: 'top' }] } })
     const ports = allocateDirectionalPorts([node('a', 0, 0), node('b', 200, 0)], [edge('e', 'a', 'b')]).portsByNode.get('a')!

@@ -5,7 +5,9 @@ export type ElkPortSide = 'NORTH' | 'SOUTH' | 'EAST' | 'WEST'
 export interface ElkLayoutNodeInput {
   id: string
   width: number
+  /** Full layout height includes external labels; side ports stay within this body. */
   height: number
+  bodyHeight?: number
   roomKey?: string
   regionKey?: string
 }
@@ -138,8 +140,10 @@ export function buildElkGraph(input: ElkLayoutInput): ElkNode {
     usedIds.add(node.id)
     const width = assertFinite(node.width, 'node width')
     const height = assertFinite(node.height, 'node height')
+    const bodyHeight = node.bodyHeight === undefined ? height : assertFinite(node.bodyHeight, 'node body height')
     if (width <= 0 || height <= 0) throw new Error('ELK node dimensions must be positive: ' + node.id)
-    const child: ElkNode = { id: node.id, width, height, ports: [], layoutOptions: { 'elk.portConstraints': 'FIXED_SIDE' } }
+    if (bodyHeight <= 0 || bodyHeight > height) throw new Error('ELK node body height must be within its layout height: ' + node.id)
+    const child: ElkNode = { id: node.id, width, height, ports: [], layoutOptions: { 'elk.portConstraints': 'FIXED_POS' } }
     physicalById.set(node.id, child)
     const groupKey = nodeGroup(node, groups)
     const owner = (groupKey && groupNodes.get(groupKey)) || root
@@ -176,6 +180,20 @@ export function buildElkGraph(input: ElkLayoutInput): ElkNode {
       layoutOptions: { 'elk.port.side': edge.targetPort || (direction === 'DOWN' ? 'NORTH' : 'WEST') } })
     root.edges!.push({ id: edge.id, sources: [sourcePort], targets: [targetPort] })
   })
+  for (const node of input.nodes) {
+    const elkNode = physicalById.get(node.id)!
+    const bodyHeight = node.bodyHeight ?? node.height
+    for (const side of ['NORTH', 'SOUTH', 'EAST', 'WEST'] as const) {
+      const ports = elkNode.ports!.filter((port) => port.layoutOptions?.['elk.port.side'] === side)
+      ports.forEach((port, index) => {
+        const fraction = (index + 1) / (ports.length + 1)
+        const eastWest = side === 'EAST' || side === 'WEST'
+        port.x = eastWest ? (side === 'EAST' ? node.width : 0) : node.width * fraction
+        // SOUTH stays below the label box; EAST/WEST attach only to the actual body.
+        port.y = eastWest ? bodyHeight * fraction : (side === 'SOUTH' ? node.height : 0)
+      })
+    }
+  }
   return root
 }
 

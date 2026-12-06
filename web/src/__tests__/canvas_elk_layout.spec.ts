@@ -87,6 +87,45 @@ describe('compound ELK layout', () => {
     expect(new Set(result.edges.map((edge) => JSON.stringify([edge.sourcePoint, ...edge.vertices, edge.targetPoint]))).size).toBe(3)
     expectOrthogonal(result)
   })
+  it.each([['EAST', 'WEST'], ['WEST', 'EAST'], ['SOUTH', 'NORTH'], ['NORTH', 'SOUTH']] as const)(
+    'keeps real %s/%s sections aligned to fixed body ports while retaining label space (F06)', async (sourcePort, targetPort) => {
+      const input: ElkLayoutInput = {
+        nodes: [{ id: 'a', width: 68, height: 90, bodyHeight: 50 }, { id: 'b', width: 68, height: 90, bodyHeight: 50 }],
+        edges: [1, 2, 3].map(id => ({ id: String(id), source: 'a', target: 'b', sourcePort, targetPort }))
+      }
+      const graph = buildElkGraph(input)
+      for (const node of graph.children!) {
+        expect(node.layoutOptions?.['elk.portConstraints']).toBe('FIXED_POS')
+        expect(node.height).toBe(90)
+      }
+      const computed = await new ELK().layout(graph)
+      const result = extractElkLayoutResult(computed, input, 'label-body')
+      result.edges.forEach((edge, index) => {
+        for (const terminal of ['source', 'target'] as const) {
+          const node = computed.children!.find(node => node.id === (terminal === 'source' ? 'a' : 'b'))!
+          const port = node.ports!.find(port => port.id === '@lingtopo:elk:port:' + index + ':' + terminal)!
+          const side = terminal === 'source' ? sourcePort : targetPort
+          const point = terminal === 'source' ? edge.sourcePoint : edge.targetPoint
+          expect(point.x).toBeCloseTo(node.x! + port.x!, 8)
+          expect(point.y).toBeCloseTo(node.y! + port.y!, 8)
+          if (side === 'EAST' || side === 'WEST') {
+            expect(port.x).toBeCloseTo(side === 'EAST' ? 68 : 0, 8)
+            expect(port.y).toBeGreaterThan(0)
+            expect(port.y).toBeLessThan(50)
+          } else {
+            expect(port.y).toBeCloseTo(side === 'SOUTH' ? 90 : 0, 8)
+            expect(port.x).toBeGreaterThan(0)
+            expect(port.x).toBeLessThan(68)
+          }
+        }
+      })
+      expectOrthogonal(result)
+      expect(new Set(result.edges.map(edge => JSON.stringify(edge.sourcePoint))).size).toBe(3)
+    }
+  )
+  it.each([NaN, 0, -1, 91])('rejects invalid bodyHeight %s before starting ELK', bodyHeight => {
+    expect(() => buildElkGraph({ nodes: [{ id: 'a', width: 68, height: 90, bodyHeight }], edges: [] })).toThrow(/body height/)
+  })
   it('translates every node and bend point by the requested canvas origin', async () => {
     const input = fixture()
     const graph = await new ELK().layout(buildElkGraph(input))

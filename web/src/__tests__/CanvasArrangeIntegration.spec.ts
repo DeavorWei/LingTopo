@@ -537,6 +537,84 @@ describe('TopologyCanvas arrangement integration with real X6 History', () => {
     expect(frames()).toHaveLength(2)
   })
 
+  it('F09 keeps toolbar room targets independent of dismissed or still-open region menus', async () => {
+    const ids = ['d1', 'd2', 'd3', 'd4']
+    const fixture = await setup([
+      makeDevice('d1', 100, 100, { region: 'R', room: 'A' }),
+      makeDevice('d2', 280, 180, { region: 'R', room: 'A' }),
+      makeDevice('d3', 1000, 300, { region: 'R', room: 'B' }),
+      makeDevice('d4', 1180, 380, { region: 'R', room: 'B' })
+    ], { showRoomFrames: true, frameGroupMode: 'region_room' })
+    const { graph, panel, state } = fixture
+    await setArrangePrefs(fixture, { roomGapX: 67.5, includeLabelBounds: false })
+    const original = graphPositions(graph, ids)
+    expect(panel.props('frameCount')).toBe(2)
+
+    for (const dismiss of [true, false]) {
+      const region = graph.getNodes().find((node) => node.getData()?.frameKind === 'region')!
+      state.openContextMenuAt(100, 100, 'frame', region.id)
+      if (dismiss) state.closeContextMenu()
+      expect(state.ctxMenu.visible).toBe(!dismiss)
+      panel.vm.$emit('frames', 'h')
+      await state.flushPositionsNow()
+
+      expect(graphPositions(graph, ids)).not.toEqual(original)
+      const [left, right] = graph.getNodes().filter((node) => node.getData()?.frameKind === 'room')
+        .sort((a, b) => a.getPosition().x - b.getPosition().x)
+      expect(right!.getPosition().x - left!.getPosition().x - left!.getSize().width).toBeCloseTo(67.5)
+      expect(right!.getPosition().y).toBe(left!.getPosition().y)
+      state.closeContextMenu()
+      pressKey('z', { ctrlKey: true })
+      await state.flushPositionsNow()
+      expect(graphPositions(graph, ids)).toEqual(original)
+    }
+  })
+
+  it('F09 preserves explicit region and room context targets even when the menu closes before the action', async () => {
+    const ids = ['d1', 'd2', 'd3', 'd4']
+    const fixture = await setup([
+      makeDevice('d1', 100, 100, { region: 'West', room: 'A' }),
+      makeDevice('d2', 600, 250, { region: 'West', room: 'B' }),
+      makeDevice('d3', 1800, 450, { region: 'East', room: 'C' }),
+      makeDevice('d4', 2300, 650, { region: 'East', room: 'D' })
+    ], { showRoomFrames: true, frameGroupMode: 'region_room' })
+    const { graph, canvas, panel, state } = fixture
+    await setArrangePrefs(fixture, { roomGapX: 67.5, includeLabelBounds: false })
+    const original = graphPositions(graph, ids)
+    expect(panel.props('frameCount')).toBe(4)
+
+    for (const kind of ['region', 'room'] as const) {
+      const frame = graph.getNodes().find((node) => node.getData()?.frameKind === kind)!
+      state.openContextMenuAt(100, 100, 'frame', frame.id)
+      await nextTick()
+      const action = canvas.findAll('button.ctx-item').find((button) => button.text() === '与其他同级框顶对齐并水平定距')!
+      expect(action.exists()).toBe(true)
+      // A close event may run before the queued action; its explicit frame kind must survive.
+      state.closeContextMenu()
+      await action.trigger('click')
+      await state.flushPositionsNow()
+      expect(state.ctxMenu.visible).toBe(false)
+      const moved = graphPositions(graph, ids)
+      expect(moved).not.toEqual(original)
+      const frames = graph.getNodes().filter((node) => node.getData()?.frameKind === kind)
+        .sort((a, b) => a.getPosition().x - b.getPosition().x)
+      expect(frames).toHaveLength(kind === 'region' ? 2 : 4)
+      for (let i = 1; i < frames.length; i++) {
+        expect(frames[i]!.getPosition().x - frames[i - 1]!.getPosition().x - frames[i - 1]!.getSize().width).toBeCloseTo(67.5)
+        expect(frames[i]!.getPosition().y).toBe(frames[0]!.getPosition().y)
+      }
+      if (kind === 'region') {
+        for (const [first, second] of [[0, 1], [2, 3]] as const) {
+          expect(moved[second]!.x - moved[first]!.x).toBe(original[second]!.x - original[first]!.x)
+          expect(moved[second]!.y - moved[first]!.y).toBe(original[second]!.y - original[first]!.y)
+        }
+      }
+      pressKey('z', { ctrlKey: true })
+      await state.flushPositionsNow()
+      expect(graphPositions(graph, ids)).toEqual(original)
+    }
+  })
+
   it('aligns matching tier baselines across horizontally adjacent rooms while preserving X and roomless devices', async () => {
     const ids = ['d1', 'd2', 'd3', 'd4', 'roomless']
     const fixture = await setup([
