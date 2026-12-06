@@ -34,12 +34,21 @@ func OOBKeywordFields(d model.ProjectDevice) []string { return []string{d.Hostna
 // ListProjectFilterMatches returns sorted IDs; the OOB base candidate set is all devices.
 // Structured UI filters are deliberately left to the caller's existing table logic.
 func (s *DeviceService) ListProjectFilterMatches(ctx context.Context, projectID, scope, keyword string, mode filter.KeywordMode) ([]string, error) {
+	return s.ListProjectFilterMatchesWithField(ctx, projectID, scope, keyword, mode, "")
+}
+
+// ListProjectFilterMatchesWithField limits both text and regex to a validated raw field.
+func (s *DeviceService) ListProjectFilterMatchesWithField(ctx context.Context, projectID, scope, keyword string, mode filter.KeywordMode, keywordField string) ([]string, error) {
 	matcher, err := filter.CompileKeyword(mode, keyword)
 	if err != nil {
 		return nil, err
 	}
 	if scope != "devices" && scope != "links" && scope != "oob" {
 		return nil, &filter.ValidationError{Kind: "invalid_scope", Field: "scope", Err: fmt.Errorf("scope 仅支持 devices、links 或 oob")}
+	}
+	field, err := filter.NormalizeKeywordField(scope, keywordField)
+	if err != nil {
+		return nil, err
 	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -64,13 +73,13 @@ func (s *DeviceService) ListProjectFilterMatches(ctx context.Context, projectID,
 			if err := rows.Scan(&d.ID, &d.Hostname, &d.Model, &d.MgmtIP, &d.SerialNo, &d.Region, &d.Room, &d.Cabinet, &d.Role, &d.Tier, &tagsJSON); err != nil {
 				return nil, err
 			}
-			fields := OOBKeywordFields(d)
+			fields := oobKeywordFields(d, field)
 			if scope == "devices" {
 				d.Tags, err = model.DecodeDeviceTagsJSON(tagsJSON)
 				if err != nil {
 					return nil, fmt.Errorf("device %s tags_json: %w", d.ID, err)
 				}
-				fields = DeviceKeywordFields(d)
+				fields = deviceKeywordFields(d, field)
 			}
 			if matcher.MatchFields(fields...) {
 				ids = append(ids, d.ID)
@@ -93,7 +102,7 @@ func (s *DeviceService) ListProjectFilterMatches(ctx context.Context, projectID,
 			if err := rows.Scan(&l.ID, &l.SrcHostname, &l.SrcPortName, &l.SrcRoom, &l.SrcOpticType, &l.DstHostname, &l.DstPortName, &l.DstRoom, &l.DstOpticType, &l.LinkUsage, &l.LinkGroup); err != nil {
 				return nil, err
 			}
-			if matcher.MatchFields(LinkKeywordFields(l)...) {
+			if matcher.MatchFields(linkKeywordFields(l, field)...) {
 				ids = append(ids, l.ID)
 			}
 		}

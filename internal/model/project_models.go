@@ -1103,20 +1103,21 @@ type ProjectInterfaceRow struct {
 
 // ProjectInterfacesFilter defines server-side query and pagination parameters for project-wide port lookup.
 type ProjectInterfacesFilter struct {
-	Tag         string   `json:"tag"`
-	Tags        []string `json:"tags"`
-	TagMode     string   `json:"tag_mode"`
-	Keyword     string   `json:"keyword"`
-	KeywordMode string   `json:"keyword_mode"`
-	DeviceID    string   `json:"device_id"`
-	Room        string   `json:"room"`
-	Role        string   `json:"role"`
-	PortRate    string   `json:"port_rate"`
-	Connector   string   `json:"connector"`
-	PortRole    string   `json:"port_role"`
-	Occupied    string   `json:"occupied"` // "" | "free" | "used"
-	Page        int      `json:"page"`
-	PageSize    int      `json:"page_size"`
+	Tag          string   `json:"tag"`
+	Tags         []string `json:"tags"`
+	TagMode      string   `json:"tag_mode"`
+	Keyword      string   `json:"keyword"`
+	KeywordMode  string   `json:"keyword_mode"`
+	KeywordField string   `json:"keyword_field"`
+	DeviceID     string   `json:"device_id"`
+	Room         string   `json:"room"`
+	Role         string   `json:"role"`
+	PortRate     string   `json:"port_rate"`
+	Connector    string   `json:"connector"`
+	PortRole     string   `json:"port_role"`
+	Occupied     string   `json:"occupied"` // "" | "free" | "used"
+	Page         int      `json:"page"`
+	PageSize     int      `json:"page_size"`
 }
 
 // ProjectInterfacesPage returns a paginated slice of project interfaces and available filter facets.

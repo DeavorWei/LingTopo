@@ -647,6 +647,7 @@ export interface FilterMatchesResult {
 }
 
 export interface ProjectInterfacesFilter {
+  keyword_field?: import('@/utils/keyword_fields').PortKeywordField
   keyword_mode?: KeywordMode
   tags?: string[]
   tag?: string
@@ -1074,6 +1075,7 @@ export interface AllocateMgmtIPResult {
 }
 
 export interface TableExportQuery {
+  keyword_field?: import('@/utils/keyword_fields').KeywordField
   keyword_mode?: KeywordMode
   device_id?: string
   port_rate?: string

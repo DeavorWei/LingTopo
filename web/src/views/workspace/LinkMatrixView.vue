@@ -103,13 +103,14 @@
     <div v-else-if="activeSubTab === 'links'" class="lm-row2">
       <div class="filter-controls">
         <div class="keyword-filter">
+          <KeywordFieldSelect v-model:value="linkKeywordField" scope="links" />
           <n-input
             v-model:value="linkFilters.keyword"
             size="small"
             clearable
-            :placeholder="linkRegexEnabled ? '输入正则表达式，如 ^SW- 或 业务网|管理网' : '搜索设备 / 端口 / 机房 / 光模块 / 逻辑组...'"
+            :placeholder="keywordPlaceholder('links', linkKeywordField, linkRegexEnabled)"
             :status="linkQueryStatus === 'invalid' ? 'error' : undefined"
-            style="width: 245px"
+            class="keyword-input"
             @compositionstart="onLinkCompositionStart"
             @compositionend="onLinkCompositionEnd"
             @keydown.enter="onLinkEnter"
@@ -150,13 +151,14 @@
     <div v-else-if="activeSubTab === 'ports'" class="lm-row2">
       <div class="filter-controls">
         <div class="keyword-filter">
+          <KeywordFieldSelect v-model:value="portKeywordField" scope="ports" />
           <n-input
             v-model:value="portKeywordInput"
             size="small"
             clearable
-            :placeholder="portRegexEnabled ? '输入正则表达式，如 ^SW- 或 业务网|管理网' : '服务端检索：主机 / 端口 / 型号 / 速率 / 对端...'"
+            :placeholder="keywordPlaceholder('ports', portKeywordField, portRegexEnabled)"
             :status="portQueryStatus === 'invalid' ? 'error' : undefined"
-            style="width: 245px"
+            class="keyword-input"
             @compositionstart="onPortCompositionStart"
             @compositionend="onPortCompositionEnd"
             @keydown.enter="onPortEnter"
@@ -219,13 +221,14 @@
     <div v-else class="lm-row2">
       <div class="filter-controls">
         <div class="keyword-filter">
+          <KeywordFieldSelect v-model:value="oobKeywordField" scope="oob" />
           <n-input
             v-model:value="oobKeyword"
             size="small"
             clearable
-            :placeholder="oobRegexEnabled ? '输入正则表达式，如 ^SW- 或 业务网|管理网' : '搜索设备主机名 / 管理 IP / 机房...'"
+            :placeholder="keywordPlaceholder('oob', oobKeywordField, oobRegexEnabled)"
             :status="oobQueryStatus === 'invalid' ? 'error' : undefined"
-            style="width: 250px"
+            class="keyword-input"
             @compositionstart="onOOBCompositionStart"
             @compositionend="onOOBCompositionEnd"
             @keydown.enter="onOOBEnter"
@@ -383,7 +386,9 @@ import { api } from '@/api/client'
 import { matchesDeviceTags, projectTagOptions } from '@/utils/device_tags'
 import DeviceTagFilter from '@/components/common/DeviceTagFilter.vue'
 import RegexFilterButton from '@/components/common/RegexFilterButton.vue'
-import { keywordQueryError, useRegexMatches, type KeywordQueryStatus } from '@/composables/useRegexMatches'
+import KeywordFieldSelect from '@/components/common/KeywordFieldSelect.vue'
+import { keywordPlaceholder, matchesKeywordText, type LinkKeywordField, type PortKeywordField, type OOBKeywordField } from '@/utils/keyword_fields'
+import { keywordQueryError, useRegexMatches, type AppliedKeywordQuery, type KeywordQueryStatus } from '@/composables/useRegexMatches'
 import type {
   ProjectDevice,
   ProjectInterfaceRow,
@@ -441,6 +446,7 @@ const linkFilters = reactive<{
 })
 const linkPagination = reactive({ page: 1, pageSize: 50 })
 const linkRegexEnabled = ref(false)
+const linkKeywordField = ref<LinkKeywordField>('all')
 let linkFilterGeneration = 0
 const linkKeyword = computed({ get: () => linkFilters.keyword, set: (value: string) => { linkFilters.keyword = value } })
 const {
@@ -459,6 +465,7 @@ const {
   scope: 'links',
   keyword: linkKeyword,
   enabled: linkRegexEnabled,
+  keywordField: linkKeywordField,
   active: () => activeSubTab.value === 'links' && !store.loadingProject,
   projectId: () => store.currentProject?.id,
   projectEpoch: () => store.projectEpoch,
@@ -488,7 +495,7 @@ const spaceTypeOptions = [
 const hasLinkFilters = computed(
   () =>
     Boolean(
-      linkRegexEnabled.value || linkFilters.keyword.trim() ||
+      linkRegexEnabled.value || linkKeywordField.value !== 'all' || linkFilters.keyword.trim() ||
         linkFilters.usage ||
         linkFilters.spaceType ||
         linkFilters.onlyMissingLength ||
@@ -512,7 +519,6 @@ function resetLinkFilters() {
 
 const filteredLinks = computed(() => {
   const query = linkAppliedQuery.value
-  const kw = query.keywordMode === 'text' ? query.keyword.trim().toLowerCase() : ''
   return store.links.filter((l) => {
     if (linkFilters.usage && l.link_usage !== linkFilters.usage) return false
     if (linkFilters.spaceType && l.space_type !== linkFilters.spaceType) return false
@@ -524,19 +530,7 @@ const filteredLinks = computed(() => {
       if (linkFilters.tagScope === 'both' ? !(srcMatches && dstMatches) : !(srcMatches || dstMatches)) return false
     }
     if (query.keywordMode === 'regex' && query.keyword !== '') return linkMatchedIds.value?.has(l.id) ?? false
-    if (!kw) return true
-    return (
-      l.src_hostname.toLowerCase().includes(kw) ||
-      l.dst_hostname.toLowerCase().includes(kw) ||
-      l.src_port_name.toLowerCase().includes(kw) ||
-      l.dst_port_name.toLowerCase().includes(kw) ||
-      l.src_room.toLowerCase().includes(kw) ||
-      l.dst_room.toLowerCase().includes(kw) ||
-      l.src_optic_type.toLowerCase().includes(kw) ||
-      l.dst_optic_type.toLowerCase().includes(kw) ||
-      l.link_usage.toLowerCase().includes(kw) ||
-      l.link_group.toLowerCase().includes(kw)
-    )
+    return matchesKeywordText('links', l, query.keyword, query.keywordField)
   })
 })
 
@@ -856,6 +850,7 @@ async function confirmBatchDeleteLinks() {
 // ===================== Subview 2: Server-Side 15k Port Matrix =====================
 const portKeywordInput = ref('')
 const portRegexEnabled = ref(false)
+const portKeywordField = ref<PortKeywordField>('all')
 const portComposing = ref(false)
 const portQueryStatus = ref<KeywordQueryStatus>('idle')
 const portQueryError = ref('')
@@ -925,7 +920,7 @@ const occupiedOptions = [
 const hasPortFilters = computed(
   () =>
     Boolean(
-      portRegexEnabled.value || portKeywordInput.value.trim() ||
+      portRegexEnabled.value || portKeywordField.value !== 'all' || portKeywordInput.value.trim() ||
         portFilters.device_id ||
         portFilters.room ||
         portFilters.port_rate ||
@@ -940,6 +935,7 @@ function currentPortQuery(): ProjectInterfacesFilter {
   return {
     keyword: keyword || undefined,
     keyword_mode: portRegexEnabled.value ? 'regex' : undefined,
+    keyword_field: portKeywordField.value !== 'all' ? portKeywordField.value : undefined,
     device_id: portFilters.device_id || undefined,
     room: portFilters.room || undefined,
     port_rate: portFilters.port_rate || undefined,
@@ -983,6 +979,7 @@ function resetPortFilters(reload = true) {
   resettingPortFilters = true
   portKeywordInput.value = ''
   portRegexEnabled.value = false
+  portKeywordField.value = 'all'
   portComposing.value = false
   portFilters.keyword = ''
   portFilters.device_id = null
@@ -1007,7 +1004,7 @@ function schedulePortKeyword() {
   else portSearchTimer = setTimeout(() => { portSearchTimer = null; submitPortQuery() }, 200)
 }
 watch(portKeywordInput, schedulePortKeyword, { flush: 'sync' })
-watch(portRegexEnabled, () => {
+watch([portRegexEnabled, portKeywordField], () => {
   if (resettingPortFilters) return
   invalidatePortQuery()
   portFilters.page = 1
@@ -1310,6 +1307,7 @@ interface OOBRow {
 }
 const oobKeyword = ref('')
 const oobRegexEnabled = ref(false)
+const oobKeywordField = ref<OOBKeywordField>('all')
 const oobTags = ref<string[]>([])
 const oobTagMode = ref<TagFilterMode>('any')
 const oobOnlyMissing = ref(false)
@@ -1331,6 +1329,7 @@ const {
   scope: 'oob',
   keyword: oobKeyword,
   enabled: oobRegexEnabled,
+  keywordField: oobKeywordField,
   active: () => activeSubTab.value === 'oob' && !store.loadingProject,
   projectId: () => store.currentProject?.id,
   projectEpoch: () => store.projectEpoch,
@@ -1338,7 +1337,7 @@ const {
   onInvalidate: () => { oobPagination.page = 1 },
   onCommit: () => { oobPagination.page = 1 }
 })
-const hasOOBFilters = computed(() => Boolean(oobRegexEnabled.value || oobKeyword.value.trim() || oobOnlyMissing.value || oobOnlyMissingIP.value || oobTags.value.length))
+const hasOOBFilters = computed(() => Boolean(oobRegexEnabled.value || oobKeywordField.value !== 'all' || oobKeyword.value.trim() || oobOnlyMissing.value || oobOnlyMissingIP.value || oobTags.value.length))
 function resetOOBFilters() {
   resetOOBQuery()
   oobOnlyMissing.value = false
@@ -1373,18 +1372,12 @@ const oobRows = computed<OOBRow[]>(() => {
 const oobCoveredCount = computed(() => oobRows.value.filter((r) => r.mgmtCount > 0).length)
 const filteredOOBRows = computed(() => {
   const query = oobAppliedQuery.value
-  const kw = query.keywordMode === 'text' ? query.keyword.trim().toLowerCase() : ''
   return oobRows.value.filter((r) => {
     if (oobOnlyMissing.value && r.mgmtCount > 0) return false
     if (oobOnlyMissingIP.value && r.device.mgmt_ip.trim() !== '') return false
     if (!matchesDeviceTags(r.device.tags, oobTags.value, oobTagMode.value)) return false
     if (query.keywordMode === 'regex' && query.keyword !== '') return oobMatchedIds.value?.has(r.device.id) ?? false
-    if (!kw) return true
-    return (
-      r.device.hostname.toLowerCase().includes(kw) ||
-      r.device.mgmt_ip.toLowerCase().includes(kw) ||
-      r.device.room.toLowerCase().includes(kw)
-    )
+    return matchesKeywordText('oob', r.device, query.keyword, query.keywordField)
   })
 })
 
@@ -1484,10 +1477,11 @@ function retryCurrentQuery() {
   else if (activeSubTab.value === 'ports') submitPortQuery()
   else submitOOBQuery()
 }
-function appendKeywordFilter(filter: TableExportQuery, query: { keyword: string; keywordMode: 'text' | 'regex' }) {
+function appendKeywordFilter(filter: TableExportQuery, query: AppliedKeywordQuery) {
   const keyword = query.keywordMode === 'regex' ? query.keyword : query.keyword.trim()
   if (keyword !== '') filter.keyword = keyword
   if (query.keywordMode === 'regex') filter.keyword_mode = 'regex'
+  if (query.keywordField !== 'all') filter.keyword_field = query.keywordField
 }
 
 // ===================== Export & Intent Consumption =====================
@@ -1511,7 +1505,7 @@ async function exportCurrentTabXLSX() {
       }
     } else if (tab === 'ports') {
       const query = appliedPortQuery.value!
-      appendKeywordFilter(flt, { keyword: query.keyword || '', keywordMode: query.keyword_mode || 'text' })
+      appendKeywordFilter(flt, { keyword: query.keyword || '', keywordMode: query.keyword_mode || 'text', keywordField: query.keyword_field || 'all' })
       if (query.device_id) flt.device_id = query.device_id
       if (query.room) flt.room = query.room
       if (query.port_rate) flt.port_rate = query.port_rate
@@ -1564,6 +1558,7 @@ function applyIntentNow() {
       const dev = store.devices.find((d) => d.id === intent.deviceFilterId)
       if (dev) {
         oobRegexEnabled.value = false
+        oobKeywordField.value = 'hostname'
         oobKeyword.value = dev.hostname
       }
     }
@@ -1573,6 +1568,7 @@ function applyIntentNow() {
     if (dev) {
       if (activeSubTab.value === 'oob') {
         oobRegexEnabled.value = false
+        oobKeywordField.value = 'hostname'
         oobKeyword.value = dev.hostname
       } else if (activeSubTab.value === 'ports') {
         portFilters.device_id = dev.id
@@ -1580,6 +1576,7 @@ function applyIntentNow() {
         void fetchProjectPorts()
       } else {
         linkRegexEnabled.value = false
+        linkKeywordField.value = 'all'
         linkFilters.keyword = dev.hostname
       }
     }
@@ -1712,13 +1709,17 @@ onMounted(() => {
 }
 .filter-controls {
   flex-wrap: wrap;
+  flex: 1;
 }
 .keyword-filter {
   display: inline-flex;
   align-items: center;
   gap: 4px;
-  flex-shrink: 0;
+  flex: 1 1 420px;
+  max-width: 520px;
+  min-width: 0;
 }
+.keyword-input { flex: 1; min-width: 0; }
 .query-notice {
   padding: 4px 12px;
   color: #64748b;

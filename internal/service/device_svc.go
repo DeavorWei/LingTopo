@@ -1377,6 +1377,11 @@ func (s *DeviceService) ListProjectInterfacesContext(ctx context.Context, projec
 	if err != nil {
 		return nil, err
 	}
+	field, err := filter.NormalizeKeywordField("ports", flt.KeywordField)
+	if err != nil {
+		return nil, err
+	}
+	flt.KeywordField = string(field)
 	if flt.KeywordMode == string(filter.KeywordModeRegex) {
 		return s.listProjectInterfacesRegex(ctx, projectID, flt, matcher)
 	}
@@ -1405,51 +1410,14 @@ func (s *DeviceService) listProjectInterfacesText(ctx context.Context, projectID
 	}
 	offset := (page - 1) * pageSize
 
-	whereParts := []string{"1=1"}
-	args := []any{}
-	tagSQL, tagArgs, err := projectInterfaceTagsSQL(filter)
+	whereSQL, args, err := projectInterfaceStructuredWhere(filter)
 	if err != nil {
 		return nil, err
 	}
-	if tagSQL != "" {
-		whereParts = append(whereParts, tagSQL)
-		args = append(args, tagArgs...)
+	keywordSQL, keywordArgs, err := projectInterfaceKeywordSQL(filter)
+	if err != nil {
+		return nil, err
 	}
-	kw := strings.ToLower(strings.TrimSpace(filter.Keyword))
-
-	if id := strings.TrimSpace(filter.DeviceID); id != "" {
-		whereParts = append(whereParts, "i.device_id = ?")
-		args = append(args, id)
-	}
-	if room := strings.TrimSpace(filter.Room); room != "" {
-		whereParts = append(whereParts, "TRIM(COALESCE(d.room, '')) = ?")
-		args = append(args, room)
-	}
-	if role := strings.TrimSpace(filter.Role); role != "" {
-		whereParts = append(whereParts, "d.role = ?")
-		args = append(args, role)
-	}
-	if rate := strings.TrimSpace(filter.PortRate); rate != "" {
-		whereParts = append(whereParts, "i.port_rate = ?")
-		args = append(args, rate)
-	}
-	if conn := strings.TrimSpace(filter.Connector); conn != "" {
-		whereParts = append(whereParts, "i.connector = ?")
-		args = append(args, conn)
-	}
-	if pRole := strings.TrimSpace(filter.PortRole); pRole != "" {
-		whereParts = append(whereParts, "i.port_role = ?")
-		args = append(args, pRole)
-	}
-
-	// Base filter before occupied predicate is used to compute FreeCount consistently within scope.
-	occVal := strings.TrimSpace(filter.Occupied)
-	if occVal == "free" {
-		whereParts = append(whereParts, "(i.occupied_link_id IS NULL OR i.occupied_link_id = '')")
-	} else if occVal == "used" {
-		whereParts = append(whereParts, "(i.occupied_link_id IS NOT NULL AND i.occupied_link_id != '')")
-	}
-
 	const linkJoinSQL = `
 		LEFT JOIN project_links l ON i.occupied_link_id = l.id
 		LEFT JOIN project_devices src_d ON l.src_device_id = src_d.id
@@ -1458,19 +1426,11 @@ func (s *DeviceService) listProjectInterfacesText(ctx context.Context, projectID
 		LEFT JOIN device_interfaces dst_i ON l.dst_interface_id = dst_i.id`
 
 	countFromSQL := `FROM device_interfaces i JOIN project_devices d ON i.device_id = d.id`
-	if kw != "" {
+	if keywordSQL != "" {
 		countFromSQL += linkJoinSQL
-		pat := "%" + kw + "%"
-		whereParts = append(whereParts, `(
-			LOWER(d.hostname) LIKE ? OR LOWER(d.model) LIKE ? OR LOWER(d.room) LIKE ? OR
-			LOWER(i.port_name) LIKE ? OR LOWER(i.port_rate) LIKE ? OR LOWER(i.connector) LIKE ? OR
-			LOWER(COALESCE(src_d.hostname, '')) LIKE ? OR LOWER(COALESCE(dst_d.hostname, '')) LIKE ? OR
-			LOWER(COALESCE(src_i.port_name, '')) LIKE ? OR LOWER(COALESCE(dst_i.port_name, '')) LIKE ?
-		)`)
-		args = append(args, pat, pat, pat, pat, pat, pat, pat, pat, pat, pat)
+		whereSQL += " AND " + keywordSQL
+		args = append(args, keywordArgs...)
 	}
-
-	whereSQL := strings.Join(whereParts, " AND ")
 
 	var total, freeCount int
 	countQuery := fmt.Sprintf(`
@@ -1492,16 +1452,8 @@ func (s *DeviceService) listProjectInterfacesText(ctx context.Context, projectID
 		       COALESCE(d.region, ''), COALESCE(d.room, ''), COALESCE(d.cabinet, ''),
 		       i.slot_no, i.interface_spec_code, i.port_name, i.port_index,
 		       i.connector, i.port_rate, i.supported_rates_json, i.port_role, i.occupied_link_id,
-		       CASE
-		           WHEN l.id IS NULL THEN ''
-		           WHEN l.src_interface_id = i.id THEN dst_d.hostname || ' (' || dst_i.port_name || ')'
-		           ELSE src_d.hostname || ' (' || src_i.port_name || ')'
-		       END AS peer_summary,
-		       CASE
-		           WHEN l.id IS NULL THEN ''
-		           WHEN l.src_interface_id = i.id THEN dst_d.id
-		           ELSE src_d.id
-		       END AS peer_device_id,
+		       %s AS peer_summary,
+		       %s AS peer_device_id,
 		       COALESCE(l.link_usage, ''),
 		       COALESCE(l.fiber_type, ''),
 		       l.cable_length
@@ -1513,7 +1465,7 @@ func (s *DeviceService) listProjectInterfacesText(ctx context.Context, projectID
 		         CASE WHEN i.slot_no = '' THEN 0 ELSE CAST(i.slot_no AS INTEGER) END ASC,
 		         i.slot_no ASC, i.port_index ASC, i.port_name ASC
 		LIMIT ? OFFSET ?
-	`, linkJoinSQL, whereSQL)
+	`, portPeerSummarySQL, portPeerDeviceIDSQL, linkJoinSQL, whereSQL)
 
 	rows, err := pdb.QueryContext(ctx, dataQuery, pageArgs...)
 	if err != nil {

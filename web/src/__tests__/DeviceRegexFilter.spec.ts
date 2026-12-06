@@ -71,6 +71,63 @@ const batchModals = [
 const allocation = (count: number) => ({ assigned_count: count, skipped_count: 0, items: [] })
 
 describe('device regex filter integration', () => {
+  it('limits text candidates to the selected raw field and sends B$ unchanged for regex field matching/export', async () => {
+    const { state, store } = open()
+    store.devices = [{ ...device('target', 'DC-A'), hostname: 'DEV-A', cabinet: 'Rack B' }]
+    state.filters.keyword = ' b '
+    expect(ids(state.filteredDevices)).toEqual(['target'])
+    state.keywordField = 'hostname'
+    expect(ids(state.filteredDevices)).toEqual([])
+    state.keywordField = 'cabinet'
+    expect(ids(state.filteredDevices)).toEqual(['target'])
+    state.filters.keyword = 'B$'
+    expect(ids(state.filteredDevices)).toEqual([]) // Text is still literal, not a browser regexp.
+    mocks.filterMatches.mockImplementation((_pid, _scope, _keyword, _mode, _signal, field) => Promise.resolve({ ids: field === 'hostname' ? [] : ['target'] }))
+    state.regexEnabled = true
+    await flushPromises()
+    expect(mocks.filterMatches).toHaveBeenLastCalledWith('A', 'devices', 'B$', 'regex', expect.any(AbortSignal), 'cabinet')
+    expect(ids(state.filteredDevices)).toEqual(['target'])
+    state.keywordField = 'hostname'; await flushPromises()
+    expect(ids(state.filteredDevices)).toEqual([])
+    state.keywordField = 'all'; await flushPromises()
+    expect(ids(state.filteredDevices)).toEqual(['target'])
+    state.keywordField = 'cabinet'; await flushPromises()
+    await state.handleIOCommand('export_xlsx')
+    expect(mocks.exportTableXLSX).toHaveBeenLastCalledWith('A', 'devices', expect.objectContaining({ keyword: 'B$', keyword_mode: 'regex', keyword_field: 'cabinet' }))
+  })
+
+  it('clears field-based selections and old delete confirmations even when a text query and IDs remain identical', async () => {
+    const { state } = open()
+    state.filters.keyword = 'SW'
+    state.updateSelection(['SW-2'])
+    await state.confirmBatchDelete()
+    const old = mocks.dialog.mock.calls[0]![0]
+    state.page = 3
+    state.keywordField = 'hostname'
+    expect(state.selectedRowKeys).toEqual([])
+    expect(state.page).toBe(1)
+    expect(mocks.destroyDialog).toHaveBeenCalledTimes(1)
+    state.updateSelection(['SW-2'])
+    expect(await old.onPositiveClick()).toBe(false)
+    expect(mocks.batchDeleteDevices).not.toHaveBeenCalled()
+    expect(mocks.filterMatches).not.toHaveBeenCalled()
+  })
+
+  it('retains the selected field and mode on clear, offers reset with no keyword, and restores defaults on project change', async () => {
+    const { state, store } = open()
+    state.keywordField = 'cabinet'; state.filters.keyword = 'B$'; state.regexEnabled = true
+    await flushPromises()
+    state.filters.keyword = ''
+    expect(state.keywordField).toBe('cabinet'); expect(state.regexEnabled).toBe(true)
+    expect(ids(state.filteredDevices)).toHaveLength(2)
+    state.regexEnabled = false
+    expect(state.hasAnyFilter).toBe(true)
+    state.resetFilters()
+    expect(state.keywordField).toBe('all'); expect(state.hasAnyFilter).toBe(false)
+    state.keywordField = 'hostname'; store.currentProject = { id: 'B' } as any
+    expect(state.keywordField).toBe('all')
+  })
+
   it('preserves literal text search and exposes the adjacent toggle', async () => {
     const { state } = open()
     expect(wrapper!.findComponent({ name: 'RegexFilterButton' }).exists()).toBe(true)
@@ -100,16 +157,16 @@ describe('device regex filter integration', () => {
     mocks.filterMatches.mockRejectedValueOnce(Object.assign(new Error('正则表达式有误'), { data: { kind: 'invalid_regex' } }))
     state.filters.keyword = '('; state.submitKeyword(); await flushPromises()
     expect(ids(state.filteredDevices)).toEqual(['SW-2'])
-    expect(wrapper!.text()).toContain('表达式未生效'); expect(state.keywordBlocked).toBe(true)
+    expect(wrapper!.text()).toContain('本次筛选未生效'); expect(state.keywordBlocked).toBe(true)
     state.resetFilters(); await nextTick()
     expect(state.regexEnabled).toBe(false); expect(state.filters.keyword).toBe('')
     expect(state.keywordBlocked).toBe(false); expect(ids(state.filteredDevices)).toHaveLength(2)
   })
   it('applies incoming keyword intents literally and resets regex on project change', async () => {
-    const { store, state } = open(); state.filters.keyword = '^SW-'; state.regexEnabled = true; await flushPromises()
+    const { store, state } = open(); state.keywordField = 'cabinet'; state.filters.keyword = '^SW-'; state.regexEnabled = true; await flushPromises()
     vi.spyOn(store, 'consumeViewIntent').mockReturnValueOnce({ deviceFilterPreset: { keyword: 'SW.' } } as any)
     state.consumeIncomingIntent(); await nextTick()
-    expect(state.regexEnabled).toBe(false); expect(ids(state.filteredDevices)).toEqual(['SW.1'])
+    expect(state.regexEnabled).toBe(false); expect(state.keywordField).toBe('all'); expect(ids(state.filteredDevices)).toEqual(['SW.1'])
     state.regexEnabled = true; store.currentProject = { id: 'B' } as any; await nextTick()
     expect(state.regexEnabled).toBe(false); expect(state.filters.keyword).toBe('')
   })
@@ -117,7 +174,7 @@ describe('device regex filter integration', () => {
 
 
 describe('device batch query-generation safety', () => {
-  it.each(['query', 'selection', 'project', 'resources', 'view', 'unmount'] as const)(
+  it.each(['query', 'field', 'selection', 'project', 'resources', 'view', 'unmount'] as const)(
     'discards a delete preview after %s invalidation, even after readiness returns', async (change) => {
       const { state, store } = await openReady()
       const preview = deferred<{ device_count: number; devices_with_links: number; affected_link_count: number }>()
@@ -125,7 +182,11 @@ describe('device batch query-generation safety', () => {
       const pending = state.confirmBatchDelete()
       expect(mocks.previewBatchDeleteDevices).toHaveBeenCalledWith('A', ['SW-2'])
       if (change === 'query') await nextQuery(state)
-      else if (change === 'selection') {
+      else if (change === 'field') {
+        state.keywordField = 'hostname'
+        await flushPromises()
+        expect(state.keywordBlocked).toBe(false)
+      } else if (change === 'selection') {
         state.updateSelection(['SW.1'])
         state.updateSelection(['SW-2'])
       } else if (change === 'project') {

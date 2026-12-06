@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { effectScope, ref, type EffectScope } from 'vue'
 import { flushPromises } from '@vue/test-utils'
 import { useRegexMatches } from '@/composables/useRegexMatches'
+import type { KeywordField } from '@/utils/keyword_fields'
 
 const mocks = vi.hoisted(() => ({ filterMatches: vi.fn() }))
 vi.mock('@/api/client', () => ({ api: mocks }))
@@ -15,23 +16,82 @@ function deferred<T>() {
 const result = (ids: string[]) => ({ scope: 'devices' as const, keyword_mode: 'regex' as const, ids })
 function open() {
   const keyword = ref(''), enabled = ref(false), active = ref(true), project = ref('A'), epoch = ref(1)
+  const keywordField = ref<KeywordField>('all')
   const resources = ref([{ id: 'a', name: 'old' }])
   const invalidate = vi.fn(), commit = vi.fn()
   const scope = effectScope(); scopes.push(scope)
-  const query = scope.run(() => useRegexMatches({ scope: 'devices', keyword, enabled,
+  const query = scope.run(() => useRegexMatches({ scope: 'devices', keyword, enabled, keywordField,
     active: () => active.value, projectId: () => project.value, projectEpoch: () => epoch.value,
     resources: () => resources.value, onInvalidate: invalidate, onCommit: commit }))!
-  return { keyword, enabled, active, project, epoch, resources, invalidate, commit, query, scope }
+  return { keyword, enabled, keywordField, active, project, epoch, resources, invalidate, commit, query, scope }
 }
 beforeEach(() => { vi.useFakeTimers(); mocks.filterMatches.mockReset().mockResolvedValue(result([])) })
 afterEach(() => { scopes.splice(0).forEach((scope) => scope.stop()); vi.useRealTimers() })
 
 describe('authoritative regex matching lifecycle', () => {
+  it('immediately rechecks the same keyword on field switch and scopes both loading and ready deduplication', async () => {
+    const old = deferred<ReturnType<typeof result>>(), current = deferred<ReturnType<typeof result>>()
+    const s = open(); s.keywordField.value = 'hostname'; s.keyword.value = 'B$'
+    mocks.filterMatches.mockReturnValueOnce(old.promise).mockReturnValueOnce(current.promise)
+    s.enabled.value = true
+    expect(mocks.filterMatches).toHaveBeenLastCalledWith('A', 'devices', 'B$', 'regex', expect.any(AbortSignal), 'hostname')
+    s.query.onEnter()
+    expect(mocks.filterMatches).toHaveBeenCalledTimes(1)
+    const oldSignal = mocks.filterMatches.mock.calls[0]![4] as AbortSignal
+    s.keywordField.value = 'cabinet'
+    expect(oldSignal.aborted).toBe(true)
+    expect(mocks.filterMatches).toHaveBeenCalledTimes(2)
+    expect(mocks.filterMatches).toHaveBeenLastCalledWith('A', 'devices', 'B$', 'regex', expect.any(AbortSignal), 'cabinet')
+    s.query.onEnter()
+    expect(mocks.filterMatches).toHaveBeenCalledTimes(2)
+    old.resolve(result(['stale'])); await flushPromises()
+    expect(s.query.status.value).toBe('loading')
+    expect(s.query.matchedIds.value).toBeNull()
+    current.resolve(result(['rack-b'])); await flushPromises()
+    expect([...s.query.matchedIds.value!]).toEqual(['rack-b'])
+    expect(s.query.appliedQuery.value).toEqual({ keyword: 'B$', keywordMode: 'regex', keywordField: 'cabinet' })
+    s.query.onEnter()
+    expect(mocks.filterMatches).toHaveBeenCalledTimes(2)
+    s.keywordField.value = 'hostname'; await flushPromises()
+    expect(mocks.filterMatches).toHaveBeenCalledTimes(3)
+    expect(s.query.appliedQuery.value.keywordField).toBe('hostname')
+  })
+
+  it('invalidates field changes even in text mode, keeps field/mode on clear and restores all on reset/project changes', async () => {
+    const s = open(); s.keyword.value = 'Rack B'
+    expect(s.invalidate).not.toHaveBeenCalled()
+    s.keywordField.value = 'cabinet'
+    expect(s.invalidate).toHaveBeenCalledTimes(1)
+    expect(s.query.appliedQuery.value).toEqual({ keyword: 'Rack B', keywordMode: 'text', keywordField: 'cabinet' })
+    s.enabled.value = true; await flushPromises()
+    s.keyword.value = ''
+    expect(s.keywordField.value).toBe('cabinet'); expect(s.enabled.value).toBe(true)
+    expect(s.query.blocked.value).toBe(false)
+    s.query.reset()
+    expect(s.keywordField.value).toBe('all'); expect(s.enabled.value).toBe(false)
+    s.keywordField.value = 'hostname'; s.epoch.value++
+    expect(s.keywordField.value).toBe('all')
+    s.keywordField.value = 'room'; s.project.value = 'B'
+    expect(s.keywordField.value).toBe('all')
+    expect(mocks.filterMatches).toHaveBeenCalledTimes(1)
+  })
+
+  it('reports an invalid field as a parameter error and preserves the last applied field and results', async () => {
+    const s = open(); s.keyword.value = 'B$'; s.enabled.value = true; await flushPromises()
+    const applied = s.query.appliedQuery.value
+    mocks.filterMatches.mockRejectedValueOnce(Object.assign(new Error('invalid field'), { data: { kind: 'invalid_keyword_field' } }))
+    s.keywordField.value = 'hostname'; await flushPromises()
+    expect(s.query.status.value).toBe('invalid'); expect(s.query.blocked.value).toBe(true)
+    expect(s.query.error.value).toContain('匹配字段参数错误')
+    expect(s.query.error.value).not.toContain('正则')
+    expect(s.query.appliedQuery.value).toBe(applied)
+  })
+
   it('keeps text and empty regex local, while toggling a nonempty query submits immediately', async () => {
     const s = open(); s.keyword.value = 'SW.1'
     expect(s.invalidate).not.toHaveBeenCalled() // Ordinary search retains existing row selection.
     expect(mocks.filterMatches).not.toHaveBeenCalled()
-    expect(s.query.appliedQuery.value).toEqual({ keyword: 'SW.1', keywordMode: 'text' })
+    expect(s.query.appliedQuery.value).toEqual({ keyword: 'SW.1', keywordMode: 'text', keywordField: 'all' })
     s.enabled.value = true
     expect(mocks.filterMatches).toHaveBeenCalledWith('A', 'devices', 'SW.1', 'regex', expect.any(AbortSignal))
     await flushPromises(); s.keyword.value = ''

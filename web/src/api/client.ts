@@ -343,9 +343,9 @@ export const api = {
     }),
   listDeviceInterfaces: (pid: string, deviceId: string) =>
     http.get<any, DeviceInterface[]>(`/projects/${pid}/devices/${deviceId}/interfaces`),
-  filterMatches: (pid: string, scope: import('@/types/models').FilterMatchScope, keyword: string, keywordMode: import('@/types/models').KeywordMode = 'text', signal?: AbortSignal) =>
+  filterMatches: (pid: string, scope: import('@/types/models').FilterMatchScope, keyword: string, keywordMode: import('@/types/models').KeywordMode = 'text', signal?: AbortSignal, keywordField: import('@/utils/keyword_fields').KeywordField = 'all') =>
     http.get<any, import('@/types/models').FilterMatchesResult>(`/projects/${pid}/filter-matches`, {
-      params: { scope, keyword, keyword_mode: keywordMode }, signal
+      params: { scope, keyword, keyword_mode: keywordMode, ...(keywordField !== 'all' ? { keyword_field: keywordField } : {}) }, signal
     }),
   listProjectInterfaces: (pid: string, filter: import('@/types/models').ProjectInterfacesFilter, signal?: AbortSignal) =>
     http.get<any, import('@/types/models').ProjectInterfacesPage>(`/projects/${pid}/interfaces`, {

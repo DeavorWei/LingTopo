@@ -5,6 +5,7 @@ import { nextTick } from 'vue'
 import { NButton, NInput } from 'naive-ui'
 import LinkMatrixView from '@/views/workspace/LinkMatrixView.vue'
 import RegexFilterButton from '@/components/common/RegexFilterButton.vue'
+import KeywordFieldSelect from '@/components/common/KeywordFieldSelect.vue'
 import { useWorkspaceStore } from '@/stores/workspace'
 import type { ProjectDevice, ProjectInterfaceRow, ProjectInterfacesPage, ProjectLink } from '@/types/models'
 
@@ -86,6 +87,96 @@ afterEach(() => {
 })
 
 describe('LinkMatrix regex integration for local link and OOB tables', () => {
+  it('uses only the selected raw link/OOB text field and passes scoped regex/export fields', async () => {
+    const { state, store, wrapper } = open()
+    store.links = [link('la', { src_hostname: 'SRC-A', dst_hostname: 'DST-A', src_room: 'Rack B', dst_room: 'R2' })]
+    state.linkFilters.keyword = 'rack b'
+    expect(ids(state.filteredLinks)).toEqual(['la'])
+    await wrapper.findComponent(KeywordFieldSelect).vm.$emit('update:value', 'src_hostname')
+    expect(ids(state.filteredLinks)).toEqual([])
+    state.linkKeywordField = 'src_room'
+    expect(ids(state.filteredLinks)).toEqual(['la'])
+    state.linkFilters.keyword = 'B$'; state.linkRegexEnabled = true
+    await flushPromises()
+    expect(mocks.filterMatches).toHaveBeenLastCalledWith('A', 'links', 'B$', 'regex', expect.any(AbortSignal), 'src_room')
+    await state.exportCurrentTabXLSX()
+    expect(mocks.exportTableXLSX).toHaveBeenLastCalledWith('A', 'links', { keyword: 'B$', keyword_mode: 'regex', keyword_field: 'src_room' })
+    state.activeSubTab = 'oob'
+    state.oobKeyword = '10.0.0.2'
+    state.oobKeywordField = 'hostname'
+    expect(state.filteredOOBRows).toEqual([])
+    state.oobKeywordField = 'mgmt_ip'
+    expect(state.filteredOOBRows.map((row: any) => row.device.id)).toEqual(['b'])
+    state.oobKeyword = '^10[.]'; state.oobRegexEnabled = true
+    await flushPromises()
+    expect(mocks.filterMatches).toHaveBeenLastCalledWith('A', 'oob', '^10[.]', 'regex', expect.any(AbortSignal), 'mgmt_ip')
+    await state.exportCurrentTabXLSX()
+    expect(mocks.exportTableXLSX).toHaveBeenLastCalledWith('A', 'oob', { keyword: '^10[.]', keyword_mode: 'regex', keyword_field: 'mgmt_ip' })
+  })
+
+  it('invalidates old link confirmations on a text field switch without changing keyword or final IDs', async () => {
+    const { state } = open()
+    state.linkFilters.keyword = 'SW'
+    state.selectedLinkIds = ['la']
+    await state.confirmBatchDeleteLinks()
+    const confirm = mocks.dialog.mock.calls[0]![0].onPositiveClick
+    state.linkPagination.page = 3
+    state.linkKeywordField = 'src_hostname'
+    expect(state.selectedLinkIds).toEqual([])
+    expect(state.linkPagination.page).toBe(1)
+    state.selectedLinkIds = ['la']
+    await confirm()
+    expect(mocks.batchDeleteLinks).not.toHaveBeenCalled()
+    expect(mocks.filterMatches).not.toHaveBeenCalled()
+  })
+
+  it.each(['deviceFilterId', 'focusDeviceId'] as const)('uses hostname scope for an OOB %s navigation intent instead of the prior text field', async (intentKey) => {
+    const { state, store } = open()
+    state.activeSubTab = 'oob'
+    state.oobKeywordField = 'room'
+    state.oobRegexEnabled = true
+    vi.spyOn(store, 'consumeViewIntent').mockReturnValueOnce({ [intentKey]: 'a', linkSubTab: 'oob' })
+    store.activeView = 'links'; store.pendingIntent = { [intentKey]: 'a', linkSubTab: 'oob' }
+    state.applyIntentNow()
+    expect(state.oobKeywordField).toBe('hostname'); expect(state.oobRegexEnabled).toBe(false)
+    expect(state.oobKeyword).toBe('SW.[A]')
+    expect(state.filteredOOBRows.map((row: any) => row.device.id)).toEqual(['a'])
+    await nextTick()
+  })
+
+  it('restores both-endpoint link search for a device focus intent instead of the prior port-name scope', async () => {
+    const { state, store } = open()
+    state.linkKeywordField = 'src_port_name'
+    state.linkRegexEnabled = true
+    vi.spyOn(store, 'consumeViewIntent').mockReturnValueOnce({ focusDeviceId: 'a' })
+    store.activeView = 'links'; store.pendingIntent = { focusDeviceId: 'a' }
+    state.applyIntentNow()
+    expect(state.linkKeywordField).toBe('all'); expect(state.linkRegexEnabled).toBe(false)
+    expect(ids(state.filteredLinks)).toEqual(['la'])
+    await nextTick()
+  })
+
+  it('retains independent fields on tab changes/clear and restores all on reset and project changes', async () => {
+    const { state, store } = open()
+    state.linkKeywordField = 'link_group'
+    state.portKeywordField = 'peer_port_name'
+    state.oobKeywordField = 'mgmt_ip'
+    state.linkFilters.keyword = 'test'; state.linkRegexEnabled = true
+    await flushPromises()
+    state.linkFilters.keyword = ''
+    expect(state.linkKeywordField).toBe('link_group'); expect(state.linkRegexEnabled).toBe(true)
+    state.activeSubTab = 'oob'; state.oobKeyword = ''
+    expect(state.oobKeywordField).toBe('mgmt_ip'); expect(state.hasOOBFilters).toBe(true)
+    state.activeSubTab = 'links'
+    expect(state.linkKeywordField).toBe('link_group')
+    expect(state.portKeywordField).toBe('peer_port_name')
+    state.resetLinkFilters(); state.resetOOBFilters()
+    expect(state.linkKeywordField).toBe('all'); expect(state.oobKeywordField).toBe('all')
+    state.linkKeywordField = 'src_hostname'; state.oobKeywordField = 'room'
+    store.currentProject = { ...store.currentProject!, id: 'B' }
+    expect([state.linkKeywordField, state.portKeywordField, state.oobKeywordField]).toEqual(['all', 'all', 'all'])
+  })
+
   it('starts in three independent text modes and retains literal text search without remote matching', async () => {
     const { state, wrapper } = open()
     expect([state.linkRegexEnabled, state.portRegexEnabled, state.oobRegexEnabled]).toEqual([false, false, false])
@@ -270,6 +361,87 @@ describe('LinkMatrix regex integration for local link and OOB tables', () => {
 })
 
 describe('server-paged port query lifecycle', () => {
+  it('immediately rechecks only-field changes, discards late pages and includes the field in paging/export snapshots', async () => {
+    const { state } = open()
+    await openPorts(state)
+    state.portKeywordInput = 'B$'; state.portRegexEnabled = true
+    await flushPromises()
+    state.onPortPageChange(3); await flushPromises()
+    const old = deferred<ProjectInterfacesPage>(), current = deferred<ProjectInterfacesPage>()
+    mocks.listProjectInterfaces.mockReturnValueOnce(old.promise).mockReturnValueOnce(current.promise)
+    state.portKeywordField = 'hostname'
+    expect(state.portFilters.page).toBe(1)
+    const first = mocks.listProjectInterfaces.mock.calls.at(-1)!
+    expect(first[1]).toMatchObject({ keyword: 'B$', keyword_mode: 'regex', keyword_field: 'hostname', page: 1 })
+    const before = mocks.listProjectInterfaces.mock.calls.length
+    state.onPortEnter()
+    expect(mocks.listProjectInterfaces).toHaveBeenCalledTimes(before)
+    state.portKeywordField = 'peer_hostname'
+    expect((first[2] as AbortSignal).aborted).toBe(true)
+    expect(mocks.listProjectInterfaces).toHaveBeenCalledTimes(before + 1)
+    expect(state.portQueryBlocked).toBe(true)
+    await state.exportCurrentTabXLSX()
+    expect(mocks.exportTableXLSX).not.toHaveBeenCalled()
+    old.resolve(portPage(99, 'stale')); await flushPromises()
+    expect(state.loadingPorts).toBe(true); expect(state.portPage.total).toBe(3)
+    current.resolve(portPage(2, 'latest')); await flushPromises()
+    expect(state.appliedPortQuery.keyword_field).toBe('peer_hostname')
+    expect(state.portPage.items[0].id).toBe('latest')
+    state.onPortEnter()
+    expect(mocks.listProjectInterfaces).toHaveBeenCalledTimes(before + 1)
+    state.onPortPageChange(2); await flushPromises()
+    expect(mocks.listProjectInterfaces).toHaveBeenLastCalledWith('A', expect.objectContaining({ keyword: 'B$', keyword_field: 'peer_hostname', page: 2 }), expect.any(AbortSignal))
+    await state.exportCurrentTabXLSX()
+    expect(mocks.exportTableXLSX).toHaveBeenLastCalledWith('A', 'ports', { keyword: 'B$', keyword_mode: 'regex', keyword_field: 'peer_hostname' })
+    state.portKeywordField = 'hostname'; await flushPromises()
+    expect(state.appliedPortQuery.keyword_field).toBe('hostname')
+    expect(state.portFilters.page).toBe(1)
+  })
+
+  it('keeps fields for text queries, clear and hidden tabs but resets to all, preserving debounce and IME behavior', async () => {
+    const { state } = open()
+    await openPorts(state)
+    state.portKeywordField = 'port_name'; await flushPromises()
+    mocks.listProjectInterfaces.mockClear()
+    state.portKeywordInput = ' Eth%_ '
+    await vi.advanceTimersByTimeAsync(199)
+    expect(mocks.listProjectInterfaces).not.toHaveBeenCalled()
+    await vi.advanceTimersByTimeAsync(1); await flushPromises()
+    expect(mocks.listProjectInterfaces).toHaveBeenLastCalledWith('A', expect.objectContaining({ keyword: 'Eth%_', keyword_field: 'port_name' }), expect.any(AbortSignal))
+    state.onPortCompositionStart()
+    state.portKeywordField = 'device_model'
+    const before = mocks.listProjectInterfaces.mock.calls.length
+    await tickSearch()
+    expect(mocks.listProjectInterfaces).toHaveBeenCalledTimes(before)
+    state.onPortCompositionEnd(); state.onPortEnter(); await flushPromises()
+    expect(mocks.listProjectInterfaces).toHaveBeenLastCalledWith('A', expect.objectContaining({ keyword_field: 'device_model' }), expect.any(AbortSignal))
+    state.portRegexEnabled = true; await flushPromises()
+    state.portKeywordInput = ''; await flushPromises()
+    expect(state.portKeywordField).toBe('device_model'); expect(state.portRegexEnabled).toBe(true)
+    expect(state.portQueryBlocked).toBe(false)
+    state.activeSubTab = 'links'; await flushPromises()
+    expect(state.portKeywordField).toBe('device_model')
+    await openPorts(state)
+    expect(state.appliedPortQuery.keyword_field).toBe('device_model')
+    state.resetPortFilters(); await flushPromises()
+    expect(state.portKeywordField).toBe('all'); expect(state.portRegexEnabled).toBe(false)
+    expect(state.appliedPortQuery.keyword_field).toBeUndefined()
+  })
+
+  it('treats invalid_keyword_field as a blocked parameter error in text mode, preserving the previous page', async () => {
+    const { state, wrapper } = open()
+    await openPorts(state)
+    const previous = state.appliedPortQuery
+    mocks.listProjectInterfaces.mockRejectedValueOnce(Object.assign(new Error('invalid field'), { data: { kind: 'invalid_keyword_field' } }))
+    state.portKeywordField = 'hostname'; await flushPromises()
+    expect(state.portQueryStatus).toBe('invalid'); expect(state.portQueryBlocked).toBe(true)
+    expect(state.portPage.total).toBe(3); expect(state.appliedPortQuery).toEqual(previous)
+    expect(state.portQueryError).toContain('匹配字段参数错误'); expect(state.portQueryError).not.toContain('正则')
+    expect(wrapper.text()).toContain('本次筛选未生效')
+    await state.exportCurrentTabXLSX()
+    expect(mocks.exportTableXLSX).not.toHaveBeenCalled()
+  })
+
   it('shows an error placeholder without a previous successful page, not a zero-match result', async () => {
     const { state, wrapper } = open()
     state.portKeywordInput = '('

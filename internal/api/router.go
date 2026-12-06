@@ -1087,7 +1087,11 @@ func NewRouter(deps *ServerDeps) *gin.Engine {
 				}
 				queryCtx, cancel := keywordQueryContext(c, deps)
 				defer cancel()
-				ids, err := deps.DeviceSvc.ListProjectFilterMatches(queryCtx, c.Param("pid"), scope, c.Query("keyword"), mode)
+				keywordField := c.Query("keyword_field")
+				if keywordField == "" {
+					keywordField = string(filter.KeywordFieldAll)
+				}
+				ids, err := deps.DeviceSvc.ListProjectFilterMatchesWithField(queryCtx, c.Param("pid"), scope, c.Query("keyword"), mode, keywordField)
 				if queryCtx.Err() != nil {
 					err = queryCtx.Err()
 				}
@@ -1098,7 +1102,7 @@ func NewRouter(deps *ServerDeps) *gin.Engine {
 				if ids == nil {
 					ids = []string{}
 				}
-				okResp(c, gin.H{"scope": scope, "keyword_mode": mode, "ids": ids})
+				okResp(c, gin.H{"scope": scope, "keyword_mode": mode, "keyword_field": keywordField, "ids": ids})
 			})
 
 			proj.GET("/interfaces", func(c *gin.Context) {
@@ -1110,19 +1114,20 @@ func NewRouter(deps *ServerDeps) *gin.Engine {
 				page, _ := strconv.Atoi(c.Query("page"))
 				pageSize, _ := strconv.Atoi(c.Query("page_size"))
 				flt := model.ProjectInterfacesFilter{
-					Keyword:     c.Query("keyword"),
-					KeywordMode: c.Query("keyword_mode"),
-					DeviceID:    c.Query("device_id"),
-					Room:        c.Query("room"),
-					Role:        c.Query("role"),
-					PortRate:    c.Query("port_rate"),
-					Connector:   c.Query("connector"),
-					PortRole:    c.Query("port_role"),
-					Occupied:    c.Query("occupied"),
-					Tags:        tags,
-					TagMode:     c.Query("tag_mode"),
-					Page:        page,
-					PageSize:    pageSize,
+					Keyword:      c.Query("keyword"),
+					KeywordMode:  c.Query("keyword_mode"),
+					KeywordField: c.Query("keyword_field"),
+					DeviceID:     c.Query("device_id"),
+					Room:         c.Query("room"),
+					Role:         c.Query("role"),
+					PortRate:     c.Query("port_rate"),
+					Connector:    c.Query("connector"),
+					PortRole:     c.Query("port_role"),
+					Occupied:     c.Query("occupied"),
+					Tags:         tags,
+					TagMode:      c.Query("tag_mode"),
+					Page:         page,
+					PageSize:     pageSize,
 				}
 				queryCtx, cancel := keywordQueryContext(c, deps)
 				defer cancel()
@@ -1608,6 +1613,7 @@ func NewRouter(deps *ServerDeps) *gin.Engine {
 					Occupied:          c.Query("occupied"),
 					Keyword:           c.Query("keyword"),
 					KeywordMode:       c.Query("keyword_mode"),
+					KeywordField:      c.Query("keyword_field"),
 					UsageFilter:       c.Query("usage"),
 					OOBOnlyMissing:    isBoolTrue(c.Query("oob_only_missing")),
 					OOBOnlyMissingIP:  isBoolTrue(c.Query("oob_only_missing_ip")),

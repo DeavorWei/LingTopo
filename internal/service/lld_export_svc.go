@@ -1399,6 +1399,7 @@ func (s *LLDExportService) buildSheet8HealthReport(f *excelize.File, sheet strin
 // TableExportFilter carries table search and multi-dimensional filter conditions for ExportTableXLSXFiltered.
 type TableExportFilter struct {
 	KeywordMode       string
+	KeywordField      string
 	Keyword           string
 	UsageFilter       string
 	OOBOnlyMissing    bool
@@ -1516,6 +1517,16 @@ func (s *LLDExportService) ExportTableXLSXFilteredContext(ctx context.Context, p
 	if err != nil {
 		return nil, "", err
 	}
+	tab = strings.ToLower(strings.TrimSpace(tab))
+	keywordScope := tab
+	if keywordScope != "links" && keywordScope != "ports" && keywordScope != "oob" {
+		keywordScope = "devices"
+	}
+	keywordField, err := filter.NormalizeKeywordField(keywordScope, flt.KeywordField)
+	if err != nil {
+		return nil, "", err
+	}
+	flt.KeywordField = string(keywordField)
 	if err := ctx.Err(); err != nil {
 		return nil, "", err
 	}
@@ -1611,12 +1622,11 @@ func (s *LLDExportService) ExportTableXLSXFilteredContext(ctx context.Context, p
 					continue
 				}
 				if regex {
-					if !matcher.MatchFields(LinkKeywordFields(l)...) {
+					if !matcher.MatchFields(linkKeywordFields(l, keywordField)...) {
 						continue
 					}
 				} else if kw != "" {
-					if !lldContainsKeyword(kw, l.SrcHostname, l.DstHostname, l.SrcPortName, l.DstPortName,
-						l.SrcOpticType, l.DstOpticType, l.LinkUsage, l.LinkGroup, l.SrcRoom, l.DstRoom) {
+					if !lldContainsKeyword(kw, linkKeywordFields(l, keywordField)...) {
 						continue
 					}
 				}
@@ -1693,11 +1703,11 @@ func (s *LLDExportService) ExportTableXLSXFilteredContext(ctx context.Context, p
 					continue
 				}
 				if regex {
-					if !matcher.MatchFields(OOBKeywordFields(d)...) {
+					if !matcher.MatchFields(oobKeywordFields(d, keywordField)...) {
 						continue
 					}
 				} else if kw != "" {
-					if !lldContainsKeyword(kw, d.Hostname, d.MgmtIP, d.Room) {
+					if !lldContainsKeyword(kw, oobKeywordFields(d, keywordField)...) {
 						continue
 					}
 				}
@@ -1785,12 +1795,11 @@ func (s *LLDExportService) ExportTableXLSXFilteredContext(ctx context.Context, p
 					}
 				}
 				if regex {
-					if !matcher.MatchFields(DeviceKeywordFields(d)...) {
+					if !matcher.MatchFields(deviceKeywordFields(d, keywordField)...) {
 						continue
 					}
 				} else if kw != "" {
-					fields := []string{d.Hostname, d.Model, d.MgmtIP, d.Region, d.Room, d.Cabinet, d.Tier, d.Role, d.SerialNo}
-					fields = append(fields, d.Tags...)
+					fields := deviceKeywordFields(d, keywordField)
 					if !lldContainsKeyword(kw, fields...) {
 						continue
 					}
@@ -1819,7 +1828,7 @@ func (s *LLDExportService) ExportTableXLSXFilteredContext(ctx context.Context, p
 // Regex export consumes one candidate scan; text keeps its existing SQL pagination.
 func (s *LLDExportService) buildFilteredPortsSheetContext(ctx context.Context, f *excelize.File, sheet string, st lldStyleBundle, projectID string, flt TableExportFilter, matcher *filter.Matcher) error {
 	query := model.ProjectInterfacesFilter{
-		Tags: flt.Tags, TagMode: flt.TagMode, Keyword: flt.Keyword, KeywordMode: flt.KeywordMode,
+		Tags: flt.Tags, TagMode: flt.TagMode, Keyword: flt.Keyword, KeywordMode: flt.KeywordMode, KeywordField: flt.KeywordField,
 		DeviceID: flt.DeviceID, Room: flt.Room, Role: flt.Role,
 		PortRate: flt.PortRate, Connector: flt.Connector, PortRole: flt.PortRole,
 		Occupied: flt.Occupied, Page: 1, PageSize: 200,

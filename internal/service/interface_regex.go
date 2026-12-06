@@ -51,6 +51,10 @@ func (s *DeviceService) iterateProjectInterfacesRegex(ctx context.Context, proje
 	if err := ctx.Err(); err != nil {
 		return 0, err
 	}
+	field, err := filter.NormalizeKeywordField("ports", flt.KeywordField)
+	if err != nil {
+		return 0, err
+	}
 	where, args, err := projectInterfaceStructuredWhere(flt)
 	if err != nil {
 		return 0, err
@@ -63,7 +67,8 @@ func (s *DeviceService) iterateProjectInterfacesRegex(ctx context.Context, proje
  COALESCE(d.region,''),COALESCE(d.room,''),COALESCE(d.cabinet,''),
  i.slot_no,i.interface_spec_code,i.port_name,i.port_index,i.connector,i.port_rate,i.supported_rates_json,i.port_role,i.occupied_link_id,
  COALESCE(src_d.hostname,''),COALESCE(dst_d.hostname,''),COALESCE(src_i.port_name,''),COALESCE(dst_i.port_name,''),
- COALESCE(l.src_interface_id,''),COALESCE(l.src_device_id,''),COALESCE(l.dst_device_id,''),COALESCE(l.link_usage,''),COALESCE(l.fiber_type,''),l.cable_length
+ COALESCE(l.src_interface_id,''),COALESCE(l.dst_interface_id,''),COALESCE(src_d.id,''),COALESCE(dst_d.id,''),
+ COALESCE(src_i.device_id,''),COALESCE(dst_i.device_id,''),COALESCE(l.link_usage,''),COALESCE(l.fiber_type,''),l.cable_length
  FROM device_interfaces i JOIN project_devices d ON i.device_id=d.id
  LEFT JOIN project_links l ON i.occupied_link_id=l.id
  LEFT JOIN project_devices src_d ON l.src_device_id=src_d.id
@@ -84,15 +89,18 @@ func (s *DeviceService) iterateProjectInterfacesRegex(ctx context.Context, proje
 		}
 		scanned++
 		var row model.ProjectInterfaceRow
-		var ratesJSON, srcHostname, dstHostname, srcPort, dstPort, srcInterfaceID, srcDeviceID, dstDeviceID string
+		var ratesJSON string
+		var src, dst portKeywordEndpoint
 		var occ sql.NullString
 		var length sql.NullFloat64
 		if err := rows.Scan(&row.ID, &row.DeviceID, &row.Hostname, &row.DeviceModel, &row.DeviceRole, &row.Region, &row.Room, &row.Cabinet,
 			&row.SlotNo, &row.InterfaceSpecCode, &row.PortName, &row.PortIndex, &row.Connector, &row.PortRate, &ratesJSON, &row.PortRole, &occ,
-			&srcHostname, &dstHostname, &srcPort, &dstPort, &srcInterfaceID, &srcDeviceID, &dstDeviceID, &row.LinkUsage, &row.FiberType, &length); err != nil {
+			&src.hostname, &dst.hostname, &src.portName, &dst.portName, &src.interfaceID, &dst.interfaceID, &src.deviceID, &dst.deviceID,
+			&src.interfaceDeviceID, &dst.interfaceDeviceID, &row.LinkUsage, &row.FiberType, &length); err != nil {
 			return scanned, err
 		}
-		if !matcher.MatchFields(PortKeywordFields(row, srcHostname, dstHostname, srcPort, dstPort)...) {
+		peer := portKeywordPeer(row, src, dst)
+		if !matcher.MatchFields(portKeywordFields(row, src, dst, peer, field)...) {
 			continue
 		}
 		row.SupportedRates, err = model.DecodeSupportedRatesJSON(ratesJSON)
@@ -110,14 +118,9 @@ func (s *DeviceService) iterateProjectInterfacesRegex(ctx context.Context, proje
 			v := length.Float64
 			row.CableLength = &v
 		}
-		if srcInterfaceID != "" {
-			peerHost, peerPort := srcHostname, srcPort
-			row.PeerDeviceID = srcDeviceID
-			if srcInterfaceID == row.ID {
-				peerHost, peerPort = dstHostname, dstPort
-				row.PeerDeviceID = dstDeviceID
-			}
-			row.PeerSummary = peerHost + " (" + peerPort + ")"
+		if peer.interfaceID != "" {
+			row.PeerDeviceID = peer.deviceID
+			row.PeerSummary = peer.hostname + " (" + peer.portName + ")"
 		}
 		if err := visit(row); err != nil {
 			return scanned, err

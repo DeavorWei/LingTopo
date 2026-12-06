@@ -39,6 +39,22 @@ function assertRawKeyword(url: URL) {
 }
 
 describe('regex filter axios serialization', () => {
+  it.each([
+    { scope: 'devices', field: 'hostname' },
+    { scope: 'links', field: 'src_hostname' },
+    { scope: 'oob', field: 'mgmt_ip' }
+  ] as const)('serializes the selected $scope field without changing regex bytes or signal position', async ({ scope, field }) => {
+    const signal = new AbortController().signal
+    await api.filterMatches('project-a', scope, rawRegex, 'regex', signal, field)
+    assertRawKeyword(sentURL())
+    expect(sentURL().searchParams.get('keyword_field')).toBe(field)
+    expect(sentURL().searchParams.getAll('keyword_field')).toHaveLength(1)
+    expect(captured.signal).toBe(signal)
+    expect(sentURL().searchParams.has('signal')).toBe(false)
+    await api.filterMatches('project-a', scope, rawRegex, 'regex', signal, 'all')
+    expect(sentURL().searchParams.has('keyword_field')).toBe(false)
+  })
+
   it.each(['devices', 'links', 'oob'] as const)('preserves raw regex bytes for %s filter matches', async (scope) => {
     const result = await api.filterMatches('project-a', scope, rawRegex, 'regex')
     const url = sentURL()
@@ -68,12 +84,13 @@ describe('regex filter axios serialization', () => {
     const signal = new AbortController().signal
     const tags = ['研发,办公', '主干/核心 & 一网']
     await api.listProjectInterfaces('project-a', {
-      keyword: rawRegex, keyword_mode: 'regex', tags, tag_mode: 'all',
+      keyword: rawRegex, keyword_mode: 'regex', keyword_field: 'peer_hostname', tags, tag_mode: 'all',
       device_id: '设备+1', room: 'A & B # 机房', occupied: 'free', page: 2, page_size: 50
     }, signal)
     const url = sentURL()
 
     expect(url.pathname).toBe('/api/v1/projects/project-a/interfaces')
+    expect(url.searchParams.get('keyword_field')).toBe('peer_hostname')
     assertRawKeyword(url)
     expect(JSON.parse(url.searchParams.get('tags') || 'null')).toEqual(tags)
     expect(url.searchParams.get('tag_mode')).toBe('all')
@@ -145,14 +162,18 @@ describe('regex filter axios serialization', () => {
     expect(feLogger.error).not.toHaveBeenCalled()
   })
 
-  it.each(['devices', 'ports', 'links', 'oob'])('serializes the exact regex and keyword_mode in %s exports', async (tab) => {
+  it.each([
+    { tab: 'devices', field: 'cabinet' }, { tab: 'ports', field: 'peer_port_name' },
+    { tab: 'links', field: 'dst_room' }, { tab: 'oob', field: 'mgmt_ip' }
+  ] as const)('serializes the exact regex, mode and selected field in $tab exports', async ({ tab, field }) => {
     const createElement = vi.spyOn(document, 'createElement')
     await expect(api.exportTableXLSX('project-a', tab, {
-      keyword: rawRegex, keyword_mode: 'regex', tags: ['研发,办公', '主干/核心'], tag_mode: 'exclude'
+      keyword: rawRegex, keyword_mode: 'regex', keyword_field: field, tags: ['研发,办公', '主干/核心'], tag_mode: 'exclude'
     })).rejects.toMatchObject({ ...exportFailure, status: 200 })
     const url = sentURL()
     expect(url.pathname).toBe('/api/v1/projects/project-a/export/table')
     expect(url.searchParams.get('tab')).toBe(tab)
+    expect(url.searchParams.get('keyword_field')).toBe(field)
     assertRawKeyword(url)
     expect(JSON.parse(url.searchParams.get('tags') || 'null')).toEqual(['研发,办公', '主干/核心'])
     expect(url.searchParams.get('tag_mode')).toBe('exclude')

@@ -40,14 +40,15 @@
     <div v-if="selectedRowKeys.length === 0" class="ledger-row2">
       <div class="filter-controls">
         <div class="keyword-filter-group">
+          <KeywordFieldSelect v-model:value="keywordField" scope="devices" />
           <n-input
             ref="searchInputRef"
             v-model:value="filters.keyword"
             size="small" clearable
-            :placeholder="regexEnabled ? '输入正则表达式，如 ^SW- 或 业务网|管理网' : '搜索主机名 / IP / 型号 / 标签 / SN (Ctrl+F)...'"
+            :placeholder="keywordPlaceholder('devices', keywordField, regexEnabled)"
             :status="keywordError ? 'error' : undefined"
             :aria-invalid="!!keywordError" aria-describedby="device-keyword-status"
-            style="width: 245px"
+            class="keyword-input"
             @compositionstart="onCompositionStart" @compositionend="onCompositionEnd"
             @keydown.enter="onEnter"
           >
@@ -111,7 +112,7 @@
     </div>
 
     <div v-if="keywordBlocked" id="device-keyword-status" class="keyword-status" :class="{ error: keywordError }" role="status" aria-live="polite">
-      {{ keywordError ? keywordError + '；表达式未生效，当前显示上次有效结果' : '筛选中，当前结果尚未更新' }}
+      {{ keywordError ? keywordError + '；本次筛选未生效，当前显示上次有效结果' : '筛选中，当前结果尚未更新' }}
       <n-button v-if="keywordError" size="tiny" text type="primary" @click="submitKeyword">重试</n-button>
     </div>
 
@@ -463,6 +464,8 @@ import DeviceTagInput from '@/components/common/DeviceTagInput.vue'
 import DeviceTagFilter from '@/components/common/DeviceTagFilter.vue'
 import ProjectTagManager from '@/components/common/ProjectTagManager.vue'
 import RegexFilterButton from '@/components/common/RegexFilterButton.vue'
+import KeywordFieldSelect from '@/components/common/KeywordFieldSelect.vue'
+import { keywordPlaceholder, matchesKeywordText, type DeviceKeywordField } from '@/utils/keyword_fields'
 import { useRegexMatches } from '@/composables/useRegexMatches'
 import type {
   AllocateMgmtIPItem,
@@ -532,11 +535,12 @@ const filters = reactive({
 })
 
 const regexEnabled = ref(false)
+const keywordField = ref<DeviceKeywordField>('all')
 const {
   matchedIds, appliedQuery, blocked: keywordBlocked, error: keywordError,
   submit: submitKeyword, reset: resetKeyword, onCompositionStart, onCompositionEnd, onEnter
 } = useRegexMatches({
-  scope: 'devices', keyword: toRef(filters, 'keyword'), enabled: regexEnabled,
+  scope: 'devices', keyword: toRef(filters, 'keyword'), enabled: regexEnabled, keywordField,
   active: () => store.activeView === 'devices',
   projectId: () => store.currentProject?.id, projectEpoch: () => store.projectEpoch,
   resources: () => store.devices.map((d) => [d.id, d.hostname, d.model, d.mgmt_ip, d.serial_no,
@@ -614,7 +618,7 @@ const cabinetOptions = computed(() => store.uniqueCabinets.map((c) => ({ label: 
 const hasMoreFilters = computed(() => Boolean(filters.tier || filters.cabinet || filters.status))
 const hasAnyFilter = computed(
   () =>
-    regexEnabled.value || kpiFilter.value !== 'all' ||
+    regexEnabled.value || keywordField.value !== 'all' || kpiFilter.value !== 'all' ||
     Boolean(
       filters.keyword.trim() ||
         filters.region ||
@@ -644,7 +648,6 @@ function resetFilters() {
 
 const filteredDevices = computed(() => {
   const query = appliedQuery.value
-  const kw = query.keyword.trim().toLowerCase()
   return store.devices.filter((d) => {
     if (kpiFilter.value === 'new' && d.status !== 'new') return false
     if (kpiFilter.value === 'reused_relocated' && d.status !== 'reused' && d.status !== 'relocated') return false
@@ -663,19 +666,7 @@ const filteredDevices = computed(() => {
     if (!matchesDeviceTags(d.tags, filters.tags, filters.tagMode)) return false
 
     if (query.keywordMode === 'regex' && query.keyword !== '') return matchedIds.value?.has(d.id) ?? false
-    if (!kw) return true
-    return (
-      d.hostname.toLowerCase().includes(kw) ||
-      d.model.toLowerCase().includes(kw) ||
-      d.mgmt_ip.toLowerCase().includes(kw) ||
-      d.serial_no.toLowerCase().includes(kw) ||
-      d.region.toLowerCase().includes(kw) ||
-      d.room.toLowerCase().includes(kw) ||
-      d.cabinet.toLowerCase().includes(kw) ||
-      d.role.toLowerCase().includes(kw) ||
-      (d.tier || '').toLowerCase().includes(kw) ||
-      (d.tags || []).some((tag) => tag.toLowerCase().includes(kw))
-    )
+    return matchesKeywordText('devices', d, query.keyword, query.keywordField)
   })
 })
 
@@ -705,6 +696,7 @@ function consumeIncomingIntent() {
     const p = intent.deviceFilterPreset
     if (p.keyword !== undefined) {
       regexEnabled.value = false
+      keywordField.value = 'all'
       filters.keyword = p.keyword
     }
     if (p.kpi !== undefined) kpiFilter.value = (p.kpi as KPIKey) || 'all'
@@ -1015,9 +1007,11 @@ async function handleIOCommand(key: string) {
     if (keywordBlocked.value) return
     exporting.value = true
     try {
+      const query = appliedQuery.value
       await api.exportTableXLSX(store.currentProject.id, 'devices', {
-        keyword: (regexEnabled.value ? filters.keyword : filters.keyword.trim()) || undefined,
-        keyword_mode: regexEnabled.value ? 'regex' : undefined,
+        keyword: (query.keywordMode === 'regex' ? query.keyword : query.keyword.trim()) || undefined,
+        keyword_mode: query.keywordMode === 'regex' ? 'regex' : undefined,
+        keyword_field: query.keywordField !== 'all' ? query.keywordField : undefined,
         region: filters.region || undefined,
         room: filters.room || undefined,
         cabinet: filters.cabinet || undefined,
@@ -1596,8 +1590,11 @@ onBeforeUnmount(() => {
 }
 .filter-controls {
   flex-wrap: wrap;
+  flex: 1;
+  min-width: 0;
 }
-.keyword-filter-group { display: inline-flex; align-items: center; gap: 6px; flex-shrink: 0; }
+.keyword-filter-group { display: flex; align-items: center; gap: 6px; flex: 1 1 420px; max-width: 520px; min-width: 0; }
+.keyword-input { flex: 1; min-width: 0; }
 .keyword-status { padding: 4px 12px; color: #b45309; font-size: 12px; display: flex; gap: 8px; align-items: center; }
 .keyword-status.error { color: #d03050; }
 .batch-tags-field {
