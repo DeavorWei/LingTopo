@@ -197,6 +197,11 @@ func MigrateProjectDB(db *sql.DB, dbPath string) error {
 		return err
 	}
 
+	// v8: half-width side-by-side rack mounting slot (full | left | right).
+	if err := addColumnIfMissing(tx, "project_devices", "rack_slot", "TEXT NOT NULL DEFAULT 'full'"); err != nil {
+		return err
+	}
+
 	// Keep the same invariants on normal open, direct migration, import and
 	// recovery paths, including databases already at the current schema version.
 	if err := EnsureProjectDataInvariants(tx); err != nil {

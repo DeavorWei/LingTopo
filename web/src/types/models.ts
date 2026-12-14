@@ -145,6 +145,7 @@ export interface ProjectDevice {
   cabinet: string
   u_start: number | null
   u_height: number
+  rack_slot?: 'full' | 'left' | 'right' | string
   u_range_text: string
   power_w?: number
   weight_kg?: number
@@ -251,6 +252,7 @@ export interface RackDeviceSlot {
   u_start: number
   u_end: number
   u_height: number
+  rack_slot?: 'full' | 'left' | 'right' | string
   power_w?: number
   weight_kg?: number
   mgmt_ip: string
@@ -742,6 +744,7 @@ export interface MoveDeviceRackSlotRequest {
   room: string
   cabinet: string
   u_start: number
+  rack_slot?: 'full' | 'left' | 'right' | string
 }
 
 export interface ProjectSnapshot {
@@ -904,6 +907,7 @@ export interface BatchCreateDeviceItem {
   cabinet: string
   u_start: number | null
   u_height: number
+  rack_slot?: 'full' | 'left' | 'right' | string
   mgmt_ip: string
   serial_no: string
   remark: string
@@ -933,6 +937,7 @@ export interface BatchCreatePreviewRow {
   cabinet: string
   u_start: number | null
   u_height: number
+  rack_slot?: 'full' | 'left' | 'right' | string
   cabinet_total_u: number
   mgmt_ip: string
   conflict: boolean
@@ -960,6 +965,7 @@ export interface BatchUpdateDevicesRequest {
   clear_u_start?: boolean
   clear_u_start_on_move?: boolean
   u_height?: number
+  rack_slot?: 'full' | 'left' | 'right' | string
   power_w?: number
   weight_kg?: number
   canvas_color?: string

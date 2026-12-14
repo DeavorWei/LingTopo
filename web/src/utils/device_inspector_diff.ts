@@ -13,6 +13,7 @@ export interface DeviceInspectorFormModel {
   cabinet: string
   u_start: number | null
   u_height: number
+  rack_slot: 'full' | 'left' | 'right'
   power_w: number
   weight_kg: number
   mgmt_ip: string
@@ -34,6 +35,7 @@ export const INSPECTOR_TRACKED_FIELDS: readonly InspectorTrackedField[] = [
   'cabinet',
   'u_start',
   'u_height',
+  'rack_slot',
   'power_w',
   'weight_kg',
   'mgmt_ip',
@@ -53,6 +55,7 @@ export const INSPECTOR_FIELD_LABELS: Record<InspectorTrackedField, string> = {
   cabinet: '机柜编号',
   u_start: '起始 U 位',
   u_height: '占用 U 高',
+  rack_slot: '安装槽位',
   power_w: '功耗 (W)',
   weight_kg: '重量 (kg)',
   mgmt_ip: '管理 IP',
@@ -73,6 +76,7 @@ export function extractInspectorSnapshot(dev: ProjectDevice): DeviceInspectorFor
     cabinet: (dev.cabinet || '').trim(),
     u_start: dev.u_start ?? null,
     u_height: Number(dev.u_height) || 1,
+    rack_slot: dev.rack_slot === 'left' || dev.rack_slot === 'right' ? dev.rack_slot : 'full',
     power_w: Number(dev.power_w) || 0,
     weight_kg: Number(dev.weight_kg) || 0,
     mgmt_ip: (dev.mgmt_ip || '').trim(),

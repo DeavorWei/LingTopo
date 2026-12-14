@@ -48,6 +48,7 @@ CREATE TABLE IF NOT EXISTS project_devices (
     cabinet                TEXT NOT NULL DEFAULT '',
     u_start                INTEGER,
     u_height               INTEGER NOT NULL DEFAULT 1,
+    rack_slot              TEXT NOT NULL DEFAULT 'full',
     mgmt_ip                TEXT NOT NULL DEFAULT '',
     chassis_ready          INTEGER NOT NULL DEFAULT 1,
     on_canvas              INTEGER NOT NULL DEFAULT 0,

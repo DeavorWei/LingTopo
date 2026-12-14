@@ -7,6 +7,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"lingtopo/internal/config"
 )
 
 func projectTagMigrationDB(t *testing.T) (*sql.DB, string) {
@@ -37,10 +39,10 @@ func TestProjectV7MigrationBackupAndIdempotency(t *testing.T) {
 		t.Fatalf("migration changed legacy row: %q %q %v", raw, host, err)
 	}
 	version, err := readUserVersion(db)
-	if err != nil || version != 7 {
+	if err != nil || version != config.ProjectSchemaVersion {
 		t.Fatalf("version=%d %v", version, err)
 	}
-	backups, err := filepath.Glob(filepath.Join(filepath.Dir(path), "_migrations", "*v6_to_v7*"))
+	backups, err := filepath.Glob(filepath.Join(filepath.Dir(path), "_migrations", fmt.Sprintf("*v6_to_v%d*", config.ProjectSchemaVersion)))
 	if err != nil || len(backups) != 1 {
 		t.Fatalf("migration backups=%v %v", backups, err)
 	}

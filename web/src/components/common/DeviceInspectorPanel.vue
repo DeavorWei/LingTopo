@@ -175,6 +175,9 @@
                 <n-form-item-gi label="占用 U 高">
                   <n-input-number v-model:value="draft.u_height" :min="1" :max="48" style="width: 100%" />
                 </n-form-item-gi>
+                <n-form-item-gi label="安装槽位" :span="2">
+                  <n-select v-model:value="draft.rack_slot" :options="rackSlotOptions" />
+                </n-form-item-gi>
                 <n-form-item-gi label="功耗 (W)">
                   <n-input-number v-model:value="draft.power_w" :min="0" :max="50000" style="width: 100%" />
                 </n-form-item-gi>
@@ -474,6 +477,7 @@ const baseSnap = ref<DeviceInspectorFormModel>(
     cabinet: '',
     u_start: null,
     u_height: 1,
+    rack_slot: 'full',
     u_range_text: '',
     power_w: 0,
     weight_kg: 0,
@@ -496,6 +500,11 @@ const baseSnap = ref<DeviceInspectorFormModel>(
   })
 )
 const draft = reactive<DeviceInspectorFormModel>(cloneInspectorSnapshot(baseSnap.value))
+const rackSlotOptions = [
+  { label: '整槽 (full)', value: 'full' },
+  { label: '左半槽 (left)', value: 'left' },
+  { label: '右半槽 (right)', value: 'right' }
+]
 const conflictFields = ref<InspectorTrackedField[]>([])
 let inspectorSession = 0
 let inspectorDisposed = false
@@ -741,6 +750,7 @@ async function saveDeviceInfo(): Promise<boolean> {
       cabinet: draft.cabinet.trim(),
       u_start: draft.u_start ?? null,
       u_height: Number(draft.u_height) || 1,
+      rack_slot: draft.rack_slot,
       power_w: Number(draft.power_w) || 0,
       weight_kg: Number(draft.weight_kg) || 0,
       mgmt_ip: draft.mgmt_ip.trim(),

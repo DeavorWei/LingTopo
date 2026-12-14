@@ -190,7 +190,9 @@
                   @click="selectDeviceFromRack(dv.device_id)"
                 >
                   <span class="mono">{{ dv.hostname }}</span>
-                  <span class="oob-u">U{{ dv.u_start }}-U{{ dv.u_end }}</span>
+                  <span class="oob-u">
+                    U{{ dv.u_start }}-U{{ dv.u_end }}{{ dv.rack_slot === 'left' ? ' (左)' : dv.rack_slot === 'right' ? ' (右)' : '' }}
+                  </span>
                 </div>
               </div>
             </div>
@@ -207,7 +209,7 @@
                   <span v-else>{{ row.u }}~{{ row.u - row.span + 1 }}U</span>
                 </div>
                 <div
-                  v-if="row.device"
+                  v-if="row.mode === 'full' && row.device"
                   class="u-device"
                   :class="[
                     deviceColorClass(row.device),
@@ -224,11 +226,66 @@
                 >
                   <div class="dv-host mono">{{ row.device.hostname }}</div>
                 </div>
+                <div v-else-if="row.mode === 'split'" class="u-half-grid">
+                  <div
+                    v-if="row.left"
+                    class="u-device half-width single-u"
+                    :class="[
+                      deviceColorClass(row.left.device),
+                      {
+                        'tag-dimmed': !matchesRackHighlight(row.left.device.device_id),
+                        'half-cont': !row.left.isTop
+                      }
+                    ]"
+                    draggable="true"
+                    :title="`${row.left.device.hostname} (${row.left.device.model}) · 左半槽`"
+                    @dragstart="onMountedDeviceDragStart(row.left.device, cab, $event)"
+                    @dragend="onDeviceDragEnd"
+                    @click="selectDeviceFromRack(row.left.device.device_id)"
+                  >
+                    <div v-if="row.left.isTop" class="dv-host mono">{{ row.left.device.hostname }}</div>
+                  </div>
+                  <div
+                    v-else
+                    class="u-free half-slot"
+                    :class="{ 'drop-hover': dropHoverKey === `${cab.id}:${row.u}:left` }"
+                    @dragover.prevent="onFreeDragOver(cab.id, row.u, 'left')"
+                    @dragleave="dropHoverKey = ''"
+                    @drop.prevent="onFreeDrop(cab, row.u, 'left')"
+                  ></div>
+
+                  <div
+                    v-if="row.right"
+                    class="u-device half-width single-u"
+                    :class="[
+                      deviceColorClass(row.right.device),
+                      {
+                        'tag-dimmed': !matchesRackHighlight(row.right.device.device_id),
+                        'half-cont': !row.right.isTop
+                      }
+                    ]"
+                    draggable="true"
+                    :title="`${row.right.device.hostname} (${row.right.device.model}) · 右半槽`"
+                    @dragstart="onMountedDeviceDragStart(row.right.device, cab, $event)"
+                    @dragend="onDeviceDragEnd"
+                    @click="selectDeviceFromRack(row.right.device.device_id)"
+                  >
+                    <div v-if="row.right.isTop" class="dv-host mono">{{ row.right.device.hostname }}</div>
+                  </div>
+                  <div
+                    v-else
+                    class="u-free half-slot"
+                    :class="{ 'drop-hover': dropHoverKey === `${cab.id}:${row.u}:right` }"
+                    @dragover.prevent="onFreeDragOver(cab.id, row.u, 'right')"
+                    @dragleave="dropHoverKey = ''"
+                    @drop.prevent="onFreeDrop(cab, row.u, 'right')"
+                  ></div>
+                </div>
                 <div
                   v-else
                   class="u-free"
-                  :class="{ 'drop-hover': dropHoverKey === `${cab.id}:${row.u}` }"
-                  @dragover.prevent="onFreeDragOver(cab.id, row.u)"
+                  :class="{ 'drop-hover': dropHoverKey === `${cab.id}:${row.u}:full` }"
+                  @dragover.prevent="onFreeDragOver(cab.id, row.u, 'full')"
                   @dragleave="dropHoverKey = ''"
                   @drop.prevent="onFreeDrop(cab, row.u)"
                 ></div>
@@ -481,31 +538,56 @@ function getOutOfBoundsDevices(cab: ProjectCabinet): RackDeviceSlot[] {
   return cab.devices.filter((dv) => dv.u_start < 1 || dv.u_start > cab.total_u || dv.u_end > cab.total_u)
 }
 
+type RackSlotSide = 'full' | 'left' | 'right'
+interface HalfSlotEntry {
+  device: RackDeviceSlot
+  isTop: boolean
+}
 interface RenderedRow {
   u: number
   span: number
+  mode: 'full' | 'split' | 'empty'
   device: RackDeviceSlot | null
+  left?: HalfSlotEntry | null
+  right?: HalfSlotEntry | null
+}
+
+function normRackSlot(raw?: string): RackSlotSide {
+  return raw === 'left' || raw === 'right' ? raw : 'full'
 }
 
 function buildRackRows(cab: ProjectCabinet): RenderedRow[] {
-  const topMap = new Map<number, RackDeviceSlot>()
-  const covered = new Set<number>()
+  const fullAtU = new Map<number, RackDeviceSlot>()
+  const leftAtU = new Map<number, RackDeviceSlot>()
+  const rightAtU = new Map<number, RackDeviceSlot>()
+  const splitOrConflictU = new Set<number>()
 
   for (const dv of cab.devices) {
     const top = Math.min(dv.u_end, cab.total_u)
     const bot = Math.max(dv.u_start, 1)
     if (top < bot) continue
-    let overlap = false
+    const slot = normRackSlot(dv.rack_slot)
     for (let u = bot; u <= top; u++) {
-      if (covered.has(u)) overlap = true
-    }
-    if (!overlap) {
-      topMap.set(top, dv)
-      for (let u = bot; u <= top; u++) covered.add(u)
-    } else {
-      for (let u = bot; u <= top; u++) {
-        if (!topMap.has(u)) {
-          topMap.set(u, { ...dv, u_start: u, u_end: u, u_height: 1, has_conflict: true })
+      if (slot === 'left') {
+        splitOrConflictU.add(u)
+        if (leftAtU.has(u) || fullAtU.has(u)) {
+          leftAtU.set(u, { ...dv, u_start: u, u_end: u, u_height: 1, has_conflict: true })
+        } else {
+          leftAtU.set(u, dv)
+        }
+      } else if (slot === 'right') {
+        splitOrConflictU.add(u)
+        if (rightAtU.has(u) || fullAtU.has(u)) {
+          rightAtU.set(u, { ...dv, u_start: u, u_end: u, u_height: 1, has_conflict: true })
+        } else {
+          rightAtU.set(u, dv)
+        }
+      } else {
+        if (fullAtU.has(u) || leftAtU.has(u) || rightAtU.has(u)) {
+          splitOrConflictU.add(u)
+          fullAtU.set(u, { ...dv, u_start: u, u_end: u, u_height: 1, has_conflict: true })
+        } else {
+          fullAtU.set(u, dv)
         }
       }
     }
@@ -514,15 +596,52 @@ function buildRackRows(cab: ProjectCabinet): RenderedRow[] {
   const out: RenderedRow[] = []
   let u = cab.total_u
   while (u >= 1) {
-    const dv = topMap.get(u)
-    if (dv) {
-      const span = Math.max(1, Math.min(u, dv.u_end) - Math.max(1, dv.u_start) + 1)
-      out.push({ u, span, device: dv })
-      u -= span
-    } else {
-      out.push({ u, span: 1, device: null })
+    if (leftAtU.has(u) || rightAtU.has(u)) {
+      const lDv = leftAtU.get(u) || null
+      const rDv = rightAtU.get(u) || null
+      out.push({
+        u,
+        span: 1,
+        mode: 'split',
+        device: null,
+        left: lDv ? { device: lDv, isTop: Math.min(lDv.u_end, cab.total_u) === u || lDv.has_conflict } : null,
+        right: rDv ? { device: rDv, isTop: Math.min(rDv.u_end, cab.total_u) === u || rDv.has_conflict } : null
+      })
       u -= 1
+      continue
     }
+
+    const fDv = fullAtU.get(u)
+    if (fDv) {
+      const top = Math.min(fDv.u_end, cab.total_u)
+      const bot = Math.max(fDv.u_start, 1)
+      let cleanSpan = !splitOrConflictU.has(u) && u === top
+      if (cleanSpan) {
+        for (let k = bot; k <= top; k++) {
+          if (splitOrConflictU.has(k) || fullAtU.get(k)?.device_id !== fDv.device_id) {
+            cleanSpan = false
+            break
+          }
+        }
+      }
+      if (cleanSpan) {
+        const span = Math.max(1, top - bot + 1)
+        out.push({ u, span, mode: 'full', device: fDv })
+        u -= span
+      } else {
+        out.push({
+          u,
+          span: 1,
+          mode: 'full',
+          device: { ...fDv, u_start: u, u_end: u, u_height: 1, has_conflict: true }
+        })
+        u -= 1
+      }
+      continue
+    }
+
+    out.push({ u, span: 1, mode: 'empty', device: null })
+    u -= 1
   }
   return out
 }
@@ -547,7 +666,7 @@ function isWeightOver(cab: ProjectCabinet) {
 
 // ===================== Drag & Drop (Mount / Re-slot / L1 Unmount) =====================
 const draggingDeviceId = ref<string | null>(null)
-const draggingFromCab = ref<{ region: string; room: string; cabinet: string; u_start: number; hostname: string } | null>(null)
+const draggingFromCab = ref<{ region: string; room: string; cabinet: string; u_start: number; rack_slot: RackSlotSide; hostname: string } | null>(null)
 const dropHoverKey = ref('')
 const poolDropHover = ref(false)
 
@@ -567,6 +686,7 @@ function onMountedDeviceDragStart(dv: RackDeviceSlot, cab: ProjectCabinet, ev: D
     room: cab.room,
     cabinet: cab.cabinet,
     u_start: dv.u_start,
+    rack_slot: normRackSlot(dv.rack_slot),
     hostname: dv.hostname
   }
   if (ev.dataTransfer) {
@@ -590,12 +710,12 @@ function onDeviceDragEnd() {
   poolDropHover.value = false
 }
 
-function onFreeDragOver(cabId: string, u: number) {
+function onFreeDragOver(cabId: string, u: number, slot: RackSlotSide = 'full') {
   if (!draggingDeviceId.value) return
-  dropHoverKey.value = `${cabId}:${u}`
+  dropHoverKey.value = `${cabId}:${u}:${slot}`
 }
 
-async function onFreeDrop(cab: ProjectCabinet, uStart: number) {
+async function onFreeDrop(cab: ProjectCabinet, uStart: number, targetSlot?: 'left' | 'right') {
   const devId = draggingDeviceId.value
   onDeviceDragEnd()
   const context = store.captureProjectContext()
@@ -605,11 +725,15 @@ async function onFreeDrop(cab: ProjectCabinet, uStart: number) {
       region: cab.region || '',
       room: cab.room,
       cabinet: cab.cabinet,
-      u_start: uStart
+      u_start: uStart,
+      ...(targetSlot ? { rack_slot: targetSlot } : {})
     })
     if (!store.isProjectContextCurrent(context)) return
     await store.reloadProjectAll(context.projectId)
-    if (store.isProjectContextCurrent(context)) message.success(`已上架/调整至 ${cab.room} · ${cab.cabinet} 机柜 U${uStart}`)
+    if (store.isProjectContextCurrent(context)) {
+      const slotText = targetSlot === 'left' ? ' (左半槽)' : targetSlot === 'right' ? ' (右半槽)' : ''
+      message.success(`已上架/调整至 ${cab.room} · ${cab.cabinet} 机柜 U${uStart}${slotText}`)
+    }
   } catch (e: any) {
     if (store.isProjectContextCurrent(context)) message.error(e.message)
   }
@@ -657,7 +781,8 @@ async function onDropToPool() {
                   region: prevLoc.region,
                   room: prevLoc.room,
                   cabinet: prevLoc.cabinet,
-                  u_start: prevLoc.u_start
+                  u_start: prevLoc.u_start,
+                  rack_slot: prevLoc.rack_slot
                 })
                 if (!store.isProjectContextCurrent(context)) return
                 await store.reloadProjectAll(pid)
@@ -1313,6 +1438,28 @@ watch(() => [store.activeView, store.pendingIntent] as const, () => applyIntentN
   flex: 1;
   background: #fafafa;
   transition: background 0.12s;
+}
+.u-half-grid {
+  flex: 1;
+  min-width: 0;
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 2px;
+  background: #e2e8f0;
+}
+.u-device.half-width {
+  padding: 2px 5px;
+  min-width: 0;
+}
+.u-device.half-width.half-cont {
+  border-top: none;
+  opacity: 0.92;
+}
+.u-device.half-width .dv-host {
+  font-size: 10.5px;
+}
+.u-free.half-slot {
+  min-width: 0;
 }
 .u-free.drop-hover {
   background: #dbeafe;

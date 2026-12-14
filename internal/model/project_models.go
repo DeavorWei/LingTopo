@@ -68,6 +68,7 @@ type RackDeviceSlot struct {
 	UStart      int     `json:"u_start"`
 	UEnd        int     `json:"u_end"`
 	UHeight     int     `json:"u_height"`
+	RackSlot    string  `json:"rack_slot"`
 	PowerW      float64 `json:"power_w"`
 	WeightKg    float64 `json:"weight_kg"`
 	MgmtIP      string  `json:"mgmt_ip"`
@@ -104,6 +105,7 @@ type ProjectDevice struct {
 	Cabinet              string              `json:"cabinet"`
 	UStart               *int                `json:"u_start"`
 	UHeight              int                 `json:"u_height"`
+	RackSlot             string              `json:"rack_slot"`
 	URangeText           string              `json:"u_range_text"`
 	PowerW               float64             `json:"power_w"`
 	WeightKg             float64             `json:"weight_kg"`
@@ -746,6 +748,7 @@ type BatchCreateDeviceItem struct {
 	Cabinet  string   `json:"cabinet"`
 	UStart   *int     `json:"u_start"`
 	UHeight  int      `json:"u_height"`
+	RackSlot string   `json:"rack_slot"`
 	MgmtIP   string   `json:"mgmt_ip"`
 	SerialNo string   `json:"serial_no"`
 	Remark   string   `json:"remark"`
@@ -779,6 +782,7 @@ type BatchCreatePreviewRow struct {
 	Cabinet       string   `json:"cabinet"`
 	UStart        *int     `json:"u_start"`
 	UHeight       int      `json:"u_height"`
+	RackSlot      string   `json:"rack_slot"`
 	CabinetTotalU int      `json:"cabinet_total_u"`
 	MgmtIP        string   `json:"mgmt_ip"`
 	Conflict      bool     `json:"conflict"`
@@ -808,6 +812,7 @@ type BatchUpdateDevicesRequest struct {
 	ClearUStart       bool     `json:"clear_u_start"`
 	ClearUStartOnMove bool     `json:"clear_u_start_on_move"`
 	UHeight           *int     `json:"u_height"`
+	RackSlot          *string  `json:"rack_slot"`
 	PowerW            *float64 `json:"power_w"`
 	WeightKg          *float64 `json:"weight_kg"`
 	CanvasColor       *string  `json:"canvas_color"`
@@ -993,10 +998,11 @@ type ChangeTemplateResult struct {
 
 // MoveDeviceRackSlotRequest moves a placed device's physical U-slot and/or rack during E1 drag-and-drop.
 type MoveDeviceRackSlotRequest struct {
-	Region  string `json:"region"`
-	Room    string `json:"room"`
-	Cabinet string `json:"cabinet"`
-	UStart  int    `json:"u_start"`
+	Region   string `json:"region"`
+	Room     string `json:"room"`
+	Cabinet  string `json:"cabinet"`
+	UStart   int    `json:"u_start"`
+	RackSlot string `json:"rack_slot"`
 }
 
 // ExportHistoryItem records a generated deliverable archive in exports/history/ (A10).

@@ -476,16 +476,36 @@ func BuildRackElevationSVG(proj *model.ProjectRegistry, tb *model.TitleBlockConf
 					dh = 8
 				}
 				bg, fg := fillForCat(dv)
-				fmt.Fprintf(&b, `<rect x="%d" y="%d" width="%d" height="%d" fill="%s" stroke="#475569" stroke-width="0.8" rx="2"/>`, slotX, dy, slotW, dh, bg)
+				drawX := slotX
+				drawW := slotW
+				maxRunes := 26
+				fontSize := "9"
+				switch model.NormalizeRackSlot(dv.RackSlot) {
+				case model.RackSlotLeft:
+					drawW = (slotW - 2) / 2
+					maxRunes = 13
+					fontSize = "7.5"
+				case model.RackSlotRight:
+					halfW := (slotW - 2) / 2
+					drawX = slotX + halfW + 2
+					drawW = slotW - halfW - 2
+					maxRunes = 13
+					fontSize = "7.5"
+				}
+				stroke := "#475569"
+				if dv.HasConflict {
+					stroke = "#dc2626"
+				}
+				fmt.Fprintf(&b, `<rect x="%d" y="%d" width="%d" height="%d" fill="%s" stroke="%s" stroke-width="0.8" rx="2"/>`, drawX, dy, drawW, dh, bg, stroke)
 				lbl := dv.Hostname
-				if dv.UHeight >= 2 {
+				if dv.UHeight >= 2 && model.NormalizeRackSlot(dv.RackSlot) == model.RackSlotFull {
 					lbl = fmt.Sprintf("%s [%s]", dv.Hostname, dv.Model)
 				}
-				if len([]rune(lbl)) > 26 {
+				if len([]rune(lbl)) > maxRunes {
 					runes := []rune(lbl)
-					lbl = string(runes[:25]) + "…"
+					lbl = string(runes[:maxRunes-1]) + "…"
 				}
-				fmt.Fprintf(&b, `<text x="%d" y="%d" font-size="9" font-weight="600" fill="%s">%s</text>`, slotX+5, dy+dh/2+3, fg, html.EscapeString(lbl))
+				fmt.Fprintf(&b, `<text x="%d" y="%d" font-size="%s" font-weight="600" fill="%s">%s</text>`, drawX+4, dy+dh/2+3, fontSize, fg, html.EscapeString(lbl))
 			}
 
 			fy := gridTop + bodyH

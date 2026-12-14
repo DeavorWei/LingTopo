@@ -91,6 +91,7 @@ type CreateDeviceRequest struct {
 	Cabinet     string   `json:"cabinet"`
 	UStart      *int     `json:"u_start"`
 	UHeight     int      `json:"u_height"`
+	RackSlot    string   `json:"rack_slot"`
 	PowerW      *float64 `json:"power_w,omitempty"`
 	WeightKg    *float64 `json:"weight_kg,omitempty"`
 	MgmtIP      string   `json:"mgmt_ip"`
@@ -138,6 +139,7 @@ type UpdateDeviceRequest struct {
 	Cabinet     string   `json:"cabinet"`
 	UStart      *int     `json:"u_start"`
 	UHeight     int      `json:"u_height"`
+	RackSlot    string   `json:"rack_slot"`
 	PowerW      *float64 `json:"power_w,omitempty"`
 	WeightKg    *float64 `json:"weight_kg,omitempty"`
 	MgmtIP      string   `json:"mgmt_ip"`
@@ -231,13 +233,13 @@ func (s *DeviceService) ListDevicesContext(ctx context.Context, projectID string
 
 	rows, err := pdb.QueryContext(ctx, `
 		SELECT d.id, d.hostname, d.template_id, d.template_snapshot_json, d.vendor, d.category,
-		       d.form_factor, d.model, d.role, d.tier, d.status, d.serial_no, d.region, d.room, d.cabinet, d.u_start, d.u_height,
+		       d.form_factor, d.model, d.role, d.tier, d.status, d.serial_no, d.region, d.room, d.cabinet, d.u_start, d.u_height, d.rack_slot,
 		       d.power_w, d.weight_kg, d.mgmt_ip, d.chassis_ready, d.on_canvas, d.canvas_x, d.canvas_y, d.canvas_color, d.remark,
 		       d.tags_json, d.created_at, d.updated_at,
 		       (SELECT COUNT(*) FROM device_interfaces i WHERE i.device_id = d.id) AS total_ports,
 		       (SELECT COUNT(*) FROM device_interfaces i WHERE i.device_id = d.id AND i.occupied_link_id IS NOT NULL) AS used_ports
 		FROM project_devices d
-		ORDER BY d.region ASC, d.room ASC, d.cabinet ASC, COALESCE(d.u_start, 999) DESC, d.hostname ASC
+		ORDER BY d.region ASC, d.room ASC, d.cabinet ASC, COALESCE(d.u_start, 999) DESC, d.rack_slot ASC, d.hostname ASC
 	`)
 	if err != nil {
 		return nil, err
@@ -256,12 +258,13 @@ func (s *DeviceService) ListDevicesContext(ctx context.Context, projectID string
 		var chassisReady, onCanvas int
 		if err := rows.Scan(
 			&d.ID, &d.Hostname, &d.TemplateID, &d.TemplateSnapshotJSON, &d.Vendor, &d.Category,
-			&d.FormFactor, &d.Model, &d.Role, &d.Tier, &d.Status, &d.SerialNo, &d.Region, &d.Room, &d.Cabinet, &uStart, &d.UHeight,
+			&d.FormFactor, &d.Model, &d.Role, &d.Tier, &d.Status, &d.SerialNo, &d.Region, &d.Room, &d.Cabinet, &uStart, &d.UHeight, &d.RackSlot,
 			&d.PowerW, &d.WeightKg, &d.MgmtIP, &chassisReady, &onCanvas, &d.CanvasX, &d.CanvasY, &d.CanvasColor, &d.Remark,
 			&tagsJSON, &d.CreatedAt, &d.UpdatedAt, &d.TotalPorts, &d.UsedPorts,
 		); err != nil {
 			return nil, err
 		}
+		d.RackSlot = model.NormalizeRackSlot(d.RackSlot)
 		d.Tags, err = model.DecodeDeviceTagsJSON(tagsJSON)
 		if err != nil {
 			return nil, fmt.Errorf("设备 [%s] tags_json 无效: %w", d.ID, err)
@@ -273,7 +276,7 @@ func (s *DeviceService) ListDevicesContext(ctx context.Context, projectID string
 			v := int(uStart.Int64)
 			d.UStart = &v
 		}
-		d.URangeText = model.FormatURange(d.UStart, d.UHeight)
+		d.URangeText = model.FormatURangeWithSlot(d.UStart, d.UHeight, d.RackSlot)
 		d.ChassisReady = chassisReady == 1
 		d.OnCanvas = onCanvas == 1
 		d.ChassisCards = []model.DeviceChassisCard{}
@@ -396,7 +399,12 @@ func (s *DeviceService) CreateDevice(projectID string, req CreateDeviceRequest) 
 		return nil, fmt.Errorf("设备名称 [%s] 在当前项目中已存在", req.Hostname)
 	}
 
-	hasConflict, conflictMsg, err := EnsureCabinetAndValidateUTx(tx, "", req.Region, req.Room, req.Cabinet, req.UStart, uHeight)
+	rackSlot, err := model.ParseRackSlot(req.RackSlot)
+	if err != nil {
+		return nil, err
+	}
+
+	hasConflict, conflictMsg, err := EnsureCabinetAndValidateUTx(tx, "", req.Region, req.Room, req.Cabinet, req.UStart, uHeight, rackSlot)
 	if err != nil {
 		return nil, err
 	}
@@ -434,13 +442,13 @@ func (s *DeviceService) CreateDevice(projectID string, req CreateDeviceRequest) 
 	_, err = tx.Exec(`
 		INSERT INTO project_devices (
 			id, hostname, template_id, template_snapshot_json, vendor, category, form_factor, model,
-			role, tier, status, serial_no, region, room, cabinet, u_start, u_height, power_w, weight_kg, mgmt_ip, chassis_ready, on_canvas,
+			role, tier, status, serial_no, region, room, cabinet, u_start, u_height, rack_slot, power_w, weight_kg, mgmt_ip, chassis_ready, on_canvas,
 			canvas_x, canvas_y, canvas_color, remark, tags_json, created_at, updated_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 	`, devID, req.Hostname, tpl.ID, string(snapBytes), tpl.Vendor, tpl.Category, tpl.FormFactor, tpl.Model,
 		strings.TrimSpace(req.Role), strings.TrimSpace(req.Tier), devStatus, strings.TrimSpace(req.SerialNo),
 		strings.TrimSpace(req.Region), strings.TrimSpace(req.Room), strings.TrimSpace(req.Cabinet),
-		req.UStart, uHeight, powerW, weightKg, mgmtIP, boolToInt(chassisReady), boolToInt(onCanvas),
+		req.UStart, uHeight, rackSlot, powerW, weightKg, mgmtIP, boolToInt(chassisReady), boolToInt(onCanvas),
 		req.CanvasX, req.CanvasY, canvasColor, strings.TrimSpace(req.Remark), tagsJSON, now, now)
 	if err != nil {
 		return nil, fmt.Errorf("写入设备实例失败: %w", err)
@@ -705,10 +713,10 @@ func (s *DeviceService) UpdateDevice(projectID, deviceID string, req UpdateDevic
 	var uStartSQL sql.NullInt64
 	var chassisReady, onCanvas int
 	err = tx.QueryRow(`SELECT hostname, form_factor, chassis_ready, on_canvas, canvas_x, canvas_y, canvas_color,
-		u_start, u_height, status, power_w, weight_kg, role, tier, serial_no, region, room, cabinet, mgmt_ip, remark, tags_json
+		u_start, u_height, rack_slot, status, power_w, weight_kg, role, tier, serial_no, region, room, cabinet, mgmt_ip, remark, tags_json
 		FROM project_devices WHERE id = ?`, deviceID).Scan(
 		&d.Hostname, &d.FormFactor, &chassisReady, &onCanvas, &d.CanvasX, &d.CanvasY, &d.CanvasColor,
-		&uStartSQL, &d.UHeight, &d.Status, &d.PowerW, &d.WeightKg, &d.Role, &d.Tier, &d.SerialNo,
+		&uStartSQL, &d.UHeight, &d.RackSlot, &d.Status, &d.PowerW, &d.WeightKg, &d.Role, &d.Tier, &d.SerialNo,
 		&d.Region, &d.Room, &d.Cabinet, &d.MgmtIP, &d.Remark, &tagsJSON)
 	if err == sql.ErrNoRows {
 		return nil, fmt.Errorf("设备不存在")
@@ -716,6 +724,7 @@ func (s *DeviceService) UpdateDevice(projectID, deviceID string, req UpdateDevic
 	if err != nil {
 		return nil, err
 	}
+	d.RackSlot = model.NormalizeRackSlot(d.RackSlot)
 	if uStartSQL.Valid {
 		v := int(uStartSQL.Int64)
 		d.UStart = &v
@@ -775,6 +784,13 @@ func (s *DeviceService) UpdateDevice(projectID, deviceID string, req UpdateDevic
 	if req.hasField("u_height", req.UHeight != 0) {
 		d.UHeight = req.UHeight
 	}
+	if req.hasField("rack_slot", req.RackSlot != "") {
+		parsedSlot, slotErr := model.ParseRackSlot(req.RackSlot)
+		if slotErr != nil {
+			return nil, slotErr
+		}
+		d.RackSlot = parsedSlot
+	}
 	if d.UHeight < 1 || d.UHeight > 48 {
 		return nil, fmt.Errorf("占用 U 高需在 1 ~ 48U 之间")
 	}
@@ -820,7 +836,7 @@ func (s *DeviceService) UpdateDevice(projectID, deviceID string, req UpdateDevic
 	if d.FormFactor == "chassis" && chassisReady == 0 && d.OnCanvas {
 		return nil, fmt.Errorf("框式交换机 [%s] 尚未配置业务板卡，请先配置板卡后再放入拓扑画布", d.Hostname)
 	}
-	hasConflict, conflictMsg, err := EnsureCabinetAndValidateUTx(tx, deviceID, d.Region, d.Room, d.Cabinet, d.UStart, d.UHeight)
+	hasConflict, conflictMsg, err := EnsureCabinetAndValidateUTx(tx, deviceID, d.Region, d.Room, d.Cabinet, d.UStart, d.UHeight, d.RackSlot)
 	if err != nil {
 		return nil, err
 	}
@@ -830,9 +846,9 @@ func (s *DeviceService) UpdateDevice(projectID, deviceID string, req UpdateDevic
 
 	now := time.Now().Format("2006-01-02 15:04:05")
 	_, err = tx.Exec(`UPDATE project_devices SET
-		hostname=?, role=?, tier=?, status=?, serial_no=?, region=?, room=?, cabinet=?, u_start=?, u_height=?,
+		hostname=?, role=?, tier=?, status=?, serial_no=?, region=?, room=?, cabinet=?, u_start=?, u_height=?, rack_slot=?,
 		power_w=?, weight_kg=?, mgmt_ip=?, on_canvas=?, canvas_x=?, canvas_y=?, canvas_color=?, remark=?, tags_json=?, updated_at=?
-		WHERE id=?`, d.Hostname, d.Role, d.Tier, d.Status, d.SerialNo, d.Region, d.Room, d.Cabinet, d.UStart, d.UHeight,
+		WHERE id=?`, d.Hostname, d.Role, d.Tier, d.Status, d.SerialNo, d.Region, d.Room, d.Cabinet, d.UStart, d.UHeight, d.RackSlot,
 		d.PowerW, d.WeightKg, d.MgmtIP, boolToInt(d.OnCanvas), d.CanvasX, d.CanvasY, d.CanvasColor, d.Remark, tagsJSON, now, deviceID)
 	if err != nil {
 		return nil, err
@@ -2130,6 +2146,7 @@ func (s *DeviceService) PreviewBatchCreateDevices(projectID string, req model.Ba
 		hostname string
 		start    int
 		end      int
+		rackSlot string
 	}
 
 	cabTotalU := make(map[cabKey]int)
@@ -2152,17 +2169,17 @@ func (s *DeviceService) PreviewBatchCreateDevices(projectID string, req model.Ba
 	existingHosts := make(map[string]bool)
 	occupiedByCab := make(map[cabKey][]occSpan)
 	dRows, err := pdb.Query(`
-		SELECT hostname, COALESCE(NULLIF(TRIM(region), ''), '默认区域'), TRIM(room), TRIM(cabinet), u_start, u_height
+		SELECT hostname, COALESCE(NULLIF(TRIM(region), ''), '默认区域'), TRIM(room), TRIM(cabinet), u_start, u_height, rack_slot
 		FROM project_devices
 	`)
 	if err != nil {
 		return nil, err
 	}
 	for dRows.Next() {
-		var host, reg, rm, cab string
+		var host, reg, rm, cab, rSlot string
 		var uStart sql.NullInt64
 		var uH int
-		if dRows.Scan(&host, &reg, &rm, &cab, &uStart, &uH) == nil {
+		if dRows.Scan(&host, &reg, &rm, &cab, &uStart, &uH, &rSlot) == nil {
 			existingHosts[strings.ToLower(strings.TrimSpace(host))] = true
 			if rm != "" && cab != "" && uStart.Valid && uStart.Int64 > 0 {
 				if uH < 1 {
@@ -2170,7 +2187,7 @@ func (s *DeviceService) PreviewBatchCreateDevices(projectID string, req model.Ba
 				}
 				st := int(uStart.Int64)
 				key := cabKey{reg, rm, cab}
-				occupiedByCab[key] = append(occupiedByCab[key], occSpan{hostname: host, start: st, end: st + uH - 1})
+				occupiedByCab[key] = append(occupiedByCab[key], occSpan{hostname: host, start: st, end: st + uH - 1, rackSlot: model.NormalizeRackSlot(rSlot)})
 			}
 		}
 	}
@@ -2221,6 +2238,12 @@ func (s *DeviceService) PreviewBatchCreateDevices(projectID string, req model.Ba
 			}
 		}
 
+		rackSlot, slotErr := model.ParseRackSlot(it.RackSlot)
+		if slotErr != nil {
+			issues = append(issues, slotErr.Error())
+			rackSlot = model.RackSlotFull
+		}
+
 		if it.UStart != nil && *it.UStart > 0 {
 			st := *it.UStart
 			en := st + uH - 1
@@ -2232,14 +2255,14 @@ func (s *DeviceService) PreviewBatchCreateDevices(projectID string, req model.Ba
 				}
 				var hits []string
 				for _, sp := range occupiedByCab[key] {
-					if st <= sp.end && sp.start <= en {
+					if st <= sp.end && sp.start <= en && model.RackSlotsOverlap(rackSlot, sp.rackSlot) {
 						hits = append(hits, sp.hostname)
 					}
 				}
 				if len(hits) > 0 {
 					issues = append(issues, fmt.Sprintf("与 %s U位冲突", strings.Join(hits, ",")))
 				}
-				occupiedByCab[key] = append(occupiedByCab[key], occSpan{hostname: emptyFallback(host, fmt.Sprintf("#%d", idx+1)), start: st, end: en})
+				occupiedByCab[key] = append(occupiedByCab[key], occSpan{hostname: emptyFallback(host, fmt.Sprintf("#%d", idx+1)), start: st, end: en, rackSlot: rackSlot})
 			}
 		}
 
@@ -2262,6 +2285,7 @@ func (s *DeviceService) PreviewBatchCreateDevices(projectID string, req model.Ba
 			Cabinet:       cab,
 			UStart:        uCopy,
 			UHeight:       uH,
+			RackSlot:      rackSlot,
 			CabinetTotalU: totalU,
 			MgmtIP:        strings.TrimSpace(it.MgmtIP),
 			Conflict:      hasConflict,
@@ -2374,7 +2398,11 @@ func (s *DeviceService) BatchCreateDevices(projectID string, req model.BatchCrea
 		if ipErr != nil {
 			return nil, fmt.Errorf("第 %d 条 [%s] %v", idx+1, host, ipErr)
 		}
-		hasConflict, conflictMsg, cErr := EnsureCabinetAndValidateUTx(tx, "", reg, rm, cab, it.UStart, uHeight)
+		rackSlot, slotErr := model.ParseRackSlot(it.RackSlot)
+		if slotErr != nil {
+			return nil, fmt.Errorf("第 %d 条 [%s] %v", idx+1, host, slotErr)
+		}
+		hasConflict, conflictMsg, cErr := EnsureCabinetAndValidateUTx(tx, "", reg, rm, cab, it.UStart, uHeight, rackSlot)
 		if cErr != nil {
 			return nil, cErr
 		}
@@ -2394,12 +2422,12 @@ func (s *DeviceService) BatchCreateDevices(projectID string, req model.BatchCrea
 		if _, err := tx.Exec(`
 			INSERT INTO project_devices (
 				id, hostname, template_id, template_snapshot_json, vendor, category, form_factor, model,
-				role, tier, status, serial_no, region, room, cabinet, u_start, u_height, power_w, weight_kg, mgmt_ip,
+				role, tier, status, serial_no, region, room, cabinet, u_start, u_height, rack_slot, power_w, weight_kg, mgmt_ip,
 				chassis_ready, on_canvas, canvas_x, canvas_y, canvas_color, remark, tags_json, created_at, updated_at
-			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', ?, ?, ?, ?)
+			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', ?, ?, ?, ?)
 		`, devID, host, tpl.ID, string(snapBytes), tpl.Vendor, tpl.Category, tpl.FormFactor, tpl.Model,
 			strings.TrimSpace(req.Role), strings.TrimSpace(req.Tier), devStatus, strings.TrimSpace(it.SerialNo),
-			reg, rm, cab, it.UStart, uHeight, tpl.PowerW, tpl.WeightKg, mgmtIP,
+			reg, rm, cab, it.UStart, uHeight, rackSlot, tpl.PowerW, tpl.WeightKg, mgmtIP,
 			boolToInt(chassisReady), boolToInt(placeOnCanvas), cx, cy, strings.TrimSpace(it.Remark), tagsJSON, now, now); err != nil {
 			return nil, fmt.Errorf("批量创建第 %d 条 [%s] 失败: %w", idx+1, host, err)
 		}
@@ -2479,20 +2507,21 @@ func (s *DeviceService) BatchUpdateDevices(projectID string, req model.BatchUpda
 	updated := 0
 
 	for _, id := range req.DeviceIDs {
-		var hostname, curReg, curRm, curCab, curRole, curTier, curStatus, curColor, tagsJSON string
+		var hostname, curReg, curRm, curCab, curRackSlot, curRole, curTier, curStatus, curColor, tagsJSON string
 		var curUStart sql.NullInt64
 		var curUH int
 		var curPowerW, curWeightKg float64
 		err := tx.QueryRow(`
-			SELECT hostname, region, room, cabinet, u_start, u_height, role, tier, status, power_w, weight_kg, canvas_color, tags_json
+			SELECT hostname, region, room, cabinet, u_start, u_height, rack_slot, role, tier, status, power_w, weight_kg, canvas_color, tags_json
 			FROM project_devices WHERE id = ?
-		`, id).Scan(&hostname, &curReg, &curRm, &curCab, &curUStart, &curUH, &curRole, &curTier, &curStatus, &curPowerW, &curWeightKg, &curColor, &tagsJSON)
+		`, id).Scan(&hostname, &curReg, &curRm, &curCab, &curUStart, &curUH, &curRackSlot, &curRole, &curTier, &curStatus, &curPowerW, &curWeightKg, &curColor, &tagsJSON)
 		if err == sql.ErrNoRows {
 			continue
 		}
 		if err != nil {
 			return nil, err
 		}
+		curRackSlot = model.NormalizeRackSlot(curRackSlot)
 		currentTags, err := model.DecodeDeviceTagsJSON(tagsJSON)
 		if err != nil {
 			return nil, fmt.Errorf("设备 [%s] 标签无效: %w", hostname, err)
@@ -2534,6 +2563,15 @@ func (s *DeviceService) BatchUpdateDevices(projectID string, req model.BatchUpda
 		if curUH < 1 {
 			curUH = 1
 		}
+		slotChanged := false
+		if req.RackSlot != nil {
+			parsedSlot, slotErr := model.ParseRackSlot(*req.RackSlot)
+			if slotErr != nil {
+				return nil, fmt.Errorf("设备 [%s] %v", hostname, slotErr)
+			}
+			slotChanged = parsedSlot != curRackSlot
+			curRackSlot = parsedSlot
+		}
 		if req.PowerW != nil {
 			curPowerW = *req.PowerW
 		}
@@ -2552,13 +2590,15 @@ func (s *DeviceService) BatchUpdateDevices(projectID string, req model.BatchUpda
 		if req.ClearRack {
 			curCab = ""
 			finalUStart = nil
+			curRackSlot = model.RackSlotFull
 		} else if req.ClearUStart {
 			finalUStart = nil
+			curRackSlot = model.RackSlotFull
 		}
 
 		if curRm != "" && curCab != "" {
-			if (locChanged || req.UHeight != nil) && finalUStart != nil {
-				hasConflict, conflictMsg, uErr := EnsureCabinetAndValidateUTx(tx, id, curReg, curRm, curCab, finalUStart, curUH)
+			if (locChanged || req.UHeight != nil || slotChanged) && finalUStart != nil {
+				hasConflict, conflictMsg, uErr := EnsureCabinetAndValidateUTx(tx, id, curReg, curRm, curCab, finalUStart, curUH, curRackSlot)
 				if uErr != nil {
 					return nil, uErr
 				}
@@ -2584,9 +2624,9 @@ func (s *DeviceService) BatchUpdateDevices(projectID string, req model.BatchUpda
 
 		if _, err := tx.Exec(`
 			UPDATE project_devices
-			SET region=?, room=?, cabinet=?, u_start=?, u_height=?, role=?, tier=?, status=?, power_w=?, weight_kg=?, canvas_color=?, tags_json=?, updated_at=?
+			SET region=?, room=?, cabinet=?, u_start=?, u_height=?, rack_slot=?, role=?, tier=?, status=?, power_w=?, weight_kg=?, canvas_color=?, tags_json=?, updated_at=?
 			WHERE id=?
-		`, curReg, curRm, curCab, finalUStart, curUH, curRole, curTier, curStatus, curPowerW, curWeightKg, curColor, tagsJSON, now, id); err != nil {
+		`, curReg, curRm, curCab, finalUStart, curUH, curRackSlot, curRole, curTier, curStatus, curPowerW, curWeightKg, curColor, tagsJSON, now, id); err != nil {
 			return nil, err
 		}
 		updated++
@@ -2950,14 +2990,14 @@ func (s *DeviceService) ChangeDeviceTemplate(projectID, deviceID string, req mod
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	var hostname, region, room, cabinet string
+	var hostname, region, room, cabinet, rackSlot string
 	var uStartSQL sql.NullInt64
 	var oldUHeight, curOnCanvas int
 	var tagsJSON string
 	err = tx.QueryRow(`
-		SELECT hostname, region, room, cabinet, u_start, u_height, on_canvas, tags_json
+		SELECT hostname, region, room, cabinet, u_start, u_height, rack_slot, on_canvas, tags_json
 		FROM project_devices WHERE id = ?
-	`, deviceID).Scan(&hostname, &region, &room, &cabinet, &uStartSQL, &oldUHeight, &curOnCanvas, &tagsJSON)
+	`, deviceID).Scan(&hostname, &region, &room, &cabinet, &uStartSQL, &oldUHeight, &rackSlot, &curOnCanvas, &tagsJSON)
 	if err == sql.ErrNoRows {
 		return nil, fmt.Errorf("设备不存在")
 	}
@@ -3036,7 +3076,7 @@ func (s *DeviceService) ChangeDeviceTemplate(projectID, deviceID string, req mod
 	}
 
 	if finalUHeight != oldUHeight {
-		hasConflict, conflictMsg, cErr := EnsureCabinetAndValidateUTx(tx, deviceID, region, room, cabinet, uStart, finalUHeight)
+		hasConflict, conflictMsg, cErr := EnsureCabinetAndValidateUTx(tx, deviceID, region, room, cabinet, uStart, finalUHeight, rackSlot)
 		if cErr != nil {
 			return nil, cErr
 		}
@@ -3407,10 +3447,10 @@ func (s *DeviceService) MoveDeviceRackSlot(projectID, deviceID string, req model
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	var curRegion, curRoom, curCabinet string
+	var curRegion, curRoom, curCabinet, curRackSlot string
 	var uHeight int
-	err = tx.QueryRow(`SELECT region, room, cabinet, u_height FROM project_devices WHERE id = ?`, deviceID).
-		Scan(&curRegion, &curRoom, &curCabinet, &uHeight)
+	err = tx.QueryRow(`SELECT region, room, cabinet, u_height, rack_slot FROM project_devices WHERE id = ?`, deviceID).
+		Scan(&curRegion, &curRoom, &curCabinet, &uHeight, &curRackSlot)
 	if err == sql.ErrNoRows {
 		return nil, fmt.Errorf("设备不存在")
 	}
@@ -3419,6 +3459,14 @@ func (s *DeviceService) MoveDeviceRackSlot(projectID, deviceID string, req model
 	}
 	if uHeight < 1 {
 		uHeight = 1
+	}
+	targetSlot := model.NormalizeRackSlot(curRackSlot)
+	if strings.TrimSpace(req.RackSlot) != "" {
+		parsedSlot, slotErr := model.ParseRackSlot(req.RackSlot)
+		if slotErr != nil {
+			return nil, slotErr
+		}
+		targetSlot = parsedSlot
 	}
 
 	targetRegion := strings.TrimSpace(req.Region)
@@ -3435,7 +3483,7 @@ func (s *DeviceService) MoveDeviceRackSlot(projectID, deviceID string, req model
 	}
 
 	uStart := req.UStart
-	hasConflict, conflictMsg, err := EnsureCabinetAndValidateUTx(tx, deviceID, targetRegion, targetRoom, targetCab, &uStart, uHeight)
+	hasConflict, conflictMsg, err := EnsureCabinetAndValidateUTx(tx, deviceID, targetRegion, targetRoom, targetCab, &uStart, uHeight, targetSlot)
 	if err != nil {
 		return nil, err
 	}
@@ -3445,8 +3493,8 @@ func (s *DeviceService) MoveDeviceRackSlot(projectID, deviceID string, req model
 
 	now := time.Now().Format("2006-01-02 15:04:05")
 	if _, err := tx.Exec(`
-		UPDATE project_devices SET region = ?, room = ?, cabinet = ?, u_start = ?, updated_at = ? WHERE id = ?
-	`, targetRegion, targetRoom, targetCab, uStart, now, deviceID); err != nil {
+		UPDATE project_devices SET region = ?, room = ?, cabinet = ?, u_start = ?, rack_slot = ?, updated_at = ? WHERE id = ?
+	`, targetRegion, targetRoom, targetCab, uStart, targetSlot, now, deviceID); err != nil {
 		return nil, err
 	}
 

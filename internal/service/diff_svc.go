@@ -112,7 +112,7 @@ func loadSnapshotState(dbPath string) (map[string]diffDeviceSnap, map[string]dif
 	defer tx.Rollback()
 
 	// Probe optional columns so pre-v4 and pre-v7 backups remain readable.
-	hasPW, hasWK, hasTags := false, false, false
+	hasPW, hasWK, hasTags, hasRackSlot := false, false, false, false
 	colRows, err := tx.Query(`PRAGMA table_info(project_devices)`)
 	if err != nil {
 		return nil, nil, err
@@ -128,6 +128,7 @@ func loadSnapshotState(dbPath string) (map[string]diffDeviceSnap, map[string]dif
 		hasPW = hasPW || name == "power_w"
 		hasWK = hasWK || name == "weight_kg"
 		hasTags = hasTags || name == "tags_json"
+		hasRackSlot = hasRackSlot || name == "rack_slot"
 	}
 	if err := colRows.Err(); err != nil {
 		colRows.Close()
@@ -146,7 +147,11 @@ func loadSnapshotState(dbPath string) (map[string]diffDeviceSnap, map[string]dif
 	if hasTags {
 		tagsExpr = "tags_json"
 	}
-	devSQL := `SELECT hostname, model, role, tier, status, region, room, cabinet, u_start, u_height, mgmt_ip, COALESCE(serial_no,''), remark, ` + powerExpr + `, ` + weightExpr + `, ` + tagsExpr + ` FROM project_devices`
+	rackSlotExpr := "'full'"
+	if hasRackSlot {
+		rackSlotExpr = "COALESCE(NULLIF(TRIM(rack_slot), ''), 'full')"
+	}
+	devSQL := `SELECT hostname, model, role, tier, status, region, room, cabinet, u_start, u_height, ` + rackSlotExpr + `, mgmt_ip, COALESCE(serial_no,''), remark, ` + powerExpr + `, ` + weightExpr + `, ` + tagsExpr + ` FROM project_devices`
 	dRows, err := tx.Query(devSQL)
 	if err != nil {
 		return nil, nil, fmt.Errorf("读取快照设备表失败: %w", err)
@@ -159,8 +164,8 @@ func loadSnapshotState(dbPath string) (map[string]diffDeviceSnap, map[string]dif
 		var uStart sql.NullInt64
 		var uH int
 		var pw, wk float64
-		var tagsJSON string
-		if err := dRows.Scan(&d.Hostname, &d.Model, &d.Role, &d.Tier, &d.Status, &d.Region, &d.Room, &d.Cabinet, &uStart, &uH, &d.MgmtIP, &d.SerialNo, &d.Remark, &pw, &wk, &tagsJSON); err != nil {
+		var tagsJSON, rackSlot string
+		if err := dRows.Scan(&d.Hostname, &d.Model, &d.Role, &d.Tier, &d.Status, &d.Region, &d.Room, &d.Cabinet, &uStart, &uH, &rackSlot, &d.MgmtIP, &d.SerialNo, &d.Remark, &pw, &wk, &tagsJSON); err != nil {
 			return nil, nil, err
 		}
 		tags, err := model.DecodeDeviceTagsJSON(tagsJSON)
@@ -181,7 +186,7 @@ func loadSnapshotState(dbPath string) (map[string]diffDeviceSnap, map[string]dif
 			v := int(uStart.Int64)
 			uPtr = &v
 		}
-		d.URange = model.FormatURange(uPtr, uH)
+		d.URange = model.FormatURangeWithSlot(uPtr, uH, rackSlot)
 		d.PowerW = fmt.Sprintf("%.0fW", pw)
 		d.WeightKg = fmt.Sprintf("%.1fkg", wk)
 		devs[d.Hostname] = d

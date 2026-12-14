@@ -49,6 +49,9 @@ func EnsureProjectDataInvariants(tx *sql.Tx) error {
 	if err := ensureProjectDeviceTags(tx); err != nil {
 		return err
 	}
+	if err := ensureProjectDeviceRackSlots(tx); err != nil {
+		return err
+	}
 	if err := repairNormalizedNames(tx, "project_devices", "hostname", "id", "id ASC", "主机名"); err != nil {
 		return err
 	}
@@ -100,6 +103,39 @@ func ensureProjectDeviceTags(tx *sql.Tx) error {
 	}
 	for _, item := range changes {
 		if _, err := tx.Exec("UPDATE project_devices SET tags_json=? WHERE id=?", item.raw, item.id); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func ensureProjectDeviceRackSlots(tx *sql.Tx) error {
+	rows, err := tx.Query("SELECT id, rack_slot FROM project_devices ORDER BY id")
+	if err != nil {
+		return err
+	}
+	type change struct{ id, slot string }
+	var changes []change
+	for rows.Next() {
+		var id, raw string
+		if err := rows.Scan(&id, &raw); err != nil {
+			rows.Close()
+			return err
+		}
+		norm := model.NormalizeRackSlot(raw)
+		if raw != norm {
+			changes = append(changes, change{id, norm})
+		}
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return err
+	}
+	if err := rows.Close(); err != nil {
+		return err
+	}
+	for _, item := range changes {
+		if _, err := tx.Exec("UPDATE project_devices SET rack_slot=? WHERE id=?", item.slot, item.id); err != nil {
 			return err
 		}
 	}

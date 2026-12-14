@@ -251,6 +251,21 @@
               <n-input-number v-model:value="batchAttr.uHeight" :disabled="!batchAttr.applyUHeight" :min="1" :max="48" style="flex: 1" />
             </div>
           </n-form-item-gi>
+          <n-form-item-gi label="安装槽位">
+            <div class="chk-field">
+              <n-checkbox v-model:checked="batchAttr.applyRackSlot" />
+              <n-select
+                v-model:value="batchAttr.rackSlot"
+                :disabled="!batchAttr.applyRackSlot"
+                :options="[
+                  { label: '整槽 (full)', value: 'full' },
+                  { label: '左半槽 (left)', value: 'left' },
+                  { label: '右半槽 (right)', value: 'right' }
+                ]"
+                style="flex: 1"
+              />
+            </div>
+          </n-form-item-gi>
           <n-form-item-gi label="功耗 (W) / 重量 (kg)">
             <div class="chk-field">
               <n-checkbox v-model:checked="batchAttr.applyPower" />
@@ -1146,6 +1161,8 @@ const batchAttr = reactive({
   status: 'new' as DeviceStatus,
   applyUHeight: false,
   uHeight: 1,
+  applyRackSlot: false,
+  rackSlot: 'full' as 'full' | 'left' | 'right',
   applyPower: false,
   powerW: 0,
   applyWeight: false,
@@ -1171,6 +1188,8 @@ function openBatchAttrModal() {
   batchAttr.applyRole = false
   batchAttr.applyStatus = false
   batchAttr.applyUHeight = false
+  batchAttr.applyRackSlot = false
+  batchAttr.rackSlot = 'full'
   batchAttr.applyPower = false
   batchAttr.applyWeight = false
   batchAttr.applyColor = false
@@ -1214,6 +1233,7 @@ async function submitBatchAttr() {
   if (batchAttr.applyRole) payload.role = batchAttr.role || ''
   if (batchAttr.applyStatus) payload.status = batchAttr.status
   if (batchAttr.applyUHeight) payload.u_height = batchAttr.uHeight || 1
+  if (batchAttr.applyRackSlot) payload.rack_slot = batchAttr.rackSlot
   if (batchAttr.applyPower) payload.power_w = batchAttr.powerW || 0
   if (batchAttr.applyWeight) payload.weight_kg = batchAttr.weightKg || 0
   if (batchAttr.applyColor) payload.canvas_color = batchAttr.canvasColor || ''

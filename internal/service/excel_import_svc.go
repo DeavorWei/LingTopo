@@ -363,6 +363,12 @@ func (s *ExcelImportService) importDevicesExcel(projectID string, fileBytes []by
 			cabinet := getCell(row, "机柜")
 			uRaw := getCell(row, "起始U位", "U位", "U位区间", "U位区间(如U40-U41)")
 			uHeightRaw := getCell(row, "占用U高")
+			rackSlotRaw := getCell(row, "安装槽位", "半宽槽位", "槽位", "rack_slot", "slot")
+			rackSlot, slotErr := model.ParseRackSlot(rackSlotRaw)
+			if slotErr != nil {
+				report.RowErrors = append(report.RowErrors, fmt.Sprintf("第 %d 行 [%s]：%v", excelRowNo, hostname, slotErr))
+				return
+			}
 			role := getCell(row, "设备角色")
 			tier := getCell(row, "网络层级", "层级")
 			statusRaw := getCell(row, "设备状态", "状态")
@@ -413,10 +419,10 @@ func (s *ExcelImportService) importDevicesExcel(projectID string, fileBytes []by
 			}
 
 			// Check if hostname already exists in project -> Upsert (preserve coordinates, chassis cards, and links!)
-			var existingID, existingStatus, existingSN, existingTier, existingModel, existingTagsJSON string
+			var existingID, existingStatus, existingSN, existingTier, existingModel, existingTagsJSON, existingRackSlot string
 			var existingHeight int
-			qErr := tx.QueryRow(`SELECT id, u_height, status, serial_no, tier, model, tags_json FROM project_devices WHERE LOWER(hostname) = LOWER(?)`, hostname).
-				Scan(&existingID, &existingHeight, &existingStatus, &existingSN, &existingTier, &existingModel, &existingTagsJSON)
+			qErr := tx.QueryRow(`SELECT id, u_height, rack_slot, status, serial_no, tier, model, tags_json FROM project_devices WHERE LOWER(hostname) = LOWER(?)`, hostname).
+				Scan(&existingID, &existingHeight, &existingRackSlot, &existingStatus, &existingSN, &existingTier, &existingModel, &existingTagsJSON)
 			if qErr != nil && qErr != sql.ErrNoRows {
 				report.RowErrors = append(report.RowErrors, fmt.Sprintf("第 %d 行 [%s] 读取已有设备失败: %v", excelRowNo, hostname, qErr))
 				return
@@ -444,7 +450,11 @@ func (s *ExcelImportService) importDevicesExcel(projectID string, fileBytes []by
 				if finalH <= 0 {
 					finalH = 1
 				}
-				hasUConflict, conflictMsg, uValErr := EnsureCabinetAndValidateUTx(tx, existingID, region, room, cabinet, uStart, finalH)
+				finalSlot := model.NormalizeRackSlot(existingRackSlot)
+				if strings.TrimSpace(rackSlotRaw) != "" {
+					finalSlot = rackSlot
+				}
+				hasUConflict, conflictMsg, uValErr := EnsureCabinetAndValidateUTx(tx, existingID, region, room, cabinet, uStart, finalH, finalSlot)
 				if uValErr != nil {
 					report.RowErrors = append(report.RowErrors, fmt.Sprintf("第 %d 行 [%s] U位/机柜校验异常: %v", excelRowNo, hostname, uValErr))
 					return
@@ -471,10 +481,10 @@ func (s *ExcelImportService) importDevicesExcel(projectID string, fileBytes []by
 				}
 				_, err = tx.Exec(`
 				UPDATE project_devices SET
-					hostname=?, role=?, tier=?, status=?, serial_no=?, region=?, room=?, cabinet=?, u_start=?, u_height=?,
+					hostname=?, role=?, tier=?, status=?, serial_no=?, region=?, room=?, cabinet=?, u_start=?, u_height=?, rack_slot=?,
 					mgmt_ip=?, tags_json=?, remark=?, updated_at=?
 				WHERE id=?
-			`, hostname, role, finalTier, finalStatus, finalSN, region, room, cabinet, uStart, finalH, mgmtIP, string(tagsJSON), remark, now, existingID)
+			`, hostname, role, finalTier, finalStatus, finalSN, region, room, cabinet, uStart, finalH, finalSlot, mgmtIP, string(tagsJSON), remark, now, existingID)
 				if err != nil {
 					report.RowErrors = append(report.RowErrors, fmt.Sprintf("第 %d 行 [%s] 更新失败: %v", excelRowNo, hostname, err))
 					return
@@ -515,7 +525,7 @@ func (s *ExcelImportService) importDevicesExcel(projectID string, fileBytes []by
 			}
 
 			devID := "dev_" + strings.ReplaceAll(uuid.NewString()[:12], "-", "")
-			hasUConflict, conflictMsg, uValErr := EnsureCabinetAndValidateUTx(tx, devID, region, room, cabinet, uStart, finalH)
+			hasUConflict, conflictMsg, uValErr := EnsureCabinetAndValidateUTx(tx, devID, region, room, cabinet, uStart, finalH, rackSlot)
 			if uValErr != nil {
 				report.RowErrors = append(report.RowErrors, fmt.Sprintf("第 %d 行 [%s] U位/机柜校验异常: %v", excelRowNo, hostname, uValErr))
 				return
@@ -555,11 +565,11 @@ func (s *ExcelImportService) importDevicesExcel(projectID string, fileBytes []by
 			_, err = tx.Exec(`
 			INSERT INTO project_devices (
 				id, hostname, template_id, template_snapshot_json, vendor, category, form_factor, model,
-				role, tier, status, serial_no, region, room, cabinet, u_start, u_height, power_w, weight_kg, mgmt_ip, chassis_ready, on_canvas,
+				role, tier, status, serial_no, region, room, cabinet, u_start, u_height, rack_slot, power_w, weight_kg, mgmt_ip, chassis_ready, on_canvas,
 				canvas_x, canvas_y, tags_json, remark, created_at, updated_at
-			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		`, devID, hostname, tpl.ID, string(snapBytes), tpl.Vendor, tpl.Category, tpl.FormFactor, tpl.Model,
-				role, tier, finalNewStatus, serialNo, region, room, cabinet, uStart, finalH, tpl.PowerW, tpl.WeightKg, mgmtIP, boolToInt(chassisReady), boolToInt(onCanvas),
+				role, tier, finalNewStatus, serialNo, region, room, cabinet, uStart, finalH, rackSlot, tpl.PowerW, tpl.WeightKg, mgmtIP, boolToInt(chassisReady), boolToInt(onCanvas),
 				cx, cy, string(tagsJSON), remark, now, now)
 			if err != nil {
 				report.RowErrors = append(report.RowErrors, fmt.Sprintf("第 %d 行 [%s] 入库失败: %v", excelRowNo, hostname, err))

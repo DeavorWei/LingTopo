@@ -265,6 +265,7 @@ export const api = {
       cabinet?: string
       u_start?: number | null
       u_height?: number
+      rack_slot?: 'full' | 'left' | 'right' | string
       power_w?: number
       weight_kg?: number
       mgmt_ip?: string
@@ -290,6 +291,7 @@ export const api = {
       cabinet?: string
       u_start?: number | null
       u_height?: number
+      rack_slot?: 'full' | 'left' | 'right' | string
       power_w?: number
       weight_kg?: number
       mgmt_ip?: string

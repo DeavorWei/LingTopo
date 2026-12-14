@@ -737,7 +737,7 @@ func (s *LLDExportService) buildSheet6RackElevation(f *excelize.File, sheet stri
 	for _, grp := range groups {
 		// Room banner
 		_ = f.SetRowHeight(sheet, curRow, 28)
-		bannerEndCol, _ := excelize.ColumnNumberToName(minInt(len(grp.cabs), cabsPerRow)*3 - 1)
+		bannerEndCol, _ := excelize.ColumnNumberToName(minInt(len(grp.cabs), cabsPerRow)*4 - 1)
 		if bannerEndCol == "" {
 			bannerEndCol = "E"
 		}
@@ -770,71 +770,97 @@ func (s *LLDExportService) buildSheet6RackElevation(f *excelize.File, sheet stri
 			hasAnyConflictInChunk := false
 
 			for cPos, cab := range chunk {
-				uColNum := cPos*3 + 1
-				slotColNum := cPos*3 + 2
-				spacerColNum := cPos*3 + 3
+				uColNum := cPos*4 + 1
+				leftColNum := cPos*4 + 2
+				rightColNum := cPos*4 + 3
+				spacerColNum := cPos*4 + 4
 
 				uCol, _ := excelize.ColumnNumberToName(uColNum)
-				slotCol, _ := excelize.ColumnNumberToName(slotColNum)
+				leftCol, _ := excelize.ColumnNumberToName(leftColNum)
+				rightCol, _ := excelize.ColumnNumberToName(rightColNum)
 				spacerCol, _ := excelize.ColumnNumberToName(spacerColNum)
 
 				_ = f.SetColWidth(sheet, uCol, uCol, 6.5)
-				_ = f.SetColWidth(sheet, slotCol, slotCol, 30)
+				_ = f.SetColWidth(sheet, leftCol, rightCol, 20)
 				_ = f.SetColWidth(sheet, spacerCol, spacerCol, 3)
 
 				// Rack Title Header
-				_ = f.MergeCell(sheet, fmt.Sprintf("%s%d", uCol, headerRow), fmt.Sprintf("%s%d", slotCol, headerRow))
+				_ = f.MergeCell(sheet, fmt.Sprintf("%s%d", uCol, headerRow), fmt.Sprintf("%s%d", rightCol, headerRow))
 				_ = f.SetCellValue(sheet, fmt.Sprintf("%s%d", uCol, headerRow), fmt.Sprintf("机柜 %s (%dU)", cab.Cabinet, cab.TotalU))
-				_ = f.SetCellStyle(sheet, fmt.Sprintf("%s%d", uCol, headerRow), fmt.Sprintf("%s%d", slotCol, headerRow), st.rackHeader)
+				_ = f.SetCellStyle(sheet, fmt.Sprintf("%s%d", uCol, headerRow), fmt.Sprintf("%s%d", rightCol, headerRow), st.rackHeader)
 
-				// Pre-fill U ruler & empty slots from maxU down to 1U
+				// Pre-fill U ruler & empty half/full slots from maxU down to 1U
 				for u := maxU; u >= 1; u-- {
 					r := topURow + (maxU - u)
 					uCell := fmt.Sprintf("%s%d", uCol, r)
-					sCell := fmt.Sprintf("%s%d", slotCol, r)
+					lCell := fmt.Sprintf("%s%d", leftCol, r)
+					rCell := fmt.Sprintf("%s%d", rightCol, r)
 					if u <= cab.TotalU {
 						_ = f.SetCellValue(sheet, uCell, fmt.Sprintf("%dU", u))
 						_ = f.SetCellStyle(sheet, uCell, uCell, st.rackURuler)
-						_ = f.SetCellStyle(sheet, sCell, sCell, st.rackEmptyU)
+						_ = f.SetCellStyle(sheet, lCell, rCell, st.rackEmptyU)
 					} else {
 						_ = f.SetCellValue(sheet, uCell, "-")
-						_ = f.SetCellStyle(sheet, uCell, sCell, st.tdCenter)
+						_ = f.SetCellStyle(sheet, uCell, rCell, st.tdCenter)
 					}
 				}
 
-				// Track already-rendered U slots so overlapping conflicting devices don't corrupt Excel merged cells
-				renderedU := make(map[int]bool)
+				// Track already-rendered half-width U slots independently so left+right can coexist and overlaps do not corrupt Excel merges
+				renderedLeft := make(map[int]bool)
+				renderedRight := make(map[int]bool)
 				for _, dv := range cab.Devices {
 					if dv.UStart < 1 || dv.UStart > cab.TotalU {
 						continue
 					}
 					uEnd := minInt(dv.UEnd, cab.TotalU)
+					slot := model.NormalizeRackSlot(dv.RackSlot)
+					needLeft := slot == model.RackSlotFull || slot == model.RackSlotLeft
+					needRight := slot == model.RackSlotFull || slot == model.RackSlotRight
+
 					canMerge := true
 					for u := dv.UStart; u <= uEnd; u++ {
-						if renderedU[u] {
+						if (needLeft && renderedLeft[u]) || (needRight && renderedRight[u]) {
 							canMerge = false
 							break
 						}
 					}
 					if !canMerge {
-						// Overlapping U conflict: mark affected unmerged or existing cells in crimson
 						for u := dv.UStart; u <= uEnd; u++ {
 							r := topURow + (maxU - u)
-							sCell := fmt.Sprintf("%s%d", slotCol, r)
-							_ = f.SetCellValue(sheet, sCell, fmt.Sprintf("[U位冲突] %s", dv.Hostname))
-							_ = f.SetCellStyle(sheet, sCell, sCell, st.rackConflict)
+							if needLeft {
+								c := fmt.Sprintf("%s%d", leftCol, r)
+								_ = f.SetCellValue(sheet, c, fmt.Sprintf("[U位冲突] %s", dv.Hostname))
+								_ = f.SetCellStyle(sheet, c, c, st.rackConflict)
+							}
+							if needRight {
+								c := fmt.Sprintf("%s%d", rightCol, r)
+								_ = f.SetCellValue(sheet, c, fmt.Sprintf("[U位冲突] %s", dv.Hostname))
+								_ = f.SetCellStyle(sheet, c, c, st.rackConflict)
+							}
 						}
 						continue
 					}
 					for u := dv.UStart; u <= uEnd; u++ {
-						renderedU[u] = true
+						if needLeft {
+							renderedLeft[u] = true
+						}
+						if needRight {
+							renderedRight[u] = true
+						}
 					}
 
 					rTop := topURow + (maxU - uEnd)
 					rBot := topURow + (maxU - dv.UStart)
-					topCell := fmt.Sprintf("%s%d", slotCol, rTop)
-					botCell := fmt.Sprintf("%s%d", slotCol, rBot)
-					if rTop < rBot {
+					startCol := leftCol
+					endCol := rightCol
+					if slot == model.RackSlotLeft {
+						endCol = leftCol
+					} else if slot == model.RackSlotRight {
+						startCol = rightCol
+					}
+					topCell := fmt.Sprintf("%s%d", startCol, rTop)
+					botCell := fmt.Sprintf("%s%d", endCol, rBot)
+					if topCell != botCell {
 						_ = f.MergeCell(sheet, topCell, botCell)
 					}
 					label := fmt.Sprintf("%s [%s]", dv.Hostname, dv.Model)
@@ -846,7 +872,7 @@ func (s *LLDExportService) buildSheet6RackElevation(f *excelize.File, sheet stri
 				}
 
 				// Rack Footer Summary (with E3 power & weight totals)
-				_ = f.MergeCell(sheet, fmt.Sprintf("%s%d", uCol, footerRow), fmt.Sprintf("%s%d", slotCol, footerRow))
+				_ = f.MergeCell(sheet, fmt.Sprintf("%s%d", uCol, footerRow), fmt.Sprintf("%s%d", rightCol, footerRow))
 				freeU := maxInt(0, cab.TotalU-cab.UsedU)
 				capWarn := ""
 				if cab.MaxPowerW > 0 && cab.TotalPowerW > cab.MaxPowerW {
@@ -857,14 +883,14 @@ func (s *LLDExportService) buildSheet6RackElevation(f *excelize.File, sheet stri
 				}
 				_ = f.SetCellValue(sheet, fmt.Sprintf("%s%d", uCol, footerRow),
 					fmt.Sprintf("已用 %dU / 空闲 %dU | %d台 | %.0fW / %.1fkg%s", cab.UsedU, freeU, cab.DeviceCount, cab.TotalPowerW, cab.TotalWeightKg, capWarn))
-				_ = f.SetCellStyle(sheet, fmt.Sprintf("%s%d", uCol, footerRow), fmt.Sprintf("%s%d", slotCol, footerRow), st.rackFooter)
+				_ = f.SetCellStyle(sheet, fmt.Sprintf("%s%d", uCol, footerRow), fmt.Sprintf("%s%d", rightCol, footerRow), st.rackFooter)
 
 				if cab.HasConflict && len(cab.Conflicts) > 0 {
 					hasAnyConflictInChunk = true
 					_ = f.SetRowHeight(sheet, conflictRow, 28)
-					_ = f.MergeCell(sheet, fmt.Sprintf("%s%d", uCol, conflictRow), fmt.Sprintf("%s%d", slotCol, conflictRow))
+					_ = f.MergeCell(sheet, fmt.Sprintf("%s%d", uCol, conflictRow), fmt.Sprintf("%s%d", rightCol, conflictRow))
 					_ = f.SetCellValue(sheet, fmt.Sprintf("%s%d", uCol, conflictRow), "告警: "+strings.Join(cab.Conflicts, " | "))
-					_ = f.SetCellStyle(sheet, fmt.Sprintf("%s%d", uCol, conflictRow), fmt.Sprintf("%s%d", slotCol, conflictRow), st.tdAlertRed)
+					_ = f.SetCellStyle(sheet, fmt.Sprintf("%s%d", uCol, conflictRow), fmt.Sprintf("%s%d", rightCol, conflictRow), st.tdAlertRed)
 				}
 			}
 

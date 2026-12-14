@@ -156,9 +156,17 @@ func EnsureCabinetAndValidateUTx(
 	region, room, cabinet string,
 	uStart *int,
 	uHeight int,
+	rackSlot ...string,
 ) (hasConflict bool, conflictDetail string, err error) {
 	if uHeight < 1 {
 		return false, "", fmt.Errorf("设备 U 高必须大于 0")
+	}
+	slot := model.RackSlotFull
+	if len(rackSlot) > 0 {
+		slot, err = model.ParseRackSlot(rackSlot[0])
+		if err != nil {
+			return false, "", err
+		}
 	}
 	if uStart != nil && *uStart < 1 {
 		return false, "", fmt.Errorf("U位越界：起始 U 位必须大于等于 1")
@@ -211,7 +219,7 @@ func EnsureCabinetAndValidateUTx(
 	endA := startA + uHeight - 1
 
 	rows, err := tx.Query(`
-		SELECT hostname, u_start, u_height FROM project_devices
+		SELECT hostname, u_start, u_height, rack_slot FROM project_devices
 		WHERE COALESCE(NULLIF(TRIM(region), ''), '默认区域') = ?
 		  AND TRIM(room) = ?
 		  AND TRIM(cabinet) = ?
@@ -225,17 +233,17 @@ func EnsureCabinetAndValidateUTx(
 
 	var overlaps []string
 	for rows.Next() {
-		var otherHost string
+		var otherHost, otherSlot string
 		var otherStart, otherHeight int
-		if err := rows.Scan(&otherHost, &otherStart, &otherHeight); err != nil {
+		if err := rows.Scan(&otherHost, &otherStart, &otherHeight, &otherSlot); err != nil {
 			return false, "", err
 		}
 		if otherHeight < 1 {
 			otherHeight = 1
 		}
 		otherEnd := otherStart + otherHeight - 1
-		if startA <= otherEnd && otherStart <= endA {
-			overlaps = append(overlaps, fmt.Sprintf("%s (%s)", otherHost, model.FormatURange(&otherStart, otherHeight)))
+		if startA <= otherEnd && otherStart <= endA && model.RackSlotsOverlap(slot, otherSlot) {
+			overlaps = append(overlaps, fmt.Sprintf("%s (%s)", otherHost, model.FormatURangeWithSlot(&otherStart, otherHeight, otherSlot)))
 		}
 	}
 	if err := rows.Err(); err != nil {
@@ -243,7 +251,7 @@ func EnsureCabinetAndValidateUTx(
 	}
 	if len(overlaps) > 0 {
 		return true, fmt.Sprintf("同机柜 U 位重叠冲突：%s 与同机柜 [%s-%s] 设备 %s 重叠",
-			model.FormatURange(uStart, uHeight), room, cabinet, strings.Join(overlaps, "、")), nil
+			model.FormatURangeWithSlot(uStart, uHeight, slot), room, cabinet, strings.Join(overlaps, "、")), nil
 	}
 
 	return false, "", nil
@@ -283,17 +291,18 @@ func computeDeviceUConflicts(ctx context.Context, pdb interface {
 	cRows.Close()
 
 	type devSlot struct {
-		id      string
-		host    string
-		reg     string
-		room    string
-		cab     string
-		uStart  int
-		uHeight int
-		uEnd    int
+		id       string
+		host     string
+		reg      string
+		room     string
+		cab      string
+		uStart   int
+		uHeight  int
+		uEnd     int
+		rackSlot string
 	}
 	rows, err := pdb.Query(`
-		SELECT id, hostname, region, room, cabinet, u_start, u_height
+		SELECT id, hostname, region, room, cabinet, u_start, u_height, rack_slot
 		FROM project_devices
 		WHERE u_start IS NOT NULL AND TRIM(room) != '' AND TRIM(cabinet) != ''
 	`)
@@ -305,9 +314,10 @@ func computeDeviceUConflicts(ctx context.Context, pdb interface {
 	byRack := make(map[string][]devSlot)
 	for rows.Next() {
 		var d devSlot
-		if err := rows.Scan(&d.id, &d.host, &d.reg, &d.room, &d.cab, &d.uStart, &d.uHeight); err != nil {
+		if err := rows.Scan(&d.id, &d.host, &d.reg, &d.room, &d.cab, &d.uStart, &d.uHeight, &d.rackSlot); err != nil {
 			return nil, err
 		}
+		d.rackSlot = model.NormalizeRackSlot(d.rackSlot)
 		if d.uHeight < 1 {
 			d.uHeight = 1
 		}
@@ -342,9 +352,9 @@ func computeDeviceUConflicts(ctx context.Context, pdb interface {
 				if i == j {
 					continue
 				}
-				if a.uStart <= b.uEnd && b.uStart <= a.uEnd {
+				if a.uStart <= b.uEnd && b.uStart <= a.uEnd && model.RackSlotsOverlap(a.rackSlot, b.rackSlot) {
 					uStartCopy := b.uStart
-					reasons = append(reasons, fmt.Sprintf("与 %s(%s) 重叠", b.host, model.FormatURange(&uStartCopy, b.uHeight)))
+					reasons = append(reasons, fmt.Sprintf("与 %s(%s) 重叠", b.host, model.FormatURangeWithSlot(&uStartCopy, b.uHeight, b.rackSlot)))
 				}
 			}
 			if len(reasons) > 0 {
@@ -413,10 +423,10 @@ func (s *RackService) ListRacks(projectID string) ([]model.ProjectCabinet, error
 	}
 
 	dRows, err := pdb.Query(`
-		SELECT id, hostname, model, category, form_factor, role, region, room, cabinet, u_start, u_height, power_w, weight_kg, mgmt_ip
+		SELECT id, hostname, model, category, form_factor, role, region, room, cabinet, u_start, u_height, rack_slot, power_w, weight_kg, mgmt_ip
 		FROM project_devices
 		WHERE TRIM(room) != '' AND TRIM(cabinet) != '' AND u_start IS NOT NULL
-		ORDER BY u_start DESC, hostname ASC
+		ORDER BY u_start DESC, rack_slot ASC, hostname ASC
 	`)
 	if err != nil {
 		return nil, err
@@ -428,10 +438,11 @@ func (s *RackService) ListRacks(projectID string) ([]model.ProjectCabinet, error
 		var reg, rm, cab string
 		if err := dRows.Scan(
 			&slot.DeviceID, &slot.Hostname, &slot.Model, &slot.Category, &slot.FormFactor,
-			&slot.Role, &reg, &rm, &cab, &slot.UStart, &slot.UHeight, &slot.PowerW, &slot.WeightKg, &slot.MgmtIP,
+			&slot.Role, &reg, &rm, &cab, &slot.UStart, &slot.UHeight, &slot.RackSlot, &slot.PowerW, &slot.WeightKg, &slot.MgmtIP,
 		); err != nil {
 			return nil, err
 		}
+		slot.RackSlot = model.NormalizeRackSlot(slot.RackSlot)
 		if slot.UHeight < 1 {
 			slot.UHeight = 1
 		}
@@ -468,7 +479,10 @@ func (s *RackService) ListRacks(projectID string) ([]model.ProjectCabinet, error
 		}
 		cabinets[i].UsedU = len(occupied)
 		sort.Slice(cabinets[i].Devices, func(a, b int) bool {
-			return cabinets[i].Devices[a].UStart > cabinets[i].Devices[b].UStart
+			if cabinets[i].Devices[a].UStart != cabinets[i].Devices[b].UStart {
+				return cabinets[i].Devices[a].UStart > cabinets[i].Devices[b].UStart
+			}
+			return cabinets[i].Devices[a].RackSlot < cabinets[i].Devices[b].RackSlot
 		})
 	}
 
@@ -886,7 +900,7 @@ func (s *RackService) DeleteCabinet(projectID, cabinetID string, evictDevices bo
 	if devCount > 0 {
 		res, err := tx.Exec(`
 			UPDATE project_devices
-			SET cabinet = '', u_start = NULL, updated_at = ?
+			SET cabinet = '', u_start = NULL, rack_slot = 'full', updated_at = ?
 			WHERE COALESCE(NULLIF(TRIM(region), ''), '默认区域') = ?
 			  AND TRIM(room) = ?
 			  AND TRIM(cabinet) = ?
