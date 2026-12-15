@@ -3,7 +3,7 @@ import { flushPromises, mount, type VueWrapper } from '@vue/test-utils'
 import { createPinia, setActivePinia } from 'pinia'
 import { defineComponent, h, nextTick } from 'vue'
 import { NDialogProvider, NMessageProvider, NNotificationProvider } from 'naive-ui'
-import type { Edge, EdgeView, Graph, Node } from '@antv/x6'
+import { EdgeView as X6EdgeView, type Edge, type EdgeView, type Graph, type Node } from '@antv/x6'
 import { installSvgGeometrySupport } from './helpers/svg_geometry'
 import TopologyCanvas from '@/components/TopologyCanvas.vue'
 import { api } from '@/api/client'
@@ -698,5 +698,76 @@ describe('TopologyCanvas routing regressions with real X6', () => {
     const exportedText = doc.querySelector(`g.x6-edge[data-cell-id="${crossEdge.id}"] .x6-edge-label[data-index="1"] text`)
     expect(exportedText?.getAttribute('display')).toBe('none')
     expect(graph.canUndo()).toBe(false)
+  })
+
+  it('bundles multi-room trunks onto distinct border junctions with zero warnings and lossless exports', async () => {
+    const devs = [
+      makeDevice('h1', 80, 140, 'HUB'),
+      makeDevice('h2', 80, 340, 'HUB'),
+      makeDevice('b1', 760, 80, 'B'),
+      makeDevice('c1', 760, 280, 'C'),
+      makeDevice('d1', 760, 480, 'D')
+    ]
+    const links = [
+      ...['b1', 'c1', 'd1'].flatMap((peer, idx) => [
+        makeLink(`m-${idx}-1`, 'h1', peer),
+        makeLink(`m-${idx}-2`, 'h2', peer),
+        makeLink(`m-${idx}-3`, 'h1', peer)
+      ])
+    ]
+    const fixture = await setup(devs, links, {
+      nodeStyle: 'compact',
+      edgeRouting: { routerMode: 'manhattan', connectorMode: 'rounded', crossRoomTrunkBundling: true, trunkMinLinkCount: 3 }
+    })
+    const { graph } = fixture
+    const junctions = visualNodes(graph).filter((n) => !n.getData()?.isCollapsedFrame && n.getData()?.frameKey?.endsWith('HUB'))
+    expect(junctions).toHaveLength(3)
+    const coords = new Set(junctions.map((j) => `${j.getPosition().x},${j.getPosition().y}`))
+    expect(coords.size).toBe(3)
+    expect(visualEdges(graph).filter((e) => e.getData()?.title?.includes('跨机房光缆'))).toHaveLength(3)
+    expectNativePortAnchors(graph)
+    await expectExportedVisibleEdges(fixture)
+  })
+
+  it('avoids synchronous EdgeView redraws on hover and skips full reroutes on no-move clicks and mid-drag moves', async () => {
+    const fixture = await setup(undefined, undefined, {
+      edgeRouting: { routerMode: 'manhattan', connectorMode: 'jumpover', crossRoomTrunkBundling: true, trunkMinLinkCount: 3 }
+    })
+    const { graph, state } = fixture
+    const a1 = deviceNode(graph, 'a1')
+    const branchEdge = visualEdges(graph).find((e) => e.getSourceCellId() === 'a1' || e.getTargetCellId() === 'a1')!
+    const trunkEdge = visualEdges(graph).find((e) => e.getData()?.title?.includes('跨机房光缆'))!
+    expect(branchEdge).toBeTruthy()
+    expect(trunkEdge).toBeTruthy()
+    const origVerts = branchEdge.getVertices()
+    expect(origVerts.length).toBeGreaterThan(0)
+
+    const updateSpy = vi.spyOn(X6EdgeView.prototype, 'update')
+    graph.trigger('node:mouseenter', { node: a1 } as any)
+    graph.trigger('node:mouseleave', { node: a1 } as any)
+    expect(updateSpy).not.toHaveBeenCalled()
+
+    const unrelatedSpy = vi.spyOn(trunkEdge, 'setVertices')
+    const { view, event, x, y } = mouseGesture(graph, a1)
+    view.onMouseDown(event, x, y)
+    view.onMouseUp(event, x, y)
+    await flushPromises()
+    expect(branchEdge.getVertices()).toEqual(origVerts)
+    expect(branchEdge.getConnector()?.name).toBe('jumpover')
+    expect(trunkEdge.getConnector()?.name).toBe('jumpover')
+    expect(unrelatedSpy).not.toHaveBeenCalled()
+
+    // Real drag should not tear down visual nodes mid-drag, and should update cleanly once on release.
+    const removeSpy = vi.spyOn(graph, 'removeNode')
+    const dragGesture = mouseGesture(graph, a1)
+    dragGesture.view.onMouseDown(dragGesture.event, dragGesture.x, dragGesture.y)
+    dragGesture.view.onMouseMove(dragGesture.event, dragGesture.x + 40, dragGesture.y + 30)
+    await flushPromises()
+    expect(removeSpy).not.toHaveBeenCalled()
+    dragGesture.view.onMouseUp(dragGesture.event, dragGesture.x + 40, dragGesture.y + 30)
+    await state.flushPositionsNow()
+    await flushPromises()
+    expect(visualEdges(graph).some((e) => e.getData()?.title?.includes('跨机房光缆'))).toBe(true)
+    expectNativePortAnchors(graph)
   })
 })

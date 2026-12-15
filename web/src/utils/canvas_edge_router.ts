@@ -96,24 +96,49 @@ export function allocateDirectionalPorts(
 }
 
 /** Install absolute invisible magnets, retaining the canvas's four manual editing ports. */
-export function installDirectionalPorts(node: Node, ports: readonly DirectionalPort[], options: { async?: boolean } = {}): void {
-  const current = node.getPropByPath<{ groups?: Record<string, unknown>; items?: ReturnType<Node['getPorts']> }>('ports') || {}
-  const groups = { ...current.groups }
-  for (const side of SIDES) {
-    groups['smart-' + side] = {
-      position: { name: 'absolute' }, attrs: { circle: { r: 0, magnet: true, stroke: 'none', fill: 'none' } }
+export function installDirectionalPorts(
+  node: Node,
+  ports: readonly DirectionalPort[],
+  options: { async?: boolean; updated?: boolean } = {}
+): boolean {
+  const current = node.getPropByPath<{ groups?: Record<string, any>; items?: ReturnType<Node['getPorts']> }>('ports') || {}
+  const currentItems = current.items || node.getPorts()
+  if (ports.length === 0 && !currentItems.some((port) => port.id?.startsWith(PORT_PREFIX))) {
+    return false
+  }
+  const existingGroups = current.groups || {}
+  const hasAllSmartGroups = SIDES.every((side) => {
+    const g = existingGroups['smart-' + side]
+    return g?.position?.name === 'absolute' && g?.attrs?.circle?.r === 0 && g?.attrs?.circle?.magnet === true
+  })
+  const groups = hasAllSmartGroups ? existingGroups : { ...existingGroups }
+  if (!hasAllSmartGroups) {
+    for (const side of SIDES) {
+      groups['smart-' + side] = {
+        position: { name: 'absolute' }, attrs: { circle: { r: 0, magnet: true, stroke: 'none', fill: 'none' } }
+      }
     }
   }
-  const existing = (current.items || node.getPorts()).filter((port) => !port.id?.startsWith(PORT_PREFIX))
+  const existing = currentItems.filter((port) => !port.id?.startsWith(PORT_PREFIX))
   const items = [...existing, ...ports.map((port) => ({
     id: port.portId, group: 'smart-' + port.direction, args: { x: port.x, y: port.y }
   }))]
-  if (JSON.stringify(current.groups || {}) === JSON.stringify(groups) && JSON.stringify(current.items || []) === JSON.stringify(items)) return
+  if (hasAllSmartGroups && currentItems.length === items.length) {
+    let allSame = true
+    for (let i = 0; i < items.length; i++) {
+      const a = currentItems[i] as any, b = items[i] as any
+      if (a.id !== b.id || a.group !== b.group || a.args?.x !== b.args?.x || a.args?.y !== b.args?.y) {
+        allSame = false
+        break
+      }
+    }
+    if (allSame) return false
+  }
   // X6 deletes edges that still reference a removed port, including hidden edges.
   // Detach only obsolete smart-port references before changing ports; a later visible
   // routing pass assigns their new ports without recreating the physical edge.
   const retained = new Set(items.map((port) => port.id))
-  const removed = new Set((current.items || node.getPorts()).filter((port) => port.id?.startsWith(PORT_PREFIX) && !retained.has(port.id)).map((port) => port.id))
+  const removed = new Set(currentItems.filter((port) => port.id?.startsWith(PORT_PREFIX) && !retained.has(port.id)).map((port) => port.id))
   if (removed.size) for (const edge of node.model?.getConnectedEdges(node) || []) {
     for (const side of ['source', 'target'] as const) {
       const terminal = edge.getTerminal(side)
@@ -125,6 +150,7 @@ export function installDirectionalPorts(node: Node, ports: readonly DirectionalP
   }
   // Apply groups and items atomically; unchanged ports already returned above.
   node.setPropByPath(['ports'], { ...current, groups, items }, { ...options, rewrite: true })
+  return true
 }
 
 export interface RoutingConfigContext {
@@ -158,7 +184,7 @@ export function buildX6EdgeRoutingConfig(prefs: unknown, context: RoutingConfigC
         // Final grid snapping can turn off-grid comb-port terminal segments diagonal.
         snapToGrid: false, precision: 8,
         padding: { top: 16, right: 16, bottom: Math.max(16, maxBottom + 10), left: 16 },
-        excludeShapes: ['lingtopo-domain-frame', 'lingtopo-annotation'],
+        excludeShapes: ['lingtopo-domain-frame', 'lingtopo-annotation', 'lingtopo-junction'],
         excludeNodes: [...new Set(excludeNodes)], excludeTerminals: ['source', 'target'],
         ...(context.sourceDirection ? { startDirections: [context.sourceDirection] } : {}),
         ...(context.targetDirection ? { endDirections: [context.targetDirection] } : {}),
@@ -192,11 +218,19 @@ export function isOrthogonalRoute(points: readonly RoutingPoint[]): boolean {
 /** Test complete segments, including any doglegs introduced near endpoints. */
 export function routeAvoidsObstacles(points: readonly RoutingPoint[], obstacles: readonly RoutingObstacle[], clearance = 0): boolean {
   if (!isOrthogonalRoute(points)) return false
-  for (let i = 1; i < points.length; i++) {
-    const a = points[i - 1]!, b = points[i]!
-    for (const box of obstacles) {
-      const left = box.x - clearance, right = box.x + box.width + clearance
-      const top = box.y - clearance, bottom = box.y + box.height + clearance
+  let routeMinX = Infinity, routeMaxX = -Infinity, routeMinY = Infinity, routeMaxY = -Infinity
+  for (const p of points) {
+    if (p.x < routeMinX) routeMinX = p.x
+    if (p.x > routeMaxX) routeMaxX = p.x
+    if (p.y < routeMinY) routeMinY = p.y
+    if (p.y > routeMaxY) routeMaxY = p.y
+  }
+  for (const box of obstacles) {
+    const left = box.x - clearance, right = box.x + box.width + clearance
+    const top = box.y - clearance, bottom = box.y + box.height + clearance
+    if (routeMaxX <= left + EPSILON || routeMinX >= right - EPSILON || routeMaxY <= top + EPSILON || routeMinY >= bottom - EPSILON) continue
+    for (let i = 1; i < points.length; i++) {
+      const a = points[i - 1]!, b = points[i]!
       if (horizontal(a, b)) {
         if (a.y > top + EPSILON && a.y < bottom - EPSILON && Math.max(a.x, b.x) > left + EPSILON && Math.min(a.x, b.x) < right - EPSILON) return false
       } else if (a.x > left + EPSILON && a.x < right - EPSILON && Math.max(a.y, b.y) > top + EPSILON && Math.min(a.y, b.y) < bottom - EPSILON) return false
@@ -243,13 +277,18 @@ export function buildFastOrthogonalRoute(options: FastOrthogonalRouteOptions): R
   const offer = (raw: readonly RoutingPoint[]) => {
     const points = simplifyRoutePoints(raw)
     if (!isOrthogonalRoute(points)) return
-    const key = JSON.stringify(points)
+    let key = ''
+    for (let i = 0; i < points.length; i++) {
+      if (i > 0) key += '|'
+      key += points[i]!.x + ',' + points[i]!.y
+    }
     if (seen.has(key)) return
     seen.add(key)
     const first = points[1]!, last = points[points.length - 2]!
     if ((first.x - source.x) * sv.x + (first.y - source.y) * sv.y < 20 - EPSILON
       || (last.x - target.x) * tv.x + (last.y - target.y) * tv.y < 20 - EPSILON) return
-    const length = points.slice(1).reduce((sum, p, i) => sum + distance(points[i]!, p), 0)
+    let length = 0
+    for (let i = 1; i < points.length; i++) length += distance(points[i - 1]!, points[i]!)
     if (length > baseline * 3 + 160) return
     const score = length + (points.length - 2) * 12
     if (score >= bestScore || !routeAvoidsObstacles(points, obstacles)) return
@@ -261,12 +300,39 @@ export function buildFastOrthogonalRoute(options: FastOrthogonalRouteOptions): R
   offer([source, a, { x: midX, y: a.y }, { x: midX, y: b.y }, b, target])
   offer([source, a, { x: a.x, y: midY }, { x: b.x, y: midY }, b, target])
   if (best) return best
-  const xs = new Set([a.x, b.x]), ys = new Set([a.y, b.y])
-  for (const box of obstacles) { xs.add(box.x - 1); xs.add(box.x + box.width + 1); ys.add(box.y - 1); ys.add(box.y + box.height + 1) }
-  // At most 32 additional candidates regardless of graph size. Complex mazes use X6.
-  const channels = (values: Set<number>, center: number) => [...values].sort((x, y) => Math.abs(x - center) - Math.abs(y - center) || x - y).slice(0, 16)
-  for (const x of channels(xs, midX)) offer([source, a, { x, y: a.y }, { x, y: b.y }, b, target])
-  for (const y of channels(ys, midY)) offer([source, a, { x: a.x, y }, { x: b.x, y }, b, target])
+  const envMinX = Math.min(a.x, b.x) - 2, envMaxX = Math.max(a.x, b.x) + 2
+  const envMinY = Math.min(a.y, b.y) - 2, envMaxY = Math.max(a.y, b.y) + 2
+  const blockingXs = new Set<number>([a.x, b.x]), blockingYs = new Set<number>([a.y, b.y])
+  const otherXs = new Set<number>(), otherYs = new Set<number>()
+  let blockMinX = Infinity, blockMaxX = -Infinity, blockMinY = Infinity, blockMaxY = -Infinity
+  for (const box of obstacles) {
+    const bx0 = box.x - 1, bx1 = box.x + box.width + 1
+    const by0 = box.y - 1, by1 = box.y + box.height + 1
+    const intersects = bx1 > envMinX && bx0 < envMaxX && by1 > envMinY && by0 < envMaxY
+    if (intersects) {
+      if (bx0 < blockMinX) blockMinX = bx0
+      if (bx1 > blockMaxX) blockMaxX = bx1
+      if (by0 < blockMinY) blockMinY = by0
+      if (by1 > blockMaxY) blockMaxY = by1
+      blockingXs.add(bx0); blockingXs.add(bx1)
+      blockingYs.add(by0); blockingYs.add(by1)
+    } else {
+      otherXs.add(bx0); otherXs.add(bx1)
+      otherYs.add(by0); otherYs.add(by1)
+    }
+  }
+  if (Number.isFinite(blockMinX)) {
+    blockingXs.add(blockMinX); blockingXs.add(blockMaxX)
+    blockingYs.add(blockMinY); blockingYs.add(blockMaxY)
+  }
+  const channels = (primary: Set<number>, fallback: Set<number>, mid: number) => {
+    const pList = [...primary].sort((x, y) => Math.abs(x - mid) - Math.abs(y - mid) || x - y)
+    if (pList.length >= 16) return pList.slice(0, 16)
+    const fList = [...fallback].filter((v) => !primary.has(v)).sort((x, y) => Math.abs(x - mid) - Math.abs(y - mid) || x - y)
+    return [...pList, ...fList].slice(0, 16)
+  }
+  for (const x of channels(blockingXs, otherXs, midX)) offer([source, a, { x, y: a.y }, { x, y: b.y }, b, target])
+  for (const y of channels(blockingYs, otherYs, midY)) offer([source, a, { x: a.x, y }, { x: b.x, y }, b, target])
   return best
 }
 
@@ -574,6 +640,49 @@ export function resolvePortLabelLayouts(
     .filter((o) => Number.isFinite(o.x) && Number.isFinite(o.y) && Number.isFinite(o.width) && Number.isFinite(o.height) && o.width > 0 && o.height > 0)
     .map((o) => ({ x: o.x, y: o.y, width: o.width, height: o.height }))
 
+  const CELL_SIZE = 128
+  const fixedGrid = new Map<string, number[]>()
+  const placedGrid = new Map<string, number[]>()
+  const insertRect = (grid: Map<string, number[]>, id: number, rect: RoutingObstacle) => {
+    const x0 = Math.floor(rect.x / CELL_SIZE)
+    const x1 = Math.floor((rect.x + rect.width) / CELL_SIZE)
+    const y0 = Math.floor(rect.y / CELL_SIZE)
+    const y1 = Math.floor((rect.y + rect.height) / CELL_SIZE)
+    for (let cx = x0; cx <= x1; cx++) {
+      for (let cy = y0; cy <= y1; cy++) {
+        const key = cx + ',' + cy
+        let bucket = grid.get(key)
+        if (!bucket) { bucket = []; grid.set(key, bucket) }
+        bucket.push(id)
+      }
+    }
+  }
+  fixedObstacles.forEach((obs, idx) => insertRect(fixedGrid, idx, obs))
+  const fixedStamps = new Int32Array(fixedObstacles.length)
+  const placedStamps: number[] = []
+  let queryStamp = 0
+  const queryOverlapArea = (grid: Map<string, number[]>, rects: readonly RoutingObstacle[], stamps: Int32Array | number[], rect: RoutingObstacle): number => {
+    const stamp = ++queryStamp
+    let area = 0
+    const x0 = Math.floor(rect.x / CELL_SIZE)
+    const x1 = Math.floor((rect.x + rect.width) / CELL_SIZE)
+    const y0 = Math.floor(rect.y / CELL_SIZE)
+    const y1 = Math.floor((rect.y + rect.height) / CELL_SIZE)
+    for (let cx = x0; cx <= x1; cx++) {
+      for (let cy = y0; cy <= y1; cy++) {
+        const bucket = grid.get(cx + ',' + cy)
+        if (!bucket) continue
+        for (let i = 0; i < bucket.length; i++) {
+          const idx = bucket[i]!
+          if (stamps[idx] === stamp) continue
+          stamps[idx] = stamp
+          area += rectOverlapArea(rect, rects[idx]!)
+        }
+      }
+    }
+    return area
+  }
+
   const results = new Map<string, RouteLabelPositions>()
   interface PreparedItem {
     item: PortLabelLayoutItem
@@ -704,10 +813,8 @@ export function resolvePortLabelLayouts(
       const abs = isSource ? candidate.d : total - candidate.d
       const sampled = samplePolylineAtDistance(points, lengths, abs)
       const rect = labelRectAt(sampled.point, task.width, task.height, candidate.anchor)
-      let obstacleOverlap = 0
-      for (const obs of fixedObstacles) obstacleOverlap += rectOverlapArea(rect, obs)
-      let labelOverlap = 0
-      for (const placed of placedLabels) labelOverlap += rectOverlapArea(rect, placed)
+      const obstacleOverlap = queryOverlapArea(fixedGrid, fixedObstacles, fixedStamps, rect)
+      const labelOverlap = queryOverlapArea(placedGrid, placedLabels, placedStamps, rect)
       if (obstacleOverlap === 0 && labelOverlap === 0) {
         bestDist = candidate.d
         bestAnchor = candidate.anchor
@@ -723,7 +830,10 @@ export function resolvePortLabelLayouts(
       }
     }
 
+    const placedIdx = placedLabels.length
     placedLabels.push(bestRect)
+    placedStamps.push(0)
+    insertRect(placedGrid, placedIdx, bestRect)
     const entry = results.get(task.prepared.item.edgeId)!
     const normalized = Math.min(1, Math.max(0, (isSource ? bestDist : total - bestDist) / total))
     const nextPos: Edge.LabelPositionObject = {
@@ -768,10 +878,8 @@ export function resolvePortLabelLayouts(
       if (abs < minAbs - EPSILON || abs > maxAbs + EPSILON) continue
       const clamped = Math.min(maxAbs, Math.max(minAbs, abs))
       const rect = labelRectAt(samplePolylineAtDistance(points, lengths, clamped).point, aggWidth, aggHeight, 'middle')
-      let obstacleOverlap = 0
-      for (const obs of fixedObstacles) obstacleOverlap += rectOverlapArea(rect, obs)
-      let labelOverlap = 0
-      for (const placed of placedLabels) labelOverlap += rectOverlapArea(rect, placed)
+      const obstacleOverlap = queryOverlapArea(fixedGrid, fixedObstacles, fixedStamps, rect)
+      const labelOverlap = queryOverlapArea(placedGrid, placedLabels, placedStamps, rect)
       if (obstacleOverlap === 0 && labelOverlap === 0) {
         bestAbs = clamped
         bestRect = rect
@@ -785,7 +893,10 @@ export function resolvePortLabelLayouts(
       }
     }
 
+    const placedIdx = placedLabels.length
     placedLabels.push(bestRect)
+    placedStamps.push(0)
+    insertRect(placedGrid, placedIdx, bestRect)
     const res = results.get(item.edgeId)!
     res.aggregate = {
       distance: Math.min(1, Math.max(0, bestAbs / total)),
@@ -824,25 +935,45 @@ export function withDragRoutingDegradation(
   affectedEdgeIds: Iterable<string>,
   recompute?: () => void,
   prefs?: CanvasEdgeRoutingPrefs | unknown
-): () => void {
+): (options?: { preserveVertices?: boolean }) => void {
   const edges = [...new Set(affectedEdgeIds)].map((id) => graph.getCellById(id)).filter((cell): cell is Edge => !!cell?.isEdge())
-  const saved = edges.map((edge) => ({ edge, router: edge.getRouter(), connector: edge.getConnector() }))
+  const saved = edges.map((edge) => ({
+    edge,
+    router: edge.getRouter(),
+    connector: edge.getConnector(),
+    vertices: edge.getVertices().map((p) => ({ x: p.x, y: p.y }))
+  }))
   const config = buildDragRoutingConfig(edges.length, prefs)
+  const renderer = (graph as any).renderer
+  const canFlushView = typeof graph.findViewByCell === 'function' && typeof renderer?.requestViewUpdate === 'function'
+  const applyEdgeOpts = (edge: Edge, vertices: { x: number; y: number }[], router: Edge.RouterData | undefined, connector: Edge.ConnectorData | undefined) => {
+    if (!canFlushView) {
+      edge.setVertices(vertices)
+      if (router) edge.setRouter(router); else edge.removeRouter()
+      if (connector) edge.setConnector(connector); else edge.removeConnector()
+      return
+    }
+    const opts = { updated: true }
+    edge.setVertices(vertices, opts)
+    if (router) edge.setRouter(router, opts); else edge.removeRouter(opts)
+    if (connector) edge.setConnector(connector, opts); else edge.removeConnector(opts)
+    const view = graph.findViewByCell(edge)
+    if (view) renderer.requestViewUpdate(view, view.getFlag('update'), { async: false })
+  }
   graph.batchUpdate('degrade-smart-routes', () => {
-    for (const edge of edges) { edge.setVertices([]); edge.setRouter(config.router!); edge.setConnector(config.connector!) }
+    for (const edge of edges) applyEdgeOpts(edge, [], config.router as any, config.connector as any)
   })
   let restored = false
-  return () => {
+  return (options?: { preserveVertices?: boolean }) => {
     if (restored) return
     restored = true
+    const preserveVertices = Boolean(options?.preserveVertices)
     graph.batchUpdate('restore-smart-routes', () => {
-      for (const { edge, router, connector } of saved) {
+      for (const { edge, router, connector, vertices } of saved) {
         if (graph.getCellById(edge.id) !== edge) continue
-        edge.setVertices([])
-        if (router) edge.setRouter(router); else edge.removeRouter()
-        if (connector) edge.setConnector(connector); else edge.removeConnector()
+        applyEdgeOpts(edge, preserveVertices ? vertices : [], router, connector)
       }
-      recompute?.()
+      if (!preserveVertices) recompute?.()
     })
   }
 }

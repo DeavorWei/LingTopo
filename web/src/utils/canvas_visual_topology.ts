@@ -92,16 +92,71 @@ function frameContainsFrame(outer: VisualTopologyFrameInput, inner: VisualTopolo
     && inner.memberDeviceIds.length > 0 && inner.memberDeviceIds.every((id) => members.has(id))
 }
 
-function junction(frame: VisualTopologyFrameInput, other: VisualTopologyFrameInput, id: string, linkIds: string[]): VisualTopologyNode {
+type JunctionSide = 'left' | 'right' | 'top' | 'bottom'
+
+interface PlacedJunction {
+  node: VisualTopologyNode
+  frame: VisualTopologyFrameInput
+  other: VisualTopologyFrameInput
+  side: JunctionSide
+  otherCx: number
+  otherCy: number
+}
+
+function junction(frame: VisualTopologyFrameInput, other: VisualTopologyFrameInput, id: string, linkIds: string[]): PlacedJunction {
   const cx = frame.x + frame.width / 2
   const cy = frame.y + frame.height / 2
-  const dx = other.x + other.width / 2 - cx
-  const dy = other.y + other.height / 2 - cy
+  const otherCx = other.x + other.width / 2
+  const otherCy = other.y + other.height / 2
+  const dx = otherCx - cx
+  const dy = otherCy - cy
   const horizontal = Math.abs(dx) >= Math.abs(dy)
+  const side: JunctionSide = horizontal ? (dx >= 0 ? 'right' : 'left') : (dy >= 0 ? 'bottom' : 'top')
   const x = horizontal ? (dx >= 0 ? frame.x + frame.width - 8 : frame.x + 8) : cx
   const y = horizontal ? cy : (dy >= 0 ? frame.y + frame.height - 8 : frame.y + 8)
-  return { id, kind: 'junction', x: x - 4, y: y - 4, width: 8, height: 8,
-    frameKey: frame.key, roomKey: frame.key, regionKey: frame.parentKey, linkIds: [...linkIds] }
+  return {
+    node: { id, kind: 'junction', x: x - 4, y: y - 4, width: 8, height: 8,
+      frameKey: frame.key, roomKey: frame.key, regionKey: frame.parentKey, linkIds: [...linkIds] },
+    frame,
+    other,
+    side,
+    otherCx,
+    otherCy
+  }
+}
+
+function spreadSiblingJunctions(placed: readonly PlacedJunction[]): void {
+  const groups = new Map<string, PlacedJunction[]>()
+  for (const item of placed) {
+    const key = `${item.frame.key}::${item.side}`
+    let list = groups.get(key)
+    if (!list) { list = []; groups.set(key, list) }
+    list.push(item)
+  }
+  for (const list of groups.values()) {
+    if (list.length <= 1) continue
+    const { frame, side } = list[0]!
+    const isVerticalSide = side === 'left' || side === 'right'
+    list.sort((a, b) =>
+      (isVerticalSide ? a.otherCy - b.otherCy : a.otherCx - b.otherCx)
+      || a.other.key.localeCompare(b.other.key)
+      || a.node.id.localeCompare(b.node.id)
+    )
+    const borderLen = isVerticalSide ? frame.height : frame.width
+    const margin = Math.min(36, Math.max(12, Math.floor((borderLen - 16) / 6)))
+    const usable = Math.max(0, borderLen - margin * 2)
+    const step = Math.min(48, usable / Math.max(1, list.length - 1))
+    const totalSpan = step * (list.length - 1)
+    const centerCoord = isVerticalSide ? frame.y + frame.height / 2 : frame.x + frame.width / 2
+    const minCoord = (isVerticalSide ? frame.y : frame.x) + 10
+    const maxCoord = (isVerticalSide ? frame.y + frame.height : frame.x + frame.width) - 10
+    list.forEach((item, index) => {
+      const raw = Math.round(centerCoord - totalSpan / 2 + index * step)
+      const coord = minCoord <= maxCoord ? Math.min(maxCoord, Math.max(minCoord, raw)) : Math.round(centerCoord)
+      if (isVerticalSide) item.node.y = coord - 4
+      else item.node.x = coord - 4
+    })
+  }
 }
 
 /** Deterministic projection; collapse is performed before optional room trunk bundling. */
@@ -122,9 +177,19 @@ export function buildVisualTopology(input: VisualTopologyInput): VisualTopologyP
   }
   const endpointByDeviceId: Record<string, string> = Object.fromEntries(input.nodes.map((node) => [node.id,
     ownerById.has(node.id) ? collapsedId(ownerById.get(node.id)!.key) : node.id]))
+  const roomFramesByDevId = new Map<string, VisualTopologyFrameInput[]>()
+  for (const frame of frames) {
+    if (frame.kind === 'region') continue
+    for (const memberId of frame.memberDeviceIds) {
+      let list = roomFramesByDevId.get(memberId)
+      if (!list) { list = []; roomFramesByDevId.set(memberId, list) }
+      list.push(frame)
+    }
+  }
   const roomById = new Map<string, string>()
   for (const node of input.nodes) {
-    const room = node.roomKey || frames.filter((frame) => frame.kind !== 'region' && frame.memberDeviceIds.includes(node.id))
+    const room = node.roomKey || (roomFramesByDevId.get(node.id) || [])
+      .slice()
       .sort((a, b) => a.memberDeviceIds.length - b.memberDeviceIds.length || a.key.localeCompare(b.key))[0]?.key
     if (room) roomById.set(node.id, room)
   }
@@ -191,6 +256,7 @@ export function buildVisualTopology(input: VisualTopologyInput): VisualTopologyP
     ? Math.min(50, Math.max(2, Math.round(input.trunkMinLinkCount))) : 3
   const bundledIds = new Set<string>()
   const bundledEdges: VisualTopologyEdge[] = []
+  const placedJunctions: PlacedJunction[] = []
   for (const [key, group] of [...trunkGroups].sort(([a], [b]) => a.localeCompare(b))) {
     if (group.length < threshold) continue
     const [aKey, bKey] = pair(group[0]!.sourceFrameKey!, group[0]!.targetFrameKey!)
@@ -198,8 +264,11 @@ export function buildVisualTopology(input: VisualTopologyInput): VisualTopologyP
     const b = frameByKey.get(bKey)!
     const ids = ordered(group.flatMap((edge) => edge.linkIds))
     const prefix = 'visual:trunk:' + token(key)
-    const aJunction = junction(a, b, prefix + ':src', ids)
-    const bJunction = junction(b, a, prefix + ':dst', ids)
+    const aPlaced = junction(a, b, prefix + ':src', ids)
+    const bPlaced = junction(b, a, prefix + ':dst', ids)
+    placedJunctions.push(aPlaced, bPlaced)
+    const aJunction = aPlaced.node
+    const bJunction = bPlaced.node
     nodes.push(aJunction, bJunction)
     const branches = new Map<string, VisualTopologyEdge>()
     for (const edge of group) {
@@ -224,6 +293,7 @@ export function buildVisualTopology(input: VisualTopologyInput): VisualTopologyP
         label: '跨机房光缆 ×' + ids.length + (rates.length ? ' · ' + rates.join('/') : ''), strokeWidth: 3.6,
         sourceFrameKey: aKey, targetFrameKey: bKey })
   }
+  spreadSiblingJunctions(placedJunctions)
   const hiddenFrameKeys = frames.filter((frame) => {
     const members = frame.memberDeviceIds.filter((id) => nodeById.has(id))
     return members.length > 0 && members.every((id) => ownerById.has(id))

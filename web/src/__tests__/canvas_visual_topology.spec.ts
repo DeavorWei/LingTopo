@@ -149,4 +149,50 @@ describe('pure visual topology projection', () => {
       frames: input.frames.map((frame) => ({ ...frame, kind: 'region' })), crossRoomTrunkBundling: true })
     expect(regions.edges.some((edge) => edge.kind === 'trunk')).toBe(false)
   })
+  it('spreads sibling trunk junctions evenly and deterministically along a shared room border', () => {
+    const frames: VisualTopologyFrameInput[] = [
+      { id: 'f-hub', key: 'hub', label: '核心机房', kind: 'room', x: 0, y: 0, width: 300, height: 600, memberDeviceIds: ['h1', 'h2', 'h3'] },
+      { id: 'f-r1', key: 'r1', label: '机房 1', kind: 'room', x: 700, y: 0, width: 220, height: 140, memberDeviceIds: ['r1a'] },
+      { id: 'f-r2', key: 'r2', label: '机房 2', kind: 'room', x: 700, y: 200, width: 220, height: 140, memberDeviceIds: ['r2a'] },
+      { id: 'f-r3', key: 'r3', label: '机房 3', kind: 'room', x: 700, y: 400, width: 220, height: 140, memberDeviceIds: ['r3a'] },
+      { id: 'f-r4', key: 'r4', label: '机房 4', kind: 'room', x: 700, y: 600, width: 220, height: 140, memberDeviceIds: ['r4a'] }
+    ]
+    const nodes: VisualTopologyNodeInput[] = [
+      node('h1', 'hub', { x: 40, y: 80 }),
+      node('h2', 'hub', { x: 40, y: 240 }),
+      node('h3', 'hub', { x: 40, y: 400 }),
+      node('r1a', 'r1', { x: 740, y: 40 }),
+      node('r2a', 'r2', { x: 740, y: 240 }),
+      node('r3a', 'r3', { x: 740, y: 440 }),
+      node('r4a', 'r4', { x: 740, y: 640 })
+    ]
+    const links: VisualTopologyLinkInput[] = [
+      ...['r1a', 'r2a', 'r3a', 'r4a'].flatMap((peer, pIdx) => [
+        link(`l-${pIdx}-1`, 'h1', peer),
+        link(`l-${pIdx}-2`, 'h2', peer),
+        link(`l-${pIdx}-3`, 'h3', peer)
+      ])
+    ]
+    const plan = buildVisualTopology({ nodes, frames, links, crossRoomTrunkBundling: true, trunkMinLinkCount: 3 })
+    const reordered = buildVisualTopology({ nodes: [...nodes].reverse(), frames: [...frames].reverse(), links: [...links].reverse(), crossRoomTrunkBundling: true, trunkMinLinkCount: 3 })
+    const hubJunctions = plan.nodes.filter((entry) => entry.kind === 'junction' && entry.frameKey === 'hub')
+    expect(hubJunctions).toHaveLength(4)
+    const coords = new Set(hubJunctions.map((j) => `${j.x},${j.y}`))
+    expect(coords.size).toBe(4)
+    for (const j of hubJunctions) {
+      expect(j.x).toBeGreaterThan(0)
+      expect(j.x + j.width).toBeLessThan(300)
+      expect(j.y).toBeGreaterThan(0)
+      expect(j.y + j.height).toBeLessThan(600)
+    }
+    const ysByPeer = ['r1', 'r2', 'r3', 'r4'].map((peerKey) => {
+      const trunk = plan.edges.find((e) => e.kind === 'trunk' && (e.sourceFrameKey === peerKey || e.targetFrameKey === peerKey))!
+      const jId = trunk.sourceFrameKey === 'hub' ? trunk.source : trunk.target
+      return hubJunctions.find((j) => j.id === jId)!.y
+    })
+    for (let i = 1; i < ysByPeer.length; i++) {
+      expect(ysByPeer[i]!).toBeGreaterThan(ysByPeer[i - 1]!)
+    }
+    expect(reordered.nodes.filter((entry) => entry.kind === 'junction')).toEqual(plan.nodes.filter((entry) => entry.kind === 'junction'))
+  })
 })

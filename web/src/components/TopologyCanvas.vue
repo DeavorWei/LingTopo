@@ -923,7 +923,7 @@ const CanvasAnnotationModal = defineAsyncComponent(() => import('@/components/Ca
 import CanvasArrangePopover from '@/components/CanvasArrangePopover.vue'
 const LayoutTransferModal = defineAsyncComponent(() => import('@/components/LayoutTransferModal.vue'))
 import type { TransferPlan, TransferOptions, LayoutTransferTemplate } from '@/utils/canvas_layout_transfer'
-import { allocateDirectionalPorts, installDirectionalPorts, buildX6EdgeRoutingConfig, buildFastOrthogonalRoute, separateCorridorTracks, buildRouteLabelPositions, resolvePortLabelLayouts, captureX6RoutePath, withDragRoutingDegradation, EdgeRouteCache, createRouteCacheKey, type RoutingNode, type RoutingEdge, type RoutingPoint, type RoutePath, type LabelObstacleRect, type PortLabelLayoutItem, type RouteLabelPositions } from '@/utils/canvas_edge_router'
+import { allocateDirectionalPorts, installDirectionalPorts, buildX6EdgeRoutingConfig, buildFastOrthogonalRoute, separateCorridorTracks, buildRouteLabelPositions, resolvePortLabelLayouts, captureX6RoutePath, withDragRoutingDegradation, EdgeRouteCache, createRouteCacheKey, type RoutingNode, type RoutingEdge, type RoutingObstacle, type RoutingPoint, type RoutePath, type LabelObstacleRect, type PortLabelLayoutItem, type RouteLabelPositions } from '@/utils/canvas_edge_router'
 import { buildVisualTopology, type VisualTopologyFrameInput } from '@/utils/canvas_visual_topology'
 import type { ElkLayoutController, ElkLayoutResult } from '@/utils/canvas_elk_layout'
 import type { CanvasLayoutDetail } from '@/types/models'
@@ -1239,6 +1239,19 @@ const usageFilter = ref<string>('')
 const canUndo = ref(false)
 const canRedo = ref(false)
 const viewportTick = ref(0)
+const graphLayoutTick = ref(0)
+let viewportTickFrame: number | null = null
+function scheduleViewportTick() {
+  if (typeof requestAnimationFrame !== 'function') {
+    viewportTick.value++
+    return
+  }
+  if (viewportTickFrame !== null) return
+  viewportTickFrame = requestAnimationFrame(() => {
+    viewportTickFrame = null
+    viewportTick.value++
+  })
+}
 const saveStatus = ref<'idle' | 'saving' | 'saved'>('idle')
 let saveStatusTimer: ReturnType<typeof setTimeout> | null = null
 
@@ -1737,6 +1750,7 @@ function applyTransferViewport(viewport: { tx: number; ty: number; zoom: number 
   graph.zoomTo(viewport.zoom)
   graph.translate(viewport.tx, viewport.ty)
   viewportTick.value++
+  graphLayoutTick.value++
   scheduleSaveViewport()
 }
 async function applyLayoutTransfer(payload: { plan: TransferPlan; sourceDetail?: CanvasLayoutDetail; template?: LayoutTransferTemplate; options: TransferOptions & { copyDisplayPrefs: boolean; copyViewport: boolean; copyAnnotations: boolean } }) {
@@ -2759,7 +2773,7 @@ function categoryTheme(dev: ProjectDevice) {
   return { ...base, isLightBg: true }
 }
 
-function refreshNodeHighlights(force = false) {
+function refreshNodeHighlights(force = false, onlyEdgeIds?: Iterable<string>) {
   if (!graph) return
   const isConnectMode = interactionMode.value === 'connect'
   const hoveredId = isConnectMode ? hoveredConnectDeviceId.value : null
@@ -2778,98 +2792,105 @@ function refreshNodeHighlights(force = false) {
     }
   }
 
-  const devById = new Map(store.devices.map((d) => [d.id, d]))
+  const targetEdgeList = onlyEdgeIds
+    ? [...new Set(onlyEdgeIds)].map((id) => graph!.getCellById(id)).filter((c): c is Edge => Boolean(c?.isEdge()))
+    : null
+  const devById = targetEdgeList ? null : new Map(store.devices.map((d) => [d.id, d]))
   const defaultStrokeWidth = prefs.nodeStyle === 'compact' ? 1.8 : 1.6
 
   const applyHighlights = () => {
-    for (const node of graph!.getNodes()) {
-      const data = node.getData()
-      if (!data?.deviceId) continue
-      const dev = devById.get(data.deviceId)
-      if (!dev) continue
-      const theme = categoryTheme(dev)
-      const isHoveredConnect = hoveredId === dev.id
-      const isActiveConnect = activeDevId === dev.id
-      const isSelected = selectedSet.has(dev.id)
-      const dimmed = neighborSet !== null && !neighborSet.has(dev.id) && !isHoveredConnect
+    if (!targetEdgeList && devById) {
+      for (const node of graph!.getNodes()) {
+        const data = node.getData()
+        if (!data?.deviceId) continue
+        const dev = devById.get(data.deviceId)
+        if (!dev) continue
+        const theme = categoryTheme(dev)
+        const isHoveredConnect = hoveredId === dev.id
+        const isActiveConnect = activeDevId === dev.id
+        const isSelected = selectedSet.has(dev.id)
+        const dimmed = neighborSet !== null && !neighborSet.has(dev.id) && !isHoveredConnect
 
-      let modeKey = 'normal'
-      if (isHoveredConnect) {
-        const isPendingSrc = pendingSrc.value?.deviceId === dev.id
-        const isFull = dev.total_ports > 0 && dev.used_ports >= dev.total_ports
-        modeKey = isPendingSrc ? 'hover-src' : isFull ? 'hover-full' : pendingSrc.value ? 'hover-dst' : 'hover-cand'
-      } else if (isActiveConnect) {
-        modeKey = 'active-connect'
-      } else if (isSelected) {
-        modeKey = 'selected'
-      }
-      const sig = `${modeKey}|${dimmed ? 1 : 0}|${theme.border}|${defaultStrokeWidth}`
-      if (!force && lastNodeHighlightSig.get(dev.id) === sig) {
-        continue
-      }
-      lastNodeHighlightSig.set(dev.id, sig)
+        let modeKey = 'normal'
+        if (isHoveredConnect) {
+          const isPendingSrc = pendingSrc.value?.deviceId === dev.id
+          const isFull = dev.total_ports > 0 && dev.used_ports >= dev.total_ports
+          modeKey = isPendingSrc ? 'hover-src' : isFull ? 'hover-full' : pendingSrc.value ? 'hover-dst' : 'hover-cand'
+        } else if (isActiveConnect) {
+          modeKey = 'active-connect'
+        } else if (isSelected) {
+          modeKey = 'selected'
+        }
+        const sig = `${modeKey}|${dimmed ? 1 : 0}|${theme.border}|${defaultStrokeWidth}`
+        if (!force && lastNodeHighlightSig.get(dev.id) === sig) {
+          continue
+        }
+        lastNodeHighlightSig.set(dev.id, sig)
 
-      let patch: Record<string, any>
-      if (isHoveredConnect) {
-        const isPendingSrc = pendingSrc.value?.deviceId === dev.id
-        const isFull = dev.total_ports > 0 && dev.used_ports >= dev.total_ports
-        if (isPendingSrc) {
+        let patch: Record<string, any>
+        if (isHoveredConnect) {
+          const isPendingSrc = pendingSrc.value?.deviceId === dev.id
+          const isFull = dev.total_ports > 0 && dev.used_ports >= dev.total_ports
+          if (isPendingSrc) {
+            patch = {
+              card: { stroke: '#f59e0b', strokeWidth: 3.4, filter: 'drop-shadow(0 0 8px rgba(245, 158, 11, 0.5))' },
+              connectHalo: { opacity: 1, stroke: '#f59e0b', fill: 'rgba(245, 158, 11, 0.18)', strokeDasharray: '' },
+              '.': { opacity: dimmed ? 0.22 : 1 }
+            }
+          } else if (isFull) {
+            patch = {
+              card: { stroke: '#ef4444', strokeWidth: 3.0, filter: 'drop-shadow(0 0 8px rgba(239, 68, 68, 0.42))' },
+              connectHalo: { opacity: 1, stroke: '#ef4444', fill: 'rgba(239, 68, 68, 0.15)', strokeDasharray: '5 3' },
+              '.': { opacity: dimmed ? 0.22 : 1 }
+            }
+          } else if (pendingSrc.value) {
+            patch = {
+              card: { stroke: '#10b981', strokeWidth: 3.4, filter: 'drop-shadow(0 0 10px rgba(16, 185, 129, 0.52))' },
+              connectHalo: { opacity: 1, stroke: '#10b981', fill: 'rgba(16, 185, 129, 0.18)', strokeDasharray: '6 3' },
+              '.': { opacity: dimmed ? 0.22 : 1 }
+            }
+          } else {
+            patch = {
+              card: { stroke: '#2563eb', strokeWidth: 3.2, filter: 'drop-shadow(0 0 9px rgba(37, 99, 235, 0.48))' },
+              connectHalo: { opacity: 1, stroke: '#2563eb', fill: 'rgba(37, 99, 235, 0.16)', strokeDasharray: '' },
+              '.': { opacity: dimmed ? 0.22 : 1 }
+            }
+          }
+        } else if (isActiveConnect) {
           patch = {
-            card: { stroke: '#f59e0b', strokeWidth: 3.4, filter: 'drop-shadow(0 0 8px rgba(245, 158, 11, 0.5))' },
-            connectHalo: { opacity: 1, stroke: '#f59e0b', fill: 'rgba(245, 158, 11, 0.18)', strokeDasharray: '' },
+            card: { stroke: '#f59e0b', strokeWidth: 3.2, filter: 'drop-shadow(0 0 6px rgba(245, 158, 11, 0.35))' },
+            connectHalo: { opacity: 0.75, stroke: '#f59e0b', fill: 'rgba(245, 158, 11, 0.10)', strokeDasharray: '' },
             '.': { opacity: dimmed ? 0.22 : 1 }
           }
-        } else if (isFull) {
+        } else if (isSelected) {
           patch = {
-            card: { stroke: '#ef4444', strokeWidth: 3.0, filter: 'drop-shadow(0 0 8px rgba(239, 68, 68, 0.42))' },
-            connectHalo: { opacity: 1, stroke: '#ef4444', fill: 'rgba(239, 68, 68, 0.15)', strokeDasharray: '5 3' },
-            '.': { opacity: dimmed ? 0.22 : 1 }
-          }
-        } else if (pendingSrc.value) {
-          patch = {
-            card: { stroke: '#10b981', strokeWidth: 3.4, filter: 'drop-shadow(0 0 10px rgba(16, 185, 129, 0.52))' },
-            connectHalo: { opacity: 1, stroke: '#10b981', fill: 'rgba(16, 185, 129, 0.18)', strokeDasharray: '6 3' },
+            card: { stroke: '#f59e0b', strokeWidth: 3.2, filter: 'none' },
+            connectHalo: { opacity: 0 },
             '.': { opacity: dimmed ? 0.22 : 1 }
           }
         } else {
           patch = {
-            card: { stroke: '#2563eb', strokeWidth: 3.2, filter: 'drop-shadow(0 0 9px rgba(37, 99, 235, 0.48))' },
-            connectHalo: { opacity: 1, stroke: '#2563eb', fill: 'rgba(37, 99, 235, 0.16)', strokeDasharray: '' },
+            card: { stroke: theme.border, strokeWidth: defaultStrokeWidth, filter: 'none' },
+            connectHalo: { opacity: 0 },
             '.': { opacity: dimmed ? 0.22 : 1 }
           }
         }
-      } else if (isActiveConnect) {
-        patch = {
-          card: { stroke: '#f59e0b', strokeWidth: 3.2, filter: 'drop-shadow(0 0 6px rgba(245, 158, 11, 0.35))' },
-          connectHalo: { opacity: 0.75, stroke: '#f59e0b', fill: 'rgba(245, 158, 11, 0.10)', strokeDasharray: '' },
-          '.': { opacity: dimmed ? 0.22 : 1 }
-        }
-      } else if (isSelected) {
-        patch = {
-          card: { stroke: '#f59e0b', strokeWidth: 3.2, filter: 'none' },
-          connectHalo: { opacity: 0 },
-          '.': { opacity: dimmed ? 0.22 : 1 }
-        }
-      } else {
-        patch = {
-          card: { stroke: theme.border, strokeWidth: defaultStrokeWidth, filter: 'none' },
-          connectHalo: { opacity: 0 },
-          '.': { opacity: dimmed ? 0.22 : 1 }
-        }
-      }
 
-      if (typeof node.setAttrs === 'function') {
-        node.setAttrs(patch)
-      } else {
-        node.attr('card/stroke', patch.card.stroke)
-        node.attr('card/strokeWidth', patch.card.strokeWidth)
-        node.attr('card/filter', patch.card.filter)
-        node.attr('connectHalo', patch.connectHalo)
-        node.attr('.', patch['.'])
+        if (typeof node.setAttrs === 'function') {
+          node.setAttrs(patch)
+        } else {
+          node.attr('card/stroke', patch.card.stroke)
+          node.attr('card/strokeWidth', patch.card.strokeWidth)
+          node.attr('card/filter', patch.card.filter)
+          node.attr('connectHalo', patch.connectHalo)
+          node.attr('.', patch['.'])
+        }
       }
     }
 
-    for (const edge of graph!.getEdges()) {
+    const edgeList = targetEdgeList || graph!.getEdges()
+    for (const edge of edgeList) {
+      if (!edge.isVisible()) continue
       const edata = edge.getData()
       const isEdgeHovered = hoveredEdgeId.value === edge.id
       let nextOpacity = 1
@@ -2923,13 +2944,19 @@ function refreshNodeHighlights(force = false) {
         continue
       }
       lastEdgeHighlightSig.set(edge.id, edgeSig)
-      edge.attr('line/opacity', nextOpacity)
       if (!edata?.isSchematic) {
         const baseW = typeof edata?.baseStrokeWidth === 'number'
           ? edata.baseStrokeWidth
           : edgeVisualStyle(edata?.usage || '', Boolean(edata?.isCrossRoom), edata?.linkIds?.length || 1, Boolean(edata?.isIndividual)).width
-        edge.attr('line/strokeWidth', isEdgeHovered ? baseW + 1.4 : baseW)
-        edge.attr('line/filter', isEdgeHovered ? 'drop-shadow(0 0 3px rgba(37, 99, 235, 0.45))' : 'none')
+        edge.setAttrs({
+          line: {
+            opacity: nextOpacity,
+            strokeWidth: isEdgeHovered ? baseW + 1.4 : baseW,
+            filter: isEdgeHovered ? 'drop-shadow(0 0 3px rgba(37, 99, 235, 0.45))' : 'none'
+          }
+        })
+      } else {
+        edge.attr('line/opacity', nextOpacity)
       }
       if (edata?.isIndividual) {
         const patch = {
@@ -3116,6 +3143,7 @@ function syncMovedPositionsAfterHistory() {
   renderFrameOverlays()
   updateUndoRedoFlags()
   viewportTick.value++
+  graphLayoutTick.value++
 }
 
 function onGlobalKeyDown(ev: KeyboardEvent) {
@@ -3241,16 +3269,14 @@ function onGlobalKeyUp(ev: KeyboardEvent) {
 
 function onWindowBlur() {
   finishSpacingPreview(false)
-  finishSmartRouteDrag()
-  if (hoveredDeviceId.value || hoveredEdgeId.value) {
-    hoveredDeviceId.value = null
-    hoveredEdgeId.value = null
-    refreshNodeHighlights()
-  }
   if (activeFrameDrag) {
-    if (activeFrameDrag.moved) finalizeFrameDrag()
+    if (activeFrameDrag.moved) finalizeFrameDrag({ skipRoutes: true })
     else activeFrameDrag = null
   }
+  if (dirtyMovedDeviceIds.size > 0 || dirtyMovedAnnotationIds.size > 0) {
+    commitDirtyMovedNodes(false, { skipRoutes: true })
+  }
+  finishSmartRouteDrag()
   if (spacePanActive.value) {
     setSpacePanActive(false)
   }
@@ -3291,8 +3317,12 @@ function makeDevicePortAttrs() {
   }
 }
 
+const visibleMagnetNodeIds = new Set<string>()
+
 function setNodeMagnetsOpacity(node: any, opacity: number) {
   if (!node?.getPorts) return
+  if (opacity > 0) visibleMagnetNodeIds.add(node.id)
+  else visibleMagnetNodeIds.delete(node.id)
   const ports = node.getPorts()
   const manualIds = new Set<string>(DEVICE_PORT_ITEMS.map((item) => item.id))
   const present = new Set(ports.map((port: any) => port.id))
@@ -3309,13 +3339,27 @@ function setNodeMagnetsOpacity(node: any, opacity: number) {
       items.push({ ...item, attrs: { circle: { opacity } } })
     }
   }
-  // Smart magnets remain invisible. Updating each one would rebuild ports and
-  // reroute all connected edges during every hover, export and cache hit.
-  if (changed) node.setPropByPath(['ports', 'items'], items, { rewrite: true })
+  // Smart magnets remain invisible. Bypass Scheduler.getEffectedEdges so hovering a
+  // high-degree node never triggers synchronous routing/redraw on 20+ connected edges.
+  if (changed) {
+    const view = graph?.findViewByCell?.(node) as any
+    const hasPortView = typeof view?.confirmUpdate === 'function'
+    node.setPropByPath(['ports', 'items'], items, hasPortView ? { rewrite: true, updated: true } : { rewrite: true })
+    if (hasPortView) view.confirmUpdate(view.getFlag('ports'))
+  }
 }
 
 function setAllPortMagnetsOpacity(opacity: number) {
   if (!graph) return
+  if (opacity === 0) {
+    if (visibleMagnetNodeIds.size === 0) return
+    for (const id of [...visibleMagnetNodeIds]) {
+      const node = graph.getCellById(id)
+      if (node?.isNode() && node.getData()?.deviceId) setNodeMagnetsOpacity(node, 0)
+      else visibleMagnetNodeIds.delete(id)
+    }
+    return
+  }
   for (const node of graph.getNodes()) {
     if (!node.getData()?.deviceId) continue
     setNodeMagnetsOpacity(node, opacity)
@@ -3350,7 +3394,7 @@ function syncGraphSize() {
 function initGraph() {
   if (!containerRef.value) return
   const th = themeColors.value
-  for (const shape of ['lingtopo-room-frame', 'lingtopo-domain-frame', 'lingtopo-annotation']) Graph.registerNode(shape, { inherit: 'rect' }, true)
+  for (const shape of ['lingtopo-room-frame', 'lingtopo-domain-frame', 'lingtopo-annotation', 'lingtopo-junction']) Graph.registerNode(shape, { inherit: 'rect' }, true)
 
   graph = new Graph({
     container: containerRef.value,
@@ -3458,7 +3502,9 @@ function initGraph() {
       return
     }
     setNodeMagnetsOpacity(node, 1)
-    if (prefs.portLabelMode === 'focus') refreshNodeHighlights()
+    if (prefs.portLabelMode === 'focus') {
+      refreshNodeHighlights(false, graph?.getConnectedEdges(node).filter((e) => e.isVisible()).map((e) => e.id))
+    }
   })
 
   graph.on('node:mouseleave', ({ node }) => {
@@ -3470,7 +3516,7 @@ function initGraph() {
       hoveredConnectDeviceId.value = null
       refreshNodeHighlights()
     } else if (clearedDeviceHover && prefs.portLabelMode === 'focus') {
-      refreshNodeHighlights()
+      refreshNodeHighlights(false, graph?.getConnectedEdges(node).filter((e) => e.isVisible()).map((e) => e.id))
     }
     setNodeMagnetsOpacity(node, 0)
   })
@@ -3488,7 +3534,9 @@ function initGraph() {
 
   // X6 does not emit node:moved for a click without displacement. Pair every
   // node gesture with cleanup; node:moved/box:mouseup remain idempotent fallbacks.
-  graph.on('node:mouseup', () => { if (!isSyncingGraph) finishSmartRouteDrag() })
+  graph.on('node:mouseup', () => {
+    if (!isSyncingGraph) completeMoveAndRouteRelease()
+  })
 
   graph.on('node:click', ({ node }) => {
     if (spacePanActive.value) return
@@ -3591,14 +3639,14 @@ function initGraph() {
   graph.on('translate', () => {
     if (portPicker.visible) closePortPicker()
     closeContextMenu()
-    viewportTick.value++
+    scheduleViewportTick()
     scheduleSaveViewport()
   })
 
   graph.on('scale', () => {
     if (portPicker.visible) closePortPicker()
     closeContextMenu()
-    viewportTick.value++
+    scheduleViewportTick()
     scheduleSaveViewport()
   })
 
@@ -3625,6 +3673,7 @@ function initGraph() {
       activeFrameDrag.lastX = pos.x
       activeFrameDrag.lastY = pos.y
       activeFrameDrag.moved = true
+      dragGestureMoved = true
 
       isSyncingGraph = true
       try {
@@ -3655,40 +3704,46 @@ function initGraph() {
       return
     }
     if (data?.deviceId) {
+      dragGestureMoved = true
       dirtyMovedDeviceIds.set(data.deviceId, node)
       updateParallelEdgesForNode(node)
-      scheduleDirtyMoveCommit()
+      if (!restoreDragRouting) scheduleDirtyMoveCommit()
     } else if (data?.annotationId) {
       dirtyMovedAnnotationIds.set(data.annotationId, node)
-      scheduleDirtyMoveCommit()
+      if (!restoreDragRouting) scheduleDirtyMoveCommit()
     }
   })
 
   graph.on('node:moved', ({ node }) => {
     if (isSyncingGraph) return
-    finishSmartRouteDrag()
     const data = node.getData()
     if (data?.isDraggableFrame) {
-      finalizeFrameDrag()
+      completeMoveAndRouteRelease()
       return
     }
     if (data?.annotationId) {
-      dirtyMovedAnnotationIds.set(data.annotationId, node)
-      commitDirtyMovedNodes(false)
+      const ann = store.annotations.find((a) => a.id === data.annotationId)
+      const pos = node.getPosition()
+      if (dirtyMovedAnnotationIds.has(data.annotationId) || (ann && (Math.round(ann.x) !== Math.round(pos.x) || Math.round(ann.y) !== Math.round(pos.y)))) {
+        dirtyMovedAnnotationIds.set(data.annotationId, node)
+      }
+      completeMoveAndRouteRelease()
       return
     }
     if (!data?.deviceId) return
-    dirtyMovedDeviceIds.set(data.deviceId, node)
-    commitDirtyMovedNodes(false)
+    const dev = store.devices.find((d) => d.id === data.deviceId)
+    const pos = node.getPosition()
+    if (dirtyMovedDeviceIds.has(data.deviceId) || (dev && (dev.canvas_x !== pos.x || dev.canvas_y !== pos.y))) {
+      dirtyMovedDeviceIds.set(data.deviceId, node)
+    }
+    completeMoveAndRouteRelease()
   })
 
   // Selection plugin drags (already-selected node or multi-selected group) emit box:mouseup
   // instead of node:moved, so commit all moved nodes on box:mouseup as well.
   graph.on('box:mousedown', () => { finishSpacingPreview(false); beginSmartRouteDrag(store.selectedDeviceIds) })
   graph.on('box:mouseup', () => {
-    if (isSyncingGraph) return
-    finishSmartRouteDrag()
-    commitDirtyMovedNodes(false)
+    if (!isSyncingGraph) completeMoveAndRouteRelease()
   })
 
   graph.on('edge:connected', ({ edge }) => {
@@ -3740,16 +3795,17 @@ function initGraph() {
     if (spacePanActive.value) return
     const data = edge.getData()
     if (!data || data.isSchematic) return
-    if (hoveredEdgeId.value !== edge.id) {
+    const prevHovered = hoveredEdgeId.value
+    if (prevHovered !== edge.id) {
       hoveredEdgeId.value = edge.id
-      refreshNodeHighlights()
+      refreshNodeHighlights(false, prevHovered ? [prevHovered, edge.id] : [edge.id])
     }
   })
 
   graph.on('edge:mouseleave', ({ edge }) => {
     if (hoveredEdgeId.value === edge.id) {
       hoveredEdgeId.value = null
-      refreshNodeHighlights()
+      refreshNodeHighlights(false, [edge.id])
     }
   })
 
@@ -3818,7 +3874,7 @@ function beginFrameDrag(node: any, initialPos?: { x: number; y: number }) {
   }
 }
 
-function finalizeFrameDrag() {
+function finalizeFrameDrag(opts?: { skipRoutes?: boolean }) {
   if (!activeFrameDrag) return
   const drag = activeFrameDrag
   activeFrameDrag = null
@@ -3872,11 +3928,15 @@ function finalizeFrameDrag() {
       dirtyMovedDeviceIds.set(devId, devNode)
     }
   }
-  commitDirtyMovedNodes(false)
+  commitDirtyMovedNodes(false, opts)
   updateUndoRedoFlags()
 }
 
 function scheduleDirtyMoveCommit() {
+  if (viewportTickFrame !== null) {
+    cancelAnimationFrame(viewportTickFrame)
+    viewportTickFrame = null
+  }
   if (dirtyMoveCommitTimer) clearTimeout(dirtyMoveCommitTimer)
   dirtyMoveCommitTimer = setTimeout(() => {
     dirtyMoveCommitTimer = null
@@ -3884,7 +3944,7 @@ function scheduleDirtyMoveCommit() {
   }, 350)
 }
 
-function commitDirtyMovedNodes(immediate = false) {
+function commitDirtyMovedNodes(immediate = false, opts?: { skipRoutes?: boolean }) {
   if (dirtyMoveCommitTimer) {
     clearTimeout(dirtyMoveCommitTimer)
     dirtyMoveCommitTimer = null
@@ -3938,8 +3998,9 @@ function commitDirtyMovedNodes(immediate = false) {
   }
 
   if (movedDevPatches.length > 0) {
-    renderFrameOverlays()
+    renderFrameOverlays(opts)
     viewportTick.value++
+    graphLayoutTick.value++
     if (!immediate) {
       scheduleFlushPositions()
     }
@@ -4192,15 +4253,15 @@ function collectArrangeFrames(kind?: 'room' | 'region'): ArrangeFrame[] {
   }).filter((frame) => frame.memberDeviceIds.length > 0)
 }
 const arrangeFrameCount = computed(() => {
-  void viewportTick.value; void prefs.showRoomFrames; void prefs.frameGroupMode
+  void graphLayoutTick.value; void prefs.showRoomFrames; void prefs.frameGroupMode
   return collectArrangeFrames().length
 })
 const canAlignRoomBaselines = computed(() => {
-  void viewportTick.value
+  void graphLayoutTick.value
   return new Set(collectArrangeNodes().map((n) => n.roomKey).filter(Boolean)).size >= 2
 })
 const contextArrangeFrameTitle = computed(() => {
-  void viewportTick.value
+  void graphLayoutTick.value
   return ctxMenu.kind === 'frame' ? graph?.getCellById(ctxMenu.targetId)?.getData()?.frameTitle || '分组框' : ''
 })
 
@@ -4220,6 +4281,7 @@ function setArrangePositions(positions: ArrangePosition[], preview = false) {
     })
     renderFrameOverlays()
     viewportTick.value++
+    graphLayoutTick.value++
   } finally {
     isSyncingGraph = wasSyncing
     suppressPosHandler = wasSuppressed
@@ -4734,28 +4796,110 @@ let elkGeometryKey = ""
 let elkRoutePaths = new Map<string, { x: number; y: number }[]>()
 const elkLayoutBusy = ref(false)
 let routingFrame: number | null = null
-let restoreDragRouting: (() => void) | null = null
+let restoreDragRouting: ((options?: { preserveVertices?: boolean }) => void) | null = null
 let routeRecomputePending = false
-function visibleRoutingGraph() {
-  if (!graph) return { nodes: [] as RoutingNode[], edges: [] as RoutingEdge[], frames: [] as RoutingNode[] }
-  const frameCells = graph.getNodes().filter((node) => node.isVisible() && node.getData()?.isDraggableFrame)
-  const frames = frameCells.map((node) => ({ id: node.id, ...node.getPosition(), ...node.getSize() }))
+let dragGestureMoved = false
+let dragAffectedEdgeIds: string[] = []
+let lastAppliedRouteKey = ''
+
+interface VisibleRoutingContext {
+  nodes: RoutingNode[]
+  edges: RoutingEdge[]
+  frames: RoutingNode[]
+  junctionIds: Set<string>
+  frameIdsByDevId: Map<string, string[]>
+  frameIdsByKey: Map<string, string[]>
+}
+
+function visibleRoutingGraph(): VisibleRoutingContext {
+  if (!graph) {
+    return {
+      nodes: [],
+      edges: [],
+      frames: [],
+      junctionIds: new Set(),
+      frameIdsByDevId: new Map(),
+      frameIdsByKey: new Map()
+    }
+  }
+  const allNodes = graph.getNodes()
+  const frameCells: { node: Node; area: number; key: string; members: string[] }[] = []
+  const frameIdsByDevId = new Map<string, string[]>()
+  const frameIdsByKey = new Map<string, string[]>()
+  for (const node of allNodes) {
+    const data = node.getData()
+    if (!data?.isRoomFrame) continue
+    const key = (data.frameKey as string) || ''
+    const members = Array.isArray(data.memberDeviceIds) ? (data.memberDeviceIds as string[]) : []
+    if (key) {
+      let list = frameIdsByKey.get(key)
+      if (!list) { list = []; frameIdsByKey.set(key, list) }
+      list.push(node.id)
+    }
+    for (const devId of members) {
+      let list = frameIdsByDevId.get(devId)
+      if (!list) { list = []; frameIdsByDevId.set(devId, list) }
+      list.push(node.id)
+    }
+    if (node.isVisible() && data.isDraggableFrame) {
+      const s = node.getSize()
+      frameCells.push({ node, area: s.width * s.height, key, members })
+    }
+  }
+  frameCells.sort((a, b) => a.area - b.area)
+  const frames = frameCells.map(({ node }) => ({ id: node.id, ...node.getPosition(), ...node.getSize() }))
+  const smallestFrameByDevId = new Map<string, string>()
+  const smallestFrameByKey = new Map<string, string>()
+  for (const fc of frameCells) {
+    if (fc.key && !smallestFrameByKey.has(fc.key)) smallestFrameByKey.set(fc.key, fc.node.id)
+    for (const devId of fc.members) {
+      if (!smallestFrameByDevId.has(devId)) smallestFrameByDevId.set(devId, fc.node.id)
+    }
+  }
+
   const devById = new Map(store.devices.map((device) => [device.id, device]))
-  const nodes: RoutingNode[] = graph.getNodes().filter((node) => node.isVisible() && (node.getData()?.deviceId || node.getData()?.isVisualNode)).map((node) => {
-    const device = devById.get(node.getData()?.deviceId)
+  const nodes: RoutingNode[] = []
+  const nodeIds = new Set<string>()
+  const junctionIds = new Set<string>()
+  for (const node of allNodes) {
+    if (!node.isVisible()) continue
+    const data = node.getData()
+    if (!data?.deviceId && !data?.isVisualNode) continue
     const size = node.getSize(), position = node.getPosition()
-    const memberIds = new Set([node.id, ...(node.getData()?.memberDeviceIds || [])])
-    const containing = frameCells.filter((frame) => frame.getData()?.frameKey === node.getData()?.frameKey || (frame.getData()?.memberDeviceIds || []).some((id: string) => memberIds.has(id)))
-      .sort((a, b) => a.getSize().width * a.getSize().height - b.getSize().width * b.getSize().height)[0]
-    return { id: node.id, ...position, ...size, frameId: containing?.id,
-      bottomExtra: device ? computeNodeTotalBounds(device, prefs, size.height).bottomExtra : 0 }
-  })
-  const ids = new Set(nodes.map((node) => node.id))
-  const edges: RoutingEdge[] = graph.getEdges().filter((edge) => edge.isVisible() && edge.getData()?.linkIds?.length)
-    .map((edge) => ({ id: edge.id, sourceId: edge.getSourceCellId(), targetId: edge.getTargetCellId(),
-      sourcePortName: edge.getData()?.srcPortName, targetPortName: edge.getData()?.dstPortName, linkUsage: edge.getData()?.usage }))
-    .filter((edge) => ids.has(edge.sourceId) && ids.has(edge.targetId))
-  return { nodes, edges, frames }
+    const device = data.deviceId ? devById.get(data.deviceId) : undefined
+    let frameId = (data.frameKey && smallestFrameByKey.get(data.frameKey)) || smallestFrameByDevId.get(node.id)
+    if (!frameId && Array.isArray(data.memberDeviceIds)) {
+      for (const mId of data.memberDeviceIds as string[]) {
+        const hit = smallestFrameByDevId.get(mId)
+        if (hit) { frameId = hit; break }
+      }
+    }
+    if (data.isVisualNode && !data.isCollapsedFrame) junctionIds.add(node.id)
+    nodes.push({
+      id: node.id, ...position, ...size, frameId,
+      bottomExtra: device ? computeNodeTotalBounds(device, prefs, size.height).bottomExtra : 0
+    })
+    nodeIds.add(node.id)
+  }
+
+  const edges: RoutingEdge[] = []
+  for (const edge of graph.getEdges()) {
+    if (!edge.isVisible()) continue
+    const data = edge.getData()
+    if (!data?.linkIds?.length) continue
+    const sourceId = edge.getSourceCellId()
+    const targetId = edge.getTargetCellId()
+    if (!nodeIds.has(sourceId) || !nodeIds.has(targetId)) continue
+    edges.push({
+      id: edge.id,
+      sourceId,
+      targetId,
+      sourcePortName: data.srcPortName,
+      targetPortName: data.dstPortName,
+      linkUsage: data.usage
+    })
+  }
+  return { nodes, edges, frames, junctionIds, frameIdsByDevId, frameIdsByKey }
 }
 function collectLabelObstacles(): LabelObstacleRect[] {
   if (!graph) return []
@@ -4818,29 +4962,80 @@ function collectLabelObstacles(): LabelObstacleRect[] {
   return obstacles
 }
 
+function routePositionsEqual(a: any, b: any): boolean {
+  if (a === b) return true
+  if (!a || !b || typeof a !== 'object' || typeof b !== 'object') return false
+  return a.distance === b.distance
+    && (a.angle ?? 0) === (b.angle ?? 0)
+    && (a.offset?.x ?? 0) === (b.offset?.x ?? 0)
+    && (a.offset?.y ?? 0) === (b.offset?.y ?? 0)
+    && Boolean(a.options?.keepGradient) === Boolean(b.options?.keepGradient)
+    && Boolean(a.options?.ensureLegibility) === Boolean(b.options?.ensureLegibility)
+}
+
 function applyResolvedRouteLabelPositions(
   edge: Edge,
   positions: RouteLabelPositions,
-  setOptions?: Record<string, unknown>
+  _setOptions?: Record<string, unknown>
 ) {
   const labels = edge.getLabels()
   if (!labels.length) return
   const data = edge.getData()
-  const withAnchor = (label: Edge.Label, position: Edge.LabelPositionObject, textAnchor: 'start' | 'middle' | 'end'): Edge.Label => ({
-    ...label,
-    position,
-    attrs: label.attrs?.txt
-      ? { ...label.attrs, txt: { ...label.attrs.txt, textAnchor } }
-      : label.attrs
-  })
-  const nextLabels = data?.isIndividual && labels.length === 4
-    ? labels.map((label, index) =>
-        index === 1 ? withAnchor(label, positions.source, positions.sourceTextAnchor)
-          : index === 2 ? withAnchor(label, positions.target, positions.targetTextAnchor)
-            : { ...label }
-      )
-    : labels.map((label, index) => (index === 0 ? { ...label, position: positions.aggregate } : { ...label }))
-  edge.setLabels(nextLabels, setOptions)
+  let posChanged = false
+  let anchorChanged = false
+  const propOpts = { updated: true }
+
+  if (data?.isIndividual && labels.length === 4) {
+    const targets: [1 | 2, Edge.LabelPositionObject, 'start' | 'middle' | 'end'][] = [
+      [1, positions.source, positions.sourceTextAnchor],
+      [2, positions.target, positions.targetTextAnchor]
+    ]
+    for (const [idx, nextPos, nextAnchor] of targets) {
+      const label = labels[idx]
+      if (!label) continue
+      if (!routePositionsEqual(label.position, nextPos)) {
+        if (typeof edge.setPropByPath === 'function') {
+          edge.setPropByPath(['labels', String(idx), 'position'], nextPos, propOpts)
+        }
+        posChanged = true
+      }
+      if (label.attrs?.txt && label.attrs.txt.textAnchor !== nextAnchor) {
+        if (typeof edge.setPropByPath === 'function') {
+          edge.setPropByPath(['labels', String(idx), 'attrs', 'txt', 'textAnchor'], nextAnchor, propOpts)
+        }
+        anchorChanged = true
+      }
+    }
+  } else {
+    const label = labels[0]
+    if (label && !routePositionsEqual(label.position, positions.aggregate)) {
+      if (typeof edge.setPropByPath === 'function') {
+        edge.setPropByPath(['labels', '0', 'position'], positions.aggregate, propOpts)
+      }
+      posChanged = true
+    }
+  }
+
+  if (!posChanged && !anchorChanged) return
+  if (typeof edge.setPropByPath !== 'function') {
+    const nextLabels = data?.isIndividual && labels.length === 4
+      ? labels.map((label, index) =>
+          index === 1 ? { ...label, position: positions.source, attrs: label.attrs?.txt ? { ...label.attrs, txt: { ...label.attrs.txt, textAnchor: positions.sourceTextAnchor } } : label.attrs }
+            : index === 2 ? { ...label, position: positions.target, attrs: label.attrs?.txt ? { ...label.attrs, txt: { ...label.attrs.txt, textAnchor: positions.targetTextAnchor } } : label.attrs }
+              : { ...label }
+        )
+      : labels.map((label, index) => (index === 0 ? { ...label, position: positions.aggregate } : { ...label }))
+    edge.setLabels(nextLabels)
+    return
+  }
+  const view = graph?.findViewByCell?.(edge) as any
+  if (!view) return
+  if (view.labelContainer) {
+    if (anchorChanged) view.updateLabels()
+    view.updateLabelPositions()
+  } else {
+    graph!.renderer.requestViewUpdate(view, view.getFlag('labels'), { async: false })
+  }
 }
 
 function buildPortLabelLayoutItem(
@@ -4864,50 +5059,145 @@ function buildPortLabelLayoutItem(
   }
 }
 
+function flushNodePortsView(node: Node) {
+  const view = graph?.findViewByCell(node) as any
+  if (view?.confirmUpdate) view.confirmUpdate(view.getFlag('ports'))
+}
+
+function edgeTerminalsEqual(cur: any, next: any): boolean {
+  if (!cur || !next) return false
+  if (cur.cell !== next.cell || (cur.port || undefined) !== (next.port || undefined)) return false
+  const ca = cur.anchor, na = next.anchor
+  if (Boolean(ca) !== Boolean(na)) return false
+  if (ca && na) {
+    if (ca.name !== na.name || (ca.args?.dx ?? undefined) !== (na.args?.dx ?? undefined) || (ca.args?.dy ?? undefined) !== (na.args?.dy ?? undefined)) {
+      return false
+    }
+  }
+  return (cur.connectionPoint?.name || undefined) === (next.connectionPoint?.name || undefined)
+    && (cur.connectionPoint?.args?.strokePad ?? undefined) === (next.connectionPoint?.args?.strokePad ?? undefined)
+}
+
+function edgePointsEqual(a: readonly { x: number; y: number }[], b: readonly { x: number; y: number }[]): boolean {
+  if (a.length !== b.length) return false
+  for (let i = 0; i < a.length; i++) {
+    if (a[i]!.x !== b[i]!.x || a[i]!.y !== b[i]!.y) return false
+  }
+  return true
+}
+
+function edgeNameConfigEqual(a: any, b: any): boolean {
+  if (a === b) return true
+  const aName = typeof a === 'string' ? a : (a?.name || 'normal')
+  const bName = typeof b === 'string' ? b : (b?.name || 'normal')
+  if (aName !== bName) return false
+  const aa = typeof a === 'object' && a ? a.args : undefined
+  const ba = typeof b === 'object' && b ? b.args : undefined
+  if (!aa && !ba) return true
+  if (!aa || !ba) return false
+  const ka = Object.keys(aa), kb = Object.keys(ba)
+  if (ka.length !== kb.length) return false
+  for (const k of ka) {
+    if (aa[k] !== ba[k]) return false
+  }
+  return true
+}
+
+function applyEdgeRoutingBatch(
+  edge: Edge,
+  patch: {
+    source?: Record<string, any>
+    target?: Record<string, any>
+    vertices?: RoutingPoint[]
+    router?: any
+    connector?: any
+  },
+  forceTerminalUpdate = false
+): boolean {
+  const opts = { updated: true }
+  let terminalChanged = false
+  let routeChanged = false
+  const setTerm = (side: 'source' | 'target', value: any) => {
+    if (typeof edge.setTerminal === 'function') edge.setTerminal(side, value, {}, opts)
+    else if (side === 'source') edge.setSource(value, {}, opts)
+    else edge.setTarget(value, {}, opts)
+  }
+
+  if (patch.source !== undefined && !edgeTerminalsEqual(edge.getSource(), patch.source)) {
+    setTerm('source', patch.source)
+    terminalChanged = true
+  }
+  if (patch.target !== undefined && !edgeTerminalsEqual(edge.getTarget(), patch.target)) {
+    setTerm('target', patch.target)
+    terminalChanged = true
+  }
+  if (patch.vertices !== undefined && !edgePointsEqual(edge.getVertices(), patch.vertices)) {
+    edge.setVertices(patch.vertices, opts)
+    routeChanged = true
+  }
+  if (patch.router !== undefined && !edgeNameConfigEqual(edge.getRouter(), patch.router)) {
+    edge.setRouter(patch.router, opts)
+    routeChanged = true
+  }
+  if (patch.connector !== undefined && !edgeNameConfigEqual(edge.getConnector(), patch.connector)) {
+    edge.setConnector(patch.connector, opts)
+    routeChanged = true
+  }
+
+  if (!terminalChanged && !routeChanged && !forceTerminalUpdate) return false
+  const view = graph?.findViewByCell?.(edge)
+  if (view) {
+    const flags = (terminalChanged || forceTerminalUpdate) ? ['source', 'target', 'update'] : ['update']
+    graph!.renderer.requestViewUpdate(view, view.getFlag(flags as any), { async: false })
+  }
+  return true
+}
+
 function refreshSmartRoutes() {
   if (!graph || restoreDragRouting) { routeRecomputePending = true; return }
   routeRecomputePending = false
   if (routingFrame !== null) { cancelAnimationFrame(routingFrame); routingFrame = null }
-  const { nodes, edges, frames } = visibleRoutingGraph()
+  const { nodes, edges, frames, junctionIds, frameIdsByDevId, frameIdsByKey } = visibleRoutingGraph()
   if (!edges.length) return
   const key = createRouteCacheKey({ nodes, edges, frames, prefs: prefs.edgeRouting })
+  if (lastAppliedRouteKey === key && (prefs.edgeRouting.routerMode !== 'elk_orth' || elkGeometryKey === key)) return
+
   const byNode = new Map(nodes.map((node) => [node.id, node]))
-  const allocation = allocateDirectionalPorts(nodes, edges, frames)
-  const deferred = { async: false }
-  const flushRoutingViews = () => {
-    const edge = edges.map((row) => graph!.getCellById(row.id)).find((cell) => cell?.isEdge())
-    const view = edge && graph!.findViewByCell(edge)
-    if (view) graph!.renderer.requestViewUpdate(view, view.getFlag(['source', 'target', 'update']))
-  }
   const previous = isSyncingGraph
   isSyncingGraph = true
   try {
     if (prefs.edgeRouting.routerMode === 'direct') {
+      // Visible endpoints are now direct; port cleanup also migrates hidden edges
+      // before X6 removes their old smart ports. Keep all physical edge identities.
+      for (const node of graph.getNodes()) {
+        if (installDirectionalPorts(node, [], { updated: true })) flushNodePortsView(node)
+      }
+      const config = buildX6EdgeRoutingConfig(prefs.edgeRouting)
       const pairs = new Map<string, RoutingEdge[]>()
       for (const edge of edges) {
-        const pair = [edge.sourceId, edge.targetId].sort().join('::')
-        pairs.set(pair, [...(pairs.get(pair) || []), edge])
+        const pair = edge.sourceId < edge.targetId ? `${edge.sourceId}::${edge.targetId}` : `${edge.targetId}::${edge.sourceId}`
+        let list = pairs.get(pair)
+        if (!list) { list = []; pairs.set(pair, list) }
+        list.push(edge)
       }
       for (const pair of pairs.values()) {
         pair.sort((a, b) => (a.sourcePortName || '').localeCompare(b.sourcePortName || '') || a.id.localeCompare(b.id))
-        const endpoints = [pair[0]!.sourceId, pair[0]!.targetId].sort()
+        const endpoints = pair[0]!.sourceId < pair[0]!.targetId ? [pair[0]!.sourceId, pair[0]!.targetId] : [pair[0]!.targetId, pair[0]!.sourceId]
         const metrics = computePairParallelMetrics(endpoints[0]!, endpoints[1]!, pair.length)
         pair.forEach((descriptor, index) => {
           const edge = graph!.getCellById(descriptor.id)
           if (!edge?.isEdge()) return
           const offset = (index - (pair.length - 1) / 2) * metrics.spacing
           const args = { dx: Math.round(metrics.nx * offset * 10) / 10, dy: Math.round(metrics.ny * offset * 10) / 10 }
-          edge.setSource({ cell: descriptor.sourceId, anchor: { name: 'center', args }, connectionPoint: CARD_CONN_POINT }, deferred)
-          edge.setTarget({ cell: descriptor.targetId, anchor: { name: 'center', args }, connectionPoint: CARD_CONN_POINT }, deferred)
-          edge.setVertices([], deferred)
-          const config = buildX6EdgeRoutingConfig(prefs.edgeRouting)
-          edge.setRouter(config.router!, deferred); edge.setConnector(config.connector!, deferred)
+          applyEdgeRoutingBatch(edge, {
+            source: { cell: descriptor.sourceId, anchor: { name: 'center', args }, connectionPoint: CARD_CONN_POINT },
+            target: { cell: descriptor.targetId, anchor: { name: 'center', args }, connectionPoint: CARD_CONN_POINT },
+            vertices: [],
+            router: config.router!,
+            connector: config.connector!
+          })
         })
       }
-      // Visible endpoints are now direct; port cleanup also migrates hidden edges
-      // before X6 removes their old smart ports. Keep all physical edge identities.
-      for (const node of graph.getNodes()) installDirectionalPorts(node, [], deferred)
-      flushRoutingViews()
       const directItems: PortLabelLayoutItem[] = []
       for (const descriptor of edges) {
         const edge = graph!.getCellById(descriptor.id)
@@ -4925,68 +5215,131 @@ function refreshSmartRoutes() {
       for (const item of directItems) {
         const edge = graph!.getCellById(item.edgeId)
         const positions = resolvedDirect.get(item.edgeId)
-        if (edge?.isEdge() && positions) applyResolvedRouteLabelPositions(edge, positions, deferred)
+        if (edge?.isEdge() && positions) applyResolvedRouteLabelPositions(edge, positions)
       }
+      lastAppliedRouteKey = key
+      setAllPortMagnetsOpacity(0)
       return
     }
-    graph.batchUpdate('smart-route-ports', () => {
-      for (const node of nodes) {
-        const cell = graph!.getCellById(node.id)
-        if (cell?.isNode()) installDirectionalPorts(cell, allocation.portsByNode.get(node.id) || [], deferred)
+
+    const allocation = allocateDirectionalPorts(nodes, edges, frames)
+    const portChangedNodes = new Set<string>()
+    for (const node of nodes) {
+      const cell = graph!.getCellById(node.id)
+      if (cell?.isNode() && installDirectionalPorts(cell, allocation.portsByNode.get(node.id) || [], { updated: true })) {
+        flushNodePortsView(cell)
+        portChangedNodes.add(node.id)
       }
-    })
+    }
+
     const hiddenIds = graph.getNodes().filter((node) => !node.isVisible() || node.getData()?.isTransferGhost).map((node) => node.id)
+    const staticExcluded = [...hiddenIds, ...junctionIds]
+    const nonAvoidFrameIds = prefs.edgeRouting.avoidThirdPartyRooms ? [] : frames.map((frame) => frame.id)
+    let maxBottom = 0
+    const obstacles: RoutingObstacle[] = []
+    for (const node of nodes) {
+      if ((node.bottomExtra || 0) > maxBottom) maxBottom = node.bottomExtra || 0
+      if (!junctionIds.has(node.id)) {
+        obstacles.push({ id: node.id, x: node.x, y: node.y, width: node.width, height: node.height + (node.bottomExtra || 0) })
+      }
+    }
+    for (const frame of frames) obstacles.push(frame)
+    const maxBottomStub = maxBottom > 0 ? [{ id: '', x: 0, y: 0, width: 0, height: 0, bottomExtra: maxBottom }] : []
+    const baseConfig = buildX6EdgeRoutingConfig(prefs.edgeRouting, { nodes: maxBottomStub, frames })
+
     const plannedPaths = new Map<string, RoutePath>()
     const fallbackEdges: RoutingEdge[] = []
-    const obstacles = [...nodes.map((node) => ({ ...node, height: node.height + (node.bottomExtra || 0) })), ...frames]
+    const isManhattan = prefs.edgeRouting.routerMode === 'manhattan'
+    const elkReady = prefs.edgeRouting.routerMode === 'elk_orth' && elkGeometryKey === key
+    const terminalFramesForNode = (nodeId: string, out: Set<string>) => {
+      const cell = graph!.getCellById(nodeId)
+      const data = cell?.getData()
+      if (data?.frameKey) {
+        for (const fid of frameIdsByKey.get(data.frameKey) || []) out.add(fid)
+      }
+      for (const fid of frameIdsByDevId.get(nodeId) || []) out.add(fid)
+      if (Array.isArray(data?.memberDeviceIds)) {
+        for (const mId of data.memberDeviceIds as string[]) {
+          for (const fid of frameIdsByDevId.get(mId) || []) out.add(fid)
+        }
+      }
+    }
+
     for (const descriptor of edges) {
       const edge = graph.getCellById(descriptor.id)
       const ports = allocation.edges.get(descriptor.id)
       if (!edge?.isEdge() || !ports) continue
-      edge.setSource({ cell: descriptor.sourceId, port: ports.source.portId, connectionPoint: { name: 'anchor' } }, deferred)
-      edge.setTarget({ cell: descriptor.targetId, port: ports.target.portId, connectionPoint: { name: 'anchor' } }, deferred)
-      const config = buildX6EdgeRoutingConfig(prefs.edgeRouting, { nodes, frames, source: byNode.get(descriptor.sourceId), target: byNode.get(descriptor.targetId),
-        sourceDirection: ports.source.direction, targetDirection: ports.target.direction })
-      const terminals = [graph.getCellById(descriptor.sourceId), graph.getCellById(descriptor.targetId)]
-      const terminalMembers = new Set(terminals.flatMap((node) => node ? [node.id, ...(node.getData()?.memberDeviceIds || [])] : []))
-      const terminalFrameKeys = new Set(terminals.map((node) => node?.getData()?.frameKey).filter(Boolean))
-      const terminalFrames = graph.getNodes().filter((node) => node.getData()?.isRoomFrame &&
-        (terminalFrameKeys.has(node.getData()?.frameKey) || (node.getData().memberDeviceIds || []).some((id: string) => terminalMembers.has(id)))).map((node) => node.id)
-      if (config.router && typeof config.router === 'object' && config.router.name === 'manhattan') {
-        const args = config.router.args as any
-        args.excludeNodes = [...new Set([...(args.excludeNodes || []), ...terminalFrames, ...hiddenIds])]
-      }
-      const elkPoints = prefs.edgeRouting.routerMode === 'elk_orth' && elkGeometryKey === key ? elkRoutePaths.get(edge.id) : undefined
+      const source = byNode.get(descriptor.sourceId)!, target = byNode.get(descriptor.targetId)!
+      const termFrameSet = new Set<string>()
+      terminalFramesForNode(descriptor.sourceId, termFrameSet)
+      terminalFramesForNode(descriptor.targetId, termFrameSet)
+      const terminalFrames = [...termFrameSet]
+
+      const elkPoints = elkReady ? elkRoutePaths.get(edge.id) : undefined
       if (elkPoints?.length) {
-        const source = byNode.get(descriptor.sourceId)!, target = byNode.get(descriptor.targetId)!
         const first = elkPoints[0]!, last = elkPoints[elkPoints.length - 1]!
         const sourceCell = graph.getCellById(source.id), targetCell = graph.getCellById(target.id)
-        if (sourceCell?.isNode()) sourceCell.setPortProp(ports.source.portId, 'args', { x: first.x - source.x, y: first.y - source.y }, deferred)
-        if (targetCell?.isNode()) targetCell.setPortProp(ports.target.portId, 'args', { x: last.x - target.x, y: last.y - target.y }, deferred)
+        if (sourceCell?.isNode()) {
+          sourceCell.setPortProp(ports.source.portId, 'args', { x: first.x - source.x, y: first.y - source.y }, { updated: true })
+          flushNodePortsView(sourceCell)
+          portChangedNodes.add(source.id)
+        }
+        if (targetCell?.isNode()) {
+          targetCell.setPortProp(ports.target.portId, 'args', { x: last.x - target.x, y: last.y - target.y }, { updated: true })
+          flushNodePortsView(targetCell)
+          portChangedNodes.add(target.id)
+        }
       }
-      const excluded = new Set([descriptor.sourceId, descriptor.targetId, ...terminalFrames,
-        ...((config.router as any)?.args?.excludeNodes || [])])
-      const source = byNode.get(descriptor.sourceId)!, target = byNode.get(descriptor.targetId)!
-      const cached = elkPoints || edgeRouteCache.get(edge.id, key) ||
-        (prefs.edgeRouting.routerMode === 'manhattan' ? buildFastOrthogonalRoute({
+
+      const excluded = new Set([descriptor.sourceId, descriptor.targetId, ...terminalFrames, ...nonAvoidFrameIds, ...staticExcluded])
+      let cached = elkPoints || edgeRouteCache.get(edge.id, key)
+      if (!cached && isManhattan) {
+        const filteredObstacles = obstacles.filter((obstacle) => !obstacle.id || !excluded.has(obstacle.id))
+        const srcPt = { x: Math.round((source.x + ports.source.x) * 100) / 100, y: Math.round((source.y + ports.source.y) * 100) / 100 }
+        const tgtPt = { x: Math.round((target.x + ports.target.x) * 100) / 100, y: Math.round((target.y + ports.target.y) * 100) / 100 }
+        cached = buildFastOrthogonalRoute({
           // X6 rounds terminal anchors to two decimals before drawing the path.
-          source: { x: Math.round((source.x + ports.source.x) * 100) / 100, y: Math.round((source.y + ports.source.y) * 100) / 100 },
-          target: { x: Math.round((target.x + ports.target.x) * 100) / 100, y: Math.round((target.y + ports.target.y) * 100) / 100 },
-          sourceDirection: ports.source.direction, targetDirection: ports.target.direction,
-          obstacles: obstacles.filter((obstacle) => !excluded.has(obstacle.id)),
-          padding: (config.router as any)?.args?.padding
-        }) : undefined)
+          source: srcPt,
+          target: tgtPt,
+          sourceDirection: ports.source.direction,
+          targetDirection: ports.target.direction,
+          obstacles: filteredObstacles,
+          padding: 16
+        }) || buildFastOrthogonalRoute({
+          source: srcPt,
+          target: tgtPt,
+          sourceDirection: ports.source.direction,
+          targetDirection: ports.target.direction,
+          obstacles: filteredObstacles,
+          padding: 4
+        })
+      }
       plannedPaths.set(edge.id, { id: edge.id, points: cached || [],
         excludeObstacleIds: [descriptor.sourceId, descriptor.targetId, ...terminalFrames] })
       if (!cached) {
         fallbackEdges.push(descriptor)
-        edge.setVertices([], deferred)
-        edge.setRouter(config.router!, deferred)
+        const routerForEdge = isManhattan && baseConfig.router && typeof baseConfig.router === 'object'
+          ? {
+              ...baseConfig.router,
+              args: {
+                ...(baseConfig.router.args as Record<string, any>),
+                maxLoopCount: edges.length > 80 ? 250 : 800,
+                excludeNodes: [...new Set([...terminalFrames, ...nonAvoidFrameIds, ...staticExcluded])],
+                startDirections: [ports.source.direction],
+                endDirections: [ports.target.direction]
+              }
+            }
+          : baseConfig.router!
+        applyEdgeRoutingBatch(edge, {
+          source: { cell: descriptor.sourceId, port: ports.source.portId, connectionPoint: { name: 'anchor' } },
+          target: { cell: descriptor.targetId, port: ports.target.portId, connectionPoint: { name: 'anchor' } },
+          vertices: [],
+          router: routerForEdge,
+          connector: { name: 'normal' }
+        }, portChangedNodes.has(descriptor.sourceId) || portChangedNodes.has(descriptor.targetId))
       }
-      edge.setConnector(config.connector!, deferred)
     }
-    // Only fallback routes need an intermediate X6 render; known paths commit once below.
-    if (fallbackEdges.length) flushRoutingViews()
+
     for (const descriptor of fallbackEdges) {
       const edge = graph.getCellById(descriptor.id)
       if (!edge?.isEdge()) continue
@@ -4994,14 +5347,23 @@ function refreshSmartRoutes() {
       const points = view ? captureX6RoutePath(view as any) : []
       plannedPaths.get(edge.id)!.points = points
     }
+
     const paths = edges.map((edge) => plannedPaths.get(edge.id)).filter((path): path is RoutePath => !!path && path.points.length >= 2)
-    const separated = !prefs.edgeRouting.corridorTrackSeparation || prefs.edgeRouting.routerMode === 'elk_orth' && elkGeometryKey === key ? paths : separateCorridorTracks(paths, obstacles)
+    const separated = !prefs.edgeRouting.corridorTrackSeparation || elkReady ? paths : separateCorridorTracks(paths, obstacles)
     const orthItems: PortLabelLayoutItem[] = []
     for (const path of separated) {
       const edge = graph.getCellById(path.id)
-      if (!edge?.isEdge()) continue
-      edge.setRouter({ name: 'normal' }, deferred)
-      edge.setVertices(path.points.slice(1, -1), deferred)
+      const ports = allocation.edges.get(path.id)
+      if (!edge?.isEdge() || !ports) continue
+      const srcId = edge.getSourceCellId()
+      const dstId = edge.getTargetCellId()
+      applyEdgeRoutingBatch(edge, {
+        source: { cell: srcId, port: ports.source.portId, connectionPoint: { name: 'anchor' } },
+        target: { cell: dstId, port: ports.target.portId, connectionPoint: { name: 'anchor' } },
+        router: { name: 'normal' },
+        vertices: path.points.slice(1, -1),
+        connector: baseConfig.connector!
+      }, portChangedNodes.has(srcId) || portChangedNodes.has(dstId))
       edgeRouteCache.set(edge.id, key, path.points)
       orthItems.push(buildPortLabelLayoutItem(edge, path.points))
     }
@@ -5009,9 +5371,9 @@ function refreshSmartRoutes() {
     for (const item of orthItems) {
       const edge = graph.getCellById(item.edgeId)
       const positions = resolvedOrth.get(item.edgeId)
-      if (edge?.isEdge() && positions) applyResolvedRouteLabelPositions(edge, positions, deferred)
+      if (edge?.isEdge() && positions) applyResolvedRouteLabelPositions(edge, positions)
     }
-    flushRoutingViews()
+    lastAppliedRouteKey = key
     setAllPortMagnetsOpacity(0)
   } finally { isSyncingGraph = previous }
 }
@@ -5026,25 +5388,54 @@ function beginSmartRouteDrag(nodeIds: readonly string[]) {
   const affected = graph.getEdges()
     .filter((edge) => edge.isVisible() && !!edge.getData()?.linkIds?.length && (ids.has(edge.getSourceCellId()) || ids.has(edge.getTargetCellId())))
     .map((edge) => edge.id)
-  edgeRouteCache.invalidate(affected)
+  dragGestureMoved = false
+  dragAffectedEdgeIds = affected
   restoreDragRouting = withDragRoutingDegradation(graph, affected, undefined, prefs.edgeRouting)
 }
 function finishSmartRouteDrag() {
   const restore = restoreDragRouting
+  const moved = dragGestureMoved
+  const affected = dragAffectedEdgeIds
   restoreDragRouting = null
-  restore?.()
-  if (restore || routeRecomputePending) refreshSmartRoutes()
+  dragGestureMoved = false
+  dragAffectedEdgeIds = []
+  if (!restore) {
+    if (routeRecomputePending) refreshSmartRoutes()
+    return
+  }
+  if (!moved && !routeRecomputePending) {
+    restore({ preserveVertices: true })
+    return
+  }
+  if (affected.length) edgeRouteCache.invalidate(affected)
+  lastAppliedRouteKey = ''
+  restore({ preserveVertices: false })
+  if (moved || routeRecomputePending) refreshSmartRoutes()
+}
+function completeMoveAndRouteRelease() {
+  if (activeFrameDrag) {
+    if (activeFrameDrag.moved) finalizeFrameDrag({ skipRoutes: true })
+    else activeFrameDrag = null
+  }
+  if (dirtyMovedDeviceIds.size > 0 || dirtyMovedAnnotationIds.size > 0) {
+    commitDirtyMovedNodes(false, { skipRoutes: true })
+  }
+  finishSmartRouteDrag()
 }
 function cancelSmartRoutes() {
   if (routingFrame !== null) cancelAnimationFrame(routingFrame)
   routingFrame = null
   restoreDragRouting = null
+  dragGestureMoved = false
+  dragAffectedEdgeIds = []
+  lastAppliedRouteKey = ''
   edgeRouteCache.clear()
   elkGeometryKey = ""
   elkRoutePaths.clear()
 }
 function updateParallelEdgesForNode(node: any) {
   if (!graph) return
+  lastAppliedRouteKey = ''
   edgeRouteCache.invalidate(graph.getConnectedEdges(node).map((edge) => edge.id))
   scheduleSmartRoutes()
 }
@@ -5449,6 +5840,7 @@ function updateDeviceLabelFieldsInPlace(force = false) {
           }
         }
       }
+      lastAppliedRouteKey = ''
       if (prefs.showRoomFrames || prefs.showDomainFrames) {
         renderFrameOverlays()
       } else {
@@ -5519,6 +5911,7 @@ function updateCanvasThemeInPlace() {
           edge.setLabels(nextLabels)
         }
       }
+      lastAppliedRouteKey = ''
       if (prefs.showRoomFrames || prefs.showDomainFrames) {
         renderFrameOverlays()
       } else {
@@ -5636,6 +6029,7 @@ function syncGraphFromStore(opts?: { immediate?: boolean; progressiveEdges?: boo
 
     lastNodeHighlightSig.clear()
     lastEdgeHighlightSig.clear()
+    visibleMagnetNodeIds.clear()
 
     applyGraphThemeAndGrid()
     // resetCells([]) triggers Scheduler.onModelReseted -> clearJobs + removeZPivots + resetViews,
@@ -5672,7 +6066,7 @@ function syncGraphFromStore(opts?: { immediate?: boolean; progressiveEdges?: boo
         addAnnotationNodeAndEdge(ann, onCanvasSet)
       }
 
-      renderFrameOverlays()
+      renderFrameOverlaysBase()
     }
 
     if (typeof graph.batchUpdate === 'function') {
@@ -5881,6 +6275,7 @@ function syncGraphFromStore(opts?: { immediate?: boolean; progressiveEdges?: boo
           setTimeout(() => fitView(), 60)
         }
         viewportTick.value++
+        graphLayoutTick.value++
       } finally {
         isSyncingGraph = wasSyncing
       }
@@ -5889,6 +6284,7 @@ function syncGraphFromStore(opts?: { immediate?: boolean; progressiveEdges?: boo
     lastCanvasSyncFingerprint = computeCanvasSyncFingerprint()
     lastCanvasStructureFingerprint = computeCanvasSyncFingerprint(false)
     viewportTick.value++
+    graphLayoutTick.value++
 
     const shouldDeferEdges =
       !opts?.immediate &&
@@ -6147,8 +6543,8 @@ function measureAndLayoutSubRows(subRows: ProjectDevice[][], colStep: number, ro
   return { width, height, items }
 }
 
-function stableFrameKey(kind: string, title: string, memberDeviceIds: string[]) {
-  const first = store.devices.find((device) => device.id === memberDeviceIds[0])
+function stableFrameKey(kind: string, title: string, memberDeviceIds: string[], firstDevice?: ProjectDevice) {
+  const first = firstDevice || store.devices.find((device) => device.id === memberDeviceIds[0])
   const full = kind === 'region' ? 'region::' + title : prefs.frameGroupMode + '::' + kind + '::' + (prefs.frameGroupMode === 'room_only' ? '' : resolveDeviceRegion(first || {})) + '::' + title
   if (full.length <= 128) return full
   let hash = 2166136261
@@ -6162,64 +6558,288 @@ function currentVisualFrames(): VisualTopologyFrameInput[] {
     return { id: node.id, key: data.frameKey, label: data.frameTitle, kind: data.frameKind,
       ...node.getPosition(), ...node.getSize(), memberDeviceIds: data.memberDeviceIds || [] }
   })
-  for (const frame of frames) if (frame.kind === 'room') {
-    const parent = frames.find((outer) => outer.kind === 'region' && frame.memberDeviceIds.every((id) => outer.memberDeviceIds.includes(id)))
-    if (parent) frame.parentKey = parent.key
+  const regionSets = frames.filter((frame) => frame.kind === 'region')
+    .map((outer) => ({ key: outer.key, members: new Set(outer.memberDeviceIds) }))
+  if (regionSets.length) {
+    for (const frame of frames) {
+      if (frame.kind !== 'room' || frame.memberDeviceIds.length === 0) continue
+      const parent = regionSets.find((outer) => frame.memberDeviceIds.every((id) => outer.members.has(id)))
+      if (parent) frame.parentKey = parent.key
+    }
   }
   return frames
 }
 function resetVisualProjection() {
   if (!graph) return
-  for (const node of graph.getNodes()) {
-    const data = node.getData()
-    if (data?.isVisualNode) graph.removeNode(node)
-    else if (data?.deviceId || data?.isRoomFrame || data?.annotationId) node.show()
+  lastAppliedRouteKey = ''
+  const prev = isSyncingGraph
+  isSyncingGraph = true
+  try {
+    const run = () => {
+      for (const node of graph!.getNodes()) {
+        const data = node.getData()
+        if (data?.isVisualNode) graph!.removeNode(node)
+        else if (data?.deviceId || data?.isRoomFrame || data?.annotationId) {
+          if (!node.isVisible()) node.show()
+        }
+      }
+      for (const edge of graph!.getEdges()) {
+        if ((edge.getData()?.linkIds || edge.getData()?.isSchematic) && !edge.isVisible()) {
+          edge.show()
+          lastEdgeHighlightSig.delete(edge.id)
+        }
+      }
+    }
+    if (typeof graph.batchUpdate === 'function') graph.batchUpdate('reset-visual-projection', run)
+    else run()
+  } finally {
+    isSyncingGraph = prev
   }
-  for (const edge of graph.getEdges()) if (edge.getData()?.linkIds || edge.getData()?.isSchematic) edge.show()
 }
 function refreshVisualProjection() {
   if (!graph) return
   const previous = isSyncingGraph
   isSyncingGraph = true
+  let changed = false
+  const unhiddenEdgeIds: string[] = []
   try {
-    resetVisualProjection()
-    if (!prefs.collapsedFrameKeys.length && !prefs.edgeRouting.crossRoomTrunkBundling) return
-    const frames = currentVisualFrames()
-    const devById = new Map(store.devices.map((device) => [device.id, device]))
-    const nodes = graph.getNodes().filter((node) => node.getData()?.deviceId && visibleCanvasDeviceIdSet.value.has(node.id)).map((node) => {
-      const device = devById.get(node.id)!
-      return { id: node.id, ...node.getPosition(), ...node.getSize(), label: device.hostname, tier: device.tier || TIER_GROUP_NAMES[classifyDeviceTier(device, 0)],
-        roomKey: frames.find((frame) => frame.kind === 'room' && frame.memberDeviceIds.includes(node.id))?.key,
-        regionKey: frames.find((frame) => frame.kind === 'region' && frame.memberDeviceIds.includes(node.id))?.key }
-    })
-    const ids = new Set(nodes.map((node) => node.id))
-    const plan = buildVisualTopology({ nodes, frames, links: store.links.filter((link) => ids.has(link.src_device_id) && ids.has(link.dst_device_id)),
-      collapsedFrameKeys: prefs.collapsedFrameKeys, crossRoomTrunkBundling: prefs.edgeRouting.crossRoomTrunkBundling, trunkMinLinkCount: prefs.edgeRouting.trunkMinLinkCount })
-    const hiddenDevices = new Set(plan.hiddenDeviceIds), hiddenLinks = new Set(plan.hiddenLinkIds), hiddenFrames = new Set(plan.hiddenFrameKeys)
-    for (const node of graph.getNodes()) {
-      const data = node.getData()
-      if (hiddenDevices.has(node.id) || hiddenFrames.has(data?.frameKey) || (data?.frameKind === 'domain' && (data.memberDeviceIds || []).every((id: string) => hiddenDevices.has(id)))) node.hide()
+    const apply = () => {
+      if (!prefs.collapsedFrameKeys.length && !prefs.edgeRouting.crossRoomTrunkBundling) {
+        for (const node of graph!.getNodes()) {
+          const data = node.getData()
+          if (data?.isVisualNode) {
+            graph!.removeNode(node)
+            changed = true
+          } else if (data?.deviceId || data?.isRoomFrame || data?.annotationId) {
+            if (!node.isVisible()) {
+              node.show()
+              changed = true
+            }
+          }
+        }
+        for (const edge of graph!.getEdges()) {
+          if ((edge.getData()?.linkIds || edge.getData()?.isSchematic) && !edge.isVisible()) {
+            edge.show()
+            lastEdgeHighlightSig.delete(edge.id)
+            unhiddenEdgeIds.push(edge.id)
+            changed = true
+          }
+        }
+        return
+      }
+
+      const frames = currentVisualFrames()
+      const roomByDevId = new Map<string, string>()
+      const regionByDevId = new Map<string, string>()
+      for (const frame of frames) {
+        const map = frame.kind === 'region' ? regionByDevId : frame.kind === 'room' ? roomByDevId : null
+        if (!map) continue
+        for (const devId of frame.memberDeviceIds) {
+          if (!map.has(devId)) map.set(devId, frame.key)
+        }
+      }
+
+      const devById = new Map(store.devices.map((device) => [device.id, device]))
+      const devNodes = graph!.getNodes().filter((node) => node.getData()?.deviceId && visibleCanvasDeviceIdSet.value.has(node.id))
+      const nodes = devNodes.map((node) => {
+        const device = devById.get(node.id)!
+        return {
+          id: node.id,
+          ...node.getPosition(),
+          ...node.getSize(),
+          label: device.hostname,
+          tier: device.tier || TIER_GROUP_NAMES[classifyDeviceTier(device, 0)],
+          roomKey: roomByDevId.get(node.id),
+          regionKey: regionByDevId.get(node.id)
+        }
+      })
+      const ids = new Set(nodes.map((node) => node.id))
+      const plan = buildVisualTopology({
+        nodes,
+        frames,
+        links: store.links.filter((link) => ids.has(link.src_device_id) && ids.has(link.dst_device_id)),
+        collapsedFrameKeys: prefs.collapsedFrameKeys,
+        crossRoomTrunkBundling: prefs.edgeRouting.crossRoomTrunkBundling,
+        trunkMinLinkCount: prefs.edgeRouting.trunkMinLinkCount
+      })
+      const hiddenDevices = new Set(plan.hiddenDeviceIds)
+      const hiddenLinks = new Set(plan.hiddenLinkIds)
+      const hiddenFrames = new Set(plan.hiddenFrameKeys)
+
+      const desiredVisualNodes = new Map(plan.nodes.filter((n) => n.kind !== 'device').map((n) => [n.id, n]))
+      const desiredVisualEdges = new Map(plan.edges.filter((e) => e.kind !== 'physical').map((e) => [e.id, e]))
+
+      for (const node of graph!.getNodes()) {
+        if (node.id === VIEW_HISTORY_ID) continue
+        const data = node.getData()
+        if (data?.isTransferGhost) continue
+        if (data?.isVisualNode) {
+          if (!desiredVisualNodes.has(node.id)) {
+            graph!.removeNode(node)
+            changed = true
+          }
+          continue
+        }
+        if (data?.deviceId || data?.isRoomFrame || data?.annotationId) {
+          const shouldHide = hiddenDevices.has(node.id)
+            || hiddenFrames.has(data?.frameKey)
+            || (data?.frameKind === 'domain' && (data.memberDeviceIds || []).every((id: string) => hiddenDevices.has(id)))
+          if (shouldHide && node.isVisible()) {
+            node.hide()
+            changed = true
+          } else if (!shouldHide && !node.isVisible()) {
+            node.show()
+            changed = true
+          }
+        }
+      }
+
+      for (const edge of graph!.getEdges()) {
+        const data = edge.getData()
+        if (data?.isVisualEdge) {
+          const desired = desiredVisualEdges.get(edge.id)
+          if (!desired || edge.getSourceCellId() !== desired.source || edge.getTargetCellId() !== desired.target) {
+            graph!.removeEdge(edge)
+            lastEdgeHighlightSig.delete(edge.id)
+            changed = true
+          }
+          continue
+        }
+        if (!data?.linkIds && !data?.isSchematic) continue
+        const shouldHide = (data?.linkIds || []).some((id: string) => hiddenLinks.has(id))
+          || (data?.isSchematic && hiddenDevices.has(data.linkedDeviceId))
+        if (shouldHide && edge.isVisible()) {
+          // Reset router/connector before hiding so jumpover unregisters hidden physical edges.
+          if ((edge.getRouter()?.name || 'normal') !== 'normal') edge.setRouter({ name: 'normal' }, { updated: true })
+          if ((edge.getConnector()?.name || 'normal') !== 'normal') edge.setConnector({ name: 'normal' }, { updated: true })
+          edge.hide()
+          changed = true
+        } else if (!shouldHide && !edge.isVisible()) {
+          edge.show()
+          lastEdgeHighlightSig.delete(edge.id)
+          unhiddenEdgeIds.push(edge.id)
+          changed = true
+        }
+      }
+
+      const dark = themeColors.value.isDark
+      for (const node of desiredVisualNodes.values()) {
+        const collapsed = node.kind === 'collapsed'
+        const zIndex = collapsed ? 10 : 7
+        const data = {
+          isVisualNode: true,
+          isCollapsedFrame: collapsed,
+          frameKey: node.frameKey,
+          memberDeviceIds: node.memberDeviceIds || [],
+          linkIds: node.linkIds || []
+        }
+        const attrs: Record<string, any> = collapsed
+          ? {
+              body: { fill: dark ? '#1e293b' : '#eff6ff', stroke: '#64748b', rx: 10, ry: 10, strokeWidth: 1.5 },
+              label: {
+                text: '[+] ' + (node.label || '机房') + '\n' + node.deviceCount + ' 台设备\n' + Object.entries(node.tierCounts || {}).map(([tier, count]) => tier + ' ' + count).join(' · '),
+                fill: dark ? '#e2e8f0' : '#334155',
+                fontSize: 11,
+                textWrap: { width: -16, height: -10, ellipsis: true },
+                style: { cursor: 'pointer' }
+              }
+            }
+          : {
+              body: { fill: '#64748b', stroke: '#64748b', rx: 4, ry: 4, strokeWidth: 0 }
+            }
+        const existing = graph!.getCellById(node.id)
+        if (existing?.isNode()) {
+          const curPos = existing.getPosition(), curSize = existing.getSize()
+          if (curPos.x !== node.x || curPos.y !== node.y) { existing.position(node.x, node.y); changed = true }
+          if (curSize.width !== node.width || curSize.height !== node.height) { existing.resize(node.width, node.height); changed = true }
+          if (typeof existing.getZIndex === 'function' && existing.getZIndex() !== zIndex) { existing.setZIndex?.(zIndex); changed = true }
+          const prevData = existing.getData() || {}
+          if (prevData.frameKey !== data.frameKey
+            || (prevData.linkIds?.length || 0) !== data.linkIds.length
+            || (prevData.memberDeviceIds?.length || 0) !== data.memberDeviceIds.length
+            || JSON.stringify(prevData) !== JSON.stringify(data)) {
+            existing.setData(data, { overwrite: true })
+            changed = true
+          }
+          if (collapsed) {
+            const curLabelText = existing.attr('label/text')
+            const curFill = existing.attr('body/fill')
+            if (curLabelText !== attrs.label.text || curFill !== attrs.body.fill) {
+              existing.setAttrs(attrs)
+              changed = true
+            }
+          }
+        } else {
+          graph!.addNode({
+            id: node.id,
+            shape: collapsed ? 'rect' : 'lingtopo-junction',
+            x: node.x,
+            y: node.y,
+            width: node.width,
+            height: node.height,
+            zIndex,
+            data,
+            attrs
+          })
+          changed = true
+        }
+      }
+
+      for (const edge of desiredVisualEdges.values()) {
+        const color = edge.kind === 'trunk' ? '#e11d48' : '#64748b'
+        const zIndex = edge.kind === 'trunk' ? 8 : 6
+        const title = edge.label || '跨机房物理连线'
+        const data = {
+          isVisualEdge: true,
+          linkIds: edge.linkIds,
+          title,
+          usage: 'business',
+          isCrossRoom: true,
+          nodeA: edge.source,
+          nodeB: edge.target,
+          baseStrokeWidth: edge.strokeWidth
+        }
+        const existing = graph!.getCellById(edge.id)
+        if (existing?.isEdge()) {
+          const prevData = existing.getData() || {}
+          if (prevData.title !== title || prevData.baseStrokeWidth !== edge.strokeWidth
+            || (prevData.linkIds?.length || 0) !== edge.linkIds.length
+            || JSON.stringify(prevData.linkIds) !== JSON.stringify(edge.linkIds)) {
+            existing.setData(data, { overwrite: true })
+            existing.attr('line/stroke', color)
+            existing.attr('line/strokeWidth', edge.strokeWidth)
+            existing.setLabels(edge.label ? buildAggregatedEdgeLabel(edge.label, color, color) : [])
+            lastEdgeHighlightSig.delete(edge.id)
+            changed = true
+          }
+          if (typeof existing.getZIndex === 'function' && existing.getZIndex() !== zIndex) { existing.setZIndex?.(zIndex); changed = true }
+        } else {
+          graph!.addEdge({
+            id: edge.id,
+            source: { cell: edge.source },
+            target: { cell: edge.target },
+            router: { name: 'normal' },
+            connector: { name: 'normal' },
+            zIndex,
+            data,
+            attrs: { line: { stroke: color, strokeWidth: edge.strokeWidth, targetMarker: null, sourceMarker: null, style: { cursor: 'pointer' } } },
+            labels: edge.label ? buildAggregatedEdgeLabel(edge.label, color, color) : []
+          })
+          lastEdgeHighlightSig.set(edge.id, '1|0||1|10.5')
+          changed = true
+        }
+      }
     }
-    for (const edge of graph.getEdges()) {
-      const data = edge.getData()
-      if ((data?.linkIds || []).some((id: string) => hiddenLinks.has(id)) || (data?.isSchematic && hiddenDevices.has(data.linkedDeviceId))) edge.hide()
-    }
-    for (const node of plan.nodes) {
-      if (node.kind === 'device') continue
-      const collapsed = node.kind === 'collapsed'
-      const tierSummary = Object.entries(node.tierCounts || {}).map(([tier, count]) => tier + ' ' + count).join(' · ')
-      graph.addNode({ id: node.id, x: node.x, y: node.y, width: node.width, height: node.height, zIndex: collapsed ? 10 : 7,
-        data: { isVisualNode: true, isCollapsedFrame: collapsed, frameKey: node.frameKey, memberDeviceIds: node.memberDeviceIds || [], linkIds: node.linkIds || [] },
-        attrs: { body: { fill: collapsed ? (themeColors.value.isDark ? '#1e293b' : '#eff6ff') : '#64748b', stroke: '#64748b', rx: collapsed ? 10 : 4, ry: collapsed ? 10 : 4, strokeWidth: collapsed ? 1.5 : 0 },
-          label: { text: collapsed ? '[+] ' + (node.label || '机房') + '\n' + node.deviceCount + ' 台设备\n' + tierSummary : '', fill: themeColors.value.isDark ? '#e2e8f0' : '#334155', fontSize: 11, textWrap: { width: -16, height: -10, ellipsis: true }, style: { cursor: collapsed ? 'pointer' : 'default' } } } })
-    }
-    for (const edge of plan.edges) {
-      if (edge.kind === 'physical') continue
-      const color = edge.kind === 'trunk' ? '#e11d48' : '#64748b'
-      graph.addEdge({ id: edge.id, source: { cell: edge.source }, target: { cell: edge.target }, zIndex: edge.kind === 'trunk' ? 8 : 6,
-        data: { isVisualEdge: true, linkIds: edge.linkIds, title: edge.label || '跨机房物理连线', usage: 'business', isCrossRoom: true, nodeA: edge.source, nodeB: edge.target, baseStrokeWidth: edge.strokeWidth },
-        attrs: { line: { stroke: color, strokeWidth: edge.strokeWidth, targetMarker: null, sourceMarker: null, style: { cursor: 'pointer' } } },
-        labels: edge.label ? buildAggregatedEdgeLabel(edge.label, color, color) : [] })
+
+    if (typeof graph.batchUpdate === 'function') graph.batchUpdate('visual-projection', apply)
+    else apply()
+
+    if (changed) lastAppliedRouteKey = ''
+    if (unhiddenEdgeIds.length && (
+      hoveredEdgeId.value || hoveredDeviceId.value || store.selectedDeviceId || store.selectedDeviceIds.length
+      || prefs.neighborHighlight || usageFilter.value || prefs.portLabelMode !== 'all'
+    )) {
+      refreshNodeHighlights(false, unhiddenEdgeIds)
     }
   } finally { isSyncingGraph = previous }
 }
@@ -6232,8 +6852,9 @@ function setCollapsedFrames(keys: string[]) {
   if (JSON.stringify(before) === JSON.stringify(after)) return
   const apply = (values: string[]) => {
     prefs.collapsedFrameKeys = [...values]
-    renderFrameOverlays()
+    refreshVisualProjection()
     refreshSmartRoutes()
+    graphLayoutTick.value++
     scheduleSaveCanvasPrefs()
   }
   graph.batchUpdate('toggle-frame-collapse', () => recordViewEffect(async (forward) => apply(forward ? after : before)))
@@ -6245,18 +6866,24 @@ function toggleFrameCollapse(key?: string) {
   setCollapsedFrames(prefs.collapsedFrameKeys.includes(key) ? prefs.collapsedFrameKeys.filter((value) => value !== key) : [...prefs.collapsedFrameKeys, key])
 }
 function expandAllFrames() { setCollapsedFrames([]) }
-function renderFrameOverlays() {
+function renderFrameOverlays(opts?: { skipRoutes?: boolean }) {
   if (!graph) return
   const previous = isSyncingGraph
   isSyncingGraph = true
-  try { resetVisualProjection(); renderFrameOverlaysBase(); refreshVisualProjection(); scheduleSmartRoutes() }
-  finally { isSyncingGraph = previous }
+  try {
+    const run = () => {
+      renderFrameOverlaysBase()
+      refreshVisualProjection()
+    }
+    if (typeof graph.batchUpdate === 'function') graph.batchUpdate('render-frame-overlays', run)
+    else run()
+    if (!opts?.skipRoutes) scheduleSmartRoutes()
+    graphLayoutTick.value++
+  } finally { isSyncingGraph = previous }
 }
 function renderFrameOverlaysBase() {
   if (!graph) return
   const existingFrames = graph.getNodes().filter((n) => n.id.startsWith('room_frame_') || n.id.startsWith('domain_frame_'))
-  for (const f of existingFrames) graph.removeNode(f)
-
   const devNodes = graph.getNodes().filter((n) => visibleCanvasDeviceIdSet.value.has(n.getData()?.deviceId))
   const devById = new Map(store.devices.map((d) => [d.id, d]))
   const boundsForNode = (n: any) => {
@@ -6273,9 +6900,25 @@ function renderFrameOverlaysBase() {
     }
   }
 
+  interface DesiredFrameSpec {
+    matchKey: string
+    idPrefix: string
+    shape: string
+    x: number
+    y: number
+    width: number
+    height: number
+    zIndex: number
+    movable: boolean
+    data: Record<string, any>
+    markup: any[]
+    attrs: Record<string, any>
+  }
+  const desiredFrames: DesiredFrameSpec[] = []
+
   const addFrameNode = (
     idPrefix: string,
-    idx: number,
+    _idx: number,
     opts: {
       x: number
       y: number
@@ -6303,8 +6946,14 @@ function renderFrameOverlaysBase() {
     const titleStyle = isDraggable
       ? { pointerEvents: canInteract ? 'auto' : 'none', cursor: canInteract ? 'move' : 'default' }
       : { pointerEvents: 'none' }
-    graph!.addNode({
-      id: `${idPrefix}_${idx}`,
+    const firstDev = opts.memberDeviceIds.length ? devById.get(opts.memberDeviceIds[0]!) : undefined
+    const frameKey = stableFrameKey(opts.frameKind, opts.title, opts.memberDeviceIds, firstDev)
+    const matchKey = opts.frameKind === 'domain'
+      ? `domain::${opts.title}::${[...opts.memberDeviceIds].sort().join(',')}`
+      : `${opts.frameKind}::${frameKey}`
+    desiredFrames.push({
+      matchKey,
+      idPrefix,
       shape: opts.frameKind === 'domain' ? 'lingtopo-domain-frame' : 'lingtopo-room-frame',
       x: opts.x,
       y: opts.y,
@@ -6312,12 +6961,11 @@ function renderFrameOverlaysBase() {
       height: opts.height,
       zIndex: opts.zIndex,
       movable: isDraggable,
-      selectable: false,
       data: {
         isRoomFrame: true,
         isDraggableFrame: isDraggable,
         frameKind: opts.frameKind,
-        frameKey: stableFrameKey(opts.frameKind, opts.title, opts.memberDeviceIds),
+        frameKey,
         frameTitle: opts.title,
         memberDeviceIds: opts.memberDeviceIds
       },
@@ -6441,216 +7089,281 @@ function renderFrameOverlaysBase() {
     }
   }
 
-  if (!prefs.showRoomFrames) return
+  const commitDesiredFrames = () => {
+    const existingByMatch = new Map<string, Node>()
+    const usedIds = new Set<string>()
+    for (const existing of existingFrames) {
+      usedIds.add(existing.id)
+      const data = existing.getData() || {}
+      const key = data.frameKind === 'domain'
+        ? `domain::${data.frameTitle || ''}::${[...(data.memberDeviceIds || [])].sort().join(',')}`
+        : `${data.frameKind || 'room'}::${data.frameKey || ''}`
+      if (!existingByMatch.has(key)) existingByMatch.set(key, existing)
+    }
 
-  const palette = [
-    { stroke: '#93c5fd', fill: 'rgba(219, 234, 254, 0.24)', outerFill: 'rgba(219, 234, 254, 0.16)', pill: themeColors.value.isDark ? '#93c5fd' : '#1d4ed8' },
-    { stroke: '#6ee7b7', fill: 'rgba(209, 250, 229, 0.24)', outerFill: 'rgba(209, 250, 229, 0.16)', pill: themeColors.value.isDark ? '#6ee7b7' : '#047857' },
-    { stroke: '#fcd34d', fill: 'rgba(254, 243, 199, 0.24)', outerFill: 'rgba(254, 243, 199, 0.16)', pill: themeColors.value.isDark ? '#fcd34d' : '#b45309' },
-    { stroke: '#c4b5fd', fill: 'rgba(237, 233, 254, 0.24)', outerFill: 'rgba(237, 233, 254, 0.16)', pill: themeColors.value.isDark ? '#c4b5fd' : '#6d28d9' }
-  ]
-  let idx = 0
-
-  if (prefs.frameGroupMode === 'region_room') {
-    const regGroups = new Map<string, { title: string; xs: number[]; ys: number[]; hasInnerRoom: boolean; deviceIds: string[] }>()
-    const roomGroups = new Map<string, { reg: string; title: string; xs: number[]; ys: number[]; deviceIds: string[] }>()
-
-    for (const n of devNodes) {
-      const data = n.getData()
-      const devId = data?.deviceId as string | undefined
-      const reg = resolveDeviceRegion(data || {})
-      const room = (data?.room || '').trim()
-      const b = boundsForNode(n)
-      if (room) {
-        const rk = `${reg || '__noreg__'}::${room}`
-        let rmg = roomGroups.get(rk)
-        if (!rmg) {
-          rmg = { reg, title: `[机房] ${room}`, xs: [], ys: [], deviceIds: [] }
-          roomGroups.set(rk, rmg)
+    const matchedIds = new Set<string>()
+    for (const spec of desiredFrames) {
+      const existing = existingByMatch.get(spec.matchKey)
+      if (existing && existing.shape === spec.shape) {
+        matchedIds.add(existing.id)
+        const pos = existing.getPosition(), size = existing.getSize()
+        if (pos.x !== spec.x || pos.y !== spec.y) existing.position(spec.x, spec.y)
+        if (size.width !== spec.width || size.height !== spec.height) existing.resize(spec.width, spec.height)
+        if (typeof existing.getZIndex === 'function' && existing.getZIndex() !== spec.zIndex) existing.setZIndex?.(spec.zIndex)
+        const prevData = existing.getData() || {}
+        if (prevData.frameTitle !== spec.data.frameTitle
+          || prevData.isDraggableFrame !== spec.data.isDraggableFrame
+          || JSON.stringify(prevData.memberDeviceIds || []) !== JSON.stringify(spec.data.memberDeviceIds)) {
+          existing.setData(spec.data, { overwrite: true })
         }
-        rmg.xs.push(b.minX, b.maxX)
-        rmg.ys.push(b.minY, b.maxY)
-        if (devId) rmg.deviceIds.push(devId)
-      } else if (reg) {
-        let rg = regGroups.get(reg)
-        if (!rg) {
-          rg = { title: `[区域] ${reg}`, xs: [], ys: [], hasInnerRoom: false, deviceIds: [] }
-          regGroups.set(reg, rg)
+        if (typeof existing.getAttrs !== 'function' || JSON.stringify(existing.getAttrs()) !== JSON.stringify(spec.attrs)) {
+          existing.setAttrs(spec.attrs)
         }
-        rg.xs.push(b.minX, b.maxX)
-        rg.ys.push(b.minY, b.maxY)
-        if (devId) rg.deviceIds.push(devId)
       }
     }
 
-    const roomBoxes: { title: string; minX: number; minY: number; width: number; height: number; deviceIds: string[] }[] = []
-    for (const [, rmg] of roomGroups.entries()) {
-      const minX = Math.min(...rmg.xs) - FRAME_LAYOUT_METRICS.roomPadX
-      const maxX = Math.max(...rmg.xs) + FRAME_LAYOUT_METRICS.roomPadX
-      const minY = Math.min(...rmg.ys) - FRAME_LAYOUT_METRICS.roomPadTop
-      const maxY = Math.max(...rmg.ys) + FRAME_LAYOUT_METRICS.roomPadBot
-      const minW = estimateFrameMinWidth(
-        rmg.title,
-        FRAME_LAYOUT_METRICS.roomTitleFont,
-        FRAME_LAYOUT_METRICS.roomTitleRefX,
-        FRAME_LAYOUT_METRICS.roomMinW
-      )
-      const width = Math.max(minW, maxX - minX)
-      const height = Math.max(FRAME_LAYOUT_METRICS.roomMinH, maxY - minY)
-      roomBoxes.push({ title: rmg.title, minX, minY, width, height, deviceIds: rmg.deviceIds })
-      if (rmg.reg) {
-        let rg = regGroups.get(rmg.reg)
-        if (!rg) {
-          rg = { title: `[区域] ${rmg.reg}`, xs: [], ys: [], hasInnerRoom: true, deviceIds: [] }
-          regGroups.set(rmg.reg, rg)
-        }
-        rg.hasInnerRoom = true
-        rg.xs.push(minX, minX + width)
-        rg.ys.push(minY, minY + height)
-        rg.deviceIds.push(...rmg.deviceIds)
+    for (const existing of existingFrames) {
+      if (!matchedIds.has(existing.id)) {
+        graph!.removeNode(existing)
+        usedIds.delete(existing.id)
       }
     }
 
-    let colorIdx = 0
-    for (const [, rg] of regGroups.entries()) {
-      const padX = rg.hasInnerRoom ? FRAME_LAYOUT_METRICS.regPadX : FRAME_LAYOUT_METRICS.regAlonePadX
-      const padTop = FRAME_LAYOUT_METRICS.regPadTop
-      const padBot = rg.hasInnerRoom ? FRAME_LAYOUT_METRICS.regPadBot : FRAME_LAYOUT_METRICS.regAlonePadBot
-      const c = palette[colorIdx++ % palette.length]
-      const minX = Math.min(...rg.xs) - padX
-      const maxX = Math.max(...rg.xs) + padX
-      const minY = Math.min(...rg.ys) - padTop
-      const maxY = Math.max(...rg.ys) + padBot
-      const regMinW = estimateFrameMinWidth(
-        rg.title,
-        FRAME_LAYOUT_METRICS.regTitleFont,
-        FRAME_LAYOUT_METRICS.regTitleRefX,
-        FRAME_LAYOUT_METRICS.regMinW
-      )
-      addFrameNode('room_frame', ++idx, {
-        x: minX,
-        y: minY,
-        width: Math.max(regMinW, maxX - minX),
-        height: Math.max(FRAME_LAYOUT_METRICS.regMinH, maxY - minY),
-        zIndex: 1,
-        rx: 12,
-        fill: c.outerFill,
-        stroke: c.stroke,
-        strokeWidth: 2,
-        dash: '12 6',
-        title: rg.title,
-        titleColor: c.pill,
-        fontSize: FRAME_LAYOUT_METRICS.regTitleFont,
-        refX: FRAME_LAYOUT_METRICS.regTitleRefX,
-        frameKind: 'region',
-        memberDeviceIds: rg.deviceIds
+    let nextId = 1
+    for (const spec of desiredFrames) {
+      const existing = existingByMatch.get(spec.matchKey)
+      if (existing && matchedIds.has(existing.id)) continue
+      while (usedIds.has(`${spec.idPrefix}_${nextId}`)) nextId++
+      const id = `${spec.idPrefix}_${nextId}`
+      usedIds.add(id)
+      graph!.addNode({
+        id,
+        shape: spec.shape,
+        x: spec.x,
+        y: spec.y,
+        width: spec.width,
+        height: spec.height,
+        zIndex: spec.zIndex,
+        movable: spec.movable,
+        selectable: false,
+        data: spec.data,
+        markup: spec.markup,
+        attrs: spec.attrs
       })
     }
-    for (const rb of roomBoxes) {
-      addFrameNode('room_frame', ++idx, {
-        x: rb.minX,
-        y: rb.minY,
-        width: rb.width,
-        height: rb.height,
-        zIndex: 2,
-        rx: 8,
-        fill: themeColors.value.isDark ? 'rgba(30, 41, 59, 0.5)' : 'rgba(255, 255, 255, 0.55)',
-        stroke: '#64748b',
-        strokeWidth: 1.5,
-        dash: '6 4',
-        title: rb.title,
-        titleColor: themeColors.value.isDark ? '#cbd5e1' : '#334155',
-        fontSize: FRAME_LAYOUT_METRICS.roomTitleFont,
-        refX: FRAME_LAYOUT_METRICS.roomTitleRefX,
-        frameKind: 'room',
-        memberDeviceIds: rb.deviceIds
-      })
-    }
-    return
   }
 
-  const groups = new Map<string, { title: string; frameKind: 'region' | 'room' | 'tier'; xs: number[]; ys: number[]; deviceIds: string[] }>()
-  for (const n of devNodes) {
-    const data = n.getData()
-    const devId = data?.deviceId as string | undefined
-    const dev = devById.get(devId || '')
-    const reg = resolveDeviceRegion(data || {})
-    const room = (data?.room || '').trim()
-    let groupKey = ''
-    let title = ''
-    let frameKind: 'region' | 'room' | 'tier' = 'room'
+  if (prefs.showRoomFrames) {
+    const palette = [
+      { stroke: '#93c5fd', fill: 'rgba(219, 234, 254, 0.24)', outerFill: 'rgba(219, 234, 254, 0.16)', pill: themeColors.value.isDark ? '#93c5fd' : '#1d4ed8' },
+      { stroke: '#6ee7b7', fill: 'rgba(209, 250, 229, 0.24)', outerFill: 'rgba(209, 250, 229, 0.16)', pill: themeColors.value.isDark ? '#6ee7b7' : '#047857' },
+      { stroke: '#fcd34d', fill: 'rgba(254, 243, 199, 0.24)', outerFill: 'rgba(254, 243, 199, 0.16)', pill: themeColors.value.isDark ? '#fcd34d' : '#b45309' },
+      { stroke: '#c4b5fd', fill: 'rgba(237, 233, 254, 0.24)', outerFill: 'rgba(237, 233, 254, 0.16)', pill: themeColors.value.isDark ? '#c4b5fd' : '#6d28d9' }
+    ]
+    let idx = 0
 
-    if (prefs.frameGroupMode === 'tier' && dev) {
-      const tIdx = classifyDeviceTier(dev, 0)
-      groupKey = `tier::${tIdx}`
-      title = TIER_GROUP_NAMES[tIdx]
-      frameKind = 'tier'
-    } else if (prefs.frameGroupMode === 'region') {
-      if (!reg) continue
-      groupKey = `region::${reg}`
-      title = `[区域] ${reg}`
-      frameKind = 'region'
-    } else if (prefs.frameGroupMode === 'room_only') {
-      if (!room) continue
-      groupKey = `room_only::${room}`
-      title = `[机房] ${room}`
-      frameKind = 'room'
-    } else if (room) {
-      const label = reg && reg !== '默认区域' ? `${reg} · ${room}` : room
-      groupKey = `room::${label}`
-      title = `[机房] ${label}`
-      frameKind = 'room'
-    } else if (reg) {
-      groupKey = `region_only::${reg}`
-      title = `[区域] ${reg}`
-      frameKind = 'region'
+    if (prefs.frameGroupMode === 'region_room') {
+      const regGroups = new Map<string, { title: string; xs: number[]; ys: number[]; hasInnerRoom: boolean; deviceIds: string[] }>()
+      const roomGroups = new Map<string, { reg: string; title: string; xs: number[]; ys: number[]; deviceIds: string[] }>()
+
+      for (const n of devNodes) {
+        const data = n.getData()
+        const devId = data?.deviceId as string | undefined
+        const reg = resolveDeviceRegion(data || {})
+        const room = (data?.room || '').trim()
+        const b = boundsForNode(n)
+        if (room) {
+          const rk = `${reg || '__noreg__'}::${room}`
+          let rmg = roomGroups.get(rk)
+          if (!rmg) {
+            rmg = { reg, title: `[机房] ${room}`, xs: [], ys: [], deviceIds: [] }
+            roomGroups.set(rk, rmg)
+          }
+          rmg.xs.push(b.minX, b.maxX)
+          rmg.ys.push(b.minY, b.maxY)
+          if (devId) rmg.deviceIds.push(devId)
+        } else if (reg) {
+          let rg = regGroups.get(reg)
+          if (!rg) {
+            rg = { title: `[区域] ${reg}`, xs: [], ys: [], hasInnerRoom: false, deviceIds: [] }
+            regGroups.set(reg, rg)
+          }
+          rg.xs.push(b.minX, b.maxX)
+          rg.ys.push(b.minY, b.maxY)
+          if (devId) rg.deviceIds.push(devId)
+        }
+      }
+
+      const roomBoxes: { title: string; minX: number; minY: number; width: number; height: number; deviceIds: string[] }[] = []
+      for (const [, rmg] of roomGroups.entries()) {
+        const minX = Math.min(...rmg.xs) - FRAME_LAYOUT_METRICS.roomPadX
+        const maxX = Math.max(...rmg.xs) + FRAME_LAYOUT_METRICS.roomPadX
+        const minY = Math.min(...rmg.ys) - FRAME_LAYOUT_METRICS.roomPadTop
+        const maxY = Math.max(...rmg.ys) + FRAME_LAYOUT_METRICS.roomPadBot
+        const minW = estimateFrameMinWidth(
+          rmg.title,
+          FRAME_LAYOUT_METRICS.roomTitleFont,
+          FRAME_LAYOUT_METRICS.roomTitleRefX,
+          FRAME_LAYOUT_METRICS.roomMinW
+        )
+        const width = Math.max(minW, maxX - minX)
+        const height = Math.max(FRAME_LAYOUT_METRICS.roomMinH, maxY - minY)
+        roomBoxes.push({ title: rmg.title, minX, minY, width, height, deviceIds: rmg.deviceIds })
+        if (rmg.reg) {
+          let rg = regGroups.get(rmg.reg)
+          if (!rg) {
+            rg = { title: `[区域] ${rmg.reg}`, xs: [], ys: [], hasInnerRoom: true, deviceIds: [] }
+            regGroups.set(rmg.reg, rg)
+          }
+          rg.hasInnerRoom = true
+          rg.xs.push(minX, minX + width)
+          rg.ys.push(minY, minY + height)
+          rg.deviceIds.push(...rmg.deviceIds)
+        }
+      }
+
+      let colorIdx = 0
+      for (const [, rg] of regGroups.entries()) {
+        const padX = rg.hasInnerRoom ? FRAME_LAYOUT_METRICS.regPadX : FRAME_LAYOUT_METRICS.regAlonePadX
+        const padTop = FRAME_LAYOUT_METRICS.regPadTop
+        const padBot = rg.hasInnerRoom ? FRAME_LAYOUT_METRICS.regPadBot : FRAME_LAYOUT_METRICS.regAlonePadBot
+        const c = palette[colorIdx++ % palette.length]
+        const minX = Math.min(...rg.xs) - padX
+        const maxX = Math.max(...rg.xs) + padX
+        const minY = Math.min(...rg.ys) - padTop
+        const maxY = Math.max(...rg.ys) + padBot
+        const regMinW = estimateFrameMinWidth(
+          rg.title,
+          FRAME_LAYOUT_METRICS.regTitleFont,
+          FRAME_LAYOUT_METRICS.regTitleRefX,
+          FRAME_LAYOUT_METRICS.regMinW
+        )
+        addFrameNode('room_frame', ++idx, {
+          x: minX,
+          y: minY,
+          width: Math.max(regMinW, maxX - minX),
+          height: Math.max(FRAME_LAYOUT_METRICS.regMinH, maxY - minY),
+          zIndex: 1,
+          rx: 12,
+          fill: c.outerFill,
+          stroke: c.stroke,
+          strokeWidth: 2,
+          dash: '12 6',
+          title: rg.title,
+          titleColor: c.pill,
+          fontSize: FRAME_LAYOUT_METRICS.regTitleFont,
+          refX: FRAME_LAYOUT_METRICS.regTitleRefX,
+          frameKind: 'region',
+          memberDeviceIds: rg.deviceIds
+        })
+      }
+      for (const rb of roomBoxes) {
+        addFrameNode('room_frame', ++idx, {
+          x: rb.minX,
+          y: rb.minY,
+          width: rb.width,
+          height: rb.height,
+          zIndex: 2,
+          rx: 8,
+          fill: themeColors.value.isDark ? 'rgba(30, 41, 59, 0.5)' : 'rgba(255, 255, 255, 0.55)',
+          stroke: '#64748b',
+          strokeWidth: 1.5,
+          dash: '6 4',
+          title: rb.title,
+          titleColor: themeColors.value.isDark ? '#cbd5e1' : '#334155',
+          fontSize: FRAME_LAYOUT_METRICS.roomTitleFont,
+          refX: FRAME_LAYOUT_METRICS.roomTitleRefX,
+          frameKind: 'room',
+          memberDeviceIds: rb.deviceIds
+        })
+      }
     } else {
-      continue
-    }
+      const groups = new Map<string, { title: string; frameKind: 'region' | 'room' | 'tier'; xs: number[]; ys: number[]; deviceIds: string[] }>()
+      for (const n of devNodes) {
+        const data = n.getData()
+        const devId = data?.deviceId as string | undefined
+        const dev = devById.get(devId || '')
+        const reg = resolveDeviceRegion(data || {})
+        const room = (data?.room || '').trim()
+        let groupKey = ''
+        let title = ''
+        let frameKind: 'region' | 'room' | 'tier' = 'room'
 
-    const b = boundsForNode(n)
-    let g = groups.get(groupKey)
-    if (!g) {
-      g = { title, frameKind, xs: [], ys: [], deviceIds: [] }
-      groups.set(groupKey, g)
+        if (prefs.frameGroupMode === 'tier' && dev) {
+          const tIdx = classifyDeviceTier(dev, 0)
+          groupKey = `tier::${tIdx}`
+          title = TIER_GROUP_NAMES[tIdx]
+          frameKind = 'tier'
+        } else if (prefs.frameGroupMode === 'region') {
+          if (!reg) continue
+          groupKey = `region::${reg}`
+          title = `[区域] ${reg}`
+          frameKind = 'region'
+        } else if (prefs.frameGroupMode === 'room_only') {
+          if (!room) continue
+          groupKey = `room_only::${room}`
+          title = `[机房] ${room}`
+          frameKind = 'room'
+        } else if (room) {
+          const label = reg && reg !== '默认区域' ? `${reg} · ${room}` : room
+          groupKey = `room::${label}`
+          title = `[机房] ${label}`
+          frameKind = 'room'
+        } else if (reg) {
+          groupKey = `region_only::${reg}`
+          title = `[区域] ${reg}`
+          frameKind = 'region'
+        } else {
+          continue
+        }
+
+        const b = boundsForNode(n)
+        let g = groups.get(groupKey)
+        if (!g) {
+          g = { title, frameKind, xs: [], ys: [], deviceIds: [] }
+          groups.set(groupKey, g)
+        }
+        g.xs.push(b.minX, b.maxX)
+        g.ys.push(b.minY, b.maxY)
+        if (devId) g.deviceIds.push(devId)
+      }
+
+      let colorIdx = 0
+      for (const [, g] of groups.entries()) {
+        const c = palette[colorIdx++ % palette.length]
+        const minX = Math.min(...g.xs) - FRAME_LAYOUT_METRICS.singlePadX
+        const maxX = Math.max(...g.xs) + FRAME_LAYOUT_METRICS.singlePadX
+        const minY = Math.min(...g.ys) - FRAME_LAYOUT_METRICS.singlePadTop
+        const maxY = Math.max(...g.ys) + FRAME_LAYOUT_METRICS.singlePadBot
+        const minW = estimateFrameMinWidth(
+          g.title,
+          FRAME_LAYOUT_METRICS.singleTitleFont,
+          FRAME_LAYOUT_METRICS.singleTitleRefX,
+          FRAME_LAYOUT_METRICS.singleMinW
+        )
+        addFrameNode('room_frame', ++idx, {
+          x: minX,
+          y: minY,
+          width: Math.max(minW, maxX - minX),
+          height: Math.max(FRAME_LAYOUT_METRICS.singleMinH, maxY - minY),
+          zIndex: 1,
+          rx: 10,
+          fill: c.fill,
+          stroke: c.stroke,
+          strokeWidth: 2,
+          dash: '8 5',
+          title: g.title,
+          titleColor: c.pill,
+          fontSize: FRAME_LAYOUT_METRICS.singleTitleFont,
+          refX: FRAME_LAYOUT_METRICS.singleTitleRefX,
+          frameKind: g.frameKind,
+          memberDeviceIds: g.deviceIds
+        })
+      }
     }
-    g.xs.push(b.minX, b.maxX)
-    g.ys.push(b.minY, b.maxY)
-    if (devId) g.deviceIds.push(devId)
   }
 
-  let colorIdx = 0
-  for (const [, g] of groups.entries()) {
-    const c = palette[colorIdx++ % palette.length]
-    const minX = Math.min(...g.xs) - FRAME_LAYOUT_METRICS.singlePadX
-    const maxX = Math.max(...g.xs) + FRAME_LAYOUT_METRICS.singlePadX
-    const minY = Math.min(...g.ys) - FRAME_LAYOUT_METRICS.singlePadTop
-    const maxY = Math.max(...g.ys) + FRAME_LAYOUT_METRICS.singlePadBot
-    const minW = estimateFrameMinWidth(
-      g.title,
-      FRAME_LAYOUT_METRICS.singleTitleFont,
-      FRAME_LAYOUT_METRICS.singleTitleRefX,
-      FRAME_LAYOUT_METRICS.singleMinW
-    )
-    addFrameNode('room_frame', ++idx, {
-      x: minX,
-      y: minY,
-      width: Math.max(minW, maxX - minX),
-      height: Math.max(FRAME_LAYOUT_METRICS.singleMinH, maxY - minY),
-      zIndex: 1,
-      rx: 10,
-      fill: c.fill,
-      stroke: c.stroke,
-      strokeWidth: 2,
-      dash: '8 5',
-      title: g.title,
-      titleColor: c.pill,
-      fontSize: FRAME_LAYOUT_METRICS.singleTitleFont,
-      refX: FRAME_LAYOUT_METRICS.singleTitleRefX,
-      frameKind: g.frameKind,
-      memberDeviceIds: g.deviceIds
-    })
-  }
+  commitDesiredFrames()
 }
 
 async function applyAutoLayoutPatches(
@@ -7082,11 +7795,11 @@ async function autoLayoutByRoomOnly() {
 }
 
 // D6 Interactive SVG MiniMap calculation & drag-to-pan
-const miniMapData = computed(() => {
-  void viewportTick.value
+const miniMapNodes = computed(() => {
+  void graphLayoutTick.value
   const devs = visibleOnCanvasDevs.value
   if (devs.length === 0) {
-    return { viewBox: '0 0 400 300', nodes: [], vpRect: null }
+    return { items: [] as { id: string; x: number; y: number; w: number; h: number; selected: boolean; color: string }[], minX: Infinity, minY: Infinity, maxX: -Infinity, maxY: -Infinity }
   }
   const nw = currentNodeWidth()
   const nh = prefs.nodeStyle === 'compact' ? COMPACT_ICON_H : 74
@@ -7114,7 +7827,16 @@ const miniMapData = computed(() => {
       color: categoryTheme(d).header
     }
   })
+  return { items, minX, minY, maxX, maxY }
+})
 
+const miniMapData = computed(() => {
+  void viewportTick.value
+  const cached = miniMapNodes.value
+  if (cached.items.length === 0) {
+    return { viewBox: '0 0 400 300', nodes: [], vpRect: null }
+  }
+  let { minX, minY, maxX, maxY } = cached
   let vpRect: { x: number; y: number; w: number; h: number } | null = null
   if (graph && containerRef.value) {
     const rect = containerRef.value.getBoundingClientRect()
@@ -7140,7 +7862,7 @@ const miniMapData = computed(() => {
 
   return {
     viewBox: `${vx} ${vy} ${vw} ${vh}`,
-    nodes: items,
+    nodes: cached.items,
     vpRect,
     bounds: { vx, vy, vw, vh }
   }
@@ -7479,6 +8201,7 @@ function syncGraphPositionsOnly() {
     if (dirty) {
       refreshNodeHighlights()
       viewportTick.value++
+      graphLayoutTick.value++
     }
   } finally {
     isSyncingGraph = false
@@ -7691,8 +8414,10 @@ watch(
     if (!graph || suppressDeviceSyncCount > 0) return
     if (!props.active) { dirtyGraphSync = true; return }
     edgeRouteCache.clear()
-    renderFrameOverlays()
+    lastAppliedRouteKey = ''
+    refreshVisualProjection()
     refreshSmartRoutes()
+    graphLayoutTick.value++
     lastCanvasSyncFingerprint = computeCanvasSyncFingerprint()
   },
   { deep: true }
@@ -7769,6 +8494,10 @@ onBeforeUnmount(() => {
   window.removeEventListener('beforeunload', onBeforeUnload)
   window.removeEventListener('pagehide', onPageHide)
   document.removeEventListener('visibilitychange', onVisibilityChange)
+  if (viewportTickFrame !== null) {
+    cancelAnimationFrame(viewportTickFrame)
+    viewportTickFrame = null
+  }
   if (dirtyMoveCommitTimer) clearTimeout(dirtyMoveCommitTimer)
   if (posDebounceTimer) clearTimeout(posDebounceTimer)
   if (viewportDebounceTimer) clearTimeout(viewportDebounceTimer)

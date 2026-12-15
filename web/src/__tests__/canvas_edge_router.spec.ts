@@ -56,7 +56,13 @@ describe('four-side routing ports', () => {
     const changed = vi.fn()
     a.on('change:ports', changed)
     const write = vi.spyOn(a, 'setPropByPath')
-    installDirectionalPorts(a, ports, { async: false })
+    const plainNode = new Shape.Rect({ id: 'plain', ports: { groups: { top: { position: 'top' } }, items: [{ id: 'p_top', group: 'top' }] } })
+    const plainChanged = vi.fn()
+    plainNode.on('change:ports', plainChanged)
+    expect(installDirectionalPorts(plainNode, [], { async: false })).toBe(false)
+    expect(plainChanged).not.toHaveBeenCalled()
+    expect(plainNode.getPropByPath('ports/groups/smart-top')).toBeUndefined()
+    expect(installDirectionalPorts(a, ports, { async: false })).toBe(true)
     expect(write).toHaveBeenCalledTimes(1)
     expect(write).toHaveBeenLastCalledWith(['ports'], expect.any(Object), expect.objectContaining({ async: false, rewrite: true }))
     expect(changed).toHaveBeenCalledTimes(1)
@@ -259,6 +265,23 @@ describe('bounded fast orthogonal corridor candidates', () => {
     expect(buildFastOrthogonalRoute({ source: { x: 0, y: 0 }, target: { x: 300, y: 0 }, sourceDirection: 'right', targetDirection: 'left', obstacles: [{ x: -10, y: -10, width: 40, height: 20 }] })).toBeUndefined()
     expect(buildFastOrthogonalRoute({ source: { x: NaN, y: 0 }, target: { x: 300, y: 0 }, sourceDirection: 'right', targetDirection: 'left' })).toBeUndefined()
   })
+  it('routes cleanly around a tall blocking room frame even with 20 interior device obstacles near midpoint', () => {
+    const wall = { id: 'tall-room', x: 220, y: -300, width: 160, height: 700 }
+    const interior = Array.from({ length: 20 }, (_, i) => ({
+      id: `dev-${i}`, x: 240 + (i % 4) * 32, y: -120 + Math.floor(i / 4) * 60, width: 24, height: 24
+    }))
+    const points = buildFastOrthogonalRoute({
+      source: { x: 80, y: 50 },
+      target: { x: 520, y: 50 },
+      sourceDirection: 'right',
+      targetDirection: 'left',
+      obstacles: [...interior, wall],
+      padding: 16
+    })
+    expect(points).toBeDefined()
+    expect(isOrthogonalRoute(points!)).toBe(true)
+    expect(routeAvoidsObstacles(points!, [wall], 16)).toBe(true)
+  })
 })
 
 describe('safe seven-pixel corridor tracks', () => {
@@ -404,6 +427,18 @@ describe('path labels, drag degradation and route cache', () => {
     expect(e.getRouter()!.name).toBe('normal')
     expect(e.getConnector()!.name).toBe('jumpover')
     expect(directRecompute).toHaveBeenCalledTimes(1)
+
+    const savedVerts = [{ x: 100, y: 24 }, { x: 100, y: 184 }]
+    e.setRouter('normal'); e.setConnector('jumpover'); e.setVertices(savedVerts)
+    const preserveRecompute = vi.fn()
+    const restorePreserve = withDragRoutingDegradation(graph, ['e'], preserveRecompute, { routerMode: 'manhattan', connectorMode: 'jumpover' })
+    expect(e.getVertices()).toEqual([])
+    expect(e.getConnector()!.name).toBe('normal')
+    restorePreserve({ preserveVertices: true })
+    expect(e.getRouter()!.name).toBe('normal')
+    expect(e.getConnector()!.name).toBe('jumpover')
+    expect(e.getVertices()).toEqual(savedVerts)
+    expect(preserveRecompute).not.toHaveBeenCalled()
   })
   it('uses deterministic geometry keys, invalidates moved labels, and isolates cached arrays', () => {
     const nodes = [node('b', 300, 0), node('a', 0, 0)]
@@ -523,5 +558,44 @@ describe('along-cable port label collision solver', () => {
     const total = 90 + 200 + 310
     const abs = solved.get('bend')!.source.distance * total
     expect(Math.abs(abs - 90)).toBeGreaterThanOrEqual(8 - 1e-6)
+  })
+
+  it('solves a dense 50-edge fanout with spatial grid hashing without overlap', () => {
+    const items = Array.from({ length: 50 }, (_, i) => {
+      const hub = Math.floor(i / 10)
+      const k = i % 10
+      const hx = 100 + hub * 700
+      const hy = 240 + (hub % 2) * 520
+      return {
+        edgeId: `dense-${i}`,
+        points: [
+          { x: hx, y: hy + k * 4 },
+          { x: hx + 592, y: hy - 165 + k * 48 }
+        ],
+        isIndividual: true,
+        sourceLabel: `10GE1/0/${hub * 10 + k + 1}`,
+        targetLabel: `10GE1/0/${hub * 10 + k + 1}`
+      }
+    })
+    const obstacles = Array.from({ length: 5 }, (_, hub) => {
+      const hx = 100 + hub * 700
+      const hy = 240 + (hub % 2) * 520
+      return { x: hx - 90, y: hy - 18, width: 80, height: 60 }
+    })
+    const res = resolvePortLabelLayouts(items, obstacles)
+    const reversed = resolvePortLabelLayouts([...items].reverse(), obstacles)
+    const rects = items.map((item) => {
+      const r = res.get(item.edgeId)!
+      expect(reversed.get(item.edgeId)!.source.distance).toBe(r.source.distance)
+      return rectFor(sampleAt(item.points, r.source.distance), item.sourceLabel, r.sourceTextAnchor)
+    })
+    for (let i = 0; i < rects.length; i++) {
+      for (const obs of obstacles) {
+        expect(overlaps(rects[i]!, obs), `dense-${i} vs obs`).toBe(false)
+      }
+      for (let j = i + 1; j < rects.length; j++) {
+        expect(overlaps(rects[i]!, rects[j]!), `dense-${i} vs dense-${j}`).toBe(false)
+      }
+    }
   })
 })
