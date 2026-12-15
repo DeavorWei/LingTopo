@@ -570,10 +570,10 @@
     <div ref="containerRef" class="x6-stage"></div>
 
     <!-- Interactive SVG MiniMap (D6) -->
-    <div v-if="prefs.showMiniMap && !initialGraphPending && canvasDevicesCount > 0" class="canvas-minimap" @mousedown="onMiniMapMouseDown">
-      <svg :viewBox="miniMapData.viewBox" class="minimap-svg">
+    <div v-if="prefs.showMiniMap && !initialGraphPending && canvasDevicesCount > 0" ref="miniMapWrapRef" class="canvas-minimap" @mousedown="onMiniMapMouseDown">
+      <svg ref="miniMapSvgRef" :viewBox="miniMapBaseViewBox" class="minimap-svg">
         <rect
-          v-for="item in miniMapData.nodes"
+          v-for="item in miniMapNodes.items"
           :key="item.id"
           :x="item.x"
           :y="item.y"
@@ -583,18 +583,8 @@
           :fill="item.selected ? '#f59e0b' : item.color"
           opacity="0.85"
         />
-        <rect
-          v-if="miniMapData.vpRect"
-          :x="miniMapData.vpRect.x"
-          :y="miniMapData.vpRect.y"
-          :width="miniMapData.vpRect.w"
-          :height="miniMapData.vpRect.h"
-          fill="rgba(37, 99, 235, 0.14)"
-          stroke="#2563eb"
-          stroke-width="1.25"
-          vector-effect="non-scaling-stroke"
-        />
       </svg>
+      <div ref="miniMapVpBoxRef" class="minimap-vp-box" style="display: none"></div>
       <span class="minimap-badge">小地图</span>
     </div>
 
@@ -965,6 +955,14 @@ import {
   normalizeCollapsedFrameKeys,
   type CanvasPreferences
 } from '@/utils/canvas_theme'
+import {
+  attachCanvasPanController,
+  computeMiniMapOverlayRect,
+  computeMiniMapViewport,
+  createCssGridController,
+  type CanvasPanController,
+  type CssGridController
+} from '@/utils/canvas_pan_perf'
 import type {
   CanvasAnnotation,
   CanvasAnnotationKind,
@@ -1240,7 +1238,37 @@ const canUndo = ref(false)
 const canRedo = ref(false)
 const viewportTick = ref(0)
 const graphLayoutTick = ref(0)
+const miniMapWrapRef = ref<HTMLDivElement | null>(null)
+const miniMapSvgRef = ref<SVGSVGElement | null>(null)
+const miniMapVpBoxRef = ref<HTMLDivElement | null>(null)
 let viewportTickFrame: number | null = null
+let miniMapSyncFrame: number | null = null
+let cachedStageSize = { width: 0, height: 0 }
+let cachedMiniMapSize = { width: 182, height: 114 }
+let cssGridController: CssGridController | null = null
+let panController: CanvasPanController | null = null
+let miniMapBounds: { vx: number; vy: number; vw: number; vh: number } | null = null
+let miniMapOverlayMeta: { vx: number; vy: number; vw: number; vh: number; scale: number; padX: number; padY: number } | null = null
+let lastMiniMapViewBox = ''
+
+function getCachedStageSize() {
+  if (cachedStageSize.width > 0 && cachedStageSize.height > 0) {
+    return cachedStageSize
+  }
+  const optW = Number((graph as any)?.options?.width || 0)
+  const optH = Number((graph as any)?.options?.height || 0)
+  const width = optW > 0 ? optW : (containerRef.value?.clientWidth || wrapperRef.value?.clientWidth || 0)
+  const height = optH > 0 ? optH : (containerRef.value?.clientHeight || wrapperRef.value?.clientHeight || 0)
+  if (width > 0 && height > 0) {
+    cachedStageSize = { width, height }
+  }
+  return cachedStageSize
+}
+
+function isConnectOverlayActive(): boolean {
+  return Boolean(pendingSrc.value || (interactionMode.value === 'connect' && hoveredConnectDeviceId.value))
+}
+
 function scheduleViewportTick() {
   if (typeof requestAnimationFrame !== 'function') {
     viewportTick.value++
@@ -1251,6 +1279,44 @@ function scheduleViewportTick() {
     viewportTickFrame = null
     viewportTick.value++
   })
+}
+
+function notifyConnectOverlaysIfActive() {
+  if (isConnectOverlayActive()) {
+    scheduleViewportTick()
+  }
+}
+
+function syncCssGrid(forceStyle = false, overrideTx?: number, overrideTy?: number, overrideZoom?: number) {
+  if (!graph || !cssGridController) return
+  if (prefs.gridMode === 'none') {
+    cssGridController.clear()
+    return
+  }
+  let tx = overrideTx
+  let ty = overrideTy
+  if (tx === undefined || ty === undefined) {
+    const tr = graph.translate()
+    tx = tr.tx
+    ty = tr.ty
+  }
+  const zoom = overrideZoom ?? graph.zoom()
+  cssGridController.update({
+    mode: prefs.gridMode,
+    color: themeColors.value.gridColor,
+    tx,
+    ty,
+    zoom,
+    forceStyle
+  })
+}
+
+function notifyViewportObservers(syncGridStyle = false) {
+  syncCssGrid(syncGridStyle)
+  syncMiniMapViewport()
+  if (isConnectOverlayActive()) {
+    viewportTick.value++
+  }
 }
 const saveStatus = ref<'idle' | 'saving' | 'saved'>('idle')
 let saveStatusTimer: ReturnType<typeof setTimeout> | null = null
@@ -1580,6 +1646,7 @@ function onSearchSelectDevice(deviceId: string | null) {
 
 function focusDevice(deviceId: string) {
   if (!graph) return
+  panController?.flushIfActive()
   flushPendingGraphBuild()
   const device = store.devices.find((row) => row.id === deviceId && row.on_canvas)
   if (!device) return
@@ -1747,9 +1814,10 @@ function setTransferColors(colors: Map<string, string>) {
 }
 function applyTransferViewport(viewport: { tx: number; ty: number; zoom: number } | null | undefined) {
   if (!graph || !viewport) return
+  panController?.flushIfActive()
   graph.zoomTo(viewport.zoom)
   graph.translate(viewport.tx, viewport.ty)
-  viewportTick.value++
+  notifyViewportObservers(true)
   graphLayoutTick.value++
   scheduleSaveViewport()
 }
@@ -2109,6 +2177,7 @@ async function switchToCanvasLayout(lay: CanvasLayoutSummary, confirmed = false)
     protectCanvasViewSwitch(() => { void switchToCanvasLayout(lay, true) })
     return
   }
+  panController?.flushIfActive()
   const pid = store.currentProject?.id
   if (!pid || pid !== canvasProjectId || switchingLayoutId.value) return
   const operation = beginLayoutOperation(pid, ['devices', 'canvas'])
@@ -2152,7 +2221,7 @@ async function switchToCanvasLayout(lay: CanvasLayoutSummary, confirmed = false)
       } else {
         fitView()
       }
-      viewportTick.value++
+      notifyViewportObservers(true)
     }
     setCanvasViewBaseline()
     layoutPopoverVisible.value = false
@@ -2372,8 +2441,8 @@ const filteredPickerPorts = computed(() => {
 })
 
 const rubberBandLine = computed(() => {
-  void viewportTick.value
   if (!pendingSrc.value || !graph || !wrapperRef.value) return null
+  void viewportTick.value
   const n = graph.getCellById(pendingSrc.value.deviceId)
   if (!n || !n.isNode()) return null
   const center = n.getBBox().center
@@ -2410,10 +2479,10 @@ const rubberBandLine = computed(() => {
 })
 
 const connectHoverHint = computed(() => {
-  void viewportTick.value
   if (interactionMode.value !== 'connect' || !hoveredConnectDeviceId.value || !graph || !wrapperRef.value) {
     return null
   }
+  void viewportTick.value
   const devId = hoveredConnectDeviceId.value
   if (portPicker.visible && portPicker.deviceId === devId) {
     return null
@@ -3142,7 +3211,7 @@ function syncMovedPositionsAfterHistory() {
   commitDirtyMovedNodes(false)
   renderFrameOverlays()
   updateUndoRedoFlags()
-  viewportTick.value++
+  notifyViewportObservers(false)
   graphLayoutTick.value++
 }
 
@@ -3268,6 +3337,7 @@ function onGlobalKeyUp(ev: KeyboardEvent) {
 }
 
 function onWindowBlur() {
+  panController?.flushIfActive()
   finishSpacingPreview(false)
   if (activeFrameDrag) {
     if (activeFrameDrag.moved) finalizeFrameDrag({ skipRoutes: true })
@@ -3283,7 +3353,10 @@ function onWindowBlur() {
 }
 
 function onVisibilityChange() {
-  if (document.hidden) finishSpacingPreview(false)
+  if (document.hidden) {
+    panController?.flushIfActive()
+    finishSpacingPreview(false)
+  }
   if (typeof document !== 'undefined' && document.hidden && spacePanActive.value) {
     setSpacePanActive(false)
   }
@@ -3372,12 +3445,9 @@ function applyGraphThemeAndGrid() {
   graph.drawBackground?.({ color: th.bg })
   if (prefs.gridMode === 'none') {
     graph.hideGrid?.()
+    cssGridController?.clear()
   } else {
-    graph.drawGrid?.({
-      type: prefs.gridMode === 'mesh' ? 'mesh' : 'dot',
-      args: { color: th.gridColor, thickness: 1 }
-    })
-    graph.showGrid?.()
+    syncCssGrid(true)
   }
 }
 
@@ -3387,8 +3457,10 @@ function syncGraphSize() {
   const width = wrapperRef.value.clientWidth
   const height = wrapperRef.value.clientHeight
   if (width <= 0 || height <= 0) return
+  panController?.flushIfActive()
+  cachedStageSize = { width, height }
   graph.resize(width, height)
-  viewportTick.value++
+  notifyViewportObservers(false)
 }
 
 function initGraph() {
@@ -3403,10 +3475,8 @@ function initGraph() {
     async: false,
     background: { color: th.bg },
     grid: {
-      visible: prefs.gridMode !== 'none',
-      size: 16,
-      type: prefs.gridMode === 'mesh' ? 'mesh' : 'dot',
-      args: { color: th.gridColor, thickness: 1 }
+      visible: false,
+      size: 16
     },
     panning: { enabled: true },
     mousewheel: {
@@ -3452,6 +3522,20 @@ function initGraph() {
   // X6 pointer movement reads Graph.getGridSize(), while the painted grid and
   // Manhattan router read GridManager directly. Keep their 16px grid intact.
   graph.getGridSize = () => prefs.arrangePrefs.snapToGrid ? 16 : 1
+  ;(graph as any).grid?.stopListening?.()
+  cssGridController = createCssGridController(() => (graph as any)?.view?.grid ?? null)
+  panController = attachCanvasPanController(graph, {
+    getStageSize: getCachedStageSize,
+    onPanDragStart: () => {
+      if (portPicker.visible) closePortPicker()
+      if (ctxMenu.visible) closeContextMenu()
+    },
+    onPanFrame: (tx, ty, zoom) => {
+      cssGridController?.updatePosition(tx, ty, zoom)
+      syncMiniMapPanFrame(tx, ty, zoom)
+      notifyConnectOverlaysIfActive()
+    }
+  })
   graph.use(new Export())
   graph.use(new Snapline({ enabled: true }))
   const movementHistory = createCanvasHistoryOptions(() => isSyncingGraph)
@@ -3638,15 +3722,19 @@ function initGraph() {
 
   graph.on('translate', () => {
     if (portPicker.visible) closePortPicker()
-    closeContextMenu()
-    scheduleViewportTick()
+    if (ctxMenu.visible) closeContextMenu()
+    syncCssGrid(false)
+    scheduleMiniMapSync()
+    notifyConnectOverlaysIfActive()
     scheduleSaveViewport()
   })
 
   graph.on('scale', () => {
     if (portPicker.visible) closePortPicker()
-    closeContextMenu()
-    scheduleViewportTick()
+    if (ctxMenu.visible) closeContextMenu()
+    syncCssGrid(true)
+    scheduleMiniMapSync()
+    notifyConnectOverlaysIfActive()
     scheduleSaveViewport()
   })
 
@@ -3810,6 +3898,7 @@ function initGraph() {
   })
 
   syncGraphSize()
+  applyGraphThemeAndGrid()
   resizeObserver = new ResizeObserver(syncGraphSize)
   if (wrapperRef.value) resizeObserver.observe(wrapperRef.value)
 
@@ -3999,7 +4088,7 @@ function commitDirtyMovedNodes(immediate = false, opts?: { skipRoutes?: boolean 
 
   if (movedDevPatches.length > 0) {
     renderFrameOverlays(opts)
-    viewportTick.value++
+    notifyViewportObservers(false)
     graphLayoutTick.value++
     if (!immediate) {
       scheduleFlushPositions()
@@ -4280,7 +4369,7 @@ function setArrangePositions(positions: ArrangePosition[], preview = false) {
       }
     })
     renderFrameOverlays()
-    viewportTick.value++
+    notifyViewportObservers(false)
     graphLayoutTick.value++
   } finally {
     isSyncingGraph = wasSyncing
@@ -5865,6 +5954,7 @@ function updateCanvasThemeInPlace() {
     dirtyGraphSync = true
     return
   }
+  panController?.flushIfActive()
   isSyncingGraph = true
   try {
     const run = () => {
@@ -6021,6 +6111,7 @@ function addAnnotationNodeAndEdge(ann: CanvasAnnotation, onCanvasSet: Set<string
 
 function syncGraphFromStore(opts?: { immediate?: boolean; progressiveEdges?: boolean; preserveHistory?: boolean }) {
   if (!graph) return
+  panController?.flushIfActive()
   cancelPendingGraphBuild()
   const buildSeq = ++graphBuildSeq
   isSyncingGraph = true
@@ -6274,7 +6365,7 @@ function syncGraphFromStore(opts?: { immediate?: boolean; progressiveEdges?: boo
         if (needsFitView) {
           setTimeout(() => fitView(), 60)
         }
-        viewportTick.value++
+        notifyViewportObservers(true)
         graphLayoutTick.value++
       } finally {
         isSyncingGraph = wasSyncing
@@ -6283,7 +6374,7 @@ function syncGraphFromStore(opts?: { immediate?: boolean; progressiveEdges?: boo
 
     lastCanvasSyncFingerprint = computeCanvasSyncFingerprint()
     lastCanvasStructureFingerprint = computeCanvasSyncFingerprint(false)
-    viewportTick.value++
+    notifyViewportObservers(false)
     graphLayoutTick.value++
 
     const shouldDeferEdges =
@@ -7830,52 +7921,142 @@ const miniMapNodes = computed(() => {
   return { items, minX, minY, maxX, maxY }
 })
 
-const miniMapData = computed(() => {
-  void viewportTick.value
+const miniMapBaseViewBox = computed(() => {
   const cached = miniMapNodes.value
-  if (cached.items.length === 0) {
-    return { viewBox: '0 0 400 300', nodes: [], vpRect: null }
-  }
-  let { minX, minY, maxX, maxY } = cached
-  let vpRect: { x: number; y: number; w: number; h: number } | null = null
-  if (graph && containerRef.value) {
-    const rect = containerRef.value.getBoundingClientRect()
-    const tl = graph.clientToLocal({ x: rect.left, y: rect.top })
-    const br = graph.clientToLocal({ x: rect.left + rect.width, y: rect.top + rect.height })
-    vpRect = {
-      x: tl.x,
-      y: tl.y,
-      w: Math.max(40, br.x - tl.x),
-      h: Math.max(40, br.y - tl.y)
-    }
-    minX = Math.min(minX, vpRect.x)
-    minY = Math.min(minY, vpRect.y)
-    maxX = Math.max(maxX, vpRect.x + vpRect.w)
-    maxY = Math.max(maxY, vpRect.y + vpRect.h)
-  }
-
+  if (cached.items.length === 0) return '0 0 400 300'
   const pad = 120
-  const vx = Math.round(minX - pad)
-  const vy = Math.round(minY - pad)
-  const vw = Math.max(400, Math.round(maxX - minX + pad * 2))
-  const vh = Math.max(260, Math.round(maxY - minY + pad * 2))
-
-  return {
-    viewBox: `${vx} ${vy} ${vw} ${vh}`,
-    nodes: cached.items,
-    vpRect,
-    bounds: { vx, vy, vw, vh }
-  }
+  const vx = Math.round(cached.minX - pad)
+  const vy = Math.round(cached.minY - pad)
+  const vw = Math.max(400, Math.round(cached.maxX - cached.minX + pad * 2))
+  const vh = Math.max(260, Math.round(cached.maxY - cached.minY + pad * 2))
+  return `${vx} ${vy} ${vw} ${vh}`
 })
+
+function syncMiniMapViewport(overrideTx?: number, overrideTy?: number, overrideZoom?: number) {
+  if (!prefs.showMiniMap || initialGraphPending.value) {
+    miniMapBounds = null
+    miniMapOverlayMeta = null
+    if (miniMapVpBoxRef.value) miniMapVpBoxRef.value.style.display = 'none'
+    return
+  }
+  const cached = miniMapNodes.value
+  let tx = overrideTx ?? 0
+  let ty = overrideTy ?? 0
+  let zoom = overrideZoom ?? 1
+  if (graph && (overrideTx === undefined || overrideTy === undefined || overrideZoom === undefined)) {
+    const tr = graph.translate()
+    if (overrideTx === undefined) tx = tr.tx
+    if (overrideTy === undefined) ty = tr.ty
+    if (overrideZoom === undefined) zoom = graph.zoom()
+  }
+  const size = getCachedStageSize()
+  const result = computeMiniMapViewport(
+    {
+      count: cached.items.length,
+      minX: cached.minX,
+      minY: cached.minY,
+      maxX: cached.maxX,
+      maxY: cached.maxY
+    },
+    size.width,
+    size.height,
+    tx,
+    ty,
+    zoom
+  )
+  miniMapBounds = result.bounds
+  if (miniMapSvgRef.value && result.viewBox !== lastMiniMapViewBox) {
+    miniMapSvgRef.value.setAttribute('viewBox', result.viewBox)
+    lastMiniMapViewBox = result.viewBox
+  }
+  const wrapEl = miniMapWrapRef.value
+  if (wrapEl && wrapEl.clientWidth > 0 && wrapEl.clientHeight > 0) {
+    cachedMiniMapSize = { width: wrapEl.clientWidth, height: wrapEl.clientHeight }
+  }
+  const boxEl = miniMapVpBoxRef.value
+  const overlay =
+    result.bounds && result.vpRect
+      ? computeMiniMapOverlayRect(result.bounds, result.vpRect, cachedMiniMapSize.width, cachedMiniMapSize.height)
+      : null
+  if (result.bounds && overlay) {
+    miniMapOverlayMeta = {
+      vx: result.bounds.vx,
+      vy: result.bounds.vy,
+      vw: result.bounds.vw,
+      vh: result.bounds.vh,
+      scale: overlay.scale,
+      padX: overlay.padX,
+      padY: overlay.padY
+    }
+    if (boxEl) {
+      boxEl.style.display = ''
+      boxEl.style.width = `${overlay.w}px`
+      boxEl.style.height = `${overlay.h}px`
+      boxEl.style.transform = `translate3d(${overlay.x}px, ${overlay.y}px, 0)`
+    }
+  } else {
+    miniMapOverlayMeta = null
+    if (boxEl) {
+      boxEl.style.display = 'none'
+    }
+  }
+}
+
+function syncMiniMapPanFrame(tx: number, ty: number, zoom: number) {
+  if (!prefs.showMiniMap || initialGraphPending.value) return
+  const boxEl = miniMapVpBoxRef.value
+  if (!boxEl) return
+  if (!miniMapOverlayMeta) {
+    syncMiniMapViewport(tx, ty, zoom)
+    return
+  }
+  const safeZoom = Number.isFinite(zoom) && zoom > 0 ? zoom : 1
+  const vpX = (-tx / safeZoom) || 0
+  const vpY = (-ty / safeZoom) || 0
+  const px = miniMapOverlayMeta.padX + (vpX - miniMapOverlayMeta.vx) * miniMapOverlayMeta.scale
+  const py = miniMapOverlayMeta.padY + (vpY - miniMapOverlayMeta.vy) * miniMapOverlayMeta.scale
+  boxEl.style.transform = `translate3d(${px}px, ${py}px, 0)`
+}
+
+function scheduleMiniMapSync() {
+  if (!prefs.showMiniMap || initialGraphPending.value) return
+  if (typeof requestAnimationFrame !== 'function') {
+    syncMiniMapViewport()
+    return
+  }
+  if (miniMapSyncFrame !== null) return
+  miniMapSyncFrame = requestAnimationFrame(() => {
+    miniMapSyncFrame = null
+    syncMiniMapViewport()
+  })
+}
+
+watch(
+  [() => prefs.showMiniMap, initialGraphPending, miniMapNodes],
+  () => {
+    lastMiniMapViewBox = ''
+    syncMiniMapViewport()
+  },
+  { flush: 'post' }
+)
 
 function onMiniMapMouseDown(ev: MouseEvent) {
   if (!graph || !containerRef.value) return
+  panController?.flushIfActive()
+  if (!miniMapBounds) syncMiniMapViewport()
   const el = ev.currentTarget as HTMLElement
   const rect = el.getBoundingClientRect()
-  const b = (miniMapData.value as any).bounds
-  if (!b) return
+  const meta = miniMapOverlayMeta
+  const b = miniMapBounds
+  if (!b || rect.width <= 0 || rect.height <= 0) return
 
   const panToClient = (cx: number, cy: number) => {
+    if (meta && meta.scale > 0) {
+      const targetLocalX = meta.vx + (cx - rect.left - meta.padX) / meta.scale
+      const targetLocalY = meta.vy + (cy - rect.top - meta.padY) / meta.scale
+      graph?.centerPoint(targetLocalX, targetLocalY)
+      return
+    }
     const rx = (cx - rect.left) / rect.width
     const ry = (cy - rect.top) / rect.height
     const targetLocalX = b.vx + rx * b.vw
@@ -7884,8 +8065,27 @@ function onMiniMapMouseDown(ev: MouseEvent) {
   }
   panToClient(ev.clientX, ev.clientY)
 
-  const onMove = (me: MouseEvent) => panToClient(me.clientX, me.clientY)
+  let moveRaf: number | null = null
+  let pendingX = ev.clientX
+  let pendingY = ev.clientY
+  const onMove = (me: MouseEvent) => {
+    pendingX = me.clientX
+    pendingY = me.clientY
+    if (typeof requestAnimationFrame !== 'function') {
+      panToClient(pendingX, pendingY)
+      return
+    }
+    if (moveRaf !== null) return
+    moveRaf = requestAnimationFrame(() => {
+      moveRaf = null
+      panToClient(pendingX, pendingY)
+    })
+  }
   const onUp = () => {
+    if (moveRaf !== null && typeof cancelAnimationFrame === 'function') {
+      cancelAnimationFrame(moveRaf)
+      moveRaf = null
+    }
     window.removeEventListener('mousemove', onMove)
     window.removeEventListener('mouseup', onUp)
     cleanupMiniMapListeners = null
@@ -7912,11 +8112,13 @@ function onDropToCanvas(ev: DragEvent) {
 }
 
 function zoomBy(delta: number) {
+  panController?.flushIfActive()
   graph?.zoom(delta)
 }
 
 function fitView() {
   if (!graph) return
+  panController?.flushIfActive()
   flushPendingGraphBuild()
   const viewBox = canvasContentViewBox()
   if (viewBox) graph.zoomToRect(viewBox, { padding: 56, maxScale: 1.2 })
@@ -7990,6 +8192,7 @@ async function exportSVGString(): Promise<string> {
       resolve('')
       return
     }
+    panController?.flushIfActive()
     flushPendingGraphBuild()
     clearTransferPreview()
     finishSmartRouteDrag()
@@ -8035,6 +8238,7 @@ async function exportPNGDataURL(scale = 2): Promise<string> {
       resolve('')
       return
     }
+    panController?.flushIfActive()
     flushPendingGraphBuild()
     clearTransferPreview()
     finishSmartRouteDrag()
@@ -8200,7 +8404,7 @@ function syncGraphPositionsOnly() {
     }
     if (dirty) {
       refreshNodeHighlights()
-      viewportTick.value++
+      notifyViewportObservers(false)
       graphLayoutTick.value++
     }
   } finally {
@@ -8295,6 +8499,7 @@ watch(
   () => props.active,
   async (isActive, wasActive) => {
     if (wasActive && !isActive) {
+      panController?.flushIfActive()
       finishSpacingPreview(false)
       arrangePopoverVisible.value = false
       if (cancelPendingStage1 || cancelPendingStage2) {
@@ -8498,12 +8703,20 @@ onBeforeUnmount(() => {
     cancelAnimationFrame(viewportTickFrame)
     viewportTickFrame = null
   }
+  if (miniMapSyncFrame !== null) {
+    cancelAnimationFrame(miniMapSyncFrame)
+    miniMapSyncFrame = null
+  }
   if (dirtyMoveCommitTimer) clearTimeout(dirtyMoveCommitTimer)
   if (posDebounceTimer) clearTimeout(posDebounceTimer)
   if (viewportDebounceTimer) clearTimeout(viewportDebounceTimer)
   if (prefsRemoteSaveTimer) clearTimeout(prefsRemoteSaveTimer)
   if (saveStatusTimer) clearTimeout(saveStatusTimer)
   resizeObserver?.disconnect()
+  panController?.dispose()
+  panController = null
+  cssGridController?.dispose()
+  cssGridController = null
   graph?.dispose()
   graph = null
 })
@@ -8611,6 +8824,7 @@ onBeforeUnmount(() => {
   flex-direction: column;
   gap: 12px;
   pointer-events: none;
+  will-change: transform;
 }
 .canvas-controls.has-multi-selection {
   /* Leave room for the 40px batch bar and a 12px gap on short canvases. */
@@ -8629,8 +8843,7 @@ onBeforeUnmount(() => {
 .hud-pill {
   min-width: 0;
   max-width: 100%;
-  background: rgba(255, 255, 255, 0.92);
-  backdrop-filter: blur(10px);
+  background: rgba(255, 255, 255, 0.96);
   border: 1px solid #e2e8f0;
   border-radius: 10px;
   padding: 5px 10px;
@@ -8808,6 +9021,7 @@ onBeforeUnmount(() => {
   left: 50%;
   transform: translateX(-50%);
   z-index: 16;
+  will-change: transform;
   background: rgba(255, 255, 255, 0.96);
   border: 1px solid #93c5fd;
   box-shadow: 0 6px 20px rgba(37, 99, 235, 0.14);
@@ -8942,19 +9156,31 @@ onBeforeUnmount(() => {
   bottom: 14px;
   width: 184px;
   height: 116px;
-  background: rgba(255, 255, 255, 0.9);
-  backdrop-filter: blur(6px);
+  background: rgba(255, 255, 255, 0.95);
   border: 1px solid #cbd5e1;
   border-radius: 8px;
   box-shadow: 0 4px 14px rgba(15, 23, 42, 0.12);
   z-index: 9;
   cursor: crosshair;
   overflow: hidden;
+  contain: strict;
+  will-change: transform;
 }
 .minimap-svg {
   width: 100%;
   height: 100%;
   display: block;
+}
+.minimap-vp-box {
+  position: absolute;
+  left: 0;
+  top: 0;
+  box-sizing: border-box;
+  background: rgba(37, 99, 235, 0.14);
+  border: 1.25px solid #2563eb;
+  pointer-events: none;
+  will-change: transform;
+  transform-origin: 0 0;
 }
 .minimap-badge {
   position: absolute;
