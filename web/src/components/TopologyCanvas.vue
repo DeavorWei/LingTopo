@@ -62,6 +62,13 @@
                 <n-checkbox v-model:checked="prefs.labelFields.tags" size="small">设备标签</n-checkbox>
               </div>
               <div class="pop-divider"></div>
+              <div class="pop-title-row"><span>线缆端口标号</span></div>
+              <n-radio-group v-model:value="prefs.portLabelMode" size="small" style="width: 100%" aria-label="线缆端口标号显示模式">
+                <n-radio-button value="all">全部显示</n-radio-button>
+                <n-radio-button value="focus">选中/悬停</n-radio-button>
+                <n-radio-button value="hidden">隐藏</n-radio-button>
+              </n-radio-group>
+              <div class="pop-divider"></div>
               <div class="pop-title-row"><span>画布视图与辅助图层</span></div>
               <div class="pop-toggle-list">
                 <div class="pop-toggle-item">
@@ -916,7 +923,7 @@ const CanvasAnnotationModal = defineAsyncComponent(() => import('@/components/Ca
 import CanvasArrangePopover from '@/components/CanvasArrangePopover.vue'
 const LayoutTransferModal = defineAsyncComponent(() => import('@/components/LayoutTransferModal.vue'))
 import type { TransferPlan, TransferOptions, LayoutTransferTemplate } from '@/utils/canvas_layout_transfer'
-import { allocateDirectionalPorts, installDirectionalPorts, buildX6EdgeRoutingConfig, buildFastOrthogonalRoute, separateCorridorTracks, buildRouteLabelPositions, captureX6RoutePath, withDragRoutingDegradation, EdgeRouteCache, createRouteCacheKey, type RoutingNode, type RoutingEdge, type RoutingPoint, type RoutePath } from '@/utils/canvas_edge_router'
+import { allocateDirectionalPorts, installDirectionalPorts, buildX6EdgeRoutingConfig, buildFastOrthogonalRoute, separateCorridorTracks, buildRouteLabelPositions, resolvePortLabelLayouts, captureX6RoutePath, withDragRoutingDegradation, EdgeRouteCache, createRouteCacheKey, type RoutingNode, type RoutingEdge, type RoutingPoint, type RoutePath, type LabelObstacleRect, type PortLabelLayoutItem, type RouteLabelPositions } from '@/utils/canvas_edge_router'
 import { buildVisualTopology, type VisualTopologyFrameInput } from '@/utils/canvas_visual_topology'
 import type { ElkLayoutController, ElkLayoutResult } from '@/utils/canvas_elk_layout'
 import type { CanvasLayoutDetail } from '@/types/models'
@@ -949,10 +956,12 @@ import {
   estimateFrameMinWidth,
   formatCanvasCabinetUText,
   isLightHex,
+  measureCanvasTextWidth,
   resolveCanvasTheme,
   saveCanvasPreferences,
   normalizeCanvasArrangePrefs,
   normalizeCanvasEdgeRoutingPrefs,
+  normalizeCanvasPortLabelMode,
   normalizeCollapsedFrameKeys,
   type CanvasPreferences
 } from '@/utils/canvas_theme'
@@ -1063,6 +1072,7 @@ function serializeCanvasPrefsPayload(): Record<string, any> {
     showDomainFrames: prefs.showDomainFrames,
     showMiniMap: prefs.showMiniMap,
     neighborHighlight: prefs.neighborHighlight,
+    portLabelMode: prefs.portLabelMode,
     frameGroupMode: prefs.frameGroupMode,
     filter: normalizeCanvasFilterState(prefs.filter),
     arrangePrefs: { ...prefs.arrangePrefs },
@@ -1093,6 +1103,7 @@ function normalizeSavedCanvasPrefs(raw: Record<string, any> | null | undefined):
   if (typeof saved.showDomainFrames === 'boolean') normalized.showDomainFrames = saved.showDomainFrames
   if (typeof saved.showMiniMap === 'boolean') normalized.showMiniMap = saved.showMiniMap
   if (typeof saved.neighborHighlight === 'boolean') normalized.neighborHighlight = saved.neighborHighlight
+  normalized.portLabelMode = normalizeCanvasPortLabelMode(saved.portLabelMode)
   if (['room', 'region', 'region_room', 'room_only', 'tier'].includes(saved.frameGroupMode)) normalized.frameGroupMode = saved.frameGroupMode
   normalized.filter = normalizeCanvasFilterState(saved.filter)
   normalized.arrangePrefs = normalizeCanvasArrangePrefs(saved.arrangePrefs)
@@ -1112,6 +1123,7 @@ function canvasPrefsFingerprint(value: CanvasPreferences, aggregateLinksMode: bo
     value.showDomainFrames,
     value.showMiniMap,
     value.neighborHighlight,
+    value.portLabelMode,
     value.frameGroupMode,
     value.filter,
     value.arrangePrefs,
@@ -1221,6 +1233,8 @@ const themeOptions = computed(() => Object.values(CANVAS_THEMES))
 const interactionMode = ref<'select' | 'box_select' | 'connect'>('select')
 const spacePanActive = ref(false)
 const hoveredConnectDeviceId = ref<string | null>(null)
+const hoveredDeviceId = ref<string | null>(null)
+const hoveredEdgeId = ref<string | null>(null)
 const usageFilter = ref<string>('')
 const canUndo = ref(false)
 const canRedo = ref(false)
@@ -1686,7 +1700,7 @@ function renderTransferPreview(plan: TransferPlan | null) {
     }
   } finally { isSyncingGraph = previous }
 }
-const TRANSFER_DISPLAY_KEYS = ['nodeStyle', 'labelFields', 'canvasTheme', 'customBgColor', 'gridMode', 'showRoomFrames', 'showDomainFrames', 'showMiniMap', 'neighborHighlight', 'frameGroupMode', 'arrangePrefs', 'edgeRouting', 'aggregateLinksMode'] as const
+const TRANSFER_DISPLAY_KEYS = ['nodeStyle', 'labelFields', 'canvasTheme', 'customBgColor', 'gridMode', 'showRoomFrames', 'showDomainFrames', 'showMiniMap', 'neighborHighlight', 'portLabelMode', 'frameGroupMode', 'arrangePrefs', 'edgeRouting', 'aggregateLinksMode'] as const
 function transferDisplayPrefs(source: Record<string, any> | null | undefined) {
   if (!source) return null
   const normalized = normalizeSavedCanvasPrefs(source)
@@ -2857,6 +2871,7 @@ function refreshNodeHighlights(force = false) {
 
     for (const edge of graph!.getEdges()) {
       const edata = edge.getData()
+      const isEdgeHovered = hoveredEdgeId.value === edge.id
       let nextOpacity = 1
       if (edata?.isSchematic) {
         const linkedId = edata?.linkedDeviceId || ''
@@ -2879,14 +2894,66 @@ function refreshNodeHighlights(force = false) {
           const matchUsage = usageFilter.value === 'cross_room' ? edata?.isCrossRoom : edata?.usage === usageFilter.value
           if (!matchUsage) edgeDimmed = true
         }
-        nextOpacity = edgeDimmed ? 0.16 : 1
+        nextOpacity = isEdgeHovered ? 1 : edgeDimmed ? 0.16 : 1
       }
-      const edgeSig = String(nextOpacity)
+      let labelDisplay = ''
+      let labelOpacity = 1
+      let labelFontSize = 10.5
+      let labelStrokeWidth = 3.5
+      if (edata?.isIndividual) {
+        const srcId = edata?.nodeA
+        const dstId = edata?.nodeB
+        const isNodeFocused =
+          selectedSet.has(srcId) ||
+          selectedSet.has(dstId) ||
+          (hoveredDeviceId.value !== null && (srcId === hoveredDeviceId.value || dstId === hoveredDeviceId.value))
+        const showPortLabels =
+          prefs.portLabelMode === 'all'
+            ? true
+            : prefs.portLabelMode === 'focus'
+              ? isEdgeHovered || isNodeFocused
+              : false
+        labelDisplay = showPortLabels ? '' : 'none'
+        labelOpacity = isEdgeHovered ? 1 : nextOpacity
+        labelFontSize = isEdgeHovered ? 11.5 : 10.5
+        labelStrokeWidth = isEdgeHovered ? 4.5 : 3.5
+      }
+      const edgeSig = `${nextOpacity}|${isEdgeHovered ? 1 : 0}|${labelDisplay}|${labelOpacity}|${labelFontSize}`
       if (!force && lastEdgeHighlightSig.get(edge.id) === edgeSig) {
         continue
       }
       lastEdgeHighlightSig.set(edge.id, edgeSig)
       edge.attr('line/opacity', nextOpacity)
+      if (!edata?.isSchematic) {
+        const baseW = typeof edata?.baseStrokeWidth === 'number'
+          ? edata.baseStrokeWidth
+          : edgeVisualStyle(edata?.usage || '', Boolean(edata?.isCrossRoom), edata?.linkIds?.length || 1, Boolean(edata?.isIndividual)).width
+        edge.attr('line/strokeWidth', isEdgeHovered ? baseW + 1.4 : baseW)
+        edge.attr('line/filter', isEdgeHovered ? 'drop-shadow(0 0 3px rgba(37, 99, 235, 0.45))' : 'none')
+      }
+      if (edata?.isIndividual) {
+        const patch = {
+          display: labelDisplay,
+          opacity: labelOpacity,
+          fontSize: labelFontSize,
+          strokeWidth: labelStrokeWidth
+        }
+        if (typeof edge.setPropByPath === 'function') {
+          for (const idx of [1, 2] as const) {
+            edge.setPropByPath(['labels', String(idx), 'attrs', 'txt'], patch, { async: false })
+          }
+        } else if (typeof edge.getLabels === 'function' && typeof edge.setLabels === 'function') {
+          const labels = edge.getLabels()
+          if (labels.length === 4) {
+            const next = labels.map((label, idx) =>
+              (idx === 1 || idx === 2) && label.attrs?.txt
+                ? { ...label, attrs: { ...label.attrs, txt: { ...label.attrs.txt, ...patch } } }
+                : { ...label }
+            )
+            edge.setLabels(next)
+          }
+        }
+      }
     }
   }
 
@@ -3175,6 +3242,11 @@ function onGlobalKeyUp(ev: KeyboardEvent) {
 function onWindowBlur() {
   finishSpacingPreview(false)
   finishSmartRouteDrag()
+  if (hoveredDeviceId.value || hoveredEdgeId.value) {
+    hoveredDeviceId.value = null
+    hoveredEdgeId.value = null
+    refreshNodeHighlights()
+  }
   if (activeFrameDrag) {
     if (activeFrameDrag.moved) finalizeFrameDrag()
     else activeFrameDrag = null
@@ -3379,19 +3451,25 @@ function initGraph() {
     if (spacePanActive.value) return
     const devId = node.getData()?.deviceId
     if (!devId) return
+    hoveredDeviceId.value = devId
     if (interactionMode.value === 'connect') {
       hoveredConnectDeviceId.value = devId
       refreshNodeHighlights()
       return
     }
     setNodeMagnetsOpacity(node, 1)
+    if (prefs.portLabelMode === 'focus') refreshNodeHighlights()
   })
 
   graph.on('node:mouseleave', ({ node }) => {
     const devId = node.getData()?.deviceId
     if (!devId) return
+    const clearedDeviceHover = hoveredDeviceId.value === devId
+    if (clearedDeviceHover) hoveredDeviceId.value = null
     if (hoveredConnectDeviceId.value === devId) {
       hoveredConnectDeviceId.value = null
+      refreshNodeHighlights()
+    } else if (clearedDeviceHover && prefs.portLabelMode === 'focus') {
       refreshNodeHighlights()
     }
     setNodeMagnetsOpacity(node, 0)
@@ -3655,6 +3733,23 @@ function initGraph() {
     if (lnk) {
       bundleDialogVisible.value = false
       emit('edit-link', lnk)
+    }
+  })
+
+  graph.on('edge:mouseenter', ({ edge }) => {
+    if (spacePanActive.value) return
+    const data = edge.getData()
+    if (!data || data.isSchematic) return
+    if (hoveredEdgeId.value !== edge.id) {
+      hoveredEdgeId.value = edge.id
+      refreshNodeHighlights()
+    }
+  })
+
+  graph.on('edge:mouseleave', ({ edge }) => {
+    if (hoveredEdgeId.value === edge.id) {
+      hoveredEdgeId.value = null
+      refreshNodeHighlights()
     }
   })
 
@@ -4561,7 +4656,9 @@ function buildIndividualLinkLabels(
           paintOrder: 'stroke',
           fontSize: 10.5,
           fontWeight: 700,
-          fontFamily: 'Consolas, Microsoft YaHei, sans-serif'
+          fontFamily: 'Consolas, Microsoft YaHei, sans-serif',
+          display: prefs.portLabelMode === 'all' ? '' : 'none',
+          opacity: 1
         }
       }
     },
@@ -4581,7 +4678,9 @@ function buildIndividualLinkLabels(
           paintOrder: 'stroke',
           fontSize: 10.5,
           fontWeight: 700,
-          fontFamily: 'Consolas, Microsoft YaHei, sans-serif'
+          fontFamily: 'Consolas, Microsoft YaHei, sans-serif',
+          display: prefs.portLabelMode === 'all' ? '' : 'none',
+          opacity: 1
         }
       }
     },
@@ -4658,21 +4757,75 @@ function visibleRoutingGraph() {
     .filter((edge) => ids.has(edge.sourceId) && ids.has(edge.targetId))
   return { nodes, edges, frames }
 }
-function applyRouteLabelPositions(
+function collectLabelObstacles(): LabelObstacleRect[] {
+  if (!graph) return []
+  const obstacles: LabelObstacleRect[] = []
+  const devById = new Map(store.devices.map((d) => [d.id, d]))
+  for (const node of graph.getNodes()) {
+    if (!node.isVisible()) continue
+    const data = node.getData()
+    if (!data || data.isRoomFrame || data.isTransferGhost || node.id === VIEW_HISTORY_ID) continue
+    if (data.isVisualNode && !data.isCollapsedFrame) continue
+    if (data.annotationId && (node.getZIndex() ?? 0) <= 6) continue
+    const pos = node.getPosition()
+    const size = node.getSize()
+    obstacles.push({
+      x: pos.x - 3,
+      y: pos.y - 3,
+      width: size.width + 6,
+      height: size.height + 6
+    })
+    if (data.deviceId && prefs.nodeStyle === 'compact') {
+      const dev = devById.get(data.deviceId)
+      if (!dev) continue
+      const lines = buildCompactExternalLines(dev, prefs.labelFields)
+      lines.forEach((line, i) => {
+        const fontSize = i === 0 ? 11.5 : 10.5
+        const fontWeight = i === 0 ? 700 : 500
+        const fontFamily = i === 0 ? 'Microsoft YaHei, sans-serif' : 'Consolas, Microsoft YaHei, sans-serif'
+        const w = measureCanvasTextWidth(line, fontSize, fontWeight, fontFamily) + 12
+        const cy = pos.y + COMPACT_ICON_H + 14 + i * 15
+        obstacles.push({
+          x: pos.x + COMPACT_ICON_W / 2 - w / 2,
+          y: cy - 7.5,
+          width: w,
+          height: 15
+        })
+      })
+      const tagRow = canvasTagRowLayout(dev, prefs, COMPACT_ICON_H)
+      if (tagRow.height > 0 && tagRow.width > 0) {
+        obstacles.push({
+          x: pos.x + COMPACT_ICON_W / 2 - tagRow.width / 2 - 2,
+          y: pos.y + tagRow.y - 2,
+          width: tagRow.width + 4,
+          height: tagRow.height + 4
+        })
+      }
+    } else if (data.deviceId && prefs.nodeStyle === 'card') {
+      const dev = devById.get(data.deviceId)
+      if (!dev) continue
+      const tagRow = canvasTagRowLayout(dev, prefs, size.height)
+      if (tagRow.height > 0 && tagRow.width > 0) {
+        obstacles.push({
+          x: pos.x + size.width / 2 - tagRow.width / 2 - 2,
+          y: pos.y + tagRow.y - 2,
+          width: tagRow.width + 4,
+          height: tagRow.height + 4
+        })
+      }
+    }
+  }
+  return obstacles
+}
+
+function applyResolvedRouteLabelPositions(
   edge: Edge,
-  points: readonly RoutingPoint[],
-  labelOptions?: { sourceBottomClearance?: number; targetBottomClearance?: number },
+  positions: RouteLabelPositions,
   setOptions?: Record<string, unknown>
 ) {
   const labels = edge.getLabels()
   if (!labels.length) return
   const data = edge.getData()
-  const positions = buildRouteLabelPositions(points, {
-    sourceLabel: data?.srcPortName,
-    targetLabel: data?.dstPortName,
-    sourceBottomClearance: labelOptions?.sourceBottomClearance,
-    targetBottomClearance: labelOptions?.targetBottomClearance
-  })
   const withAnchor = (label: Edge.Label, position: Edge.LabelPositionObject, textAnchor: 'start' | 'middle' | 'end'): Edge.Label => ({
     ...label,
     position,
@@ -4689,6 +4842,28 @@ function applyRouteLabelPositions(
     : labels.map((label, index) => (index === 0 ? { ...label, position: positions.aggregate } : { ...label }))
   edge.setLabels(nextLabels, setOptions)
 }
+
+function buildPortLabelLayoutItem(
+  edge: Edge,
+  points: readonly RoutingPoint[],
+  sourceBottomClearance = 0,
+  targetBottomClearance = 0
+): PortLabelLayoutItem {
+  const data = edge.getData()
+  const labels = edge.getLabels()
+  const aggText = !data?.isIndividual ? String(labels[0]?.attrs?.label?.text || '') : undefined
+  return {
+    edgeId: edge.id,
+    points,
+    isIndividual: Boolean(data?.isIndividual),
+    sourceLabel: data?.srcPortName,
+    targetLabel: data?.dstPortName,
+    aggregateLabel: aggText,
+    sourceBottomClearance,
+    targetBottomClearance
+  }
+}
+
 function refreshSmartRoutes() {
   if (!graph || restoreDragRouting) { routeRecomputePending = true; return }
   routeRecomputePending = false
@@ -4733,15 +4908,24 @@ function refreshSmartRoutes() {
       // before X6 removes their old smart ports. Keep all physical edge identities.
       for (const node of graph.getNodes()) installDirectionalPorts(node, [], deferred)
       flushRoutingViews()
+      const directItems: PortLabelLayoutItem[] = []
       for (const descriptor of edges) {
-          const edge = graph!.getCellById(descriptor.id)
-          if (!edge?.isEdge()) continue
-          const view = graph!.findViewByCell(edge)
-          const points = view ? captureX6RoutePath(view as any) : []
-          applyRouteLabelPositions(edge, points, {
-            sourceBottomClearance: prefs.nodeStyle === 'compact' ? (byNode.get(descriptor.sourceId)?.bottomExtra || 0) : 0,
-            targetBottomClearance: prefs.nodeStyle === 'compact' ? (byNode.get(descriptor.targetId)?.bottomExtra || 0) : 0
-          }, deferred)
+        const edge = graph!.getCellById(descriptor.id)
+        if (!edge?.isEdge()) continue
+        const view = graph!.findViewByCell(edge)
+        const points = view ? captureX6RoutePath(view as any) : []
+        directItems.push(buildPortLabelLayoutItem(
+          edge,
+          points,
+          prefs.nodeStyle === 'compact' ? (byNode.get(descriptor.sourceId)?.bottomExtra || 0) : 0,
+          prefs.nodeStyle === 'compact' ? (byNode.get(descriptor.targetId)?.bottomExtra || 0) : 0
+        ))
+      }
+      const resolvedDirect = resolvePortLabelLayouts(directItems, collectLabelObstacles())
+      for (const item of directItems) {
+        const edge = graph!.getCellById(item.edgeId)
+        const positions = resolvedDirect.get(item.edgeId)
+        if (edge?.isEdge() && positions) applyResolvedRouteLabelPositions(edge, positions, deferred)
       }
       return
     }
@@ -4812,13 +4996,20 @@ function refreshSmartRoutes() {
     }
     const paths = edges.map((edge) => plannedPaths.get(edge.id)).filter((path): path is RoutePath => !!path && path.points.length >= 2)
     const separated = !prefs.edgeRouting.corridorTrackSeparation || prefs.edgeRouting.routerMode === 'elk_orth' && elkGeometryKey === key ? paths : separateCorridorTracks(paths, obstacles)
+    const orthItems: PortLabelLayoutItem[] = []
     for (const path of separated) {
       const edge = graph.getCellById(path.id)
       if (!edge?.isEdge()) continue
       edge.setRouter({ name: 'normal' }, deferred)
       edge.setVertices(path.points.slice(1, -1), deferred)
       edgeRouteCache.set(edge.id, key, path.points)
-      applyRouteLabelPositions(edge, path.points, undefined, deferred)
+      orthItems.push(buildPortLabelLayoutItem(edge, path.points))
+    }
+    const resolvedOrth = resolvePortLabelLayouts(orthItems, collectLabelObstacles())
+    for (const item of orthItems) {
+      const edge = graph.getCellById(item.edgeId)
+      const positions = resolvedOrth.get(item.edgeId)
+      if (edge?.isEdge() && positions) applyResolvedRouteLabelPositions(edge, positions, deferred)
     }
     flushRoutingViews()
     setAllPortMagnetsOpacity(0)
@@ -5260,6 +5451,8 @@ function updateDeviceLabelFieldsInPlace(force = false) {
       }
       if (prefs.showRoomFrames || prefs.showDomainFrames) {
         renderFrameOverlays()
+      } else {
+        scheduleSmartRoutes()
       }
     }
 
@@ -5328,6 +5521,8 @@ function updateCanvasThemeInPlace() {
       }
       if (prefs.showRoomFrames || prefs.showDomainFrames) {
         renderFrameOverlays()
+      } else {
+        scheduleSmartRoutes()
       }
     }
     if (typeof graph.batchUpdate === 'function') {
@@ -5335,6 +5530,8 @@ function updateCanvasThemeInPlace() {
     } else {
       run()
     }
+    lastEdgeHighlightSig.clear()
+    refreshNodeHighlights(false)
     lastCanvasSyncFingerprint = computeCanvasSyncFingerprint()
   } finally {
     isSyncingGraph = false
@@ -5425,7 +5622,7 @@ function addAnnotationNodeAndEdge(ann: CanvasAnnotation, onCanvasSet: Set<string
       },
       labels: ann.link_label ? buildAggregatedEdgeLabel(ann.link_label, '#475569', '#64748b') : []
     })
-    lastEdgeHighlightSig.set(edgeId, '1')
+    lastEdgeHighlightSig.set(edgeId, '1|0||1|10.5')
   }
 }
 
@@ -5453,6 +5650,8 @@ function syncGraphFromStore(opts?: { immediate?: boolean; progressiveEdges?: boo
     if (hoveredConnectDeviceId.value && !onCanvasSet.has(hoveredConnectDeviceId.value)) {
       hoveredConnectDeviceId.value = null
     }
+    hoveredDeviceId.value = null
+    hoveredEdgeId.value = null
     const activeHighlightId = portPicker.visible ? portPicker.deviceId : pendingSrc.value?.deviceId || ''
     const selectedSet = new Set(store.selectedDeviceIds)
     if (store.selectedDeviceId) selectedSet.add(store.selectedDeviceId)
@@ -5628,7 +5827,8 @@ function syncGraphFromStore(opts?: { immediate?: boolean; progressiveEdges?: boo
                   srcPortName: desc.srcPortName,
                   dstPortName: desc.dstPortName,
                   strokeColor: style.stroke,
-                  textColor: style.textColor
+                  textColor: style.textColor,
+                  baseStrokeWidth: style.width
                 },
                 attrs: {
                   line: {
@@ -5643,7 +5843,7 @@ function syncGraphFromStore(opts?: { immediate?: boolean; progressiveEdges?: boo
                 },
                 labels
               })
-              lastEdgeHighlightSig.set(desc.id, '1')
+              lastEdgeHighlightSig.set(desc.id, `1|0|${desc.isIndividual && prefs.portLabelMode !== 'all' ? 'none' : ''}|1|10.5`)
             })
           }
         }
@@ -5658,9 +5858,12 @@ function syncGraphFromStore(opts?: { immediate?: boolean; progressiveEdges?: boo
         refreshSmartRoutes()
         const hasExtraHighlight = Boolean(
           (interactionMode.value === 'connect' && hoveredConnectDeviceId.value) ||
+          hoveredDeviceId.value ||
+          hoveredEdgeId.value ||
           activeHighlightId ||
           (prefs.neighborHighlight && store.selectedDeviceId) ||
-          usageFilter.value
+          usageFilter.value ||
+          prefs.portLabelMode !== 'all'
         )
         if (hasExtraHighlight) {
           refreshNodeHighlights(false)
@@ -6014,7 +6217,7 @@ function refreshVisualProjection() {
       if (edge.kind === 'physical') continue
       const color = edge.kind === 'trunk' ? '#e11d48' : '#64748b'
       graph.addEdge({ id: edge.id, source: { cell: edge.source }, target: { cell: edge.target }, zIndex: edge.kind === 'trunk' ? 8 : 6,
-        data: { isVisualEdge: true, linkIds: edge.linkIds, title: edge.label || '跨机房物理连线', usage: 'business', isCrossRoom: true, nodeA: edge.source, nodeB: edge.target },
+        data: { isVisualEdge: true, linkIds: edge.linkIds, title: edge.label || '跨机房物理连线', usage: 'business', isCrossRoom: true, nodeA: edge.source, nodeB: edge.target, baseStrokeWidth: edge.strokeWidth },
         attrs: { line: { stroke: color, strokeWidth: edge.strokeWidth, targetMarker: null, sourceMarker: null, style: { cursor: 'pointer' } } },
         labels: edge.label ? buildAggregatedEdgeLabel(edge.label, color, color) : [] })
     }
@@ -7071,6 +7274,8 @@ async function exportSVGString(): Promise<string> {
     refreshSmartRoutes()
     if (dirtyLabelFields) updateDeviceLabelFieldsInPlace(true)
     hoveredConnectDeviceId.value = null
+    hoveredDeviceId.value = null
+    hoveredEdgeId.value = null
     refreshNodeHighlights()
     setAllPortMagnetsOpacity(0)
     let settled = false
@@ -7114,6 +7319,8 @@ async function exportPNGDataURL(scale = 2): Promise<string> {
     refreshSmartRoutes()
     if (dirtyLabelFields) updateDeviceLabelFieldsInPlace(true)
     hoveredConnectDeviceId.value = null
+    hoveredDeviceId.value = null
+    hoveredEdgeId.value = null
     refreshNodeHighlights()
     setAllPortMagnetsOpacity(0)
     let settled = false
@@ -7472,6 +7679,8 @@ watch(
     clearTransferPreview()
     cancelElkLayout()
     finishSmartRouteDrag()
+    hoveredDeviceId.value = null
+    hoveredEdgeId.value = null
   },
   { flush: 'sync' }
 )
@@ -7497,7 +7706,7 @@ watch(
 )
 
 watch(
-  () => [store.selectedDeviceId, store.selectedDeviceIds, prefs.neighborHighlight, usageFilter.value],
+  () => [store.selectedDeviceId, store.selectedDeviceIds, prefs.neighborHighlight, prefs.portLabelMode, usageFilter.value],
   () => {
     refreshNodeHighlights()
   },

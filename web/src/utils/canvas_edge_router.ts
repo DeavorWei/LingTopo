@@ -474,6 +474,330 @@ export function buildRouteLabelPositions(raw: readonly RoutingPoint[], options: 
   }
 }
 
+export type LabelObstacleRect = RoutingObstacle
+export interface PortLabelLayoutItem {
+  edgeId: string
+  points: readonly RoutingPoint[]
+  isIndividual: boolean
+  sourceLabel?: string
+  targetLabel?: string
+  aggregateLabel?: string
+  sourceBottomClearance?: number
+  targetBottomClearance?: number
+}
+export interface PortLabelLayoutOptions {
+  slideStep?: number
+  maxSlide?: number
+  labelHeight?: number
+  labelPadX?: number
+}
+
+function rectOverlapArea(a: RoutingObstacle, b: RoutingObstacle): number {
+  const overlapW = Math.min(a.x + a.width, b.x + b.width) - Math.max(a.x, b.x)
+  const overlapH = Math.min(a.y + a.height, b.y + b.height) - Math.max(a.y, b.y)
+  if (overlapW <= EPSILON || overlapH <= EPSILON) return 0
+  return overlapW * overlapH
+}
+
+function samplePolylineAtDistance(
+  points: readonly RoutingPoint[],
+  lengths: readonly number[],
+  dist: number
+): { point: RoutingPoint; segmentIndex: number; offsetInSegment: number } {
+  if (!lengths.length) return { point: points[0] || { x: 0, y: 0 }, segmentIndex: 0, offsetInSegment: 0 }
+  let remaining = Math.max(0, dist)
+  for (let i = 0; i < lengths.length; i++) {
+    const len = lengths[i]!
+    if (remaining <= len + EPSILON || i === lengths.length - 1) {
+      const clamped = len > EPSILON ? Math.min(len, Math.max(0, remaining)) : 0
+      const t = len > EPSILON ? clamped / len : 0
+      const a = points[i]!, b = points[i + 1]!
+      return {
+        point: { x: a.x + (b.x - a.x) * t, y: a.y + (b.y - a.y) * t },
+        segmentIndex: i,
+        offsetInSegment: clamped
+      }
+    }
+    remaining -= len
+  }
+  const last = points[points.length - 1]!
+  return { point: { x: last.x, y: last.y }, segmentIndex: lengths.length - 1, offsetInSegment: lengths[lengths.length - 1]! }
+}
+
+function labelRectAt(
+  point: RoutingPoint,
+  width: number,
+  height: number,
+  textAnchor: RouteLabelTextAnchor
+): RoutingObstacle {
+  const x = textAnchor === 'start' ? point.x : textAnchor === 'end' ? point.x - width : point.x - width / 2
+  return { x, y: point.y - height / 2, width, height }
+}
+
+function cornerSafeDistance(
+  absDist: number,
+  vertexDists: readonly number[],
+  directionSign: 1 | -1,
+  minAbs: number,
+  maxAbs: number
+): number | null {
+  if (vertexDists.length <= 2) return absDist
+  let candidate = absDist
+  const interior = vertexDists.slice(1, -1)
+  for (const v of interior) {
+    if (Math.abs(candidate - v) < 8 - EPSILON) {
+      const nudged = v + directionSign * 8
+      if (nudged < minAbs - EPSILON || nudged > maxAbs + EPSILON) return null
+      candidate = Math.min(maxAbs, Math.max(minAbs, nudged))
+      if (interior.some((other) => Math.abs(candidate - other) < 8 - EPSILON)) return null
+    }
+  }
+  return candidate
+}
+
+/**
+ * Deterministic 1D along-cable collision solver: keeps every label centered on its
+ * own cable polyline while sliding along the path to avoid fixed obstacles and
+ * neighboring labels.
+ */
+export function resolvePortLabelLayouts(
+  items: readonly PortLabelLayoutItem[],
+  obstacles: readonly LabelObstacleRect[] = [],
+  options: PortLabelLayoutOptions = {}
+): Map<string, RouteLabelPositions> {
+  const step = Number.isFinite(options.slideStep) && (options.slideStep || 0) > 0 ? options.slideStep! : 14
+  const maxSlide = Number.isFinite(options.maxSlide) && (options.maxSlide || 0) > 0 ? options.maxSlide! : 240
+  const labelHeight = Number.isFinite(options.labelHeight) && (options.labelHeight || 0) > 0 ? options.labelHeight! : 15
+  const labelPadX = Number.isFinite(options.labelPadX) && (options.labelPadX || 0) >= 0 ? options.labelPadX! : 4
+
+  const fixedObstacles: RoutingObstacle[] = obstacles
+    .filter((o) => Number.isFinite(o.x) && Number.isFinite(o.y) && Number.isFinite(o.width) && Number.isFinite(o.height) && o.width > 0 && o.height > 0)
+    .map((o) => ({ x: o.x, y: o.y, width: o.width, height: o.height }))
+
+  const results = new Map<string, RouteLabelPositions>()
+  interface PreparedItem {
+    item: PortLabelLayoutItem
+    points: RoutingPoint[]
+    lengths: number[]
+    total: number
+    vertexDists: number[]
+    base: RouteLabelPositions
+  }
+  const prepared: PreparedItem[] = []
+  for (const item of items) {
+    const points = simplifyRoutePoints(item.points)
+    const lengths = points.slice(1).map((p, i) => distance(points[i]!, p))
+    const total = lengths.reduce((sum, len) => sum + len, 0)
+    const vertexDists: number[] = [0]
+    let acc = 0
+    for (const len of lengths) {
+      acc += len
+      vertexDists.push(acc)
+    }
+    const base = buildRouteLabelPositions(points, {
+      sourceLabel: item.sourceLabel,
+      targetLabel: item.targetLabel,
+      sourceBottomClearance: item.sourceBottomClearance,
+      targetBottomClearance: item.targetBottomClearance
+    })
+    results.set(item.edgeId, base)
+    prepared.push({ item, points, lengths, total, vertexDists, base })
+  }
+
+  const placedLabels: RoutingObstacle[] = []
+  interface TerminalTask {
+    prepared: PreparedItem
+    terminal: 'source' | 'target'
+    baseDist: number
+    baseAnchor: RouteLabelTextAnchor
+    width: number
+    height: number
+    endpoint: RoutingPoint
+    outAngle: number
+  }
+  const tasks: TerminalTask[] = []
+  for (const entry of prepared) {
+    if (!entry.item.isIndividual || !entry.lengths.length || entry.total <= EPSILON) continue
+    const { item, points, total, base } = entry
+    const srcPt = points[0]!
+    const srcNext = points[1]!
+    const dstPt = points[points.length - 1]!
+    const dstPrev = points[points.length - 2]!
+    tasks.push({
+      prepared: entry,
+      terminal: 'source',
+      baseDist: base.source.distance * total,
+      baseAnchor: base.sourceTextAnchor,
+      width: estimatePortLabelHalfWidth(item.sourceLabel) * 2 + labelPadX,
+      height: labelHeight,
+      endpoint: srcPt,
+      outAngle: Math.atan2(srcNext.y - srcPt.y, srcNext.x - srcPt.x)
+    })
+    tasks.push({
+      prepared: entry,
+      terminal: 'target',
+      baseDist: (1 - base.target.distance) * total,
+      baseAnchor: base.targetTextAnchor,
+      width: estimatePortLabelHalfWidth(item.targetLabel) * 2 + labelPadX,
+      height: labelHeight,
+      endpoint: dstPt,
+      outAngle: Math.atan2(dstPrev.y - dstPt.y, dstPrev.x - dstPt.x)
+    })
+  }
+
+  tasks.sort((a, b) => {
+    const aTight = a.prepared.total < 180 ? 0 : 1
+    const bTight = b.prepared.total < 180 ? 0 : 1
+    if (aTight !== bTight) return aTight - bTight
+    if (aTight === 0 && Math.abs(a.prepared.total - b.prepared.total) > EPSILON) {
+      return a.prepared.total - b.prepared.total
+    }
+    const ay = Math.round(a.endpoint.y / 4) - Math.round(b.endpoint.y / 4)
+    if (ay !== 0) return ay
+    const ax = Math.round(a.endpoint.x / 4) - Math.round(b.endpoint.x / 4)
+    if (ax !== 0) return ax
+    if (Math.abs(a.outAngle - b.outAngle) > 1e-4) return a.outAngle - b.outAngle
+    return a.prepared.item.edgeId.localeCompare(b.prepared.item.edgeId) || a.terminal.localeCompare(b.terminal)
+  })
+
+  for (const task of tasks) {
+    const { points, lengths, total, vertexDists } = task.prepared
+    const isSource = task.terminal === 'source'
+    const d0 = task.baseDist
+    const dMax = Math.max(d0, Math.min(total * 0.44, d0 + maxSlide))
+    const minAbs = isSource ? d0 : total - dMax
+    const maxAbs = isSource ? dMax : total - d0
+    const dirSign: 1 | -1 = isSource ? 1 : -1
+
+    const candidates: { d: number; anchor: RouteLabelTextAnchor }[] = [{ d: d0, anchor: task.baseAnchor }]
+    for (let d = d0 + step; d <= dMax + EPSILON; d += step) {
+      const clampedD = Math.min(dMax, d)
+      const rawAbs = isSource ? clampedD : total - clampedD
+      const safeAbs = lengths.length > 1 ? cornerSafeDistance(rawAbs, vertexDists, dirSign, minAbs, maxAbs) : rawAbs
+      if (safeAbs === null) continue
+      const safeD = isSource ? safeAbs : total - safeAbs
+      if (candidates.some((c) => Math.abs(c.d - safeD) < 0.5)) continue
+      candidates.push({ d: safeD, anchor: 'middle' })
+    }
+    if (dMax > d0 + 1 && !candidates.some((c) => Math.abs(c.d - dMax) < 1)) {
+      const rawAbs = isSource ? dMax : total - dMax
+      const safeAbs = lengths.length > 1 ? cornerSafeDistance(rawAbs, vertexDists, dirSign, minAbs, maxAbs) : rawAbs
+      if (safeAbs !== null) {
+        const safeD = isSource ? safeAbs : total - safeAbs
+        if (!candidates.some((c) => Math.abs(c.d - safeD) < 0.5)) {
+          candidates.push({ d: safeD, anchor: 'middle' })
+        }
+      }
+    }
+
+    let bestDist = d0
+    let bestAnchor: RouteLabelTextAnchor = task.baseAnchor
+    let bestRect: RoutingObstacle = labelRectAt(
+      samplePolylineAtDistance(points, lengths, isSource ? d0 : total - d0).point,
+      task.width,
+      task.height,
+      task.baseAnchor
+    )
+    let bestPenalty = Infinity
+
+    for (const candidate of candidates) {
+      const abs = isSource ? candidate.d : total - candidate.d
+      const sampled = samplePolylineAtDistance(points, lengths, abs)
+      const rect = labelRectAt(sampled.point, task.width, task.height, candidate.anchor)
+      let obstacleOverlap = 0
+      for (const obs of fixedObstacles) obstacleOverlap += rectOverlapArea(rect, obs)
+      let labelOverlap = 0
+      for (const placed of placedLabels) labelOverlap += rectOverlapArea(rect, placed)
+      if (obstacleOverlap === 0 && labelOverlap === 0) {
+        bestDist = candidate.d
+        bestAnchor = candidate.anchor
+        bestRect = rect
+        break
+      }
+      const penalty = obstacleOverlap * 4 + labelOverlap + (candidate.d - d0) * 0.001
+      if (penalty < bestPenalty) {
+        bestPenalty = penalty
+        bestDist = candidate.d
+        bestAnchor = candidate.anchor
+        bestRect = rect
+      }
+    }
+
+    placedLabels.push(bestRect)
+    const entry = results.get(task.prepared.item.edgeId)!
+    const normalized = Math.min(1, Math.max(0, (isSource ? bestDist : total - bestDist) / total))
+    const nextPos: Edge.LabelPositionObject = {
+      distance: normalized,
+      offset: { x: 0, y: 0 },
+      angle: 0,
+      options: { keepGradient: false, ensureLegibility: true }
+    }
+    if (isSource) {
+      entry.source = nextPos
+      entry.sourceTextAnchor = bestAnchor
+    } else {
+      entry.target = nextPos
+      entry.targetTextAnchor = bestAnchor
+    }
+  }
+
+  for (const entry of prepared) {
+    const { item, points, lengths, total, base } = entry
+    if (item.isIndividual || !lengths.length || total <= EPSILON) continue
+    const aggText = (item.aggregateLabel || '').trim()
+    if (!aggText) continue
+    const last = lengths.length - 1
+    let longest = lengths.length > 2 ? 1 : 0
+    const end = lengths.length > 2 ? last : lengths.length
+    for (let index = longest + 1; index < end; index++) if (lengths[index]! > lengths[longest]!) longest = index
+    const segStart = lengths.slice(0, longest).reduce((sum, len) => sum + len, 0)
+    const segEnd = segStart + lengths[longest]!
+    const minAbs = lengths.length > 1 && segStart > EPSILON ? Math.min(segEnd, segStart + 8) : segStart
+    const maxAbs = lengths.length > 1 && segEnd < total - EPSILON ? Math.max(minAbs, segEnd - 8) : segEnd
+    const midAbs = base.aggregate.distance * total
+    const aggWidth = estimatePortLabelHalfWidth(aggText) * 2 + 12
+    const aggHeight = 20
+
+    const offsets = [0, step, -step, step * 2, -step * 2, step * 3, -step * 3]
+    let bestAbs = Math.min(maxAbs, Math.max(minAbs, midAbs))
+    let bestRect = labelRectAt(samplePolylineAtDistance(points, lengths, bestAbs).point, aggWidth, aggHeight, 'middle')
+    let bestPenalty = Infinity
+
+    for (const off of offsets) {
+      const abs = midAbs + off
+      if (abs < minAbs - EPSILON || abs > maxAbs + EPSILON) continue
+      const clamped = Math.min(maxAbs, Math.max(minAbs, abs))
+      const rect = labelRectAt(samplePolylineAtDistance(points, lengths, clamped).point, aggWidth, aggHeight, 'middle')
+      let obstacleOverlap = 0
+      for (const obs of fixedObstacles) obstacleOverlap += rectOverlapArea(rect, obs)
+      let labelOverlap = 0
+      for (const placed of placedLabels) labelOverlap += rectOverlapArea(rect, placed)
+      if (obstacleOverlap === 0 && labelOverlap === 0) {
+        bestAbs = clamped
+        bestRect = rect
+        break
+      }
+      const penalty = obstacleOverlap * 4 + labelOverlap + Math.abs(off) * 0.001
+      if (penalty < bestPenalty) {
+        bestPenalty = penalty
+        bestAbs = clamped
+        bestRect = rect
+      }
+    }
+
+    placedLabels.push(bestRect)
+    const res = results.get(item.edgeId)!
+    res.aggregate = {
+      distance: Math.min(1, Math.max(0, bestAbs / total)),
+      offset: { x: 0, y: 0 },
+      angle: 0,
+      options: { keepGradient: false, ensureLegibility: true }
+    }
+  }
+
+  return results
+}
+
 /** Read the rendered polyline after X6 has calculated the edge view. */
 export function captureX6RoutePath(view: EdgeView): RoutingPoint[] {
   const source = view.sourcePoint || view.sourceAnchor, target = view.targetPoint || view.targetAnchor

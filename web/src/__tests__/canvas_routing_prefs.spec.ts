@@ -1,7 +1,7 @@
 import { beforeEach, describe, expect, it } from 'vitest'
 import {
   CANVAS_PREFS_STORAGE_KEY, DEFAULT_ARRANGE_PREFS, DEFAULT_CANVAS_PREFS, DEFAULT_EDGE_ROUTING_PREFS,
-  loadCanvasPreferences, normalizeCanvasEdgeRoutingPrefs, normalizeCollapsedFrameKeys, saveCanvasPreferences
+  loadCanvasPreferences, normalizeCanvasEdgeRoutingPrefs, normalizeCanvasPortLabelMode, normalizeCollapsedFrameKeys, saveCanvasPreferences
 } from '@/utils/canvas_theme'
 
 describe('routing and collapsed-frame view preferences', () => {
@@ -11,8 +11,20 @@ describe('routing and collapsed-frame view preferences', () => {
     const value = loadCanvasPreferences()
     expect(value.nodeStyle).toBe('card')
     expect(value.edgeRouting).toEqual(DEFAULT_EDGE_ROUTING_PREFS)
+    expect(value.portLabelMode).toBe('all')
     expect(value.collapsedFrameKeys).toEqual([])
     expect(value.arrangePrefs).toEqual(DEFAULT_ARRANGE_PREFS)
+  })
+  it('validates portLabelMode values and round-trips through storage', () => {
+    expect(DEFAULT_CANVAS_PREFS.portLabelMode).toBe('all')
+    expect(normalizeCanvasPortLabelMode('focus')).toBe('focus')
+    expect(normalizeCanvasPortLabelMode('hidden')).toBe('hidden')
+    expect(normalizeCanvasPortLabelMode('invalid')).toBe('all')
+    expect(normalizeCanvasPortLabelMode(123)).toBe('all')
+    const prefs = loadCanvasPreferences()
+    prefs.portLabelMode = 'focus'
+    saveCanvasPreferences(prefs)
+    expect(loadCanvasPreferences().portLabelMode).toBe('focus')
   })
   it('validates untrusted routing values strictly and clamps the physical-link threshold', () => {
     expect(normalizeCanvasEdgeRoutingPrefs({ routerMode: 'diagonal', connectorMode: 'bezier', avoidThirdPartyRooms: 'false', corridorTrackSeparation: 0, trunkMinLinkCount: '2' })).toEqual(DEFAULT_EDGE_ROUTING_PREFS)

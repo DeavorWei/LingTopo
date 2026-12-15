@@ -3,7 +3,7 @@ import { Model, Point, Rectangle, Registry, Shape, type EdgeView, type Graph } f
 import {
   EdgeRouteCache, allocateDirectionalPorts, buildDragRoutingConfig, buildRouteLabelPositions,
   buildX6EdgeRoutingConfig, buildFastOrthogonalRoute, captureX6RoutePath, collectAffectedRouteEdgeIds, createRouteCacheKey,
-  installDirectionalPorts, isOrthogonalRoute, routeAvoidsObstacles, separateCorridorTracks,
+  installDirectionalPorts, isOrthogonalRoute, resolvePortLabelLayouts, routeAvoidsObstacles, separateCorridorTracks,
   type RoutePath, type RoutingEdge, type RoutingNode, withDragRoutingDegradation
 } from '@/utils/canvas_edge_router'
 
@@ -422,5 +422,106 @@ describe('path labels, drag degradation and route cache', () => {
     expect(cache.get('e', key)).toBeUndefined()
     cache.invalidate(['two']); expect(cache.size).toBe(1)
     cache.clear(); expect(cache.size).toBe(0)
+  })
+})
+
+describe('along-cable port label collision solver', () => {
+  const sampleAt = (pts: readonly { x: number; y: number }[], ratio: number) => {
+    const segs = pts.slice(1).map((p, i) => ({ a: pts[i]!, b: p, len: Math.hypot(p.x - pts[i]!.x, p.y - pts[i]!.y) }))
+    const total = segs.reduce((s, seg) => s + seg.len, 0)
+    let rem = ratio * total
+    for (const seg of segs) {
+      if (rem <= seg.len + 1e-6) {
+        const t = seg.len > 1e-6 ? Math.min(1, Math.max(0, rem / seg.len)) : 0
+        return { x: seg.a.x + (seg.b.x - seg.a.x) * t, y: seg.a.y + (seg.b.y - seg.a.y) * t }
+      }
+      rem -= seg.len
+    }
+    return pts.at(-1)!
+  }
+  const rectFor = (pt: { x: number; y: number }, label: string, anchor: 'start' | 'middle' | 'end') => {
+    const w = Math.min(46, Math.max(16, Math.ceil((label.length * 6.2 + 4) / 2))) * 2 + 4
+    const h = 15
+    const x = anchor === 'start' ? pt.x : anchor === 'end' ? pt.x - w : pt.x - w / 2
+    return { x, y: pt.y - h / 2, width: w, height: h }
+  }
+  const overlaps = (a: { x: number; y: number; width: number; height: number }, b: { x: number; y: number; width: number; height: number }) =>
+    Math.min(a.x + a.width, b.x + b.width) - Math.max(a.x, b.x) > 1e-6 &&
+    Math.min(a.y + a.height, b.y + b.height) - Math.max(a.y, b.y) > 1e-6
+
+  it('keeps a collision-free single edge identical to buildRouteLabelPositions', () => {
+    const pts = path('e', [[0, 0], [500, 0]]).points
+    const solved = resolvePortLabelLayouts([{ edgeId: 'e', points: pts, isIndividual: true, sourceLabel: 'GE1/0/1', targetLabel: 'GE1/0/2' }])
+    expect(solved.get('e')).toEqual(buildRouteLabelPositions(pts, { sourceLabel: 'GE1/0/1', targetLabel: 'GE1/0/2' }))
+  })
+
+  it('staggers a 10-cable high-fanout hub deterministically with zero pairwise overlap', () => {
+    const items = Array.from({ length: 10 }, (_, i) => ({
+      edgeId: `fan-${i}`,
+      points: [{ x: 168, y: 205 + i * 4 }, { x: 760, y: 40 + i * 48 }],
+      isIndividual: true,
+      sourceLabel: `10GE1/0/${i + 1}`,
+      targetLabel: `10GE1/0/${i + 20}`
+    }))
+    const forward = resolvePortLabelLayouts(items)
+    const reversed = resolvePortLabelLayouts([...items].reverse())
+    const srcRects = items.map((item) => {
+      const res = forward.get(item.edgeId)!
+      expect(res.source.offset).toEqual({ x: 0, y: 0 })
+      expect(res.source.distance).toBeGreaterThan(0)
+      expect(res.source.distance).toBeLessThanOrEqual(0.44 + 1e-6)
+      expect(reversed.get(item.edgeId)).toEqual(res)
+      return rectFor(sampleAt(item.points, res.source.distance), item.sourceLabel, res.sourceTextAnchor)
+    })
+    for (let i = 0; i < srcRects.length; i++) {
+      for (let j = i + 1; j < srcRects.length; j++) {
+        expect(overlaps(srcRects[i]!, srcRects[j]!), `fan-${i} vs fan-${j}`).toBe(false)
+      }
+    }
+  })
+
+  it('separates parallel horizontal and diagonal cables without overlap', () => {
+    const horiz = Array.from({ length: 4 }, (_, i) => ({
+      edgeId: `h-${i}`,
+      points: [{ x: 100, y: 100 + i * 11 }, { x: 600, y: 100 + i * 11 }],
+      isIndividual: true,
+      sourceLabel: `10GE1/0/${i + 1}`,
+      targetLabel: `10GE1/0/${i + 1}`
+    }))
+    const horizRes = resolvePortLabelLayouts(horiz)
+    const hRects = horiz.map((item) => rectFor(sampleAt(item.points, horizRes.get(item.edgeId)!.source.distance), item.sourceLabel, horizRes.get(item.edgeId)!.sourceTextAnchor))
+    for (let i = 0; i < hRects.length; i++) for (let j = i + 1; j < hRects.length; j++) expect(overlaps(hRects[i]!, hRects[j]!)).toBe(false)
+
+    const diag = [
+      { edgeId: 'd-0', points: [{ x: 150, y: 240 }, { x: 480, y: 520 }], isIndividual: true, sourceLabel: '100GE1/0/1', targetLabel: '100GE1/0/1' },
+      { edgeId: 'd-1', points: [{ x: 162, y: 230 }, { x: 492, y: 510 }], isIndividual: true, sourceLabel: '100GE1/0/2', targetLabel: '100GE1/0/2' }
+    ]
+    const diagRes = resolvePortLabelLayouts(diag)
+    const d0 = rectFor(sampleAt(diag[0]!.points, diagRes.get('d-0')!.source.distance), diag[0]!.sourceLabel, diagRes.get('d-0')!.sourceTextAnchor)
+    const d1 = rectFor(sampleAt(diag[1]!.points, diagRes.get('d-1')!.source.distance), diag[1]!.sourceLabel, diagRes.get('d-1')!.sourceTextAnchor)
+    expect(overlaps(d0, d1)).toBe(false)
+  })
+
+  it('slides labels clear of wide device hostname obstacle boxes', () => {
+    const hostnameObstacle = { x: 30, y: 256, width: 210, height: 48 }
+    const items = [
+      { edgeId: 'down-1', points: [{ x: 160, y: 240 }, { x: 520, y: 420 }], isIndividual: true, sourceLabel: '10GE1/0/9', targetLabel: '10GE1/0/1' },
+      { edgeId: 'down-2', points: [{ x: 156, y: 245 }, { x: 520, y: 460 }], isIndividual: true, sourceLabel: '10GE1/0/10', targetLabel: '10GE1/0/2' }
+    ]
+    const solved = resolvePortLabelLayouts(items, [hostnameObstacle])
+    for (const item of items) {
+      const r = solved.get(item.edgeId)!
+      const box = rectFor(sampleAt(item.points, r.source.distance), item.sourceLabel, r.sourceTextAnchor)
+      expect(overlaps(box, hostnameObstacle), item.edgeId).toBe(false)
+    }
+  })
+
+  it('keeps staggered orthogonal labels at least 8px clear of interior bend vertices', () => {
+    const pts = path('bend', [[0, 0], [90, 0], [90, 200], [400, 200]]).points
+    const blocker = { x: 10, y: -12, width: 70, height: 24 }
+    const solved = resolvePortLabelLayouts([{ edgeId: 'bend', points: pts, isIndividual: true, sourceLabel: '10GE1/0/1', targetLabel: '10GE1/0/2' }], [blocker])
+    const total = 90 + 200 + 310
+    const abs = solved.get('bend')!.source.distance * total
+    expect(Math.abs(abs - 90)).toBeGreaterThanOrEqual(8 - 1e-6)
   })
 })

@@ -129,6 +129,12 @@ export function normalizeCollapsedFrameKeys(raw: unknown): string[] {
   return [...keys]
 }
 
+export type CanvasPortLabelMode = 'all' | 'focus' | 'hidden'
+
+export function normalizeCanvasPortLabelMode(raw: unknown): CanvasPortLabelMode {
+  return raw === 'focus' || raw === 'hidden' ? raw : 'all'
+}
+
 export interface CanvasPreferences {
   nodeStyle: CanvasNodeStyle
   labelFields: CanvasLabelFields
@@ -139,6 +145,7 @@ export interface CanvasPreferences {
   showDomainFrames: boolean
   showMiniMap: boolean
   neighborHighlight: boolean
+  portLabelMode: CanvasPortLabelMode
   frameGroupMode: CanvasGroupMode
   aggregateLinksMode?: boolean
   filter: CanvasFilterState
@@ -169,6 +176,7 @@ export const DEFAULT_CANVAS_PREFS: CanvasPreferences = {
   showDomainFrames: true,
   showMiniMap: true,
   neighborHighlight: false,
+  portLabelMode: 'all',
   frameGroupMode: 'room',
   filter: normalizeCanvasFilterState(null),
   arrangePrefs: { ...DEFAULT_ARRANGE_PREFS },
@@ -191,6 +199,7 @@ export function loadCanvasPreferences(projectId?: string): CanvasPreferences {
         ...DEFAULT_CANVAS_PREFS.labelFields,
         ...(parsed?.labelFields || {})
       },
+      portLabelMode: normalizeCanvasPortLabelMode(parsed?.portLabelMode),
       filter: normalizeCanvasFilterState(parsed?.filter),
       arrangePrefs: normalizeCanvasArrangePrefs(parsed?.arrangePrefs),
       edgeRouting: normalizeCanvasEdgeRoutingPrefs(parsed?.edgeRouting),

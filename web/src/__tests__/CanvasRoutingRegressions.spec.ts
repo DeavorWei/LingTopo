@@ -569,4 +569,134 @@ describe('TopologyCanvas routing regressions with real X6', () => {
     view.onMouseUp(event, x, y)
     await flushPromises()
   })
+
+  it('staggers high-fanout port labels along cables without pairwise overlap or hostname collision', async () => {
+    const hub = makeDevice('hub', 220, 260, 'A', { hostname: 'ATCB034-RDN-S6750-Core-A' })
+    const peers = Array.from({ length: 8 }, (_, i) => makeDevice(`peer-${i}`, 760, 40 + i * 76, 'B'))
+    const links = peers.map((peer, i) => ({
+      ...makeLink(`fan-${i}`, 'hub', peer.id),
+      src_port_name: `10GE1/0/${i + 1}`,
+      dst_port_name: `10GE1/0/${i + 11}`
+    }))
+    const fixture = await setup([hub, ...peers], links, {
+      nodeStyle: 'compact',
+      showRoomFrames: false,
+      edgeRouting: { routerMode: 'direct', connectorMode: 'normal' }
+    })
+    const { graph } = fixture
+
+    const parseTranslate = (transform: string | null) => {
+      const m = /translate\(([^,)]+)[,\s]+([^)]+)\)/.exec(transform || '') || /matrix\([^,]+,[^,]+,[^,]+,[^,]+,([^,]+),([^)]+)\)/.exec(transform || '')
+      expect(m).toBeTruthy()
+      return { x: Number(m![1]), y: Number(m![2]) }
+    }
+    const pointToSegmentDist = (p: { x: number; y: number }, a: { x: number; y: number }, b: { x: number; y: number }) => {
+      const dx = b.x - a.x, dy = b.y - a.y, lenSq = dx * dx + dy * dy
+      if (lenSq === 0) return Math.hypot(p.x - a.x, p.y - a.y)
+      const t = Math.max(0, Math.min(1, ((p.x - a.x) * dx + (p.y - a.y) * dy) / lenSq))
+      return Math.hypot(p.x - (a.x + t * dx), p.y - (a.y + t * dy))
+    }
+    const labelRect = (pos: { x: number; y: number }, text: string, anchor: string) => {
+      const w = Math.min(46, Math.max(16, Math.ceil((text.length * 6.2 + 4) / 2))) * 2 + 4
+      const h = 15
+      const x = anchor === 'start' ? pos.x : anchor === 'end' ? pos.x - w : pos.x - w / 2
+      return { x, y: pos.y - h / 2, width: w, height: h }
+    }
+    const overlaps = (a: { x: number; y: number; width: number; height: number }, b: { x: number; y: number; width: number; height: number }) =>
+      Math.min(a.x + a.width, b.x + b.width) - Math.max(a.x, b.x) > 1e-6 &&
+      Math.min(a.y + a.height, b.y + b.height) - Math.max(a.y, b.y) > 1e-6
+
+    const hubBox = deviceNode(graph, 'hub').getBBox()
+    const hostW = hub.hostname.length * 7 * 1.03 + 12
+    const hostBox = { x: hubBox.x + hubBox.width / 2 - hostW / 2, y: hubBox.y + hubBox.height + 14 - 7.5, width: hostW, height: 15 }
+
+    const srcRects: { id: string; rect: { x: number; y: number; width: number; height: number } }[] = []
+    for (const link of links) {
+      const edge = physicalEdge(graph, link.id)
+      const view = graph.findViewByCell(edge) as EdgeView
+      const srcEl = view.container.querySelector('.x6-edge-label[data-index="1"]')!
+      const textEl = srcEl.querySelector('text')!
+      const pos = parseTranslate(srcEl.getAttribute('transform'))
+      expect(pointToSegmentDist(pos, view.sourcePoint, view.targetPoint)).toBeLessThanOrEqual(0.5)
+      const rect = labelRect(pos, link.src_port_name, textEl.getAttribute('text-anchor') || 'middle')
+      expect(overlaps(rect, hubBox), `${link.id} vs hub icon`).toBe(false)
+      expect(overlaps(rect, hostBox), `${link.id} vs hostname`).toBe(false)
+      srcRects.push({ id: link.id, rect })
+    }
+    for (let i = 0; i < srcRects.length; i++) {
+      for (let j = i + 1; j < srcRects.length; j++) {
+        expect(overlaps(srcRects[i]!.rect, srcRects[j]!.rect), `${srcRects[i]!.id} vs ${srcRects[j]!.id}`).toBe(false)
+      }
+    }
+  })
+
+  it('supports focus and hidden portLabelMode with device/edge hover highlighting without undo history', async () => {
+    const fixture = await setup(undefined, undefined, {
+      nodeStyle: 'compact',
+      portLabelMode: 'focus',
+      edgeRouting: { routerMode: 'direct', connectorMode: 'normal' }
+    })
+    const { graph, store, state } = fixture
+    const crossEdge = physicalEdge(graph, 'cross-1') // a1 <-> b1
+    const otherEdge = physicalEdge(graph, 'cross-3') // a2 <-> b2
+    const labelDisplays = (edge: Edge) => {
+      const view = graph.findViewByCell(edge) as EdgeView
+      return [1, 2].map((idx) => view.container.querySelector(`.x6-edge-label[data-index="${idx}"] text`)?.getAttribute('display'))
+    }
+    const labelTransforms = (edge: Edge) => {
+      const view = graph.findViewByCell(edge) as EdgeView
+      return [1, 2].map((idx) => view.container.querySelector(`.x6-edge-label[data-index="${idx}"]`)?.getAttribute('transform'))
+    }
+
+    expect(labelDisplays(crossEdge)).toEqual(['none', 'none'])
+    expect(labelDisplays(otherEdge)).toEqual(['none', 'none'])
+    const beforeTransforms = labelTransforms(crossEdge)
+
+    const a1Node = deviceNode(graph, 'a1')
+    graph.trigger('node:mouseenter', { node: a1Node } as any)
+    await flushPromises()
+    expect(labelDisplays(crossEdge)).toEqual(['', ''])
+    expect(labelDisplays(otherEdge)).toEqual(['none', 'none'])
+    expect(labelTransforms(crossEdge)).toEqual(beforeTransforms)
+
+    graph.trigger('node:mouseleave', { node: a1Node } as any)
+    await flushPromises()
+    expect(labelDisplays(crossEdge)).toEqual(['none', 'none'])
+
+    store.selectedDeviceIds = ['a1']
+    await flushPromises()
+    expect(labelDisplays(crossEdge)).toEqual(['', ''])
+    expect(labelDisplays(otherEdge)).toEqual(['none', 'none'])
+
+    store.selectedDeviceIds = []
+    await flushPromises()
+    expect(labelDisplays(crossEdge)).toEqual(['none', 'none'])
+
+    const baseWidth = otherEdge.attr('line/strokeWidth') as number
+    graph.trigger('edge:mouseenter', { edge: otherEdge } as any)
+    await flushPromises()
+    expect(labelDisplays(otherEdge)).toEqual(['', ''])
+    expect(otherEdge.attr('line/strokeWidth')).toBeGreaterThan(baseWidth)
+    const hoveredText = (graph.findViewByCell(otherEdge) as EdgeView).container.querySelector('.x6-edge-label[data-index="1"] text')!
+    expect(hoveredText.getAttribute('font-size')).toBe('11.5')
+
+    graph.trigger('edge:mouseleave', { edge: otherEdge } as any)
+    await flushPromises()
+    expect(labelDisplays(otherEdge)).toEqual(['none', 'none'])
+    expect(otherEdge.attr('line/strokeWidth')).toBe(baseWidth)
+
+    state.prefs.portLabelMode = 'hidden'
+    await flushPromises()
+    graph.trigger('node:mouseenter', { node: a1Node } as any)
+    graph.trigger('edge:mouseenter', { edge: otherEdge } as any)
+    await flushPromises()
+    expect(labelDisplays(crossEdge)).toEqual(['none', 'none'])
+    expect(labelDisplays(otherEdge)).toEqual(['none', 'none'])
+
+    const svg = await state.exportSVGString()
+    const doc = new DOMParser().parseFromString(svg, 'image/svg+xml')
+    const exportedText = doc.querySelector(`g.x6-edge[data-cell-id="${crossEdge.id}"] .x6-edge-label[data-index="1"] text`)
+    expect(exportedText?.getAttribute('display')).toBe('none')
+    expect(graph.canUndo()).toBe(false)
+  })
 })
