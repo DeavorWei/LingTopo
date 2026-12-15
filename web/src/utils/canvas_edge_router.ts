@@ -377,26 +377,101 @@ export function separateCorridorTracks(
   return result
 }
 
-export interface RouteLabelPositions { source: Edge.LabelPositionObject; target: Edge.LabelPositionObject; aggregate: Edge.LabelPositionObject }
+export type RouteLabelTextAnchor = 'start' | 'middle' | 'end'
+export interface RouteLabelPositions {
+  source: Edge.LabelPositionObject
+  target: Edge.LabelPositionObject
+  aggregate: Edge.LabelPositionObject
+  sourceTextAnchor: RouteLabelTextAnchor
+  targetTextAnchor: RouteLabelTextAnchor
+}
+export interface RouteLabelPositionOptions {
+  sourceLabel?: string
+  targetLabel?: string
+  sourceBottomClearance?: number
+  targetBottomClearance?: number
+}
+
+function estimatePortLabelHalfWidth(text?: string): number {
+  const trimmed = (text || '').trim()
+  if (!trimmed) return 24
+  let units = 0
+  for (const ch of trimmed) {
+    units += (ch.codePointAt(0) || 0) > 0x2e7f ? 1.7 : 1
+  }
+  // 10.5px bold Consolas + 3.5px stroke halo on both sides.
+  return Math.min(46, Math.max(16, Math.ceil((units * 6.2 + 4) / 2)))
+}
+
 /** Label distances are normalized along the complete polyline; text never rotates. */
-export function buildRouteLabelPositions(raw: readonly RoutingPoint[]): RouteLabelPositions {
+export function buildRouteLabelPositions(raw: readonly RoutingPoint[], options: RouteLabelPositionOptions = {}): RouteLabelPositions {
   const points = simplifyRoutePoints(raw)
   const lengths = points.slice(1).map((point, index) => distance(points[index]!, point))
   const total = lengths.reduce((sum, length) => sum + length, 0)
-  const position = (segment: number, absolute: number): Edge.LabelPositionObject => ({
-    distance: total > 0 ? absolute / total : 0.5,
-    offset: points[segment] && points[segment + 1] && horizontal(points[segment]!, points[segment + 1]!) ? { x: 0, y: -6 } : { x: 8, y: 0 },
-    angle: 0, options: { keepGradient: false, ensureLegibility: true }
+  const position = (absolute: number): Edge.LabelPositionObject => ({
+    distance: total > 0 ? Math.min(1, Math.max(0, absolute / total)) : 0.5,
+    offset: { x: 0, y: 0 },
+    angle: 0,
+    options: { keepGradient: false, ensureLegibility: true }
   })
-  if (!lengths.length) return { source: position(0, 0), target: position(0, 0), aggregate: position(0, 0) }
+  if (!lengths.length || total <= EPSILON) {
+    return {
+      source: position(0),
+      target: position(0),
+      aggregate: position(0),
+      sourceTextAnchor: 'middle',
+      targetTextAnchor: 'middle'
+    }
+  }
   const last = lengths.length - 1
-  const sourceDistance = lengths[0]! > 20 ? 20 : lengths[0]! / 2
-  const targetDistance = lengths[last]! > 20 ? 20 : lengths[last]! / 2
+  const resolveTerminal = (
+    from: RoutingPoint,
+    to: RoutingPoint,
+    segLen: number,
+    labelText?: string,
+    bottomClearance = 0
+  ): { distance: number; textAnchor: RouteLabelTextAnchor } => {
+    if (segLen <= EPSILON) return { distance: 0, textAnchor: 'middle' }
+    const ux = (to.x - from.x) / segLen
+    const uy = (to.y - from.y) / segLen
+    const ay = Math.abs(uy)
+    const halfW = estimatePortLabelHalfWidth(labelText)
+    const halfH = 6.5
+    const edgeGap = 14
+    const horizDesired = halfW + edgeGap
+    const vertDesired = halfH + edgeGap
+    const blend = ay <= 0.5 ? 0 : ay >= 0.85 ? 1 : (ay - 0.5) / 0.35
+    let desired = horizDesired * (1 - blend) + vertDesired * blend
+    if (bottomClearance > 0 && uy > 0.65) {
+      desired = Math.max(desired, (bottomClearance + halfH + 8) / uy)
+    }
+    const maxByTotal = total * 0.35
+    if (lengths.length === 1) {
+      return { distance: Math.min(desired, maxByTotal), textAnchor: 'middle' }
+    }
+    const safeSegMax = segLen > 16 ? segLen - 8 : segLen / 2
+    if (horizontal(from, to) && segLen < desired + 8 && segLen >= 12) {
+      return {
+        distance: Math.min(14, safeSegMax, maxByTotal),
+        textAnchor: ux >= 0 ? 'start' : 'end'
+      }
+    }
+    return { distance: Math.min(desired, safeSegMax, maxByTotal), textAnchor: 'middle' }
+  }
+
+  const src = resolveTerminal(points[0]!, points[1]!, lengths[0]!, options.sourceLabel, options.sourceBottomClearance)
+  const tgt = resolveTerminal(points[points.length - 1]!, points[points.length - 2]!, lengths[last]!, options.targetLabel, options.targetBottomClearance)
   let longest = lengths.length > 2 ? 1 : 0
   const end = lengths.length > 2 ? last : lengths.length
   for (let index = longest + 1; index < end; index++) if (lengths[index]! > lengths[longest]!) longest = index
   const aggregateDistance = lengths.slice(0, longest).reduce((sum, length) => sum + length, 0) + lengths[longest]! / 2
-  return { source: position(0, sourceDistance), target: position(last, total - targetDistance), aggregate: position(longest, aggregateDistance) }
+  return {
+    source: position(src.distance),
+    target: position(total - tgt.distance),
+    aggregate: position(aggregateDistance),
+    sourceTextAnchor: src.textAnchor,
+    targetTextAnchor: tgt.textAnchor
+  }
 }
 
 /** Read the rendered polyline after X6 has calculated the edge view. */
@@ -411,15 +486,24 @@ export function collectAffectedRouteEdgeIds(edges: readonly RoutingEdge[], moved
   return edges.filter((edge) => ids.has(edge.sourceId) || ids.has(edge.targetId)).map((edge) => edge.id)
 }
 
-export function buildDragRoutingConfig(affectedEdgeCount: number): EdgeRoutingConfig {
+export function buildDragRoutingConfig(affectedEdgeCount: number, prefs?: CanvasEdgeRoutingPrefs | unknown): EdgeRoutingConfig {
+  const routerMode = prefs ? normalizeCanvasEdgeRoutingPrefs(prefs).routerMode : 'manhattan'
+  if (routerMode === 'direct') {
+    return { router: { name: 'normal' }, connector: { name: 'normal' } }
+  }
   return { router: affectedEdgeCount > 60 ? { name: 'normal' } : { name: 'orth', args: { padding: 12 } }, connector: { name: 'normal' } }
 }
 
 /** Degrade affected edges once per gesture. Restore callback recomputes/caches routes. */
-export function withDragRoutingDegradation(graph: Graph, affectedEdgeIds: Iterable<string>, recompute?: () => void): () => void {
+export function withDragRoutingDegradation(
+  graph: Graph,
+  affectedEdgeIds: Iterable<string>,
+  recompute?: () => void,
+  prefs?: CanvasEdgeRoutingPrefs | unknown
+): () => void {
   const edges = [...new Set(affectedEdgeIds)].map((id) => graph.getCellById(id)).filter((cell): cell is Edge => !!cell?.isEdge())
   const saved = edges.map((edge) => ({ edge, router: edge.getRouter(), connector: edge.getConnector() }))
-  const config = buildDragRoutingConfig(edges.length)
+  const config = buildDragRoutingConfig(edges.length, prefs)
   graph.batchUpdate('degrade-smart-routes', () => {
     for (const edge of edges) { edge.setVertices([]); edge.setRouter(config.router!); edge.setConnector(config.connector!) }
   })

@@ -424,4 +424,149 @@ describe('TopologyCanvas routing regressions with real X6', () => {
     expect(edge.getConnector()?.name).toBe('jumpover')
     expectEdgesPreserved(graph, physicalEdges(graph))
   })
+
+  it('centers port labels directly on their cables and keeps them clear of compact device icons', async () => {
+    const devs = [
+      makeDevice('sw-left', 100, 200, 'A'),
+      makeDevice('sw-right', 420, 200, 'A'),
+      makeDevice('sw-diag', 420, 380, 'A')
+    ]
+    const links = [
+      { ...makeLink('p1', 'sw-left', 'sw-right'), src_port_name: 'GE1/0/1', dst_port_name: 'GE1/0/2' },
+      { ...makeLink('p2', 'sw-left', 'sw-right'), src_port_name: 'GE1/0/20', dst_port_name: '10GE1/0/48' },
+      { ...makeLink('diag', 'sw-left', 'sw-diag'), src_port_name: '10GE1/0/4', dst_port_name: '10GE1/0/3' }
+    ]
+    const fixture = await setup(devs, links, {
+      nodeStyle: 'compact',
+      showRoomFrames: false,
+      edgeRouting: { routerMode: 'direct', connectorMode: 'normal' }
+    })
+    const { graph } = fixture
+
+    const parseTranslate = (transform: string | null) => {
+      const m = /translate\(([^,)]+)[,\s]+([^)]+)\)/.exec(transform || '') || /matrix\([^,]+,[^,]+,[^,]+,[^,]+,([^,]+),([^)]+)\)/.exec(transform || '')
+      expect(m, 'label transform ' + transform).toBeTruthy()
+      return { x: Number(m![1]), y: Number(m![2]) }
+    }
+    const pointToSegmentDist = (p: { x: number; y: number }, a: { x: number; y: number }, b: { x: number; y: number }) => {
+      const dx = b.x - a.x, dy = b.y - a.y
+      const lenSq = dx * dx + dy * dy
+      if (lenSq === 0) return Math.hypot(p.x - a.x, p.y - a.y)
+      const t = Math.max(0, Math.min(1, ((p.x - a.x) * dx + (p.y - a.y) * dy) / lenSq))
+      return Math.hypot(p.x - (a.x + t * dx), p.y - (a.y + t * dy))
+    }
+
+    for (const id of ['p1', 'p2', 'diag']) {
+      const edge = physicalEdge(graph, id)
+      const view = graph.findViewByCell(edge) as EdgeView
+      const labelNodes = [...view.container.querySelectorAll('.x6-edge-label')]
+      expect(labelNodes).toHaveLength(4)
+      for (const idx of [1, 2]) {
+        const labelEl = labelNodes.find((el) => el.getAttribute('data-index') === String(idx))!
+        expect(labelEl).toBeTruthy()
+        const textEl = labelEl.querySelector('text')!
+        expect(textEl.getAttribute('y')).toBe('0')
+        const pos = parseTranslate(labelEl.getAttribute('transform'))
+        expect(pointToSegmentDist(pos, view.sourcePoint, view.targetPoint)).toBeLessThanOrEqual(0.5)
+      }
+      const leftBox = deviceNode(graph, 'sw-left').getBBox()
+      const srcLabelPos = parseTranslate(labelNodes.find((el) => el.getAttribute('data-index') === '1')!.getAttribute('transform'))
+      expect(srcLabelPos.x).toBeGreaterThan(leftBox.x + leftBox.width + 12)
+    }
+  })
+
+  it('does not shift or occlude port labels when hovering over a device icon', async () => {
+    for (const routerMode of ['direct', 'manhattan'] as const) {
+      const fixture = await setup(undefined, undefined, {
+        nodeStyle: 'compact',
+        edgeRouting: { routerMode, connectorMode: 'rounded' }
+      })
+      const { graph } = fixture
+      const node = deviceNode(graph, 'a1')
+      const captureTransforms = () => graph.getEdges()
+        .filter((e) => e.isVisible() && (e.getSourceCellId() === 'a1' || e.getTargetCellId() === 'a1'))
+        .map((e) => {
+          const view = graph.findViewByCell(e) as EdgeView
+          return {
+            id: e.id,
+            transforms: [...view.container.querySelectorAll('.x6-edge-label')].map((el) => el.getAttribute('transform'))
+          }
+        })
+
+      const before = captureTransforms()
+      expect(before.length).toBeGreaterThan(0)
+      expect(before.every((entry) => entry.transforms.every(Boolean))).toBe(true)
+
+      graph.trigger('node:mouseenter', { node } as any)
+      await flushPromises()
+      expect(captureTransforms()).toEqual(before)
+
+      graph.trigger('node:mouseleave', { node } as any)
+      await flushPromises()
+      expect(captureTransforms()).toEqual(before)
+    }
+  })
+
+  it('keeps cables in direct straight mode throughout device, frame, and selection box drags', async () => {
+    const fixture = await setup(undefined, undefined, {
+      edgeRouting: { routerMode: 'direct', connectorMode: 'jumpover' }
+    })
+    const { graph, store, state } = fixture
+    const edge = physicalEdge(graph, 'cross-1')
+    expect(edge.getRouter()?.name).toBe('normal')
+    expect(edge.getVertices()).toEqual([])
+
+    for (const kind of ['device', 'frame'] as const) {
+      const target = kind === 'device' ? deviceNode(graph, 'a1') : frameFor(graph, 'a1')
+      const { view, event, x, y } = mouseGesture(graph, target)
+      view.onMouseDown(event, x, y)
+      expect(edge.getRouter()?.name).toBe('normal')
+      expect(edge.getVertices()).toEqual([])
+      for (let step = 1; step <= 3; step++) {
+        view.onMouseMove(event, x + step * 25, y + step * 15)
+        await flushPromises()
+        expect(edge.getRouter()?.name).toBe('normal')
+        expect(edge.getVertices()).toEqual([])
+      }
+      view.onMouseUp(event, x + 75, y + 45)
+      await state.flushPositionsNow()
+      await flushPromises()
+      expect(edge.getRouter()?.name).toBe('normal')
+      expect(edge.getConnector()?.name).toBe('jumpover')
+      expect(edge.getVertices()).toEqual([])
+    }
+
+    store.selectedDeviceIds = ['a1', 'a2']
+    graph.trigger('box:mousedown' as any, {})
+    expect(edge.getRouter()?.name).toBe('normal')
+    expect(edge.getVertices()).toEqual([])
+    deviceNode(graph, 'a1').translate(20, 10)
+    await flushPromises()
+    expect(edge.getRouter()?.name).toBe('normal')
+    expect(edge.getVertices()).toEqual([])
+    graph.trigger('box:mouseup' as any, {})
+    await state.flushPositionsNow()
+    await flushPromises()
+    expect(edge.getRouter()?.name).toBe('normal')
+    expect(edge.getConnector()?.name).toBe('jumpover')
+  })
+
+  it('does not degrade schematic annotation edges to orthogonal when dragging a device in manhattan mode', async () => {
+    const fixture = await setup(undefined, undefined, { edgeRouting: { routerMode: 'manhattan' } })
+    const { graph, store } = fixture
+    store.annotations = [{
+      id: 'ann-1', kind: 'cloud', title: 'Internet', content: '',
+      x: 400, y: 40, width: 140, height: 54, bg_color: '', border_color: '', text_color: '',
+      linked_device_id: 'a1', link_label: 'WAN', z_index: 11, created_at: '', updated_at: ''
+    }]
+    await flushPromises()
+    const annEdge = graph.getCellById('ann_edge_ann-1') as Edge
+    expect(annEdge).toBeTruthy()
+    const node = deviceNode(graph, 'a1')
+    const { view, event, x, y } = mouseGesture(graph, node)
+    view.onMouseDown(event, x, y)
+    expect(annEdge.getRouter()?.name ?? 'normal').toBe('normal')
+    view.onMouseUp(event, x, y)
+    await flushPromises()
+  })
 })

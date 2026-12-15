@@ -916,7 +916,7 @@ const CanvasAnnotationModal = defineAsyncComponent(() => import('@/components/Ca
 import CanvasArrangePopover from '@/components/CanvasArrangePopover.vue'
 const LayoutTransferModal = defineAsyncComponent(() => import('@/components/LayoutTransferModal.vue'))
 import type { TransferPlan, TransferOptions, LayoutTransferTemplate } from '@/utils/canvas_layout_transfer'
-import { allocateDirectionalPorts, installDirectionalPorts, buildX6EdgeRoutingConfig, buildFastOrthogonalRoute, separateCorridorTracks, buildRouteLabelPositions, captureX6RoutePath, withDragRoutingDegradation, EdgeRouteCache, createRouteCacheKey, type RoutingNode, type RoutingEdge, type RoutePath } from '@/utils/canvas_edge_router'
+import { allocateDirectionalPorts, installDirectionalPorts, buildX6EdgeRoutingConfig, buildFastOrthogonalRoute, separateCorridorTracks, buildRouteLabelPositions, captureX6RoutePath, withDragRoutingDegradation, EdgeRouteCache, createRouteCacheKey, type RoutingNode, type RoutingEdge, type RoutingPoint, type RoutePath } from '@/utils/canvas_edge_router'
 import { buildVisualTopology, type VisualTopologyFrameInput } from '@/utils/canvas_visual_topology'
 import type { ElkLayoutController, ElkLayoutResult } from '@/utils/canvas_elk_layout'
 import type { CanvasLayoutDetail } from '@/types/models'
@@ -4546,18 +4546,18 @@ function buildIndividualLinkLabels(
       }
     },
     {
-      position: { distance: portDist, offset: 0, options: { keepGradient: false, ensureLegibility: true } },
+      position: { distance: portDist, offset: { x: 0, y: 0 }, angle: 0, options: { keepGradient: false, ensureLegibility: true } },
       markup: [{ tagName: 'text', selector: 'txt' }],
       attrs: {
         txt: {
           text: srcPortName,
           x: 0,
-          y: -6,
+          y: 0,
           textAnchor: 'middle',
-          textVerticalAnchor: 'bottom',
+          textVerticalAnchor: 'middle',
           fill: textColor,
           stroke: halo,
-          strokeWidth: 3,
+          strokeWidth: 3.5,
           paintOrder: 'stroke',
           fontSize: 10.5,
           fontWeight: 700,
@@ -4566,18 +4566,18 @@ function buildIndividualLinkLabels(
       }
     },
     {
-      position: { distance: -portDist, offset: 0, options: { keepGradient: false, ensureLegibility: true } },
+      position: { distance: -portDist, offset: { x: 0, y: 0 }, angle: 0, options: { keepGradient: false, ensureLegibility: true } },
       markup: [{ tagName: 'text', selector: 'txt' }],
       attrs: {
         txt: {
           text: dstPortName,
           x: 0,
-          y: -6,
+          y: 0,
           textAnchor: 'middle',
-          textVerticalAnchor: 'bottom',
+          textVerticalAnchor: 'middle',
           fill: textColor,
           stroke: halo,
-          strokeWidth: 3,
+          strokeWidth: 3.5,
           paintOrder: 'stroke',
           fontSize: 10.5,
           fontWeight: 700,
@@ -4658,6 +4658,37 @@ function visibleRoutingGraph() {
     .filter((edge) => ids.has(edge.sourceId) && ids.has(edge.targetId))
   return { nodes, edges, frames }
 }
+function applyRouteLabelPositions(
+  edge: Edge,
+  points: readonly RoutingPoint[],
+  labelOptions?: { sourceBottomClearance?: number; targetBottomClearance?: number },
+  setOptions?: Record<string, unknown>
+) {
+  const labels = edge.getLabels()
+  if (!labels.length) return
+  const data = edge.getData()
+  const positions = buildRouteLabelPositions(points, {
+    sourceLabel: data?.srcPortName,
+    targetLabel: data?.dstPortName,
+    sourceBottomClearance: labelOptions?.sourceBottomClearance,
+    targetBottomClearance: labelOptions?.targetBottomClearance
+  })
+  const withAnchor = (label: Edge.Label, position: Edge.LabelPositionObject, textAnchor: 'start' | 'middle' | 'end'): Edge.Label => ({
+    ...label,
+    position,
+    attrs: label.attrs?.txt
+      ? { ...label.attrs, txt: { ...label.attrs.txt, textAnchor } }
+      : label.attrs
+  })
+  const nextLabels = data?.isIndividual && labels.length === 4
+    ? labels.map((label, index) =>
+        index === 1 ? withAnchor(label, positions.source, positions.sourceTextAnchor)
+          : index === 2 ? withAnchor(label, positions.target, positions.targetTextAnchor)
+            : { ...label }
+      )
+    : labels.map((label, index) => (index === 0 ? { ...label, position: positions.aggregate } : { ...label }))
+  edge.setLabels(nextLabels, setOptions)
+}
 function refreshSmartRoutes() {
   if (!graph || restoreDragRouting) { routeRecomputePending = true; return }
   routeRecomputePending = false
@@ -4707,11 +4738,10 @@ function refreshSmartRoutes() {
           if (!edge?.isEdge()) continue
           const view = graph!.findViewByCell(edge)
           const points = view ? captureX6RoutePath(view as any) : []
-          const positions = buildRouteLabelPositions(points)
-          const labels = edge.getLabels()
-          if (edge.getData()?.isIndividual && labels.length === 4) { labels[1]!.position = positions.source; labels[2]!.position = positions.target }
-          else if (labels[0]) labels[0].position = positions.aggregate
-          if (labels.length) edge.setLabels(labels)
+          applyRouteLabelPositions(edge, points, {
+            sourceBottomClearance: prefs.nodeStyle === 'compact' ? (byNode.get(descriptor.sourceId)?.bottomExtra || 0) : 0,
+            targetBottomClearance: prefs.nodeStyle === 'compact' ? (byNode.get(descriptor.targetId)?.bottomExtra || 0) : 0
+          }, deferred)
       }
       return
     }
@@ -4788,13 +4818,7 @@ function refreshSmartRoutes() {
       edge.setRouter({ name: 'normal' }, deferred)
       edge.setVertices(path.points.slice(1, -1), deferred)
       edgeRouteCache.set(edge.id, key, path.points)
-      const positions = buildRouteLabelPositions(path.points)
-      const labels = edge.getLabels()
-      if (edge.getData()?.isIndividual && labels.length === 4) {
-        labels[1]!.position = positions.source
-        labels[2]!.position = positions.target
-      } else if (labels[0]) labels[0].position = positions.aggregate
-      if (labels.length) edge.setLabels(labels, deferred)
+      applyRouteLabelPositions(edge, path.points, undefined, deferred)
     }
     flushRoutingViews()
     setAllPortMagnetsOpacity(0)
@@ -4808,9 +4832,11 @@ function scheduleSmartRoutes() {
 function beginSmartRouteDrag(nodeIds: readonly string[]) {
   if (!graph || restoreDragRouting) return
   const ids = new Set(nodeIds)
-  const affected = graph.getEdges().filter((edge) => edge.isVisible() && (ids.has(edge.getSourceCellId()) || ids.has(edge.getTargetCellId()))).map((edge) => edge.id)
+  const affected = graph.getEdges()
+    .filter((edge) => edge.isVisible() && !!edge.getData()?.linkIds?.length && (ids.has(edge.getSourceCellId()) || ids.has(edge.getTargetCellId())))
+    .map((edge) => edge.id)
   edgeRouteCache.invalidate(affected)
-  restoreDragRouting = withDragRoutingDegradation(graph, affected)
+  restoreDragRouting = withDragRoutingDegradation(graph, affected, undefined, prefs.edgeRouting)
 }
 function finishSmartRouteDrag() {
   const restore = restoreDragRouting
@@ -5278,9 +5304,26 @@ function updateCanvasThemeInPlace() {
         edge.attr('line/stroke', style.stroke)
         if (d.isIndividual) {
           const metrics = computePairParallelMetrics(d.pairA, d.pairB, 1)
-          edge.setLabels(
-            buildIndividualLinkLabels(d.srcPortName, d.dstPortName, style.stroke, style.textColor, metrics.dotDist, metrics.portDist)
-          )
+          const prevLabels = edge.getLabels()
+          const nextLabels = buildIndividualLinkLabels(d.srcPortName, d.dstPortName, style.stroke, style.textColor, metrics.dotDist, metrics.portDist)
+          if (prevLabels.length === 4) {
+            const clonePos = (pos: any) => {
+              if (!pos || typeof pos !== 'object') return pos
+              return {
+                ...pos,
+                offset: pos.offset && typeof pos.offset === 'object' ? { ...pos.offset } : pos.offset,
+                options: pos.options && typeof pos.options === 'object' ? { ...pos.options } : pos.options
+              }
+            }
+            for (const index of [1, 2] as const) {
+              if (prevLabels[index]?.position) nextLabels[index]!.position = clonePos(prevLabels[index]!.position)
+              const prevAnchor = prevLabels[index]?.attrs?.txt?.textAnchor
+              if (typeof prevAnchor === 'string' && nextLabels[index]?.attrs?.txt) {
+                nextLabels[index]!.attrs!.txt!.textAnchor = prevAnchor
+              }
+            }
+          }
+          edge.setLabels(nextLabels)
         }
       }
       if (prefs.showRoomFrames || prefs.showDomainFrames) {

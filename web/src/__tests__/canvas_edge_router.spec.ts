@@ -337,24 +337,48 @@ describe('safe seven-pixel corridor tracks', () => {
 })
 
 describe('path labels, drag degradation and route cache', () => {
-  it('places labels on first/last straights and aggregate on longest middle straight', () => {
+  it('places labels on cable centerlines with icon clearance and aggregate on longest middle straight', () => {
     const points = path('e', [[0, 0], [80, 0], [80, 140], [300, 140], [300, 200]]).points
     const labels = buildRouteLabelPositions(points)
-    expect(labels.source).toMatchObject({ distance: 20 / 500, offset: { x: 0, y: -6 }, angle: 0 })
-    expect(labels.target).toMatchObject({ distance: 480 / 500, offset: { x: 8, y: 0 }, angle: 0 })
+    expect(labels.source).toMatchObject({ distance: 38 / 500, offset: { x: 0, y: 0 }, angle: 0 })
+    expect(labels.sourceTextAnchor).toBe('middle')
+    expect(labels.target).toMatchObject({ distance: 479.5 / 500, offset: { x: 0, y: 0 }, angle: 0 })
+    expect(labels.targetTextAnchor).toBe('middle')
     expect(labels.aggregate.distance).toBeCloseTo((80 + 140 + 110) / 500)
-    expect(labels.aggregate.offset).toEqual({ x: 0, y: -6 })
+    expect(labels.aggregate.offset).toEqual({ x: 0, y: 0 })
     expect(labels.aggregate.options!.keepGradient).toBe(false)
-    expect(buildRouteLabelPositions([{ x: 0, y: 0 }, { x: 0, y: 10 }]).source.distance).toBe(0.5)
+
+    const shortEdge = buildRouteLabelPositions([{ x: 0, y: 0 }, { x: 0, y: 10 }])
+    expect(shortEdge.source.distance).toBeCloseTo(0.35, 6)
+    expect(shortEdge.target.distance).toBeCloseTo(0.65, 6)
+
+    const wideNames = buildRouteLabelPositions([{ x: 0, y: 0 }, { x: 400, y: 0 }], { sourceLabel: '10GE1/0/48', targetLabel: 'GE1/0/1' })
+    expect(wideNames.source.distance).toBeGreaterThan(1 - wideNames.target.distance)
+    expect(wideNames.source.offset).toEqual({ x: 0, y: 0 })
+
+    const diagonal = buildRouteLabelPositions([{ x: 0, y: 0 }, { x: 240, y: 120 }], { sourceLabel: '10GE1/0/48', targetLabel: '10GE1/0/48' })
+    expect(diagonal.source.offset).toEqual({ x: 0, y: 0 })
+    expect(diagonal.target.offset).toEqual({ x: 0, y: 0 })
+
+    const downward = buildRouteLabelPositions([{ x: 100, y: 50 }, { x: 100, y: 350 }], { sourceBottomClearance: 40 })
+    expect(downward.source.distance * 300).toBeGreaterThanOrEqual(40 + 6.5 + 8 - 1e-6)
+
+    const shortStemRight = buildRouteLabelPositions(path('sr', [[0, 0], [20, 0], [20, 120], [200, 120]]).points, { sourceLabel: '10GE1/0/48' })
+    expect(shortStemRight.sourceTextAnchor).toBe('start')
+    expect(shortStemRight.source.distance * (20 + 120 + 180)).toBeCloseTo(12, 6)
+
+    const shortStemLeft = buildRouteLabelPositions(path('sl', [[200, 0], [180, 0], [180, 120], [0, 120]]).points, { sourceLabel: '10GE1/0/48' })
+    expect(shortStemLeft.sourceTextAnchor).toBe('end')
   })
   it('captures real source/target connection points rather than cell centers', () => {
     const view = { sourcePoint: { x: 10, y: 0 }, sourceAnchor: { x: 0, y: 0 }, routePoints: [{ x: 50, y: 0 }, { x: 50, y: 100 }], targetPoint: { x: 90, y: 100 }, targetAnchor: { x: 100, y: 100 } } as EdgeView
     expect(captureX6RoutePath(view)).toEqual([{ x: 10, y: 0 }, { x: 50, y: 0 }, { x: 50, y: 100 }, { x: 90, y: 100 }])
   })
-  it('only degrades incident edges and switches to normal above sixty', () => {
+  it('only degrades incident edges, keeps direct mode straight, and switches to normal above sixty', () => {
     expect(collectAffectedRouteEdgeIds([edge('one', 'a', 'b'), edge('two', 'b', 'c'), edge('three', 'c', 'd')], ['a'])).toEqual(['one'])
     expect(buildDragRoutingConfig(60)).toEqual({ router: { name: 'orth', args: { padding: 12 } }, connector: { name: 'normal' } })
     expect(buildDragRoutingConfig(61)).toEqual({ router: { name: 'normal' }, connector: { name: 'normal' } })
+    expect(buildDragRoutingConfig(10, { routerMode: 'direct' })).toEqual({ router: { name: 'normal' }, connector: { name: 'normal' } })
     const { model, e } = realRouterScene()
     const untouched = new Shape.Edge({ id: 'untouched', source: { cell: 'a' }, target: { cell: 'b' }, router: { name: 'manhattan' }, connector: { name: 'jumpover' } })
     model.addCell(untouched)
@@ -370,6 +394,16 @@ describe('path labels, drag degradation and route cache', () => {
     expect(e.getConnector()!.name).toBe('rounded')
     expect(e.getVertices()).toEqual([])
     expect(recompute).toHaveBeenCalledTimes(1)
+
+    e.setRouter('normal'); e.setConnector('jumpover')
+    const directRecompute = vi.fn()
+    const restoreDirect = withDragRoutingDegradation(graph, ['e'], directRecompute, { routerMode: 'direct' })
+    expect(e.getRouter()).toEqual({ name: 'normal' })
+    expect(e.getConnector()).toEqual({ name: 'normal' })
+    restoreDirect()
+    expect(e.getRouter()!.name).toBe('normal')
+    expect(e.getConnector()!.name).toBe('jumpover')
+    expect(directRecompute).toHaveBeenCalledTimes(1)
   })
   it('uses deterministic geometry keys, invalidates moved labels, and isolates cached arrays', () => {
     const nodes = [node('b', 300, 0), node('a', 0, 0)]
