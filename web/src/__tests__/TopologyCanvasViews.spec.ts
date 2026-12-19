@@ -1254,6 +1254,57 @@ describe('TopologyCanvas view and filter regressions', () => {
     await flushPromises()
     expect(mockDialogWarning).not.toHaveBeenCalled()
 
+    // 3b. Pointer reconciliation catches X6's lost mouseleave during a fast sweep
+    const wrapperEl = wrapper.find('.canvas-wrapper').element as HTMLElement
+    const rectSpy = vi.spyOn(wrapperEl, 'getBoundingClientRect').mockReturnValue({
+      x: 0, y: 0, left: 0, top: 0, right: 1000, bottom: 800, width: 1000, height: 800, toJSON: () => ({})
+    } as DOMRect)
+    const fakeEdgeEl = (id: string) => {
+      const el = document.createElement('div')
+      el.className = 'x6-edge'
+      el.setAttribute('data-cell-id', id)
+      return el
+    }
+    let hitTarget: Element = fakeEdgeEl(mixEdge.id)
+    Object.defineProperty(document, 'elementFromPoint', { configurable: true, value: () => hitTarget })
+    try {
+      // Sweep directly onto the other edge: hover follows the real pointer target and restores the old edge.
+      window.dispatchEvent(new MouseEvent('mousemove', { bubbles: true, clientX: 120, clientY: 120 }))
+      await flushPromises()
+      expect(state.hoveredEdgeId).toBe(mixEdge.id)
+      expect(rj45Edge.getZIndex()).toBe(6)
+      expect(mixEdge.getZIndex()).toBe(50)
+
+      // Sweep off onto blank canvas: stale card, highlight and zIndex must all clear.
+      hitTarget = document.body
+      mixEdge.setAttrs.mockClear()
+      window.dispatchEvent(new MouseEvent('mousemove', { bubbles: true, clientX: 300, clientY: 300 }))
+      await flushPromises()
+      expect(state.hoveredEdgeId).toBeNull()
+      expect(mixEdge.getZIndex()).toBe(6)
+      expect(wrapper.find('[data-testid="hover-link-detail-card"]').exists()).toBe(false)
+      expect(mixEdge.setAttrs).toHaveBeenCalledWith(expect.objectContaining({
+        line: expect.objectContaining({ filter: 'none' })
+      }))
+
+      // Leaving the canvas wrapper also clears hover immediately.
+      graph.emitMock('edge:mouseenter', { edge: mixEdge })
+      await flushPromises()
+      expect(state.hoveredEdgeId).toBe(mixEdge.id)
+      await wrapper.find('.canvas-wrapper').trigger('mouseleave')
+      await flushPromises()
+      expect(state.hoveredEdgeId).toBeNull()
+      expect(mixEdge.getZIndex()).toBe(6)
+      expect(wrapper.find('[data-testid="hover-link-detail-card"]').exists()).toBe(false)
+    } finally {
+      rectSpy.mockRestore()
+      delete (document as any).elementFromPoint
+    }
+    // Restore rj45 hover for the Delete confirmation steps.
+    graph.emitMock('edge:mouseenter', { edge: rj45Edge })
+    await flushPromises()
+    expect(state.hoveredEdgeId).toBe(rj45Edge.id)
+
     // 4. Switch to select mode -> pressing Delete while hovering opens confirm dialog; cancel does not delete
     state.setInteractionMode('select')
     mockDialogWarning.mockClear()
@@ -1278,9 +1329,14 @@ describe('TopologyCanvas view and filter regressions', () => {
     expect(api.deleteLink).toHaveBeenCalledWith('p_hover', 'lnk_rj45')
 
     // 6. Normal mode single-click emits edit-link directly without opening bundle modal
+    graph.emitMock('edge:mouseenter', { edge: mixEdge })
+    await flushPromises()
+    expect(state.hoveredEdgeId).toBe(mixEdge.id)
     state.bundleDialogVisible = false
     graph.emitMock('edge:click', { edge: mixEdge })
     await flushPromises()
+    expect(state.hoveredEdgeId).toBeNull()
+    expect(wrapper.find('[data-testid="hover-link-detail-card"]').exists()).toBe(false)
     expect(state.bundleDialogVisible).toBe(false)
     expect(canvasComp.emitted('edit-link')?.[0]?.[0]).toMatchObject({ id: 'lnk_copper_mix' })
     expect(mixEdge.getZIndex()).toBe(6)

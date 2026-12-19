@@ -13,6 +13,7 @@
     @dragover.prevent
     @drop="onDropToCanvas"
     @mousemove="onWrapperMouseMove"
+    @mouseleave="onWrapperMouseLeave"
   >
     <!-- Normal flow keeps the tools below the HUD, including when its controls wrap. -->
     <div class="canvas-controls" :class="{ 'has-multi-selection': store.selectedDeviceIds.length >= 2 && !isPreviewMode }">
@@ -1569,6 +1570,61 @@ function clearHoveredEdgeState(refresh = false) {
   if (refresh && prevId) {
     refreshNodeHighlights(false, [prevId])
   }
+}
+
+function setHoveredEdge(edge: any | null) {
+  if (!edge || !edge.id) {
+    clearHoveredEdgeState(true)
+    return
+  }
+  const prevId = hoveredEdgeId.value
+  if (prevId === edge.id) return
+  hoveredEdgeId.value = edge.id
+  promoteHoveredEdgeZIndex(edge)
+  refreshNodeHighlights(false, prevId ? [prevId, edge.id] : [edge.id])
+}
+
+function resolveHoverableEdgeAtPoint(clientX: number, clientY: number): any | null {
+  if (!graph || !wrapperRef.value || typeof document.elementFromPoint !== 'function') return null
+  const rect = wrapperRef.value.getBoundingClientRect()
+  if (clientX < rect.left || clientX > rect.right || clientY < rect.top || clientY > rect.bottom) return null
+  const hitEl = document.elementFromPoint(clientX, clientY)
+  const edgeEl = hitEl?.closest?.('.x6-edge') as Element | null
+  if (!edgeEl) return null
+  const edgeId = edgeEl.getAttribute('data-cell-id') || edgeEl.parentElement?.getAttribute('data-cell-id') || ''
+  if (!edgeId) return null
+  const cell = graph.getCellById(edgeId)
+  if (!cell?.isEdge?.()) return null
+  const data = cell.getData?.()
+  if (!data || data.isSchematic || !data.linkIds?.length) return null
+  return cell
+}
+
+// X6 promotes zIndex by re-ordering SVG nodes, which can drop the native
+// mouseleave event during a fast sweep across edges. Reconcile hover against
+// the real element under the pointer so cards/highlights never stay stale.
+function reconcileHoveredEdgeAtPoint(clientX: number, clientY: number) {
+  if (!graph || spacePanActive.value) return
+  const edge = resolveHoverableEdgeAtPoint(clientX, clientY)
+  if (!edge) {
+    if (hoveredEdgeId.value) clearHoveredEdgeState(true)
+    return
+  }
+  setHoveredEdge(edge)
+}
+
+function onGlobalMouseMove(ev: MouseEvent) {
+  if (!hoveredEdgeId.value) return
+  reconcileHoveredEdgeAtPoint(ev.clientX, ev.clientY)
+}
+
+function onDocumentMouseOut(ev: MouseEvent) {
+  if (!hoveredEdgeId.value || ev.relatedTarget) return
+  reconcileHoveredEdgeAtPoint(ev.clientX, ev.clientY)
+}
+
+function onWrapperMouseLeave() {
+  if (hoveredEdgeId.value) clearHoveredEdgeState(true)
 }
 
 const hoveredEdgeLinks = computed<ProjectLink[]>(() => {
@@ -3154,6 +3210,7 @@ function applyGraphInteractionState() {
 function setSpacePanActive(active: boolean) {
   const next = active && (interactionMode.value === 'select' || interactionMode.value === 'box_select')
   if (spacePanActive.value === next) return
+  if (next) clearHoveredEdgeState(true)
   if (next && activeFrameDrag) {
     if (activeFrameDrag.moved) finalizeFrameDrag()
     else activeFrameDrag = null
@@ -3821,6 +3878,7 @@ function onGlobalKeyUp(ev: KeyboardEvent) {
 }
 
 function onWindowBlur() {
+  clearHoveredEdgeState(true)
   panController?.flushIfActive()
   finishSpacingPreview(false)
   if (activeFrameDrag) {
@@ -3838,6 +3896,7 @@ function onWindowBlur() {
 
 function onVisibilityChange() {
   if (document.hidden) {
+    clearHoveredEdgeState(true)
     panController?.flushIfActive()
     finishSpacingPreview(false)
   }
@@ -4378,8 +4437,8 @@ function initGraph() {
       if (found) links.push(found)
     }
     if (links.length === 0) return
+    clearHoveredEdgeState(true)
     if (!isPreviewMode.value && links.length === 1) {
-      clearHoveredEdgeState(true)
       emit('edit-link', links[0])
       return
     }
@@ -4405,19 +4464,12 @@ function initGraph() {
     if (spacePanActive.value) return
     const data = edge.getData()
     if (!data || data.isSchematic) return
-    const prevHovered = hoveredEdgeId.value
-    if (prevHovered !== edge.id) {
-      hoveredEdgeId.value = edge.id
-      promoteHoveredEdgeZIndex(edge)
-      refreshNodeHighlights(false, prevHovered ? [prevHovered, edge.id] : [edge.id])
-    }
+    setHoveredEdge(edge)
   })
 
   graph.on('edge:mouseleave', ({ edge }) => {
     if (hoveredEdgeId.value === edge.id) {
-      hoveredEdgeId.value = null
-      restoreHoveredEdgeZIndex()
-      refreshNodeHighlights(false, [edge.id])
+      clearHoveredEdgeState(true)
     }
   })
 
@@ -9224,6 +9276,8 @@ onMounted(() => {
   window.addEventListener('keydown', onGlobalKeyDown)
   window.addEventListener('keyup', onGlobalKeyUp)
   window.addEventListener('blur', onWindowBlur)
+  window.addEventListener('mousemove', onGlobalMouseMove, { passive: true })
+  document.addEventListener('mouseout', onDocumentMouseOut)
   window.addEventListener('beforeunload', onBeforeUnload)
   window.addEventListener('pagehide', onPageHide)
   document.addEventListener('visibilitychange', onVisibilityChange)
@@ -9245,6 +9299,8 @@ onBeforeUnmount(() => {
   window.removeEventListener('keydown', onGlobalKeyDown)
   window.removeEventListener('keyup', onGlobalKeyUp)
   window.removeEventListener('blur', onWindowBlur)
+  window.removeEventListener('mousemove', onGlobalMouseMove)
+  document.removeEventListener('mouseout', onDocumentMouseOut)
   window.removeEventListener('beforeunload', onBeforeUnload)
   window.removeEventListener('pagehide', onPageHide)
   document.removeEventListener('visibilitychange', onVisibilityChange)
