@@ -242,9 +242,9 @@ func (s *CanvasService) SaveCanvasPrefs(projectID string, rawPrefs json.RawMessa
 
 func (s *CanvasService) listCanvasLayoutsDB(pdb canvasReader) ([]model.CanvasLayoutSummary, error) {
 	rows, err := pdb.Query(
-		`SELECT id, name, description, device_count, payload_json, created_at, updated_at
+		`SELECT id, name, description, device_count, payload_json, created_at, updated_at, sort_order
 		FROM canvas_layouts
-		ORDER BY updated_at DESC, created_at DESC`)
+		ORDER BY sort_order ASC, created_at ASC, id ASC`)
 	if err != nil {
 		return nil, err
 	}
@@ -258,7 +258,7 @@ func (s *CanvasService) listCanvasLayoutsDB(pdb canvasReader) ([]model.CanvasLay
 		var item model.CanvasLayoutSummary
 		var raw string
 		if err := rows.Scan(
-			&item.ID, &item.Name, &item.Description, &item.DeviceCount, &raw, &item.CreatedAt, &item.UpdatedAt,
+			&item.ID, &item.Name, &item.Description, &item.DeviceCount, &raw, &item.CreatedAt, &item.UpdatedAt, &item.SortOrder,
 		); err != nil {
 			return nil, err
 		}
@@ -338,9 +338,9 @@ func (s *CanvasService) GetCanvasLayoutDetail(projectID, layoutID string) (*mode
 	var summary model.CanvasLayoutSummary
 	var raw string
 	err = tx.QueryRow(
-		`SELECT id, name, description, device_count, payload_json, created_at, updated_at
+		`SELECT id, name, description, device_count, payload_json, created_at, updated_at, sort_order
 		FROM canvas_layouts WHERE id = ?`, layoutID,
-	).Scan(&summary.ID, &summary.Name, &summary.Description, &summary.DeviceCount, &raw, &summary.CreatedAt, &summary.UpdatedAt)
+	).Scan(&summary.ID, &summary.Name, &summary.Description, &summary.DeviceCount, &raw, &summary.CreatedAt, &summary.UpdatedAt, &summary.SortOrder)
 	if err == sql.ErrNoRows {
 		return nil, ErrCanvasLayoutNotFound
 	}
@@ -568,8 +568,8 @@ func (s *CanvasService) SaveCanvasLayout(projectID string, req *model.SaveCanvas
 	if overwriteID != "" {
 		var existing model.CanvasLayoutSummary
 		err := tx.QueryRow(`
-			SELECT id, name, description, created_at FROM canvas_layouts WHERE id = ?
-		`, overwriteID).Scan(&existing.ID, &existing.Name, &existing.Description, &existing.CreatedAt)
+			SELECT id, name, description, created_at, sort_order FROM canvas_layouts WHERE id = ?
+		`, overwriteID).Scan(&existing.ID, &existing.Name, &existing.Description, &existing.CreatedAt, &existing.SortOrder)
 		if err == sql.ErrNoRows {
 			return nil, fmt.Errorf("要覆盖的拓扑视图不存在")
 		}
@@ -638,10 +638,14 @@ func (s *CanvasService) SaveCanvasLayout(projectID string, req *model.SaveCanvas
 
 	id := "tlay_" + strings.ReplaceAll(uuid.NewString()[:12], "-", "")
 	desc := strings.TrimSpace(req.Description)
+	var nextSortOrder int
+	if err := tx.QueryRow(`SELECT COALESCE(MAX(sort_order), 0) + 10 FROM canvas_layouts`).Scan(&nextSortOrder); err != nil {
+		return nil, err
+	}
 	if _, err := tx.Exec(`
-		INSERT INTO canvas_layouts (id, name, description, device_count, payload_json, created_at, updated_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?)
-	`, id, name, desc, deviceCount, string(payloadBytes), now, now); err != nil {
+		INSERT INTO canvas_layouts (id, name, description, device_count, payload_json, sort_order, created_at, updated_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+	`, id, name, desc, deviceCount, string(payloadBytes), nextSortOrder, now, now); err != nil {
 		return nil, err
 	}
 	if _, err := tx.Exec(`
@@ -656,6 +660,7 @@ func (s *CanvasService) SaveCanvasLayout(projectID string, req *model.SaveCanvas
 		Name:        name,
 		Description: desc,
 		DeviceCount: deviceCount,
+		SortOrder:   nextSortOrder,
 		CreatedAt:   now,
 		UpdatedAt:   now,
 	}
@@ -688,9 +693,9 @@ func (s *CanvasService) UpdateCanvasLayout(projectID, layoutID string, req *mode
 	var cur model.CanvasLayoutSummary
 	var payloadJSON string
 	err = tx.QueryRow(`
-		SELECT id, name, description, device_count, payload_json, created_at, updated_at
+		SELECT id, name, description, device_count, payload_json, created_at, updated_at, sort_order
 		FROM canvas_layouts WHERE id = ?
-	`, layoutID).Scan(&cur.ID, &cur.Name, &cur.Description, &cur.DeviceCount, &payloadJSON, &cur.CreatedAt, &cur.UpdatedAt)
+	`, layoutID).Scan(&cur.ID, &cur.Name, &cur.Description, &cur.DeviceCount, &payloadJSON, &cur.CreatedAt, &cur.UpdatedAt, &cur.SortOrder)
 	if err == sql.ErrNoRows {
 		return nil, fmt.Errorf("拓扑视图不存在")
 	}
@@ -750,6 +755,84 @@ func (s *CanvasService) UpdateCanvasLayout(projectID, layoutID string, req *mode
 		return nil, err
 	}
 	return &cur, nil
+}
+
+// ReorderCanvasLayouts persists a user-defined display order for saved layout views.
+// Missing ids keep their relative order after the supplied sequence.
+func (s *CanvasService) ReorderCanvasLayouts(projectID string, ids []string) ([]model.CanvasLayoutSummary, error) {
+	if len(ids) == 0 {
+		return nil, fmt.Errorf("拓扑视图排序列表不能为空")
+	}
+	pdb, err := s.projMgr.GetProjectDB(projectID)
+	if err != nil {
+		return nil, err
+	}
+	tx, err := pdb.Begin()
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	rows, err := tx.Query(`SELECT id FROM canvas_layouts ORDER BY sort_order ASC, created_at ASC, id ASC`)
+	if err != nil {
+		return nil, err
+	}
+	var existingIDs []string
+	existingSet := make(map[string]bool)
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			_ = rows.Close()
+			return nil, err
+		}
+		existingIDs = append(existingIDs, id)
+		existingSet[id] = true
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return nil, err
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+
+	ordered := make([]string, 0, len(existingIDs))
+	seen := make(map[string]bool, len(existingIDs))
+	for _, raw := range ids {
+		id := strings.TrimSpace(raw)
+		if id == "" || seen[id] {
+			continue
+		}
+		if !existingSet[id] {
+			return nil, fmt.Errorf("拓扑视图不存在: %s", id)
+		}
+		seen[id] = true
+		ordered = append(ordered, id)
+	}
+	if len(ordered) == 0 {
+		return nil, fmt.Errorf("拓扑视图排序列表不能为空")
+	}
+	for _, id := range existingIDs {
+		if !seen[id] {
+			seen[id] = true
+			ordered = append(ordered, id)
+		}
+	}
+	for index, id := range ordered {
+		if _, err := tx.Exec(`UPDATE canvas_layouts SET sort_order = ? WHERE id = ?`, (index+1)*10, id); err != nil {
+			return nil, err
+		}
+	}
+
+	list, err := s.listCanvasLayoutsDB(tx)
+	if err != nil {
+		return nil, err
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+	logger.Info("canvas_svc", "Reordered layouts proj=%s count=%d", projectID, len(ordered))
+	return list, nil
 }
 
 func requireCanvasObject(raw json.RawMessage, keys ...string) error {
@@ -887,9 +970,9 @@ func (s *CanvasService) ApplyCanvasLayout(projectID, layoutID string) (*model.Ap
 	var summary model.CanvasLayoutSummary
 	var payloadJSON string
 	err = tx.QueryRow(`
-		SELECT id, name, description, device_count, payload_json, created_at, updated_at
+		SELECT id, name, description, device_count, payload_json, created_at, updated_at, sort_order
 		FROM canvas_layouts WHERE id = ?
-	`, layoutID).Scan(&summary.ID, &summary.Name, &summary.Description, &summary.DeviceCount, &payloadJSON, &summary.CreatedAt, &summary.UpdatedAt)
+	`, layoutID).Scan(&summary.ID, &summary.Name, &summary.Description, &summary.DeviceCount, &payloadJSON, &summary.CreatedAt, &summary.UpdatedAt, &summary.SortOrder)
 	if err == sql.ErrNoRows {
 		return nil, fmt.Errorf("拓扑视图不存在")
 	}

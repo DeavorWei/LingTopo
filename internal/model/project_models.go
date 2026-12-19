@@ -373,16 +373,16 @@ type ProjectSettings struct {
 	Regions   []string          `json:"regions"`
 	Rooms     []ProjectRoomItem `json:"rooms"`
 	// Suggestions include observed locations for UI choices; they are not registration.
-	SuggestedRegions     []string             `json:"suggested_regions"`
-	SuggestedRooms       []ProjectRoomItem    `json:"suggested_rooms"`
-	DefaultRegion        string               `json:"default_region"`
-	DefaultRoom          string               `json:"default_room"`
-	DefaultRackU         int                  `json:"default_rack_u"`
-	SetupCompleted       bool                 `json:"setup_completed"`
-	HealthDisabledRules  []string             `json:"health_disabled_rules"`
-	HostnameRegex        string               `json:"hostname_regex"`
-	MgmtSubnetCIDR       string               `json:"mgmt_subnet_cidr"`
-	AutoRoundCableLength bool                 `json:"auto_round_cable_length"`
+	SuggestedRegions        []string             `json:"suggested_regions"`
+	SuggestedRooms          []ProjectRoomItem    `json:"suggested_rooms"`
+	DefaultRegion           string               `json:"default_region"`
+	DefaultRoom             string               `json:"default_room"`
+	DefaultRackU            int                  `json:"default_rack_u"`
+	SetupCompleted          bool                 `json:"setup_completed"`
+	HealthDisabledRules     []string             `json:"health_disabled_rules"`
+	HostnameRegex           string               `json:"hostname_regex"`
+	MgmtSubnetCIDR          string               `json:"mgmt_subnet_cidr"`
+	AutoRoundCableLength    bool                 `json:"auto_round_cable_length"`
 	StandardCableLengths    map[string][]float64 `json:"standard_cable_lengths,omitempty"`
 	TitleBlock              TitleBlockConfig     `json:"title_block"`
 	AllowedTemplateIDs      []string             `json:"allowed_template_ids"`
@@ -695,6 +695,7 @@ type CanvasLayoutSummary struct {
 	Name               string `json:"name"`
 	Description        string `json:"description"`
 	DeviceCount        int    `json:"device_count"`
+	SortOrder          int    `json:"sort_order"`
 	CreatedAt          string `json:"created_at"`
 	UpdatedAt          string `json:"updated_at"`
 }
@@ -724,6 +725,12 @@ type UpdateCanvasLayoutRequest struct {
 	UpdateSnapshot bool            `json:"update_snapshot,omitempty"`
 	Viewport       *CanvasViewport `json:"viewport,omitempty"`
 	Prefs          json.RawMessage `json:"prefs,omitempty"`
+}
+
+// ReorderCanvasLayoutsRequest defines the persisted display order for saved layout views.
+type ReorderCanvasLayoutsRequest struct {
+	IDs       []string `json:"ids"`
+	LayoutIDs []string `json:"layout_ids,omitempty"`
 }
 
 // ApplyCanvasLayoutResult reports the outcome of switching to a saved topology layout view.

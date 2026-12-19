@@ -2056,6 +2056,26 @@ func NewRouter(deps *ServerDeps) *gin.Engine {
 				okResp(c, detail)
 			})
 
+			proj.PUT("/canvas/layouts/reorder", func(c *gin.Context) {
+				var req model.ReorderCanvasLayoutsRequest
+				if err := c.ShouldBindJSON(&req); err != nil {
+					errResp(c, http.StatusBadRequest, err)
+					return
+				}
+				ids := req.IDs
+				if len(ids) == 0 {
+					ids = req.LayoutIDs
+				}
+				pid := c.Param("pid")
+				layouts, err := deps.CanvasSvc.ReorderCanvasLayouts(pid, ids)
+				if err != nil {
+					errResp(c, http.StatusBadRequest, err)
+					return
+				}
+				deps.WSHub.BroadcastProjectUpdate(pid, c.GetHeader("X-Client-ID"), "canvas_layouts_reordered", "canvas")
+				okResp(c, layouts)
+			})
+
 			proj.POST("/canvas/layouts", func(c *gin.Context) {
 				var req model.SaveCanvasLayoutRequest
 				if err := c.ShouldBindJSON(&req); err != nil {

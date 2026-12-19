@@ -853,6 +853,7 @@ export interface CanvasLayoutSummary {
   device_count: number
   visible_device_count?: number
   filter_summary?: string
+  sort_order?: number
   created_at: string
   updated_at: string
 }

@@ -202,6 +202,42 @@ func MigrateProjectDB(db *sql.DB, dbPath string) error {
 		return err
 	}
 
+	// v9: explicit persisted display order for saved canvas layout views.
+	// Backfill legacy rows in their previous visible order (most recently updated first).
+	if curVer < 9 {
+		if err := addColumnIfMissing(tx, "canvas_layouts", "sort_order", "INTEGER NOT NULL DEFAULT 0"); err != nil {
+			return err
+		}
+		rows, err := tx.Query(`SELECT id FROM canvas_layouts ORDER BY updated_at DESC, created_at DESC, id ASC`)
+		if err != nil {
+			return err
+		}
+		var layoutIDs []string
+		for rows.Next() {
+			var id string
+			if err := rows.Scan(&id); err != nil {
+				_ = rows.Close()
+				return err
+			}
+			layoutIDs = append(layoutIDs, id)
+		}
+		if err := rows.Err(); err != nil {
+			_ = rows.Close()
+			return err
+		}
+		if err := rows.Close(); err != nil {
+			return err
+		}
+		for index, id := range layoutIDs {
+			if _, err := tx.Exec(`UPDATE canvas_layouts SET sort_order = ? WHERE id = ?`, (index+1)*10, id); err != nil {
+				return err
+			}
+		}
+		if _, err := tx.Exec(`CREATE INDEX IF NOT EXISTS idx_canvas_layouts_sort ON canvas_layouts(sort_order ASC, created_at ASC);`); err != nil {
+			return fmt.Errorf("迁移工程表结构至 v9 索引失败: %w", err)
+		}
+	}
+
 	// Keep the same invariants on normal open, direct migration, import and
 	// recovery paths, including databases already at the current schema version.
 	if err := EnsureProjectDataInvariants(tx); err != nil {

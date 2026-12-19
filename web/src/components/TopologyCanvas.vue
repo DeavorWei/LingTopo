@@ -421,13 +421,50 @@
         </div>
 
         <div class="canvas-view-bar-row">
-          <div class="canvas-view-bar" @mousedown.stop @click.stop>
+          <div
+            class="canvas-view-bar"
+            :class="{ reordering: !!viewChipDraggingId }"
+            @mousedown.stop
+            @click.stop
+            @pointermove="onViewBarPointerMove"
+            @pointerup="onViewBarPointerUp"
+            @pointercancel="onViewBarPointerCancel"
+            @mousemove="onViewBarPointerMove"
+            @mouseup="onViewBarPointerUp"
+          >
             <button type="button" class="canvas-view-chip" :class="{ active: !activeCanvasLayout }" :disabled="!!switchingLayoutId || savingLayout" @click="switchToRealtimeView()">全部 / 实时</button>
-            <button v-for="lay in displayedCanvasLayouts" :key="lay.id" type="button" class="canvas-view-chip" :class="{ active: lay.id === store.activeCanvasLayoutId }" :disabled="!!switchingLayoutId" @click="switchToCanvasLayout(lay)">
-              {{ lay.name }} <span>{{ lay.visible_device_count ?? lay.device_count }}</span>
-            </button>
+            <template v-for="(lay, index) in renderedCanvasLayouts" :key="lay.id">
+              <span
+                v-if="lay.id === viewChipDraggingId"
+                class="canvas-view-chip-placeholder"
+                :data-layout-placeholder="lay.id"
+                :style="viewChipPlaceholderStyle"
+                aria-hidden="true"
+              ></span>
+              <button
+                v-else
+                type="button"
+                class="canvas-view-chip"
+                :class="{ active: lay.id === store.activeCanvasLayoutId }"
+                :disabled="!!switchingLayoutId"
+                :data-layout-id="lay.id"
+                :data-layout-index="index"
+                :title="`点击切换「${lay.name}」；长按拖拽调整显示顺序`"
+                @pointerdown="startViewChipPress(lay, index, $event)"
+                @pointerenter="onViewChipPointerEnter(index)"
+                @pointermove="onViewBarPointerMove"
+                @pointerup="onViewBarPointerUp"
+                @pointercancel="onViewBarPointerCancel"
+                @mousedown="startViewChipPress(lay, index, $event)"
+                @mousemove="onViewBarPointerMove"
+                @mouseup="onViewBarPointerUp"
+                @click="onViewChipClick(lay)"
+              >
+                {{ lay.name }} <span>{{ lay.visible_device_count ?? lay.device_count }}</span>
+              </button>
+            </template>
             <span v-if="canvasViewDirty" class="canvas-view-dirty">未保存更改</span>
-            <n-button size="tiny" @click="openSaveLayoutModal">保存为视图</n-button>
+            <n-button size="tiny" @click="openSaveLayoutModal">保存为新视图</n-button>
             <n-button v-if="activeCanvasLayout" size="tiny" :loading="savingLayout" @click="overwriteCanvasLayout(activeCanvasLayout)">更新当前视图</n-button>
             <button
               v-if="hasOverflowCanvasLayouts"
@@ -1028,6 +1065,18 @@
       :initial-y="annModalY"
       :edit-annotation="editingAnnotation"
     />
+    <Teleport to="body">
+      <div
+        v-if="viewChipGhost"
+        class="canvas-view-chip-ghost"
+        :class="{ active: viewChipGhost.layoutId === store.activeCanvasLayoutId, dark: themeColors.isDark }"
+        :style="viewChipGhostStyle"
+        aria-hidden="true"
+      >
+        {{ viewChipGhostLayout?.name }}
+        <span v-if="viewChipGhostLayout">{{ viewChipGhostLayout.visible_device_count ?? viewChipGhostLayout.device_count }}</span>
+      </div>
+    </Teleport>
   </div>
 </template>
 
@@ -2408,6 +2457,8 @@ function openLayoutTransfer() {
 }
 const VIEW_BAR_COLLAPSED_COUNT = 3
 const VIEW_BAR_EXPANDED_KEY = 'lingtopo.topology.view-bar-expanded'
+const VIEW_BAR_LONG_PRESS_MS = 420
+const VIEW_BAR_PRESS_MOVE_TOLERANCE = 6
 function readViewBarExpanded(): boolean {
   try {
     return localStorage.getItem(VIEW_BAR_EXPANDED_KEY) !== 'false'
@@ -2436,9 +2487,56 @@ const layoutModalMode = ref<'create' | 'edit'>('create')
 const editingLayoutId = ref('')
 const savingLayout = ref(false)
 const switchingLayoutId = ref('')
+const viewChipDraggingId = ref('')
+const viewChipDropIndex = ref<number | null>(null)
+const viewChipPreviewOrder = ref<string[] | null>(null)
+const viewChipGhost = ref<ViewChipGhostState | null>(null)
+const viewBarReorderSaving = ref(false)
 const layoutForm = reactive({
   name: '',
   description: ''
+})
+
+const renderedCanvasLayouts = computed(() => {
+  const base = displayedCanvasLayouts.value
+  const preview = viewChipPreviewOrder.value
+  if (!viewChipDraggingId.value || !preview?.length) return base
+  const byId = new Map(base.map((lay) => [lay.id, lay]))
+  const ordered: CanvasLayoutSummary[] = []
+  const included = new Set<string>()
+  for (const id of preview) {
+    const lay = byId.get(id)
+    if (lay && !included.has(id)) {
+      ordered.push(lay)
+      included.add(id)
+    }
+  }
+  for (const lay of base) {
+    if (!included.has(lay.id)) ordered.push(lay)
+  }
+  return ordered
+})
+const viewChipGhostLayout = computed(() => {
+  const ghost = viewChipGhost.value
+  if (!ghost) return null
+  return store.canvasLayouts.find((lay) => lay.id === ghost.layoutId) || null
+})
+const viewChipGhostStyle = computed(() => {
+  const ghost = viewChipGhost.value
+  if (!ghost) return {}
+  return {
+    width: `${ghost.width}px`,
+    height: `${ghost.height}px`,
+    transform: `translate3d(${ghost.left}px, ${ghost.top}px, 0) scale(1.06)`
+  }
+})
+const viewChipPlaceholderStyle = computed(() => {
+  const ghost = viewChipGhost.value
+  if (!ghost) return {}
+  return {
+    width: `${ghost.width}px`,
+    height: `${ghost.height}px`
+  }
 })
 
 const activeCanvasLayout = computed(
@@ -2550,6 +2648,345 @@ function beginLayoutOperation(pid: string, resources: string[]) {
   }
 }
 
+interface ViewChipPressState {
+  layoutId: string
+  fromIndex: number
+  startX: number
+  startY: number
+  lastX: number
+  lastY: number
+  rect: { left: number; top: number; width: number; height: number }
+  target: HTMLElement | null
+  bar: HTMLElement | null
+  timer: ReturnType<typeof setTimeout> | null
+  active: boolean
+}
+interface ViewChipGhostState {
+  layoutId: string
+  left: number
+  top: number
+  width: number
+  height: number
+  offsetX: number
+  offsetY: number
+}
+let viewChipPress: ViewChipPressState | null = null
+let suppressViewChipClickUntil = 0
+let viewChipFlipSequence = 0
+const activeViewChipAnimations = new Map<string, Animation>()
+const processedViewChipMoveEvents = new WeakSet<Event>()
+const processedViewChipUpEvents = new WeakSet<Event>()
+const VIEW_CHIP_FLIP_SELECTOR = '.canvas-view-chip[data-layout-id], .canvas-view-chip-placeholder[data-layout-placeholder]'
+
+function attachViewChipGlobalListeners() {
+  if (typeof window === 'undefined') return
+  window.addEventListener('pointermove', onViewBarPointerMove)
+  window.addEventListener('pointerup', onViewBarPointerUp)
+  window.addEventListener('pointercancel', onViewBarPointerCancel)
+  window.addEventListener('mousemove', onViewBarPointerMove)
+  window.addEventListener('mouseup', onViewBarPointerUp)
+}
+
+function detachViewChipGlobalListeners() {
+  if (typeof window === 'undefined') return
+  window.removeEventListener('pointermove', onViewBarPointerMove)
+  window.removeEventListener('pointerup', onViewBarPointerUp)
+  window.removeEventListener('pointercancel', onViewBarPointerCancel)
+  window.removeEventListener('mousemove', onViewBarPointerMove)
+  window.removeEventListener('mouseup', onViewBarPointerUp)
+}
+
+function resetViewChipPress() {
+  if (viewChipPress?.timer) clearTimeout(viewChipPress.timer)
+  viewChipPress = null
+  viewChipFlipSequence++
+  viewChipDraggingId.value = ''
+  viewChipDropIndex.value = null
+  viewChipPreviewOrder.value = null
+  viewChipGhost.value = null
+  detachViewChipGlobalListeners()
+}
+
+function startViewChipPress(lay: CanvasLayoutSummary, index: number, event: MouseEvent) {
+  if (event.button !== undefined && event.button !== 0) return
+  if (switchingLayoutId.value || savingLayout.value || viewBarReorderSaving.value) return
+  resetViewChipPress()
+  const target = event.currentTarget instanceof HTMLElement ? event.currentTarget : null
+  const barCandidate = target?.closest('.canvas-view-bar')
+  const bar = barCandidate instanceof HTMLElement ? barCandidate : null
+  const startX = Number.isFinite(event.clientX) ? event.clientX : 0
+  const startY = Number.isFinite(event.clientY) ? event.clientY : 0
+  const targetRect = target?.getBoundingClientRect()
+  const rect = {
+    left: targetRect?.left ?? 0,
+    top: targetRect?.top ?? 0,
+    width: targetRect?.width ?? 0,
+    height: targetRect?.height ?? 0
+  }
+  const press: ViewChipPressState = {
+    layoutId: lay.id,
+    fromIndex: index,
+    startX,
+    startY,
+    lastX: startX,
+    lastY: startY,
+    rect,
+    target,
+    bar,
+    timer: null,
+    active: false
+  }
+  press.timer = setTimeout(() => {
+    if (viewChipPress !== press) return
+    press.timer = null
+    press.active = true
+    const previewOrder = displayedCanvasLayouts.value.map((item) => item.id)
+    if (!previewOrder.includes(press.layoutId)) return
+    const width = press.rect.width > 0 ? press.rect.width : Math.max(press.target?.offsetWidth || 0, 48)
+    const height = press.rect.height > 0 ? press.rect.height : 24
+    viewChipDraggingId.value = press.layoutId
+    viewChipPreviewOrder.value = previewOrder
+    viewChipDropIndex.value = previewOrder.indexOf(press.layoutId)
+    viewChipGhost.value = {
+      layoutId: press.layoutId,
+      left: press.rect.left,
+      top: press.rect.top,
+      width,
+      height,
+      offsetX: press.startX - press.rect.left,
+      offsetY: press.startY - press.rect.top
+    }
+  }, VIEW_BAR_LONG_PRESS_MS)
+  viewChipPress = press
+  attachViewChipGlobalListeners()
+}
+
+function viewChipElementKey(el: HTMLElement): string {
+  return el.dataset.layoutId || el.dataset.layoutPlaceholder || ''
+}
+
+function captureViewChipRects(bar: HTMLElement | null): Map<string, DOMRect> {
+  const rects = new Map<string, DOMRect>()
+  if (!bar) return rects
+  bar.querySelectorAll<HTMLElement>(VIEW_CHIP_FLIP_SELECTOR).forEach((el) => {
+    const key = viewChipElementKey(el)
+    if (key) rects.set(key, el.getBoundingClientRect())
+  })
+  return rects
+}
+
+function animateViewChipFlip(previous: Map<string, DOMRect>, sequence: number) {
+  if (sequence !== viewChipFlipSequence) return
+  const bar = viewChipPress?.bar
+  if (!bar) return
+  bar.querySelectorAll<HTMLElement>(VIEW_CHIP_FLIP_SELECTOR).forEach((el) => {
+    const key = viewChipElementKey(el)
+    const prev = previous.get(key)
+    if (!key || !prev) return
+    const running = activeViewChipAnimations.get(key)
+    if (running) {
+      running.cancel()
+      activeViewChipAnimations.delete(key)
+    }
+    const next = el.getBoundingClientRect()
+    const dx = prev.left - next.left
+    const dy = prev.top - next.top
+    if (Math.abs(dx) < 0.5 && Math.abs(dy) < 0.5) return
+    if (typeof el.animate !== 'function') return
+    const animation = el.animate(
+      [
+        { transform: `translate3d(${dx}px, ${dy}px, 0)` },
+        { transform: 'translate3d(0, 0, 0)' }
+      ],
+      { duration: 200, easing: 'cubic-bezier(0.2, 0.8, 0.2, 1)' }
+    )
+    activeViewChipAnimations.set(key, animation)
+    animation.onfinish = () => {
+      if (activeViewChipAnimations.get(key) === animation) activeViewChipAnimations.delete(key)
+    }
+    animation.oncancel = () => {
+      if (activeViewChipAnimations.get(key) === animation) activeViewChipAnimations.delete(key)
+    }
+  })
+}
+
+function moveViewChipTo(targetIndex: number) {
+  const order = viewChipPreviewOrder.value
+  const draggedId = viewChipDraggingId.value
+  if (!order?.length || !draggedId) return
+  const fromIndex = order.indexOf(draggedId)
+  if (fromIndex < 0) return
+  const clamped = Math.max(0, Math.min(order.length - 1, targetIndex))
+  if (clamped === fromIndex) return
+  const next = order.slice()
+  const [moved] = next.splice(fromIndex, 1)
+  if (!moved) return
+  next.splice(clamped, 0, moved)
+  const sequence = ++viewChipFlipSequence
+  const previous = captureViewChipRects(viewChipPress?.bar || null)
+  viewChipPreviewOrder.value = next
+  viewChipDropIndex.value = clamped
+  void nextTick(() => animateViewChipFlip(previous, sequence))
+}
+
+function viewChipBarHasGeometry(bar: HTMLElement | null): boolean {
+  if (!bar) return false
+  return Array.from(bar.querySelectorAll<HTMLElement>('.canvas-view-chip[data-layout-id]')).some((el) => {
+    const rect = el.getBoundingClientRect()
+    return rect.width > 0 && Number.isFinite(rect.left)
+  })
+}
+
+function resolveViewChipDropIndex(clientX: number, clientY: number, event: MouseEvent): number | null {
+  const preview = viewChipPreviewOrder.value
+  if (!viewChipPress || !preview?.length) return null
+  const total = preview.length
+  if (total <= 1) return 0
+  const bar = viewChipPress.bar
+  if (bar) {
+    const chips = Array.from(bar.querySelectorAll<HTMLElement>('.canvas-view-chip[data-layout-id]'))
+    if (chips.length) {
+      const rects = chips.map((el) => el.getBoundingClientRect())
+      const hasGeometry = rects.some((rect) => rect.width > 0 && Number.isFinite(rect.left))
+      if (hasGeometry) {
+        let insertion = chips.length
+        for (let i = 0; i < chips.length; i++) {
+          const rect = rects[i]
+          if (clientX < rect.left + rect.width / 2) {
+            insertion = i
+            break
+          }
+        }
+        return Math.max(0, Math.min(total - 1, insertion))
+      }
+    }
+  }
+  let targetEl: Element | null = null
+  const eventTarget = event.target
+  if (eventTarget && typeof (eventTarget as Element).closest === 'function') {
+    targetEl = (eventTarget as Element).closest('[data-layout-id]')
+  }
+  if (!targetEl && typeof document !== 'undefined' && typeof document.elementFromPoint === 'function') {
+    try {
+      const pointEl = document.elementFromPoint(clientX, clientY)
+      if (pointEl) targetEl = pointEl.closest('[data-layout-id]')
+    } catch {
+      // ignore unsupported hit testing
+    }
+  }
+  if (targetEl instanceof HTMLElement) {
+    const layoutId = targetEl.dataset?.layoutId
+    if (layoutId) {
+      const found = preview.indexOf(layoutId)
+      if (found >= 0) return found
+    }
+  }
+  return null
+}
+
+function onViewChipPointerEnter(index: number) {
+  const press = viewChipPress
+  if (!press?.active) return
+  // Real browsers use pointer coordinates while moving; pointerenter is only a
+  // geometry-less fallback for environments without layout measurements.
+  if (viewChipBarHasGeometry(press.bar)) return
+  moveViewChipTo(index)
+}
+
+function onViewBarPointerMove(event: MouseEvent) {
+  const press = viewChipPress
+  if (!press) return
+  if (processedViewChipMoveEvents.has(event)) return
+  processedViewChipMoveEvents.add(event)
+  const clientX = Number.isFinite(event.clientX) ? event.clientX : press.lastX
+  const clientY = Number.isFinite(event.clientY) ? event.clientY : press.lastY
+  if (!press.active) {
+    const dx = clientX - press.startX
+    const dy = clientY - press.startY
+    if (Math.hypot(dx, dy) > VIEW_BAR_PRESS_MOVE_TOLERANCE) resetViewChipPress()
+    return
+  }
+  if (event.cancelable && typeof event.preventDefault === 'function') event.preventDefault()
+  press.lastX = clientX
+  press.lastY = clientY
+  const ghost = viewChipGhost.value
+  if (ghost) {
+    ghost.left = clientX - ghost.offsetX
+    ghost.top = clientY - ghost.offsetY
+  }
+  const nextIndex = resolveViewChipDropIndex(clientX, clientY, event)
+  if (nextIndex !== null) moveViewChipTo(nextIndex)
+}
+
+function onViewBarPointerUp(event?: MouseEvent) {
+  const press = viewChipPress
+  if (!press) return
+  if (event) {
+    if (processedViewChipUpEvents.has(event)) return
+    processedViewChipUpEvents.add(event)
+  }
+  if (press.active && event?.cancelable && typeof event.preventDefault === 'function') event.preventDefault()
+  const wasActive = press.active
+  const draggedId = viewChipDraggingId.value
+  const previewOrder = viewChipPreviewOrder.value?.slice() || []
+  resetViewChipPress()
+  if (!wasActive) return
+  suppressViewChipClickUntil = Date.now() + 300
+  if (!draggedId || previewOrder.length < 2) return
+  const base = store.canvasLayouts.slice()
+  const byId = new Map(base.map((lay) => [lay.id, lay]))
+  const ordered: CanvasLayoutSummary[] = []
+  const included = new Set<string>()
+  for (const id of previewOrder) {
+    const lay = byId.get(id)
+    if (lay && !included.has(id)) {
+      ordered.push(lay)
+      included.add(id)
+    }
+  }
+  for (const lay of base) {
+    if (!included.has(lay.id)) ordered.push(lay)
+  }
+  const changed = ordered.length === base.length && ordered.some((lay, index) => lay.id !== base[index]?.id)
+  if (changed) void persistCanvasLayoutOrder(ordered)
+}
+
+function onViewBarPointerCancel() {
+  if (!viewChipPress) return
+  resetViewChipPress()
+}
+
+function onViewChipClick(lay: CanvasLayoutSummary) {
+  if (Date.now() < suppressViewChipClickUntil) return
+  void switchToCanvasLayout(lay)
+}
+
+async function persistCanvasLayoutOrder(next: CanvasLayoutSummary[]) {
+  const pid = store.currentProject?.id
+  if (!pid || pid !== canvasProjectId) return
+  const reorderMethod = (api as unknown as {
+    reorderCanvasLayouts?: (pid: string, ids: string[]) => Promise<CanvasLayoutSummary[]>
+  }).reorderCanvasLayouts
+  const previous = store.canvasLayouts.slice()
+  const operation = beginLayoutOperation(pid, ['canvas'])
+  operation.reserve()
+  store.canvasLayouts = next
+  if (typeof reorderMethod !== 'function') return
+  viewBarReorderSaving.value = true
+  try {
+    const saved = await reorderMethod(pid, next.map((lay) => lay.id))
+    if (!operation.current()) return
+    if (Array.isArray(saved) && saved.length) store.canvasLayouts = saved
+  } catch (e: any) {
+    if (operation.current()) {
+      store.canvasLayouts = previous
+      message.error(e?.message || '调整视图顺序失败')
+    }
+  } finally {
+    viewBarReorderSaving.value = false
+  }
+}
+
 async function submitLayoutModal() {
   const pid = store.currentProject?.id
   if (!pid || pid !== canvasProjectId) return
@@ -2580,7 +3017,7 @@ async function submitLayoutModal() {
         name, description, prefs: serializeCanvasViewPrefsPayload()
       })
       if (!operation.current()) return
-      store.canvasLayouts = [saved, ...store.canvasLayouts.filter((x) => x.id !== saved.id)]
+      store.canvasLayouts = [...store.canvasLayouts.filter((x) => x.id !== saved.id), saved]
       store.activeCanvasLayoutId = saved.id
       setCanvasViewBaseline(snapshot)
       layoutModalVisible.value = false
@@ -2607,7 +3044,10 @@ async function overwriteCanvasLayout(lay: CanvasLayoutSummary): Promise<boolean>
       update_snapshot: true, prefs: serializeCanvasViewPrefsPayload()
     })
     if (!operation.current()) return false
-    store.canvasLayouts = [updated, ...store.canvasLayouts.filter((x) => x.id !== updated.id)]
+    const existingIndex = store.canvasLayouts.findIndex((x) => x.id === updated.id)
+    store.canvasLayouts = existingIndex >= 0
+      ? store.canvasLayouts.map((x, index) => index === existingIndex ? updated : x)
+      : [...store.canvasLayouts, updated]
     store.activeCanvasLayoutId = updated.id
     setCanvasViewBaseline(snapshot)
     message.success('已用当前画布更新视图「' + updated.name + '」')
@@ -9286,6 +9726,7 @@ onMounted(() => {
 onBeforeUnmount(() => {
   viewHistoryGeneration++
   queuedViewHistory.length = 0
+  resetViewChipPress()
   finishSpacingPreview(false)
   clearTransferPreview()
   cancelElkLayout()
@@ -9341,23 +9782,35 @@ onBeforeUnmount(() => {
   width: fit-content;
   min-width: 0;
   max-width: 100%;
+  min-height: 36px;
+  box-sizing: border-box;
   display: inline-flex;
   flex-wrap: wrap;
   align-items: center;
-  gap: 6px;
-  padding: 5px 8px;
+  gap: 8px;
+  padding: 5px 10px;
   border: 1px solid #e2e8f0;
   border-radius: 10px;
-  background: rgba(255, 255, 255, .94);
+  background: rgba(255, 255, 255, .96);
   box-shadow: 0 4px 14px rgba(15, 23, 42, .08);
+  font-size: 12px;
+  color: #334155;
   pointer-events: auto;
 }
 .canvas-view-bar > * { flex-shrink: 0; }
-.canvas-view-chip { max-width: 100%; overflow: hidden; text-overflow: ellipsis; border: 1px solid transparent; border-radius: 6px; padding: 4px 9px; font: inherit; font-size: 12px; color: #475569; background: transparent; cursor: pointer; white-space: nowrap; }
-.canvas-view-chip span { margin-left: 4px; font-size: 11px; opacity: .7; }
+.canvas-view-chip { display: inline-flex; align-items: center; gap: 4px; height: 24px; box-sizing: border-box; max-width: 100%; overflow: hidden; text-overflow: ellipsis; border: 1px solid transparent; border-radius: 6px; padding: 0 9px; font: inherit; font-size: 12px; line-height: 1; color: #475569; background: transparent; cursor: pointer; white-space: nowrap; user-select: none; -webkit-user-select: none; touch-action: pan-y; transition: color .14s ease, background-color .14s ease, border-color .14s ease; }
+.canvas-view-chip span { margin-left: 0; font-size: 11px; opacity: .7; }
 .canvas-view-chip:hover:not(:disabled) { color: #2563eb; background: #eff6ff; }
 .canvas-view-chip.active { color: #1d4ed8; background: #dbeafe; border-color: #93c5fd; }
 .canvas-view-chip:disabled { opacity: .55; cursor: wait; }
+.canvas-view-chip-placeholder { flex: 0 0 auto; display: inline-flex; align-items: center; box-sizing: border-box; min-width: 24px; border: 1px dashed #93c5fd; border-radius: 6px; background: rgba(219, 234, 254, .5); pointer-events: none; }
+.canvas-view-bar.reordering { cursor: grabbing; }
+.canvas-view-bar.reordering .canvas-view-chip:hover:not(:disabled):not(.active) { color: #475569; background: transparent; }
+.canvas-view-chip-ghost { position: fixed; left: 0; top: 0; z-index: 4000; display: inline-flex; align-items: center; gap: 4px; box-sizing: border-box; padding: 0 9px; border: 1px solid #93c5fd; border-radius: 6px; background: #fff; color: #1d4ed8; font-size: 12px; line-height: 1; white-space: nowrap; pointer-events: none; box-shadow: 0 12px 28px rgba(37, 99, 235, .22), 0 4px 10px rgba(15, 23, 42, .14); will-change: transform; transform-origin: center; }
+.canvas-view-chip-ghost span { font-size: 11px; opacity: .7; }
+.canvas-view-chip-ghost.active { border-color: #60a5fa; background: #dbeafe; color: #1d4ed8; }
+.canvas-view-chip-ghost.dark { border-color: #3b82f6; background: #1e293b; color: #e2e8f0; box-shadow: 0 12px 28px rgba(0, 0, 0, .5), 0 4px 10px rgba(0, 0, 0, .3); }
+.canvas-view-chip-ghost.dark.active { background: #1e3a5f; color: #bfdbfe; }
 .canvas-view-chip:focus-visible { outline: 2px solid #2563eb; outline-offset: 1px; }
 .canvas-view-toggle-btn {
   display: inline-flex;
@@ -9379,6 +9832,7 @@ onBeforeUnmount(() => {
 .dark-stage .canvas-view-bar { color: #e2e8f0; background: rgba(15, 23, 42, .94); border-color: #334155; }
 .dark-stage .canvas-view-chip { color: #cbd5e1; }
 .dark-stage .canvas-view-chip:hover:not(:disabled), .dark-stage .canvas-view-chip.active { color: #bfdbfe; background: #1e3a5f; border-color: #3b82f6; }
+.dark-stage .canvas-view-chip-placeholder { border-color: #3b82f6; background: rgba(30, 58, 95, .45); }
 .dark-stage .canvas-view-toggle-btn { color: #cbd5e1; background: #1e293b; border-color: #475569; }
 .dark-stage .canvas-view-toggle-btn:hover { color: #bfdbfe; background: #1e3a5f; border-color: #3b82f6; }
 .dark-stage .canvas-view-dirty { color: #fbbf24; }
@@ -9489,9 +9943,13 @@ onBeforeUnmount(() => {
   gap: 8px;
 }
 .hud-pill {
+  flex: 0 1 auto;
+  width: fit-content;
   min-width: 0;
   max-width: 100%;
-  background: rgba(255, 255, 255, 0.96);
+  min-height: 36px;
+  box-sizing: border-box;
+  background: rgba(255, 255, 255, .96);
   border: 1px solid #e2e8f0;
   border-radius: 10px;
   padding: 5px 10px;
@@ -9500,7 +9958,7 @@ onBeforeUnmount(() => {
   flex-wrap: wrap;
   gap: 8px;
   pointer-events: auto;
-  box-shadow: 0 4px 14px rgba(15, 23, 42, 0.08);
+  box-shadow: 0 4px 14px rgba(15, 23, 42, .08);
   font-size: 12px;
   color: #334155;
 }

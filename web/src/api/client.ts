@@ -526,6 +526,11 @@ export const api = {
       `/projects/${pid}/canvas/layouts/${encodeURIComponent(lid)}`,
       payload
     ),
+  reorderCanvasLayouts: (pid: string, ids: string[]) =>
+    http.put<any, import('@/types/models').CanvasLayoutSummary[]>(
+      `/projects/${pid}/canvas/layouts/reorder`,
+      { ids }
+    ),
   applyCanvasLayout: (pid: string, lid: string) =>
     http.post<any, import('@/types/models').ApplyCanvasLayoutResult>(
       `/projects/${pid}/canvas/layouts/${encodeURIComponent(lid)}/apply`

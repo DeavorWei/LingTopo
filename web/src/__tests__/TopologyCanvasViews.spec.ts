@@ -264,6 +264,7 @@ vi.mock('@/api/client', async (original) => ({
     getCanvasState: vi.fn().mockResolvedValue({ viewport: null, annotations: [], layouts: [], active_layout_id: '' }),
     saveCanvasLayout: vi.fn(),
     updateCanvasLayout: vi.fn(),
+    reorderCanvasLayouts: vi.fn(),
     applyCanvasLayout: vi.fn(),
     deleteCanvasLayout: vi.fn(),
     clearActiveCanvasLayout: vi.fn().mockResolvedValue({ cleared: true }),
@@ -906,6 +907,65 @@ describe('TopologyCanvas view and filter regressions', () => {
     await flushPromises()
     expect(localStorage.getItem('lingtopo.topology.view-bar-expanded')).toBe('true')
     expect(wrapper.findAll('.canvas-view-chip')).toHaveLength(7)
+  })
+
+  it('appends new views at the end, keeps order on updates, and labels the save button 保存为新视图', async () => {
+    const { store, state, wrapper } = await setup()
+    store.canvasLayouts = [layout('A'), layout('B')]
+    await flushPromises()
+    expect(wrapper.find('.canvas-view-bar').text()).toContain('保存为新视图')
+    expect(wrapper.find('.canvas-view-bar').text()).not.toContain('保存为视图')
+
+    vi.mocked(api.saveCanvasLayout).mockResolvedValueOnce(layout('C'))
+    state.layoutModalMode = 'create'
+    state.layoutForm.name = 'C'
+    state.layoutForm.description = ''
+    await state.submitLayoutModal()
+    expect(store.canvasLayouts.map((item: any) => item.id)).toEqual(['A', 'B', 'C'])
+    expect(store.activeCanvasLayoutId).toBe('C')
+
+    vi.mocked(api.updateCanvasLayout).mockResolvedValueOnce({ ...layout('B'), name: 'B-updated' })
+    await state.overwriteCanvasLayout(layout('B'))
+    expect(store.canvasLayouts.map((item: any) => item.id)).toEqual(['A', 'B', 'C'])
+    expect(store.canvasLayouts[1].name).toBe('B-updated')
+  })
+
+  it('reorders saved views only after a long press drag and persists the order', async () => {
+    const { store, wrapper } = await setup()
+    store.canvasLayouts = [layout('A'), layout('B'), layout('C')]
+    await flushPromises()
+    vi.mocked(api.reorderCanvasLayouts).mockResolvedValueOnce([layout('B'), layout('C'), layout('A')] as any)
+    vi.useFakeTimers()
+    try {
+      const chips = wrapper.findAll('.canvas-view-chip[data-layout-id]')
+      await chips[0].trigger('pointerdown', { button: 0, clientX: 10, clientY: 10 })
+      vi.advanceTimersByTime(450)
+      await nextTick()
+      const ghost = document.body.querySelector('.canvas-view-chip-ghost') as HTMLElement | null
+      expect(ghost).not.toBeNull()
+      expect(ghost?.textContent).toContain('A')
+      expect(wrapper.find('.canvas-view-chip[data-layout-id="A"]').exists()).toBe(false)
+      expect(wrapper.find('.canvas-view-chip-placeholder[data-layout-placeholder="A"]').exists()).toBe(true)
+      expect(wrapper.findAll('.canvas-view-chip[data-layout-id]').map((chip) => chip.attributes('data-layout-id'))).toEqual(['B', 'C'])
+
+      const visualOrder = () => Array.from(wrapper.find('.canvas-view-bar').element.children)
+        .map((el) => el.getAttribute('data-layout-id')
+          ? `chip:${el.getAttribute('data-layout-id')}`
+          : el.hasAttribute('data-layout-placeholder') ? `slot:${el.getAttribute('data-layout-placeholder')}` : '')
+        .filter(Boolean)
+      expect(visualOrder()).toEqual(['slot:A', 'chip:B', 'chip:C'])
+      await wrapper.find('.canvas-view-chip[data-layout-id="C"]').trigger('pointermove', { clientX: 300, clientY: 10 })
+      expect(visualOrder()).toEqual(['chip:B', 'chip:C', 'slot:A'])
+      expect(store.canvasLayouts.map((item: any) => item.id)).toEqual(['A', 'B', 'C'])
+      await wrapper.find('.canvas-view-bar').trigger('pointerup', { clientX: 300, clientY: 10 })
+    } finally {
+      vi.useRealTimers()
+    }
+    await flushPromises()
+    expect(store.canvasLayouts.map((item: any) => item.id)).toEqual(['B', 'C', 'A'])
+    expect(api.reorderCanvasLayouts).toHaveBeenCalledWith('A', ['B', 'C', 'A'])
+    expect(api.applyCanvasLayout).not.toHaveBeenCalled()
+    expect(document.body.querySelector('.canvas-view-chip-ghost')).toBeNull()
   })
 
   it('supports read-only preview mode with hover highlight and side-panel inspection while blocking canvas edits', async () => {
