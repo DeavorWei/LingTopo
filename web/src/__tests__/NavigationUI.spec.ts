@@ -263,6 +263,17 @@ describe('rack URL navigation with the real UI consumer', () => {
     expect(wrapper.get('.rack-column.highlighted .cab-title-block strong').text()).toBe('DC-B · DC-B-01')
   })
 
+  it('keeps a multi-room rack selection when reconciling the URL', async () => {
+    const { navigation, router, wrapper } = await setupRackRoute()
+
+    navigation.rackRoom = '["DC-A","DC-B"]'
+    await flushPromises()
+
+    expect(router.currentRoute.value.query.room).toBe('["DC-A","DC-B"]')
+    expect(wrapper.findAll('.rm-pill.active').map((pill) => pill.text())).toEqual(['DC-A', 'DC-B'])
+    expect(wrapper.findAll('.rack-column')).toHaveLength(2)
+  })
+
   it('replaces an invalid external room after UI validation without adding a history entry', async () => {
     const { navigation, router, history, wrapper } = await setupRackRoute()
     const push = vi.spyOn(history, 'push')

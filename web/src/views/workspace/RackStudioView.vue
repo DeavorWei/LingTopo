@@ -1,21 +1,82 @@
 <template>
-  <div class="rack-studio">
+  <div ref="rackStudioRef" class="rack-studio">
     <!-- 44px Toolbar -->
     <header class="rack-toolbar">
       <div class="rack-tb-left">
-        <div class="room-pills">
-          <button class="rm-pill" :class="{ active: selectedRoom === '' }" @click="selectedRoom = ''">
+        <div class="room-filter">
+          <button
+            type="button"
+            class="rm-pill rm-all-pill"
+            :class="{ active: selectedRooms.length === 0 }"
+            @click="applyRoomFilter([])"
+          >
             全部机房 <span class="rm-cnt tabular-nums">{{ store.racks.length }}</span>
           </button>
-          <button
-            v-for="rm in rackRooms"
-            :key="rm"
-            class="rm-pill"
-            :class="{ active: selectedRoom === rm }"
-            @click="selectedRoom = rm"
-          >
-            {{ rm }}
-          </button>
+          <div ref="roomPillsScrollRef" class="room-pills-scroll" role="group" aria-label="机房标签">
+            <button
+              v-for="rm in rackRooms"
+              :key="rm"
+              type="button"
+              class="rm-pill rm-room-pill"
+              :class="{ active: selectedRooms.includes(rm) }"
+              :title="rm"
+              :aria-pressed="selectedRooms.includes(rm)"
+              :data-room="rm"
+              @click="applyRoomFilter([rm])"
+            >
+              {{ rm }}
+            </button>
+          </div>
+          <n-popover v-model:show="roomPickerVisible" trigger="click" placement="bottom-start" :width="300">
+            <template #trigger>
+              <button
+                type="button"
+                class="room-picker-trigger"
+                :class="{ active: selectedRooms.length > 0 }"
+                aria-label="选择机房"
+                aria-haspopup="dialog"
+                :aria-expanded="roomPickerVisible"
+                title="选择展示机柜的机房（可多选）"
+              >
+                <ChevronDown :size="13" />
+                <span>选择机房</span>
+                <span v-if="selectedRooms.length > 0" class="rm-cnt tabular-nums">{{ selectedRooms.length }}</span>
+              </button>
+            </template>
+            <div class="room-picker-panel" role="dialog" aria-label="选择机房" data-testid="room-picker-panel">
+              <div class="rpp-head">
+                <strong>选择机房</strong>
+                <span class="rpp-hint">可单选或多选，机柜视图将展示已选机房</span>
+              </div>
+              <button
+                type="button"
+                class="rpp-all-btn"
+                :class="{ active: selectedRooms.length === 0 }"
+                @click="applyRoomFilter([])"
+              >
+                <span>全部机房</span>
+                <span class="rpp-count tabular-nums">{{ store.racks.length }} 柜</span>
+              </button>
+              <div class="rpp-divider">指定机房（可多选）</div>
+              <div v-if="rackRooms.length === 0" class="rpp-empty">暂无可选机房</div>
+              <div v-else class="rpp-list">
+                <div
+                  v-for="rm in rackRooms"
+                  :key="rm"
+                  class="rpp-row"
+                  :class="{ selected: selectedRooms.includes(rm) }"
+                >
+                  <n-checkbox
+                    :checked="selectedRooms.includes(rm)"
+                    @update:checked="(checked: boolean) => setRoomChecked(rm, checked)"
+                  >
+                    <span class="rpp-room-name" :title="rm">{{ rm }}</span>
+                  </n-checkbox>
+                  <span class="rpp-count tabular-nums">{{ roomCabinetCounts.get(rm) || 0 }} 柜</span>
+                </div>
+              </div>
+            </div>
+          </n-popover>
         </div>
 
         <div class="legend">
@@ -141,7 +202,7 @@
       </aside>
 
       <!-- Main Elevation Viewport -->
-      <section class="rack-canvas-area">
+      <section ref="rackCanvasRef" class="rack-canvas-area">
         <div v-if="filteredRacks.length === 0" class="rack-empty">
           <Server :size="36" style="opacity: 0.35; margin-bottom: 8px" />
           <div>当前筛选范围暂无物理机柜。</div>
@@ -184,6 +245,7 @@
                   :key="dv.device_id"
                   class="oob-chip"
                   :class="{ 'tag-dimmed': !matchesRackHighlight(dv.device_id) }"
+                  :title="rackDeviceTooltip(dv)"
                   draggable="true"
                   @dragstart="onMountedDeviceDragStart(dv, cab, $event)"
                   @dragend="onDeviceDragEnd"
@@ -215,16 +277,20 @@
                     deviceColorClass(row.device),
                     {
                       'single-u': row.span === 1,
+                      'multi-u': row.span > 1,
                       'tag-dimmed': !matchesRackHighlight(row.device.device_id)
                     }
                   ]"
                   draggable="true"
-                  :title="`${row.device.hostname} (${row.device.model}) · 拖拽可调U位或拖回待落柜池下架`"
+                  :title="rackDeviceTooltip(row.device)"
                   @dragstart="onMountedDeviceDragStart(row.device, cab, $event)"
                   @dragend="onDeviceDragEnd"
                   @click="selectDeviceFromRack(row.device.device_id)"
                 >
-                  <div class="dv-host mono">{{ row.device.hostname }}</div>
+                  <div
+                    class="dv-host mono"
+                    :style="row.span > 1 ? rackHostStyle(row.span) : undefined"
+                  >{{ row.device.hostname }}</div>
                 </div>
                 <div v-else-if="row.mode === 'split'" class="u-half-grid">
                   <div
@@ -234,16 +300,21 @@
                       deviceColorClass(row.left.device),
                       {
                         'tag-dimmed': !matchesRackHighlight(row.left.device.device_id),
-                        'half-cont': !row.left.isTop
+                        'half-cont': !row.left.isTop,
+                        'multi-u': row.left.isTop && rackDeviceVisibleSpan(row.left.device, cab.total_u) > 1
                       }
                     ]"
                     draggable="true"
-                    :title="`${row.left.device.hostname} (${row.left.device.model}) · 左半槽`"
+                    :title="rackDeviceTooltip(row.left.device)"
                     @dragstart="onMountedDeviceDragStart(row.left.device, cab, $event)"
                     @dragend="onDeviceDragEnd"
                     @click="selectDeviceFromRack(row.left.device.device_id)"
                   >
-                    <div v-if="row.left.isTop" class="dv-host mono">{{ row.left.device.hostname }}</div>
+                    <div
+                      v-if="row.left.isTop"
+                      class="dv-host mono"
+                      :style="rackDeviceVisibleSpan(row.left.device, cab.total_u) > 1 ? rackHostStyle(rackDeviceVisibleSpan(row.left.device, cab.total_u)) : undefined"
+                    >{{ row.left.device.hostname }}</div>
                   </div>
                   <div
                     v-else
@@ -261,16 +332,21 @@
                       deviceColorClass(row.right.device),
                       {
                         'tag-dimmed': !matchesRackHighlight(row.right.device.device_id),
-                        'half-cont': !row.right.isTop
+                        'half-cont': !row.right.isTop,
+                        'multi-u': row.right.isTop && rackDeviceVisibleSpan(row.right.device, cab.total_u) > 1
                       }
                     ]"
                     draggable="true"
-                    :title="`${row.right.device.hostname} (${row.right.device.model}) · 右半槽`"
+                    :title="rackDeviceTooltip(row.right.device)"
                     @dragstart="onMountedDeviceDragStart(row.right.device, cab, $event)"
                     @dragend="onDeviceDragEnd"
                     @click="selectDeviceFromRack(row.right.device.device_id)"
                   >
-                    <div v-if="row.right.isTop" class="dv-host mono">{{ row.right.device.hostname }}</div>
+                    <div
+                      v-if="row.right.isTop"
+                      class="dv-host mono"
+                      :style="rackDeviceVisibleSpan(row.right.device, cab.total_u) > 1 ? rackHostStyle(rackDeviceVisibleSpan(row.right.device, cab.total_u)) : undefined"
+                    >{{ row.right.device.hostname }}</div>
                   </div>
                   <div
                     v-else
@@ -417,9 +493,10 @@
 </template>
 
 <script setup lang="ts">
-import { ref, reactive, computed, watch, nextTick, h } from 'vue'
+import { ref, reactive, computed, watch, nextTick, onMounted, onBeforeUnmount, h } from 'vue'
 import {
   NButton,
+  NCheckbox,
   NInput,
   NInputNumber,
   NSelect,
@@ -428,18 +505,20 @@ import {
   NFormItem,
   NFormItemGi,
   NGrid,
+  NPopover,
   NTooltip,
   useMessage,
   useDialog,
   useNotification
 } from 'naive-ui'
-import { Plus, Search, Server, AlertTriangle } from 'lucide-vue-next'
+import { ChevronDown, Plus, Search, Server, AlertTriangle } from 'lucide-vue-next'
 import RackUHeightPicker from '@/components/RackUHeightPicker.vue'
 import { storeToRefs } from 'pinia'
 import { useWorkspaceStore } from '@/stores/workspace'
 import { useNavigationStore } from '@/stores/navigation'
 import { api } from '@/api/client'
 import { matchesDeviceTags, projectTagOptions } from '@/utils/device_tags'
+import { decodeRackRoomFilter, encodeRackRoomFilter } from '@/utils/rack_room_filter'
 import DeviceTagFilter from '@/components/common/DeviceTagFilter.vue'
 import DeviceTagBadges from '@/components/common/DeviceTagBadges.vue'
 import type { ProjectCabinet, ProjectDevice, RackDeviceSlot, TagFilterMode } from '@/types/models'
@@ -450,6 +529,10 @@ const dialog = useDialog()
 const notification = useNotification()
 
 const { rackRoom: selectedRoom } = storeToRefs(useNavigationStore())
+const roomPickerVisible = ref(false)
+const rackStudioRef = ref<HTMLElement | null>(null)
+const rackCanvasRef = ref<HTMLElement | null>(null)
+const roomPillsScrollRef = ref<HTMLElement | null>(null)
 const poolSearch = ref('')
 const poolTags = ref<string[]>([])
 const poolTagMode = ref<TagFilterMode>('any')
@@ -459,6 +542,10 @@ const tagOptions = computed(() => projectTagOptions(store.devices))
 const devicesById = computed(() => new Map(store.devices.map((device) => [device.id, device])))
 function matchesRackHighlight(deviceId: string) {
   return matchesDeviceTags(devicesById.value.get(deviceId)?.tags, highlightTags.value, highlightTagMode.value)
+}
+function rackDeviceTooltip(device: RackDeviceSlot) {
+  const remark = devicesById.value.get(device.device_id)?.remark?.trim() || '无'
+  return [`设备名：${device.hostname}`, `设备型号：${device.model}`, `备注：${remark}`].join('\n')
 }
 const highlightedCabinetId = ref('')
 const cabinetElMap = new Map<string, HTMLElement>()
@@ -477,19 +564,66 @@ const rackRooms = computed(() => {
   return Array.from(s)
 })
 
+const selectedRooms = computed(() => {
+  const requested = decodeRackRoomFilter(selectedRoom.value)
+  return requested.filter((room) => rackRooms.value.includes(room))
+})
+
+const roomCabinetCounts = computed(() => {
+  const counts = new Map<string, number>()
+  for (const rack of store.racks) counts.set(rack.room, (counts.get(rack.room) || 0) + 1)
+  return counts
+})
+
+function applyRoomFilter(rooms: readonly string[]) {
+  const desired = new Set(rooms)
+  selectedRoom.value = encodeRackRoomFilter(rackRooms.value.filter((room) => desired.has(room)))
+}
+
+function setRoomChecked(room: string, checked: boolean) {
+  const next = new Set(selectedRooms.value)
+  if (checked) next.add(room)
+  else next.delete(room)
+  applyRoomFilter([...next])
+  if (checked) revealRoomTab(room)
+}
+
+function revealRoomTab(room: string) {
+  void nextTick(() => {
+    const strip = roomPillsScrollRef.value
+    if (!strip) return
+    const tab = Array.from(strip.querySelectorAll<HTMLElement>('[data-room]'))
+      .find((element) => element.dataset.room === room)
+    if (!tab) return
+    const left = tab.offsetLeft
+    const right = left + tab.offsetWidth
+    if (left < strip.scrollLeft) strip.scrollLeft = left
+    else if (right > strip.scrollLeft + strip.clientWidth) strip.scrollLeft = right - strip.clientWidth
+  })
+}
+
+const rackExportRoomFilter = computed(() => selectedRooms.value.length === 1 ? selectedRooms.value[0]! : '')
+
 // Wait for the project snapshot before validating a deep-linked room.
 watch(
   [selectedRoom, rackRooms, () => store.currentProject?.id, () => store.loadingProject],
   () => {
     if (!store.currentProject || store.loadingProject) return
-    if (selectedRoom.value && !rackRooms.value.includes(selectedRoom.value)) selectedRoom.value = ''
+    const requested = decodeRackRoomFilter(selectedRoom.value)
+    if (requested.length === 0) {
+      if (selectedRoom.value) selectedRoom.value = ''
+      return
+    }
+    const valid = requested.filter((room) => rackRooms.value.includes(room))
+    if (valid.length !== requested.length) selectedRoom.value = encodeRackRoomFilter(valid)
   },
   { immediate: true }
 )
 
-const filteredRacks = computed(() =>
-  selectedRoom.value ? store.racks.filter((r) => r.room === selectedRoom.value) : store.racks
-)
+const selectedRoomSet = computed(() => new Set(selectedRooms.value))
+const filteredRacks = computed(() => selectedRooms.value.length === 0
+  ? store.racks
+  : store.racks.filter((rack) => selectedRoomSet.value.has(rack.room)))
 
 const groupedTree = computed(() => {
   const regMap = new Map<string, Map<string, ProjectCabinet[]>>()
@@ -524,7 +658,7 @@ const filteredUnmountedDevices = computed(() => {
 })
 
 function focusCabinet(cab: ProjectCabinet) {
-  if (selectedRoom.value && selectedRoom.value !== cab.room) {
+  if (selectedRooms.value.length > 0 && !selectedRooms.value.includes(cab.room)) {
     selectedRoom.value = cab.room
   }
   highlightedCabinetId.value = cab.id
@@ -533,6 +667,38 @@ function focusCabinet(cab: ProjectCabinet) {
     el?.scrollIntoView({ behavior: 'smooth', block: 'nearest', inline: 'center' })
   })
 }
+
+// 机柜排布界面以横向阅图为主：滚轮统一驱动横向容器，左侧纵向列表保留原生纵向滚动。
+function resolveRackWheelScroller(target: EventTarget | null): HTMLElement | null {
+  if (!(target instanceof Element)) return null
+  const roomStrip = roomPillsScrollRef.value
+  if (roomStrip?.contains(target)) return roomStrip
+  const canvas = rackCanvasRef.value
+  if (canvas?.contains(target)) return canvas
+  if (!rackStudioRef.value?.contains(target)) return null
+  if (target.closest('.tree-scroll, .pool-scroll, input, textarea, [contenteditable="true"]')) return null
+  return canvas
+}
+
+function onRackWheel(event: WheelEvent) {
+  // 保留 Ctrl+滚轮 / 触控板捏合的原生缩放行为。
+  if (event.ctrlKey) return
+  let scroller = resolveRackWheelScroller(event.target)
+  if (scroller && scroller.scrollWidth <= scroller.clientWidth) {
+    scroller = scroller === roomPillsScrollRef.value ? rackCanvasRef.value : null
+  }
+  if (!scroller || scroller.scrollWidth <= scroller.clientWidth) return
+
+  const rawDelta = Math.abs(event.deltaX) > Math.abs(event.deltaY) ? event.deltaX : event.deltaY
+  if (!rawDelta) return
+  const unit = event.deltaMode === 1 ? 16 : event.deltaMode === 2 ? scroller.clientWidth : 1
+  scroller.scrollLeft += rawDelta * unit
+  event.preventDefault()
+}
+
+// 显式注册非 passive 的 wheel 监听，确保各浏览器中 preventDefault 生效并避免页面纵向跳动。
+onMounted(() => rackStudioRef.value?.addEventListener('wheel', onRackWheel, { passive: false }))
+onBeforeUnmount(() => rackStudioRef.value?.removeEventListener('wheel', onRackWheel))
 
 function getOutOfBoundsDevices(cab: ProjectCabinet): RackDeviceSlot[] {
   return cab.devices.filter((dv) => dv.u_start < 1 || dv.u_start > cab.total_u || dv.u_end > cab.total_u)
@@ -654,6 +820,22 @@ function deviceColorClass(dv: RackDeviceSlot): string {
   if (dv.category === 'Router') return 'lg-router'
   if (dv.category === 'Server') return 'lg-srv'
   return 'lg-switch'
+}
+
+const RACK_ROW_HEIGHT_PX = 22
+const RACK_HOST_LINE_HEIGHT_PX = 14
+
+// 设备名称可用高度 = 槽位高度 - 行边框(1px) - 上下内边距(4px)，按行高换算出最多完整显示的行数。
+function rackHostLineCount(span: number): number {
+  return Math.max(1, Math.floor((span * RACK_ROW_HEIGHT_PX - 5) / RACK_HOST_LINE_HEIGHT_PX))
+}
+
+function rackHostStyle(span: number): Record<string, string> {
+  return { '--rack-host-lines': String(rackHostLineCount(span)) }
+}
+
+function rackDeviceVisibleSpan(device: RackDeviceSlot, totalU: number): number {
+  return Math.max(1, Math.min(device.u_end, totalU) - Math.max(device.u_start, 1) + 1)
 }
 
 function isPowerOver(cab: ProjectCabinet) {
@@ -828,7 +1010,9 @@ const createForm = reactive({
 
 function openCreateCabinetModal() {
   createForm.region = store.projectSettings.default_region || '默认区域'
-  createForm.room = selectedRoom.value || store.projectSettings.default_room || store.uniqueRooms[0] || ''
+  createForm.room = selectedRooms.value.length === 1
+    ? selectedRooms.value[0]!
+    : store.projectSettings.default_room || store.uniqueRooms[0] || ''
   createForm.cabinet = ''
   createForm.total_u = store.projectSettings.default_rack_u || 42
   createForm.max_power_w = 5000
@@ -993,7 +1177,7 @@ async function applyBatchRackU() {
 async function exportRackSVG() {
   if (!store.currentProject) return
   try {
-    await api.exportRackElevationSVG(store.currentProject.id, selectedRoom.value)
+    await api.exportRackElevationSVG(store.currentProject.id, rackExportRoomFilter.value)
     message.success('机柜立面安装图 (.svg) 已导出')
   } catch (e: any) {
     message.error(e.message)
@@ -1003,7 +1187,7 @@ async function exportRackSVG() {
 async function exportRackPDF() {
   if (!store.currentProject) return
   try {
-    await api.exportRackElevationPDF(store.currentProject.id, { room_filter: selectedRoom.value, paper_size: 'A3' })
+    await api.exportRackElevationPDF(store.currentProject.id, { room_filter: rackExportRoomFilter.value, paper_size: 'A3' })
     message.success('机柜立面安装图 PDF 已导出')
   } catch (e: any) {
     message.error(e.message)
@@ -1056,10 +1240,65 @@ watch(() => [store.activeView, store.pendingIntent] as const, () => applyIntentN
   min-width: 0;
   overflow-x: auto;
 }
-.room-pills {
+.room-filter {
   display: flex;
   align-items: center;
   gap: 5px;
+  flex: 0 1 auto;
+  min-width: 0;
+}
+.rm-all-pill,
+.room-picker-trigger {
+  flex: 0 0 auto;
+}
+/* 机房标签区最多完整显示 7 个机房标签，超出后在该区域内横向滚动。 */
+.room-pills-scroll {
+  --room-tab-width: 88px;
+  --room-tab-gap: 5px;
+  display: flex;
+  align-items: center;
+  gap: var(--room-tab-gap);
+  width: max-content;
+  min-width: 0;
+  max-width: calc(7 * var(--room-tab-width) + 6 * var(--room-tab-gap));
+  height: 34px;
+  overflow-x: auto;
+  overflow-y: hidden;
+  overscroll-behavior: contain;
+  scrollbar-width: thin;
+}
+.room-pills-scroll .rm-room-pill {
+  flex: 0 0 var(--room-tab-width);
+  width: var(--room-tab-width);
+  max-width: var(--room-tab-width);
+  padding: 0 7px;
+  justify-content: center;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.room-picker-trigger {
+  height: 28px;
+  padding: 0 8px 0 7px;
+  border: 1px dashed #93c5fd;
+  border-radius: 6px;
+  background: #f8fafc;
+  color: #1d4ed8;
+  font-size: 12px;
+  font-weight: 500;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  white-space: nowrap;
+  cursor: pointer;
+}
+.room-picker-trigger:hover,
+.room-picker-trigger.active {
+  border-style: solid;
+  border-color: #3b82f6;
+  background: #eff6ff;
+}
+.room-picker-trigger.active {
+  font-weight: 600;
 }
 .rm-pill {
   height: 28px;
@@ -1087,6 +1326,113 @@ watch(() => [store.activeView, store.pendingIntent] as const, () => applyIntentN
   padding: 0 5px;
   border-radius: 999px;
   background: rgba(15, 23, 42, 0.06);
+}
+.room-picker-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  color: #1e293b;
+}
+.rpp-head {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.rpp-head strong {
+  font-size: 13px;
+  color: #0f172a;
+}
+.rpp-hint {
+  font-size: 11px;
+  color: #64748b;
+  line-height: 1.4;
+}
+.rpp-all-btn {
+  width: 100%;
+  height: 32px;
+  padding: 0 9px;
+  border: 1px solid #e2e8f0;
+  border-radius: 6px;
+  background: #ffffff;
+  color: #334155;
+  font-size: 12px;
+  font-weight: 500;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  cursor: pointer;
+}
+.rpp-all-btn:hover {
+  border-color: #93c5fd;
+  background: #f8fafc;
+}
+.rpp-all-btn.active {
+  border-color: #3b82f6;
+  background: #eff6ff;
+  color: #1d4ed8;
+  font-weight: 600;
+}
+.rpp-divider {
+  padding-top: 6px;
+  border-top: 1px solid #f1f5f9;
+  font-size: 11px;
+  font-weight: 600;
+  color: #64748b;
+}
+.rpp-empty {
+  padding: 14px 8px;
+  text-align: center;
+  font-size: 12px;
+  color: #94a3b8;
+}
+.rpp-list {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  max-height: 260px;
+  margin: 0 -4px;
+  padding: 0 4px;
+  overflow-y: auto;
+}
+.rpp-row {
+  min-height: 32px;
+  padding: 4px 6px;
+  border-radius: 6px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+.rpp-row:hover {
+  background: #f8fafc;
+}
+.rpp-row.selected {
+  background: #eff6ff;
+}
+.rpp-row :deep(.n-checkbox) {
+  flex: 1;
+  min-width: 0;
+  align-items: center;
+}
+.rpp-row :deep(.n-checkbox__label) {
+  min-width: 0;
+  overflow: hidden;
+}
+.rpp-room-name {
+  display: block;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 12px;
+}
+.rpp-count {
+  flex-shrink: 0;
+  font-size: 11px;
+  color: #64748b;
+}
+.rpp-row.selected .rpp-count {
+  color: #2563eb;
 }
 .rack-tb-actions {
   display: flex;
@@ -1286,6 +1632,7 @@ watch(() => [store.activeView, store.pendingIntent] as const, () => applyIntentN
   flex: 1;
   min-width: 0;
   overflow: auto;
+  overscroll-behavior: contain;
   padding: 14px;
 }
 .rack-empty {
@@ -1434,6 +1781,17 @@ watch(() => [store.activeView, store.pendingIntent] as const, () => applyIntentN
   overflow: hidden;
   text-overflow: ellipsis;
 }
+.u-device.multi-u .dv-host {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: var(--rack-host-lines, 2);
+  line-clamp: var(--rack-host-lines, 2);
+  white-space: normal;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+  line-height: 14px;
+  text-overflow: ellipsis;
+}
 .u-free {
   flex: 1;
   background: #fafafa;
@@ -1457,6 +1815,18 @@ watch(() => [store.activeView, store.pendingIntent] as const, () => applyIntentN
 }
 .u-device.half-width .dv-host {
   font-size: 10.5px;
+}
+/* 半宽多 U 设备只有顶部槽位承载名称，让换行文本覆盖其下方连续槽位的高度。 */
+.u-device.half-width.multi-u {
+  position: relative;
+  overflow: visible;
+  z-index: 1;
+}
+.u-device.half-width.multi-u .dv-host {
+  position: absolute;
+  top: 2px;
+  left: 5px;
+  right: 5px;
 }
 .u-free.half-slot {
   min-width: 0;

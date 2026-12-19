@@ -7,7 +7,7 @@ import RackStudioView from '@/views/workspace/RackStudioView.vue'
 import BomCenterView from '@/views/workspace/BomCenterView.vue'
 import { useWorkspaceStore } from '@/stores/workspace'
 import { api } from '@/api/client'
-import type { ProjectCabinet, ProjectDevice } from '@/types/models'
+import type { ProjectCabinet, ProjectDevice, RackDeviceSlot } from '@/types/models'
 
 vi.mock('@/api/client', () => ({
   CLIENT_ID: 'test-client',
@@ -119,6 +119,24 @@ function makeCabinet(overrides: Partial<ProjectCabinet>): ProjectCabinet {
   }
 }
 
+function makeRackSlot(dev: ProjectDevice): RackDeviceSlot {
+  if (dev.u_start == null) throw new Error('Rack fixture device must have u_start')
+  return {
+    device_id: dev.id,
+    hostname: dev.hostname,
+    model: dev.model,
+    category: dev.category,
+    form_factor: dev.form_factor,
+    role: dev.role,
+    u_start: dev.u_start,
+    u_end: dev.u_start + dev.u_height - 1,
+    u_height: dev.u_height,
+    rack_slot: dev.rack_slot,
+    mgmt_ip: dev.mgmt_ip,
+    has_conflict: false
+  }
+}
+
 describe('M3 RackStudioView & BomCenterView', () => {
   beforeEach(() => {
     vi.clearAllMocks()
@@ -190,6 +208,186 @@ describe('M3 RackStudioView & BomCenterView', () => {
     await flushPromises()
 
     expect(api.deleteRack).toHaveBeenCalledWith('proj_1', 'cab_empty', false)
+  })
+
+  it('maps rack canvas wheel scrolling to horizontal scrolling', async () => {
+    const store = useWorkspaceStore()
+    store.devices = []
+    store.racks = [
+      makeCabinet({ id: 'cab_1', cabinet: 'A01' }),
+      makeCabinet({ id: 'cab_2', cabinet: 'A02' })
+    ]
+
+    const wrapper = mount(wrapWithProviders(RackStudioView))
+    await flushPromises()
+
+    const area = wrapper.find('.rack-canvas-area').element as HTMLElement
+    Object.defineProperty(area, 'clientWidth', { configurable: true, value: 600 })
+    Object.defineProperty(area, 'scrollWidth', { configurable: true, value: 1800 })
+    area.scrollLeft = 0
+
+    const verticalWheel = new WheelEvent('wheel', { deltaY: 120, bubbles: true, cancelable: true })
+    area.dispatchEvent(verticalWheel)
+    expect(area.scrollLeft).toBe(120)
+    expect(verticalWheel.defaultPrevented).toBe(true)
+
+    const horizontalTrackpad = new WheelEvent('wheel', { deltaX: -40, deltaY: 10, bubbles: true, cancelable: true })
+    area.dispatchEvent(horizontalTrackpad)
+    expect(area.scrollLeft).toBe(80)
+    expect(horizontalTrackpad.defaultPrevented).toBe(true)
+
+    const lineModeWheel = new WheelEvent('wheel', { deltaY: 3, deltaMode: 1, bubbles: true, cancelable: true })
+    area.dispatchEvent(lineModeWheel)
+    expect(area.scrollLeft).toBe(128)
+
+    const pinchZoom = new WheelEvent('wheel', { deltaY: 100, ctrlKey: true, bubbles: true, cancelable: true })
+    // happy-dom 的 WheelEvent 构造器暂不透传 ctrlKey，这里显式补齐事件字段。
+    Object.defineProperty(pinchZoom, 'ctrlKey', { configurable: true, value: true })
+    area.dispatchEvent(pinchZoom)
+    expect(area.scrollLeft).toBe(128)
+    expect(pinchZoom.defaultPrevented).toBe(false)
+
+    // 鼠标位于顶部工具栏等其他界面区域时，也驱动机柜画布横向滚动。
+    const toolbarWheel = new WheelEvent('wheel', { deltaY: 100, bubbles: true, cancelable: true })
+    wrapper.get('.rack-toolbar').element.dispatchEvent(toolbarWheel)
+    expect(area.scrollLeft).toBe(228)
+    expect(toolbarWheel.defaultPrevented).toBe(true)
+
+    // 左侧设备树/待落柜池仍保留原生纵向滚动，不被横向滚动拦截。
+    const sidebarWheel = new WheelEvent('wheel', { deltaY: 100, bubbles: true, cancelable: true })
+    wrapper.get('.tree-scroll').element.dispatchEvent(sidebarWheel)
+    expect(area.scrollLeft).toBe(228)
+    expect(sidebarWheel.defaultPrevented).toBe(false)
+  })
+
+  it('shows device name, model and remark on rack device hover', async () => {
+    const store = useWorkspaceStore()
+    const devices = [
+      makeDevice({ id: 'd_full', hostname: 'CORE-01', model: 'CE12804', cabinet: 'A01', u_start: 40, u_height: 2, remark: '核心交换机' }),
+      makeDevice({ id: 'd_plain', hostname: 'SRV-01', model: 'RH2288', cabinet: 'A01', u_start: 20, u_height: 1, remark: '' }),
+      makeDevice({ id: 'd_left', hostname: 'LEAF-L', model: 'CE6881', cabinet: 'A01', u_start: 35, u_height: 1, rack_slot: 'left', remark: '左半槽交换机' }),
+      makeDevice({ id: 'd_right', hostname: 'LEAF-R', model: 'CE6881', cabinet: 'A01', u_start: 35, u_height: 1, rack_slot: 'right', remark: '  右半槽交换机  ' }),
+      makeDevice({ id: 'd_oob', hostname: 'OOB-01', model: 'S5735', cabinet: 'A01', u_start: 50, u_height: 1, remark: '越界设备' })
+    ]
+    store.devices = devices
+    store.racks = [makeCabinet({ id: 'cab_1', cabinet: 'A01', devices: devices.map(makeRackSlot) })]
+
+    const wrapper = mount(wrapWithProviders(RackStudioView))
+    await flushPromises()
+
+    const titleOf = (hostname: string) =>
+      wrapper.findAll('.u-device').find((el) => el.attributes('title')?.includes(`设备名：${hostname}\n`))?.attributes('title')
+
+    expect(titleOf('CORE-01')).toBe('设备名：CORE-01\n设备型号：CE12804\n备注：核心交换机')
+    expect(titleOf('SRV-01')).toBe('设备名：SRV-01\n设备型号：RH2288\n备注：无')
+    expect(titleOf('LEAF-L')).toBe('设备名：LEAF-L\n设备型号：CE6881\n备注：左半槽交换机')
+    expect(titleOf('LEAF-R')).toBe('设备名：LEAF-R\n设备型号：CE6881\n备注：右半槽交换机')
+    expect(wrapper.find('.oob-chip').attributes('title')).toBe('设备名：OOB-01\n设备型号：S5735\n备注：越界设备')
+  })
+
+  it('wraps multi-U rack device names within their slot height while keeping 1U ellipsis', async () => {
+    const store = useWorkspaceStore()
+    const devices = [
+      makeDevice({ id: 'd_1u', hostname: 'ONE-U-LONG-HOSTNAME', model: 'M1', cabinet: 'A01', u_start: 40, u_height: 1 }),
+      makeDevice({ id: 'd_2u', hostname: 'TWO-U-LONG-HOSTNAME', model: 'M2', cabinet: 'A01', u_start: 30, u_height: 2 }),
+      makeDevice({ id: 'd_3u', hostname: 'THREE-U-LONG-HOSTNAME', model: 'M3', cabinet: 'A01', u_start: 20, u_height: 3 }),
+      makeDevice({ id: 'd_half_2u', hostname: 'HALF-2U-LONG-HOSTNAME', model: 'M4', cabinet: 'A01', u_start: 10, u_height: 2, rack_slot: 'left' })
+    ]
+    store.devices = devices
+    store.racks = [makeCabinet({ id: 'cab_1', cabinet: 'A01', devices: devices.map(makeRackSlot) })]
+
+    const wrapper = mount(wrapWithProviders(RackStudioView))
+    await flushPromises()
+
+    const hostLabel = (hostname: string) => {
+      const label = wrapper.findAll('.dv-host').find((el) => el.text() === hostname)
+      expect(label).toBeDefined()
+      return label!
+    }
+    const slotOf = (hostname: string) => hostLabel(hostname).element.closest('.u-device') as HTMLElement
+
+    const oneU = slotOf('ONE-U-LONG-HOSTNAME')
+    expect(oneU.classList.contains('single-u')).toBe(true)
+    expect(oneU.classList.contains('multi-u')).toBe(false)
+    expect(hostLabel('ONE-U-LONG-HOSTNAME').attributes('style')).toBeUndefined()
+
+    const twoU = slotOf('TWO-U-LONG-HOSTNAME')
+    expect(twoU.classList.contains('multi-u')).toBe(true)
+    expect(hostLabel('TWO-U-LONG-HOSTNAME').attributes('style')).toContain('--rack-host-lines: 2')
+
+    const threeU = slotOf('THREE-U-LONG-HOSTNAME')
+    expect(threeU.classList.contains('multi-u')).toBe(true)
+    expect(hostLabel('THREE-U-LONG-HOSTNAME').attributes('style')).toContain('--rack-host-lines: 4')
+
+    const halfCells = wrapper.findAll('.u-device.half-width')
+      .filter((el) => el.attributes('title')?.includes('HALF-2U-LONG-HOSTNAME'))
+    expect(halfCells).toHaveLength(2)
+    expect(halfCells[0]!.classes()).toContain('multi-u')
+    expect(halfCells[1]!.classes()).not.toContain('multi-u')
+    expect(hostLabel('HALF-2U-LONG-HOSTNAME').attributes('style')).toContain('--rack-host-lines: 2')
+  })
+
+  it('supports single and multi room selection from the room picker', async () => {
+    const store = useWorkspaceStore()
+    const rooms = ['DC-A', 'DC-B', 'DC-C', 'DC-D', 'DC-E', 'DC-F', 'DC-G', 'DC-H', 'DC-I']
+    store.devices = []
+    store.racks = rooms.map((room, index) => makeCabinet({ id: `cab_${index}`, room, cabinet: `A0${index + 1}` }))
+
+    const wrapper = mount(wrapWithProviders(RackStudioView), { attachTo: document.body })
+    await flushPromises()
+
+    const activeRoomTabs = () => wrapper.findAll('.room-pills-scroll .rm-room-pill.active').map((tab) => tab.text())
+    const rackRooms = () => wrapper.findAll('.rack-column .cab-title-block strong').map((title) => title.text())
+    const pickerPanel = () => document.body.querySelector<HTMLElement>('[data-testid="room-picker-panel"]')
+    const clickRoomCheckbox = async (room: string) => {
+      const row = Array.from(pickerPanel()!.querySelectorAll<HTMLElement>('.rpp-row'))
+        .find((item) => item.querySelector('.rpp-room-name')?.textContent?.trim() === room)
+      expect(row).toBeDefined()
+      row!.querySelector<HTMLElement>('.n-checkbox')!.click()
+      await flushPromises()
+    }
+
+    // 所有机房标签都保留在横向滚动条中，不因超出 7 个而从 DOM 删除。
+    expect(wrapper.findAll('.room-pills-scroll .rm-room-pill')).toHaveLength(9)
+    expect(wrapper.get('.rm-pill.active').text()).toContain('全部机房')
+    expect(wrapper.findAll('.rack-column')).toHaveLength(9)
+
+    const roomStrip = wrapper.get('.room-pills-scroll').element as HTMLElement
+    Object.defineProperty(roomStrip, 'clientWidth', { configurable: true, value: 646 })
+    Object.defineProperty(roomStrip, 'scrollWidth', { configurable: true, value: 900 })
+    roomStrip.scrollLeft = 0
+    roomStrip.dispatchEvent(new WheelEvent('wheel', { deltaY: 60, bubbles: true, cancelable: true }))
+    expect(roomStrip.scrollLeft).toBe(60)
+
+    await wrapper.get('.room-picker-trigger').trigger('click')
+    await flushPromises()
+    expect(pickerPanel()).not.toBeNull()
+    expect(pickerPanel()!.querySelector('.rpp-all-btn')!.classList.contains('active')).toBe(true)
+
+    await clickRoomCheckbox('DC-B')
+    expect(rackRooms()).toEqual(['DC-B · A02'])
+    expect(activeRoomTabs()).toEqual(['DC-B'])
+    expect(wrapper.get('.room-picker-trigger').text()).toContain('1')
+
+    await clickRoomCheckbox('DC-D')
+    expect(rackRooms()).toEqual(['DC-B · A02', 'DC-D · A04'])
+    expect(activeRoomTabs()).toEqual(['DC-B', 'DC-D'])
+    expect(wrapper.get('.room-picker-trigger').text()).toContain('2')
+
+    await clickRoomCheckbox('DC-B')
+    expect(rackRooms()).toEqual(['DC-D · A04'])
+    expect(activeRoomTabs()).toEqual(['DC-D'])
+
+    pickerPanel()!.querySelector<HTMLButtonElement>('.rpp-all-btn')!.click()
+    await flushPromises()
+    expect(wrapper.findAll('.rack-column')).toHaveLength(9)
+    expect(wrapper.get('.rm-pill.active').text()).toContain('全部机房')
+
+    // 点击单个顶部机房标签仍保持原有的单选行为。
+    await wrapper.findAll('.room-pills-scroll .rm-room-pill').find((tab) => tab.text() === 'DC-C')!.trigger('click')
+    expect(rackRooms()).toEqual(['DC-C · A03'])
+    expect(activeRoomTabs()).toEqual(['DC-C'])
+    wrapper.unmount()
   })
 
   it('renders online Sheet 7 procurement summary (devices, linecards, accessories), exports procurement, and jumps to missing lengths', async () => {
