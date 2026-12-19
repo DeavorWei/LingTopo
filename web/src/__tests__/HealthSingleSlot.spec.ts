@@ -124,7 +124,7 @@ const sampleIssues: HealthCheckIssue[] = [
   { rule_id: 'R-05', rule_name: '缺少位置', severity: 'warning', object_type: 'device', object_id: 'dev_1', object_name: 'SW-CORE-01', message: '未填机柜', fix_action: 'edit_device', fix_label: '完善台账' },
   { rule_id: 'R-18', rule_name: '缺少空间初始化', severity: 'info', object_type: 'project', object_id: 'proj_1', object_name: '默认工程', message: '未完成向导', fix_action: 'project_settings', fix_label: '空间设置' },
   { rule_id: 'R-15', rule_name: '未入拓扑图', severity: 'info', object_type: 'device', object_id: 'dev_2', object_name: 'SW-ACC-01', message: '未入图', fix_action: 'place_canvas', fix_label: '放入画布' },
-  { rule_id: 'R-08', rule_name: '缺少线缆长度', severity: 'warning', object_type: 'link', object_id: 'lnk_1', object_name: 'L1', message: '缺长度', fix_action: 'batch_length', fix_label: '批量填长' },
+  { rule_id: 'R-08', rule_name: '缺少线缆长度', severity: 'warning', object_type: 'link', object_id: 'lnk_1', object_name: 'L1', message: '缺长度', fix_action: 'filter_missing_length', fix_label: '查看缺线长' },
   { rule_id: 'R-14', rule_name: '单上联单点风险', severity: 'warning', object_type: 'device', object_id: 'dev_2', object_name: 'SW-ACC-01', message: '仅有1条上联', fix_action: 'edit_link', fix_label: '补充冗余链路' },
   { rule_id: 'R-06', rule_name: '光模块不兼容', severity: 'error', object_type: 'link', object_id: 'lnk_1', object_name: 'L1', message: '模块速率冲突', fix_action: 'edit_link', fix_label: '修正连线' },
   { rule_id: 'R-20', rule_name: '带外管理缺失', severity: 'info', object_type: 'device', object_id: 'dev_1', object_name: 'SW-CORE-01', message: '未接入带外', fix_action: 'manual', fix_label: '' }
@@ -250,11 +250,31 @@ describe('M2 Right Single Dock Slot & Health Cursor Flow', () => {
     const lastCardText = cards[cards.length - 1].text()
     expect(lastCardText).toContain('R-20')
     expect(lastCardText).toContain('定位查看')
+    const r08Card = cards.find((card) => card.text().includes('R-08'))
+    expect(r08Card?.text()).toContain('查看缺线长')
 
     // Click primary action on R-14 (index 6)
     const r14Buttons = cards[6].findAll('button')
     await r14Buttons[1].trigger('click')
     expect(fixedEvents[0]).toEqual({ rule_id: 'R-14', action: 'edit_link', len: sampleIssues.length, index: 6 })
+  })
+
+  it('falls back to 查看缺线长 for filter_missing_length when the backend omits fix_label', async () => {
+    const store = useWorkspaceStore()
+    store.healthReport = {
+      ...store.healthReport!,
+      issues: [
+        { rule_id: 'R-05', rule_name: '缺少线缆长度', severity: 'warning', object_type: 'link', object_id: 'lnk_1', object_name: 'L1', message: '缺长度', fix_action: 'filter_missing_length', fix_label: '' }
+      ]
+    }
+    await store.openHealthPanel()
+
+    const wrapper = mount(wrapWithProviders(HealthIssueSidePanel))
+    await flushPromises()
+
+    const card = wrapper.find('.issue-card')
+    expect(card.exists()).toBe(true)
+    expect(card.text()).toContain('查看缺线长')
   })
 
   it('consumes pendingIntent in LinkMatrixView to open server-paginated ports tab and fetch /interfaces', async () => {

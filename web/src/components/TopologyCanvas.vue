@@ -1195,7 +1195,7 @@ import ProjectTagManager from '@/components/common/ProjectTagManager.vue'
 import { matchesDeviceTags, projectTagOptions, UNTAGGED_TAG } from '@/utils/device_tags'
 import type { CanvasFilterState } from '@/types/models'
 import { tagBadgeColors } from '@/utils/tag_palette'
-import { buildLinkLegend, makeLinkColorEvalContext, normalizeLinkColorRulesConfig, resolveEffectiveLinkRules } from '@/utils/link_color'
+import { buildLinkLegend, normalizeLinkColorRulesConfig, resolveEffectiveLinkRules } from '@/utils/link_color'
 import { injectLinkLegendIntoSVG, legendPaletteForTheme, planLinkLegendExport, type LinkLegendExportPlan } from '@/utils/link_legend_export'
 import { getCanvasVisibility, matchesCanvasLinkFilter, normalizeCanvasFilterState, offsetLayoutAroundHidden, visibleConnectedComponent } from '@/utils/canvas_filter'
 import {
@@ -3458,8 +3458,7 @@ function openLinkColorRules() {
   linkColorRulesVisible.value = true
 }
 const linkColorRulesConfig = computed(() => normalizeLinkColorRulesConfig(store.projectSettings.link_color_rules))
-const linkColorEvalContext = computed(() => makeLinkColorEvalContext(store.devices, store.fiberTypes))
-const effectiveLinkRules = computed(() => resolveEffectiveLinkRules(store.links, linkColorRulesConfig.value, linkColorEvalContext.value))
+const effectiveLinkRules = computed(() => resolveEffectiveLinkRules(store.links, linkColorRulesConfig.value))
 const visibleCanvasLinks = computed(() => {
   const visible = visibleCanvasDeviceIdSet.value
   return store.links.filter((link) =>

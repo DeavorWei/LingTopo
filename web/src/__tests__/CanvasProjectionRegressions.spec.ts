@@ -563,11 +563,14 @@ describe('TopologyCanvas projection regressions with real X6 History', () => {
 })
 
 describe('link color rules integration', () => {
-  it('colors links by first matching rule and renders the bound legend without usage presets', async () => {
+  it('colors links by first matching tag rule (OR/AND) and renders only matched legends', async () => {
     const links = roomLinks()
-    links[0].link_usage = 'mgmt'
-    const devices = roomDevices().map((device) => device.id === 'a1' ? { ...device, tags: ['MGMT-A'] } : device)
-    const f = await setup(devices, links)
+    // internal: 核心, cross-1: 核心+mgmt, cross-2: no tags, cross-3: 核心+备份
+    links[0].tags = ['核心']
+    links[1].tags = ['核心', 'mgmt']
+    links[2].tags = []
+    links[3].tags = ['核心', '备份']
+    const f = await setup(roomDevices(), links)
     expect(f.wrapper.find('[data-testid="link-legend"]').exists()).toBe(false)
     // Without rules the old cross-room red must be gone: cross-1 is now the theme default.
     expect(physicalEdge(f.graph, 'cross-1').attr('line/stroke')).toBe('#1e293b')
@@ -577,8 +580,11 @@ describe('link color rules integration', () => {
       schema_version: 1,
       legend: { only_matched: true },
       rules: [
-        { id: 'mgmt-green', name: 'mgmt', enabled: true, color: '#16a34a', legend_label: 'MGMT', conditions: [{ type: 'link_usage', values: ['mgmt'] }] },
-        { id: 'mgmt-a-red', name: 'MGMT-A devices', enabled: true, color: '#dc2626', legend_label: 'RED', conditions: [{ type: 'device_tag', tags: ['MGMT-A'], tag_mode: 'any', endpoint: 'any' }] }
+        // AND first: only cross-3 carries both tags, so it wins priority over the OR rules below.
+        { id: 'core-backup', name: '核心+备份', enabled: true, color: '#f59e0b', legend_label: '核心+备份', conditions: [{ type: 'link_tag', mode: 'all', tags: ['核心', '备份'] }] },
+        { id: 'mgmt-green', name: 'mgmt', enabled: true, color: '#16a34a', legend_label: 'MGMT', conditions: [{ type: 'link_tag', mode: 'any', tags: ['mgmt'] }] },
+        { id: 'backup-only', name: '备份', enabled: true, color: '#64748b', legend_label: 'BACKUP', conditions: [{ type: 'link_tag', mode: 'any', tags: ['备份'] }] },
+        { id: 'core-red', name: '核心', enabled: true, color: '#dc2626', legend_label: 'RED', conditions: [{ type: 'link_tag', mode: 'any', tags: ['核心'] }] }
       ]
     }
     f.store.projectSettings = { ...f.store.projectSettings, link_color_rules: rules as any }
@@ -586,35 +592,71 @@ describe('link color rules integration', () => {
     f.state.flushPendingGraphBuild?.()
     await flushPromises()
 
-    expect(physicalEdge(f.graph, 'internal').attr('line/stroke')).toBe('#16a34a')
-    // MGMT-A is on a1: every non-mgmt normal cable touching it becomes red (OR / either endpoint).
-    expect(physicalEdge(f.graph, 'cross-1').attr('line/stroke')).toBe('#dc2626')
-    // cross-2 (a2-b1) and cross-3 (a2-b2) do not touch a1 and match no rule: theme default.
+    // cross-3 matches the AND rule first; cross-1 matches the mgmt OR rule before the core OR rule.
+    expect(physicalEdge(f.graph, 'cross-3').attr('line/stroke')).toBe('#f59e0b')
+    expect(physicalEdge(f.graph, 'cross-1').attr('line/stroke')).toBe('#16a34a')
+    expect(physicalEdge(f.graph, 'internal').attr('line/stroke')).toBe('#dc2626')
+    // cross-2 has no tags and matches nothing: theme default.
     expect(physicalEdge(f.graph, 'cross-2').attr('line/stroke')).toBe('#1e293b')
-    expect(physicalEdge(f.graph, 'cross-3').attr('line/stroke')).toBe('#1e293b')
     expect(physicalEdge(f.graph, 'internal').attr('line/strokeDasharray')).toBeFalsy()
-    expect(f.wrapper.find('[data-testid="link-legend"]').text()).toContain('MGMT')
-    expect(f.wrapper.find('[data-testid="link-legend"]').text()).toContain('RED')
-    expect(f.wrapper.find('[data-testid="link-legend"]').text()).not.toContain('普通')
+    const legend = f.wrapper.find('[data-testid="link-legend"]').text()
+    expect(legend).toContain('核心+备份')
+    expect(legend).toContain('MGMT')
+    expect(legend).toContain('RED')
+    // backup-only never wins (cross-3 is already caught by the AND rule) and only_matched hides it; no usage presets.
+    expect(legend).not.toContain('BACKUP')
+    expect(legend).not.toContain('普通')
   })
 
-  it('AND device_tag colors only links whose both endpoints are in the matched device set', async () => {
-    const devices = roomDevices().map((device) => device.id === 'a1' || device.id === 'b1' ? { ...device, tags: ['MGMT-A'] } : device)
-    const f = await setup(devices, roomLinks())
+  it('requires every selected tag for an AND rule', async () => {
+    const links = roomLinks()
+    links[0].tags = ['核心']                 // internal
+    links[1].tags = ['核心', '备份']          // cross-1: both tags
+    links[2].tags = ['备份']                 // cross-2: only one tag
+    links[3].tags = ['核心', '备份', 'mgmt']  // cross-3: both tags plus an unrelated one
+    const f = await setup(roomDevices(), links)
     f.store.projectSettings = {
       ...f.store.projectSettings,
       link_color_rules: {
         schema_version: 1, legend: { only_matched: true },
-        rules: [{ id: 'between', name: 'between', enabled: true, color: '#7c3aed', legend_label: 'A-B 互联', conditions: [{ type: 'device_tag', tags: ['MGMT-A'], tag_mode: 'any', endpoint: 'both' }] }]
+        rules: [{ id: 'core-backup', name: '核心+备份', enabled: true, color: '#7c3aed', legend_label: '核心+备份', conditions: [{ type: 'link_tag', mode: 'all', tags: ['核心', '备份'] }] }]
       } as any
     }
     await flushPromises()
     f.state.flushPendingGraphBuild?.()
     await flushPromises()
-    // cross-1 is a1-b1 where both endpoints carry MGMT-A.
     expect(physicalEdge(f.graph, 'cross-1').attr('line/stroke')).toBe('#7c3aed')
-    // cross-2 is a2-b1 and internal is a1-a2: only one endpoint qualifies.
-    expect(physicalEdge(f.graph, 'cross-2').attr('line/stroke')).toBe('#1e293b')
+    expect(physicalEdge(f.graph, 'cross-3').attr('line/stroke')).toBe('#7c3aed')
     expect(physicalEdge(f.graph, 'internal').attr('line/stroke')).toBe('#1e293b')
+    expect(physicalEdge(f.graph, 'cross-2').attr('line/stroke')).toBe('#1e293b')
+    expect(f.wrapper.find('[data-testid="link-legend"]').text()).toContain('核心+备份')
+  })
+
+  it('drops legacy usage, device-tag and none-mode rules instead of coloring by old attributes', async () => {
+    const links = roomLinks()
+    links[0].link_usage = 'mgmt'
+    links[0].tags = ['核心']
+    const devices = roomDevices().map((device) => device.id === 'a1' ? { ...device, tags: ['MGMT-A'] } : device)
+    const f = await setup(devices, links)
+    f.store.projectSettings = {
+      ...f.store.projectSettings,
+      link_color_rules: {
+        schema_version: 1, legend: { only_matched: true },
+        rules: [
+          { id: 'old-usage', name: 'old usage', enabled: true, color: '#16a34a', legend_label: 'MGMT', conditions: [{ type: 'link_usage', values: ['mgmt'] }] },
+          { id: 'old-device', name: 'old device', enabled: true, color: '#dc2626', legend_label: 'RED', conditions: [{ type: 'device_tag', tags: ['MGMT-A'], tag_mode: 'any', endpoint: 'any' }] },
+          { id: 'old-device-both', name: 'old device both', enabled: true, color: '#7c3aed', legend_label: 'A-B 互联', conditions: [{ type: 'device_tag', tags: ['MGMT-A'], tag_mode: 'any', endpoint: 'both' }] },
+          { id: 'old-none', name: 'old none', enabled: true, color: '#f59e0b', legend_label: 'NONE', conditions: [{ type: 'link_tag', mode: 'none', tags: ['核心'] }] }
+        ]
+      } as any
+    }
+    await flushPromises()
+    f.state.flushPendingGraphBuild?.()
+    await flushPromises()
+    for (const id of ['internal', 'cross-1', 'cross-2', 'cross-3']) {
+      expect(physicalEdge(f.graph, id).attr('line/stroke')).toBe('#1e293b')
+      expect(physicalEdge(f.graph, id).attr('line/strokeDasharray')).toBeFalsy()
+    }
+    expect(f.wrapper.find('[data-testid="link-legend"]').exists()).toBe(false)
   })
 })

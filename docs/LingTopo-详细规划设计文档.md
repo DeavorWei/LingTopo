@@ -472,6 +472,7 @@ CREATE TABLE project_links (
      - **机房级统一调长**：如选择 `核心A机房 <-> 汇聚B机房`，一键统一修改为 `85m`；
      - **机柜级/空间级统一调长**：如筛选某机房内所有 `同机房跨机柜` 连线或指定 `A01机柜 <-> A08机柜` 批量赋长度，以及在底部连线表中多选勾选行一键赋长度。
    - **【实现校订】**：后端 `PreviewBatchLength` / `ApplyBatchLength` 支持 5 类过滤键：`link_ids`、`region_pair`、`room_pair`、`cabinet_pair`、`space_type`，并可用 `OnlyEmpty`（仅空长度）、`FiberType`、`RoomScope` 进一步收敛；`matchPair` 支持无向双向匹配。目标长度须 > 0，传 `null` 可批量清空；前端 `BatchLengthModal` 在每次筛选变化时自动预览命中项。
+   - **【2026-12-19 修订】** 界面已移除「批量修改连线属性与线缆长度」弹窗及批量线长入口（含按区域/机房/机柜/空间批量调长）；`PreviewBatchLength` / `ApplyBatchLength` 与 `/links/batch-length*` 仅作为兼容后端接口保留。连线端口视图改为勾选行后「批量修改属性」（按 `link_ids` 直接修改用途/逻辑组/备注/标签/部件与介质，不改线缆长度），新接口 `PATCH /projects/:pid/links/batch-attributes`。详见《[连线批量属性修改与链路染色简化规划设计与审计](./连线批量属性修改与链路染色简化规划设计与审计.md)》。
 
 ### 6.5 规则五：结构化 U 位管理与同机柜 U 位冲突检测
 
@@ -496,7 +497,7 @@ CREATE TABLE project_links (
    - 分为 `[盒式/通用设备库]`、`[框式机框库]`、`[框式业务板卡库]` 三个页签，清晰区分 `系统预置样板` 标签与 `自定义` 标签。
    - 支持按接口类型字典可视化动态添加接口组、实时预览展开后的全部端口名列表，支持一键“复制已有模板改名微调”。
 3. **视图三：项目拓扑与台账主工作台**
-   - **顶部工具栏**：当前项目切换器、打开【设备中心】、导入设备 Excel、导出多 Sheet LLD、导出高清 PNG/SVG、**【批量修改线缆长度】**、**【机柜立面图预览】**、聚合/展开连线切换、安全退出。
+   - **顶部工具栏**：当前项目切换器、打开【设备中心】、导入设备 Excel、导出多 Sheet LLD、导出高清 PNG/SVG、~~**【批量修改线缆长度】**~~（2026-12-19 已移除，改为连线端口视图勾选后「批量修改属性」）、**【机柜立面图预览】**、聚合/展开连线切换、安全退出。
    - **左侧面板**：`[标准与自定义设备库]`（源自 `global.db`，盒式/服务器可直接拖入画布） + `[本项目框式设备池]`（新建框式设备 -> 配好槽位板卡解锁后拖入画布）。
    - **中央 AntV X6 画布**：区域/机房双层容器框、彩色色条 + 文字徽章节点、多线聚合徽章与特殊用途高亮边（**【实现校订】已实现可交互 SVG 缩略小地图（D6），支持拖拽平移与视口框联动**）。
    - **右侧属性面板**：当前选中设备的快捷属性编辑、端口占用进度条、U 位冲突告警、端口速率切换（如将 `S6730` 的 `QSFP28` 口在 `40G` 与 `100G` 间切换）、配板卡/放入画布/删除操作。
@@ -588,8 +589,9 @@ CREATE TABLE project_links (
 | | `POST /api/v1/projects/:pid/links` | 批量建链（2MB 限流，线长保持 NULL，端口占用校验） |
 | | `PUT /api/v1/projects/:pid/links/:id` | 编辑单条连线（端口/部件/线长/分组/用途） |
 | | `DELETE /api/v1/projects/:pid/links/:id` | 删除连线并释放两端端口占用 |
-| | `POST /api/v1/projects/:pid/links/batch-length/preview` | 按区域对/机房对/机柜对/空间分类预览命中项 |
-| | `PATCH /api/v1/projects/:pid/links/batch-length` | 执行批量修改线缆长度（可清空） |
+| | `PATCH /api/v1/projects/:pid/links/batch-attributes` | 按已勾选 `link_ids` 批量改连线属性（用途/逻辑组/备注/标签/部件与介质；不改线缆长度，无需预览令牌） |
+| | `POST /api/v1/projects/:pid/links/batch-length/preview` | 旧版按区域对/机房对/机柜对/空间分类预览命中项（兼容保留，界面不再提供） |
+| | `PATCH /api/v1/projects/:pid/links/batch-length` | 旧版执行批量修改线缆长度（兼容保留，界面不再提供） |
 | **机柜与统计** | `GET /api/v1/projects/:pid/racks` | 机柜列表（含 U 位冲突标记） |
 | | `PUT /api/v1/projects/:pid/racks/:id` | 修改机柜 U 数/排序/备注 |
 | | `PATCH /api/v1/projects/:pid/racks/batch-u` | 批量调整机柜总 U 并同步默认 U 高 |

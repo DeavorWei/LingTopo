@@ -1099,12 +1099,93 @@ func (s *LinkService) ApplyBatchLength(projectID string, filter model.BatchLengt
 	return len(matched), nil
 }
 
-// ApplyBatchLinkUpdate updates length, usage, link_group, and/or media parts across filtered links with B1 validation (C3).
+var validBatchLinkUsages = map[string]bool{
+	"normal": true, "peer-link": true, "dad": true, "stack-link": true, "mgmt": true, "console": true,
+}
+
+func normalizeBatchLinkUsage(raw string) (string, error) {
+	usage := strings.ToLower(strings.TrimSpace(raw))
+	if !validBatchLinkUsages[usage] {
+		return "", fmt.Errorf("不支持的链路用途 %q（仅支持 normal、peer-link、dad、stack-link、mgmt、console）", raw)
+	}
+	return usage, nil
+}
+
+// BatchUpdateLinkAttributes directly edits usage, group, remark, tags and/or media parts for the
+// explicitly selected links in one atomic transaction. cable_length is never part of this path.
+// Omitted fields are preserved; pointers make "present but empty" clear link_group / remark.
+// Unknown link IDs are ignored and the affected count only covers updated existing links.
+func (s *LinkService) BatchUpdateLinkAttributes(projectID string, req model.BatchUpdateLinkAttributesRequest) (int, []string, error) {
+	linkIDs := dedupNonEmptyIDs(req.LinkIDs)
+	if len(linkIDs) == 0 {
+		return 0, []string{}, fmt.Errorf("请选择要修改的连线")
+	}
+	hasUsage := req.LinkUsage != nil
+	hasGroup := req.LinkGroup != nil
+	hasRemark := req.Remark != nil
+	tagOp := strings.TrimSpace(req.TagOp)
+	hasTags := tagOp != ""
+	if !hasUsage && !hasGroup && !hasRemark && !hasTags && !req.UpdateMedia {
+		return 0, []string{}, fmt.Errorf("请至少勾选一项要批量修改的属性")
+	}
+
+	update := model.BatchLinkUpdateRequest{
+		BatchLengthFilter:  model.BatchLengthFilter{Dimension: "link_ids", LinkIDs: linkIDs},
+		UpdateUsage:        hasUsage,
+		UpdateGroup:        hasGroup,
+		UpdateRemark:       hasRemark,
+		UpdateMedia:        req.UpdateMedia,
+		TargetPartCategory: req.PartCategory,
+		TargetSrcOptic:     req.SrcOpticType,
+		TargetDstOptic:     req.DstOpticType,
+		TargetFiberType:    req.FiberType,
+		ForceOverride:      req.ForceOverride,
+		UpdateTags:         hasTags,
+		TagOp:              tagOp,
+	}
+	if hasUsage {
+		usage, err := normalizeBatchLinkUsage(*req.LinkUsage)
+		if err != nil {
+			return 0, []string{}, err
+		}
+		update.TargetUsage = usage
+	}
+	if hasGroup {
+		update.TargetGroup = strings.TrimSpace(*req.LinkGroup)
+	}
+	if hasRemark {
+		update.TargetRemark = strings.TrimSpace(*req.Remark)
+	}
+	if hasTags {
+		switch tagOp {
+		case "append", "remove":
+			clean, err := model.NormalizeLinkTags(req.Tags)
+			if err != nil {
+				return 0, []string{}, err
+			}
+			if len(clean) == 0 {
+				return 0, []string{}, fmt.Errorf("%s链路标签时至少需要提供一个有效标签", map[string]string{"append": "追加", "remove": "移除"}[tagOp])
+			}
+			update.Tags = clean
+		case "replace":
+			clean, err := model.NormalizeLinkTags(req.Tags)
+			if err != nil {
+				return 0, []string{}, err
+			}
+			update.Tags = clean
+		default:
+			return 0, []string{}, fmt.Errorf("链路标签批量操作仅支持 append、remove 或 replace")
+		}
+	}
+	return s.ApplyBatchLinkUpdate(projectID, update)
+}
+
+// ApplyBatchLinkUpdate updates length, usage, link_group, remark, and/or media parts across filtered links with B1 validation (C3).
 func (s *LinkService) ApplyBatchLinkUpdate(projectID string, req model.BatchLinkUpdateRequest) (int, []string, error) {
 	if req.UpdateLength && req.TargetLength != nil && !isFinitePositive(*req.TargetLength) {
 		return 0, nil, fmt.Errorf("目标线缆长度必须大于 0 米（若需清空长度请传空值）")
 	}
-	if !req.UpdateLength && !req.UpdateUsage && !req.UpdateGroup && !req.UpdateMedia && !req.UpdateTags {
+	if !req.UpdateLength && !req.UpdateUsage && !req.UpdateGroup && !req.UpdateRemark && !req.UpdateMedia && !req.UpdateTags {
 		return 0, nil, fmt.Errorf("请至少勾选一项要批量修改的属性")
 	}
 	if req.UpdateTags {
@@ -1174,6 +1255,9 @@ func (s *LinkService) ApplyBatchLinkUpdate(projectID string, req model.BatchLink
 		}
 		partCat, srcOpt, dstOpt, fiber := l.PartCategory, l.SrcOpticType, l.DstOpticType, l.FiberType
 		remark := l.Remark
+		if req.UpdateRemark {
+			remark = strings.TrimSpace(req.TargetRemark)
+		}
 		tags := l.Tags
 		if req.UpdateTags {
 			tags, err = model.ApplyLinkTagOperation(l.Tags, req.TagOp, req.Tags)
@@ -1266,8 +1350,8 @@ func (s *LinkService) ApplyBatchLinkUpdate(projectID string, req model.BatchLink
 	if warnings == nil {
 		warnings = []string{}
 	}
-	logger.Info("link_svc", "Batch updated links proj=%s count=%d media=%v usage=%v group=%v tags=%v",
-		projectID, len(matched), req.UpdateMedia, req.UpdateUsage, req.UpdateGroup, req.UpdateTags)
+	logger.Info("link_svc", "Batch updated links proj=%s count=%d media=%v usage=%v group=%v remark=%v tags=%v",
+		projectID, len(matched), req.UpdateMedia, req.UpdateUsage, req.UpdateGroup, req.UpdateRemark, req.UpdateTags)
 	return len(matched), warnings, nil
 }
 

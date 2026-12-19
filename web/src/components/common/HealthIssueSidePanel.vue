@@ -148,8 +148,8 @@ function resolveFixButtonLabel(issue: HealthCheckIssue): string {
       return '项目设置'
     case 'place_canvas':
       return '定位入图'
-    case 'batch_length':
-      return '批量填线长'
+    case 'filter_missing_length':
+      return '查看缺线长'
     case 'edit_link':
       return issue.object_type === 'device' ? '核对端口/连线' : '编辑连线'
     default:

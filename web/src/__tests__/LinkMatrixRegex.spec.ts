@@ -12,6 +12,7 @@ import type { ProjectDevice, ProjectInterfaceRow, ProjectInterfacesPage, Project
 const mocks = vi.hoisted(() => ({
   filterMatches: vi.fn(), listProjectInterfaces: vi.fn(), exportTableXLSX: vi.fn(),
   previewBatchDeleteLinks: vi.fn(), batchDeleteLinks: vi.fn(),
+  batchUpdateLinkAttributes: vi.fn(),
   success: vi.fn(), warning: vi.fn(), error: vi.fn(), dialog: vi.fn()
 }))
 vi.mock('@/api/client', () => ({ api: mocks, CLIENT_ID: 'matrix-regex-test' }))
@@ -231,12 +232,12 @@ describe('LinkMatrix regex integration for local link and OOB tables', () => {
     expect(wrapper.findAllComponents(NButton).find(button => button.text().includes('导出 .xlsx'))?.props('disabled')).toBe(true)
     state.selectedLinkIds = ['la']
     state.selectAllFilteredLinks()
-    state.editSelectedLinks()
+    state.openLinkBatchAttrModal()
     await state.confirmBatchDeleteLinks()
     await state.exportCurrentTabXLSX()
     expect(mocks.exportTableXLSX).not.toHaveBeenCalled()
     expect(mocks.previewBatchDeleteLinks).not.toHaveBeenCalled()
-    expect(wrapper.emitted('batch-length-selected')).toBeUndefined()
+    expect(state.linkBatchAttrVisible).toBe(false)
     expect(state.linkColumns[0].disabled()).toBe(true)
     pending.reject(invalidRegex())
     await flushPromises()
@@ -255,6 +256,30 @@ describe('LinkMatrix regex integration for local link and OOB tables', () => {
     expect(state.linkQueryError).toBe('')
     await state.exportCurrentTabXLSX()
     expect(mocks.exportTableXLSX).toHaveBeenCalledTimes(1)
+  })
+
+  it('opens the batch attribute modal only for the current selection when the link query is ready', async () => {
+    const { state } = open()
+    state.openLinkBatchAttrModal()
+    expect(state.linkBatchAttrVisible).toBe(false)
+    state.selectedLinkIds = ['la', 'lb']
+    state.openLinkBatchAttrModal()
+    expect(state.linkBatchAttrVisible).toBe(true)
+    expect(state.linkBatchAttrIds).toEqual(['la', 'lb'])
+    state.selectedLinkIds = ['la']
+    state.openLinkBatchAttrModal()
+    expect(state.linkBatchAttrIds).toEqual(['la'])
+  })
+
+  it('applies an onlyMissingLength intent as a filter without opening the batch attribute modal', async () => {
+    const { state, store } = open()
+    vi.spyOn(store, 'consumeViewIntent').mockReturnValueOnce({ linkSubTab: 'links', onlyMissingLength: true })
+    store.activeView = 'links'; store.pendingIntent = { linkSubTab: 'links', onlyMissingLength: true }
+    state.applyIntentNow()
+    expect(state.activeSubTab).toBe('links')
+    expect(state.linkFilters.onlyMissingLength).toBe(true)
+    expect(state.linkBatchAttrVisible).toBe(false)
+    await nextTick()
   })
 
   it('keeps all tab inputs/modes separate, cancels hidden requests and matches OOB device IDs', async () => {

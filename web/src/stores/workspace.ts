@@ -49,7 +49,6 @@ export interface WorkspaceViewIntent {
   onlyMediaWarning?: boolean
   openEditLinkId?: string
   openBatchLinkModal?: boolean
-  openBatchLengthModal?: boolean
   rackRoom?: string
   highlightCabinetId?: string
   settingsTab?: 'meta' | 'space' | 'catalog' | 'rules' | 'health'

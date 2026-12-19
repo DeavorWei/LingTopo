@@ -153,7 +153,6 @@
           @create-mgmt-link="(did: string) => openCreateLinkModal(did, '')"
           @create-link-from-port="({ deviceId, interfaceId }) => openCreateLinkModal(deviceId, '', interfaceId, '')"
           @edit-link="openEditLinkModal"
-          @batch-length-selected="openBatchLength"
           @restore-topology="topoRestoreVisible = true"
         />
 
@@ -387,12 +386,6 @@
       :initial-dst-interface-id="linkDstIfId"
       :edit-link="editingLink"
     />
-    <BatchLengthModal
-      v-if="openedModals.batchLength || batchLengthVisible"
-      v-model="batchLengthVisible"
-      :preselected-ids="batchSelectedIds"
-      @applied="onBatchLinksApplied"
-    />
     <TopologyRestoreModal
       v-if="openedModals.topoRestore || topoRestoreVisible"
       v-model="topoRestoreVisible"
@@ -481,7 +474,6 @@ import HealthIssueSidePanel from '@/components/common/HealthIssueSidePanel.vue'
 import GlobalCommandPalette from '@/components/common/GlobalCommandPalette.vue'
 import ProjectSettingsModal from '@/components/ProjectSettingsModal.vue'
 import LinkCreatorModal from '@/components/LinkCreatorModal.vue'
-import BatchLengthModal from '@/components/BatchLengthModal.vue'
 import TopologyRestoreModal from '@/components/TopologyRestoreModal.vue'
 import BackupRecycleModal from '@/components/BackupRecycleModal.vue'
 import BatchCreateDevicesModal from '@/components/BatchCreateDevicesModal.vue'
@@ -535,7 +527,6 @@ const openedModals = reactive({
   cmdPalette: false,
   projectSettings: false,
   linkModal: false,
-  batchLength: false,
   topoRestore: false,
   backupModal: false,
   batchCreate: false,
@@ -1128,8 +1119,6 @@ function openEditLinkModal(lnk: ProjectLink) {
   linkModalVisible.value = true
 }
 
-const batchLengthVisible = ref(false)
-const batchSelectedIds = ref<string[]>([])
 const topoRestoreVisible = ref(false)
 
 watch(
@@ -1138,7 +1127,6 @@ watch(
     cmdPaletteVisible,
     projectSettingsVisible,
     linkModalVisible,
-    batchLengthVisible,
     topoRestoreVisible,
     backupModalVisible,
     batchCreateVisible,
@@ -1151,7 +1139,6 @@ watch(
     cmdPalette,
     projectSettings,
     linkModal,
-    batchLength,
     topoRestore,
     backupModal,
     batchCreate,
@@ -1163,7 +1150,6 @@ watch(
     if (cmdPalette) openedModals.cmdPalette = true
     if (projectSettings) openedModals.projectSettings = true
     if (linkModal) openedModals.linkModal = true
-    if (batchLength) openedModals.batchLength = true
     if (topoRestore) openedModals.topoRestore = true
     if (backupModal) openedModals.backupModal = true
     if (batchCreate) openedModals.batchCreate = true
@@ -1173,15 +1159,6 @@ watch(
   },
   { flush: 'sync' }
 )
-
-function openBatchLength(ids: string[]) {
-  batchSelectedIds.value = ids
-  batchLengthVisible.value = true
-}
-
-function onBatchLinksApplied() {
-  batchSelectedIds.value = []
-}
 
 function onTopologyRestored() {
   setTimeout(() => topoStudioRef.value?.fitView(), 120)
@@ -1312,12 +1289,11 @@ async function dispatchHealthFix(issue: HealthCheckIssue, list: HealthCheckIssue
       }
       break
     }
-    case 'batch_length':
+    case 'filter_missing_length':
       store.closeHealthPanel()
       await store.navigateToView('links', {
         linkSubTab: 'links',
-        onlyMissingLength: true,
-        openBatchLengthModal: true
+        onlyMissingLength: true
       })
       break
     case 'edit_link': {

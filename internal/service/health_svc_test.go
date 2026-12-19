@@ -68,6 +68,19 @@ func TestEvaluateHealthCheck_RulesAndDisableToggle(t *testing.T) {
 			t.Errorf("expected health rule %s to trigger, issues=%+v", want, summary.Issues)
 		}
 	}
+	r05Checked := false
+	for _, iss := range summary.Issues {
+		if iss.RuleID != "R-05" {
+			continue
+		}
+		r05Checked = true
+		if iss.FixAction != "filter_missing_length" || iss.FixLabel != "查看缺线长" {
+			t.Fatalf("R-05 must navigate to the missing-length link filter, got %+v", iss)
+		}
+	}
+	if !r05Checked {
+		t.Fatal("expected an R-05 issue to verify its fix action")
+	}
 	if summary.Passed || summary.ErrorCount == 0 {
 		t.Fatalf("expected health check not passed when errors exist")
 	}

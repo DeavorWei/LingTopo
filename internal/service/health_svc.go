@@ -300,7 +300,7 @@ func EvaluateHealthCheck(
 				RuleID: "R-05", RuleName: "线缆长度未填", Severity: "warning",
 				ObjectType: "link", ObjectID: l.ID, ObjectName: linkLabel,
 				Message:   fmt.Sprintf("连线 [%s] 未填写线缆长度", linkLabel),
-				FixAction: "batch_length", FixLabel: "批量改长度",
+				FixAction: "filter_missing_length", FixLabel: "查看缺线长",
 			})
 		}
 

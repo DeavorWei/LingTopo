@@ -1287,6 +1287,22 @@ func NewRouter(deps *ServerDeps) *gin.Engine {
 				okResp(c, res)
 			})
 
+			proj.PATCH("/links/batch-attributes", func(c *gin.Context) {
+				var req model.BatchUpdateLinkAttributesRequest
+				if err := c.ShouldBindJSON(&req); err != nil {
+					errResp(c, http.StatusBadRequest, err)
+					return
+				}
+				pid := c.Param("pid")
+				count, warnings, err := deps.LinkSvc.BatchUpdateLinkAttributes(pid, req)
+				if err != nil {
+					errResp(c, http.StatusBadRequest, err)
+					return
+				}
+				deps.WSHub.BroadcastProjectUpdate(pid, c.GetHeader("X-Client-ID"), "batch_link_attributes_updated", "links", "bom", "health")
+				okResp(c, gin.H{"affected_count": count, "media_warnings": warnings})
+			})
+
 			proj.POST("/links/batch-length/preview", func(c *gin.Context) {
 				var filter model.BatchLengthFilter
 				if err := c.ShouldBindJSON(&filter); err != nil {

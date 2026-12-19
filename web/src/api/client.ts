@@ -3,8 +3,6 @@ import { feLogger } from '@/utils/fe_logger'
 import { requireAuthentication, sessionWriteHeaders, setAuthSession, type AuthStatus } from './auth_session'
 import type {
   BackupItem,
-  BatchLengthFilter,
-  BatchLinkPreviewResult,
   BOMSummaryResponse,
   DeliveryPackageOptions,
   DeviceInterface,
@@ -408,14 +406,8 @@ export const api = {
     http.post<any, import('@/types/models').BatchDeleteLinksResult>(`/projects/${pid}/links/batch-delete`, {
       link_ids: linkIds
     }),
-  previewBatchLength: (pid: string, filter: BatchLengthFilter) =>
-    http.post<any, BatchLinkPreviewResult>(`/projects/${pid}/links/batch-length/preview`, filter),
-  applyBatchLength: (pid: string, filter: BatchLengthFilter) =>
-    http.patch<any, { affected_count: number }>(`/projects/${pid}/links/batch-length`, filter),
-  previewBatchLinkUpdate: (pid: string, filter: BatchLengthFilter) =>
-    http.post<any, BatchLinkPreviewResult>(`/projects/${pid}/links/batch-update/preview`, filter),
-  applyBatchLinkUpdate: (pid: string, payload: import('@/types/models').BatchLinkUpdateRequest) =>
-    http.patch<any, { affected_count: number; media_warnings: string[] }>(`/projects/${pid}/links/batch-update`, payload),
+  batchUpdateLinkAttributes: (pid: string, payload: import('@/types/models').BatchUpdateLinkAttributesRequest) =>
+    http.patch<any, import('@/types/models').BatchUpdateLinkAttributesResult>(`/projects/${pid}/links/batch-attributes`, payload),
 
   // Racks & BOM
   listRacks: (pid: string) => http.get<any, ProjectCabinet[]>(`/projects/${pid}/racks`),

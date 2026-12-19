@@ -78,38 +78,19 @@ describe('project tag management ownership', () => {
     expect(state(wrapper).busy).toBe(false)
   })
 
-  it('changes only tag_colors while preserving other colors and global settings', async () => {
+  it('no longer exposes tag color editing in project tag management', async () => {
     const store = setupProject()
-    store.projectSettings.tag_colors = { lan: '#123456', WAN: '#654321' }
-    store.projectSettings.default_room = 'A机房'
-    const reload = vi.spyOn(store, 'reloadByScopes').mockResolvedValue()
-    vi.mocked(api.updateProjectSettings).mockResolvedValue(store.projectSettings)
+    store.projectSettings.tag_colors = { LAN: '#123456' }
     const wrapper = keep(shallowMount(ProjectTagManager, { props: { show: true } }))
-    state(wrapper).colors.LAN = '#abcdef'
-    await state(wrapper).saveColor('LAN')
-    expect(api.updateProjectSettings).toHaveBeenLastCalledWith('pA', { tag_colors: { LAN: '#abcdef', WAN: '#654321' } })
-    expect(store.projectSettings.default_room).toBe('A机房')
-    expect(reload).toHaveBeenCalledWith('pA', ['project', 'devices', 'canvas'])
-    await state(wrapper).saveColor('LAN', true)
-    expect(api.updateProjectSettings).toHaveBeenLastCalledWith('pA', { tag_colors: { WAN: '#654321' } })
-  })
-
-  it('saves and clears the first color for a legal __proto__ tag as an own data property', async () => {
-    const store = setupProject()
-    store.devices = [device(['__proto__'])]
-    store.projectSettings.tag_colors = { WAN: '#654321' }
-    vi.spyOn(store, 'reloadByScopes').mockResolvedValue()
-    vi.mocked(api.updateProjectSettings).mockResolvedValue(store.projectSettings)
-    const wrapper = keep(shallowMount(ProjectTagManager, { props: { show: true } }))
-    state(wrapper).colors.__proto__ = '#abcdef'
-    await state(wrapper).saveColor('__proto__')
-    const [projectId, payload] = vi.mocked(api.updateProjectSettings).mock.lastCall!
-    expect(projectId).toBe('pA')
-    expect(Object.prototype.hasOwnProperty.call(payload.tag_colors, '__proto__')).toBe(true)
-    expect(payload.tag_colors?.__proto__).toBe('#abcdef')
-    expect(JSON.parse(JSON.stringify(payload))).toEqual({ tag_colors: Object.fromEntries([['WAN', '#654321'], ['__proto__', '#abcdef']]) })
-    await state(wrapper).saveColor('__proto__', true)
-    expect(api.updateProjectSettings).toHaveBeenLastCalledWith('pA', { tag_colors: { WAN: '#654321' } })
+    expect(wrapper.find('.tag-manager-color').exists()).toBe(false)
+    expect(wrapper.html()).not.toContain('color-picker')
+    expect(wrapper.text()).not.toContain('保存配色')
+    expect(wrapper.text()).not.toContain('默认色')
+    const vm = state(wrapper)
+    expect(vm.colors).toBeUndefined()
+    expect(vm.saveColor).toBeUndefined()
+    expect(store.projectSettings.tag_colors).toEqual({ LAN: '#123456' })
+    expect(api.updateProjectSettings).not.toHaveBeenCalled()
   })
 
   it('rejects stale errors after closing and supports captured-project removal', async () => {

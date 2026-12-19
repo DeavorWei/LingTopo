@@ -2,14 +2,12 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { mount, flushPromises } from '@vue/test-utils'
 import { createPinia, setActivePinia } from 'pinia'
 import CanvasAnnotationModal from '@/components/CanvasAnnotationModal.vue'
-import BatchLengthModal from '@/components/BatchLengthModal.vue'
 import LinkCreatorModal from '@/components/LinkCreatorModal.vue'
 import { useWorkspaceStore } from '@/stores/workspace'
 import type { CanvasAnnotation } from '@/types/models'
 
 const mocks = vi.hoisted(() => ({
   updateAnnotation: vi.fn(), createAnnotation: vi.fn(), deleteAnnotation: vi.fn(),
-  previewBatchLinkUpdate: vi.fn(), applyBatchLinkUpdate: vi.fn(),
   listDeviceInterfaces: vi.fn(), createLinks: vi.fn(), updateLink: vi.fn(),
   success: vi.fn(), warning: vi.fn(), error: vi.fn(), dialog: vi.fn()
 }))
@@ -35,7 +33,7 @@ function deferred<T = any>() {
   return { promise, resolve, reject }
 }
 
-describe('canvas modal project ownership and preview contracts', () => {
+describe('canvas modal project ownership and concurrency contracts', () => {
   const mounted: ReturnType<typeof mount>[] = []
   beforeEach(() => {
     setActivePinia(createPinia())
@@ -48,8 +46,6 @@ describe('canvas modal project ownership and preview contracts', () => {
     vi.spyOn(store, 'reloadByScopes').mockResolvedValue()
     mocks.listDeviceInterfaces.mockImplementation(async (_pid: string, deviceId: string) => [port(deviceId + '-1'), port(deviceId + '-2')])
     mocks.createLinks.mockResolvedValue({ created: 1 })
-    mocks.previewBatchLinkUpdate.mockResolvedValue({ links: [{ id: 'link' }], count: 1, preview_token: 'token-A' })
-    mocks.applyBatchLinkUpdate.mockResolvedValue({ affected_count: 1 })
   })
   afterEach(() => { mounted.splice(0).forEach((wrapper) => wrapper.unmount()) })
 
@@ -58,12 +54,6 @@ describe('canvas modal project ownership and preview contracts', () => {
     mounted.push(wrapper)
     return { wrapper, state: (wrapper.vm as any).$.setupState, store: useWorkspaceStore() }
   }
-  function batchModal() {
-    const wrapper = mount(BatchLengthModal, { props: { modelValue: true, preselectedIds: ['link'] } })
-    mounted.push(wrapper)
-    return { wrapper, state: (wrapper.vm as any).$.setupState, store: useWorkspaceStore() }
-  }
-
   function linkModal() {
     const store = useWorkspaceStore()
     store.devices = [{ id: 'src', hostname: 'source', model: 'switch' }, { id: 'dst', hostname: 'destination', model: 'switch' }] as any
@@ -215,53 +205,4 @@ describe('canvas modal project ownership and preview contracts', () => {
     expect(mocks.updateAnnotation).not.toHaveBeenCalled()
   })
 
-  it('sends the preview token and discards it on HTTP 409 until an explicit new preview', async () => {
-    const { state } = batchModal()
-    await flushPromises()
-    mocks.applyBatchLinkUpdate.mockRejectedValueOnce({ status: 409, message: 'changed' })
-    await state.applyBatchChanges(false)
-    expect(mocks.applyBatchLinkUpdate.mock.calls[0]).toEqual(['A', expect.objectContaining({ preview_token: 'token-A', link_ids: ['link'] })])
-    expect(state.previewToken).toBe('')
-    expect(state.previewLinks).toEqual([])
-    expect(state.previewStale).toBe(true)
-    await state.applyBatchChanges(false)
-    expect(mocks.applyBatchLinkUpdate).toHaveBeenCalledOnce()
-    mocks.previewBatchLinkUpdate.mockResolvedValueOnce({ links: [{ id: 'link' }], count: 1, preview_token: 'token-new' })
-    await state.runPreview()
-    await state.applyBatchChanges(false)
-    expect(mocks.applyBatchLinkUpdate.mock.calls[1][1].preview_token).toBe('token-new')
-  })
-
-  it('rejects an out-of-order preview and invalidates a changed filter immediately', async () => {
-    const first = deferred()
-    mocks.previewBatchLinkUpdate.mockReturnValueOnce(first.promise)
-    const { state } = batchModal()
-    state.filter.only_empty = true
-    mocks.previewBatchLinkUpdate.mockResolvedValueOnce({ links: [{ id: 'new' }], count: 1, preview_token: 'new' })
-    await state.runPreview()
-    first.resolve({ links: [{ id: 'old' }], count: 1, preview_token: 'old' })
-    await flushPromises()
-    expect(state.previewToken).toBe('new')
-    expect(state.previewLinks[0].id).toBe('new')
-    state.filter.fiber_type = 'changed'
-    expect(state.previewToken).toBe('')
-    await state.applyBatchChanges(false)
-    expect(mocks.applyBatchLinkUpdate).not.toHaveBeenCalled()
-  })
-
-  it('keeps a successful A apply response from refreshing or notifying B', async () => {
-    const { state, store } = batchModal()
-    await flushPromises()
-    const request = deferred()
-    mocks.applyBatchLinkUpdate.mockReturnValueOnce(request.promise)
-    const applying = state.applyBatchChanges(false)
-    store.loadingProject = true
-    store.currentProject = { id: 'B', name: 'B', db_filename: 'B.ltopo' } as any
-    store.loadingProject = false
-    request.resolve({ affected_count: 1 })
-    await applying
-    expect(store.reloadProjectAll).not.toHaveBeenCalled()
-    expect(mocks.success).not.toHaveBeenCalled()
-    expect(state.batchSession).toBeNull()
-  })
 })

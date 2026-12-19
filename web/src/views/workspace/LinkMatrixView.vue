@@ -42,9 +42,6 @@
           <template #icon><Plus :size="14" /></template>
           新增连线
         </n-button>
-        <n-button size="small" secondary :disabled="linkQueryBlocked" @click="editSelectedLinks">
-          批量改连线
-        </n-button>
         <n-button size="small" secondary @click="$emit('restore-topology')">
           <template #icon><Network :size="14" /></template>
           连线表还原
@@ -86,9 +83,10 @@
           size="tiny"
           secondary
           type="primary"
-          :disabled="linkQueryBlocked" @click="editSelectedLinks"
+          :disabled="linkQueryBlocked"
+          @click="openLinkBatchAttrModal"
         >
-          批量改连线 / 线长
+          批量修改属性
         </n-button>
         <n-button
           size="tiny"
@@ -368,6 +366,7 @@
       </template>
     </div>
     <LinkColorRulesModal v-model:show="linkColorRulesVisible" />
+    <LinkBatchAttrModal v-model="linkBatchAttrVisible" :link-ids="linkBatchAttrIds" />
   </div>
 </template>
 
@@ -397,6 +396,7 @@ import DeviceTagFilter from '@/components/common/DeviceTagFilter.vue'
 import DeviceTagBadges from '@/components/common/DeviceTagBadges.vue'
 import RegexFilterButton from '@/components/common/RegexFilterButton.vue'
 import KeywordFieldSelect from '@/components/common/KeywordFieldSelect.vue'
+import LinkBatchAttrModal from '@/components/LinkBatchAttrModal.vue'
 const LinkColorRulesModal = defineAsyncComponent(() => import('@/components/LinkColorRulesModal.vue'))
 const linkColorRulesVisible = ref(false)
 import { keywordPlaceholder, matchesKeywordText, type LinkKeywordField, type PortKeywordField, type OOBKeywordField } from '@/utils/keyword_fields'
@@ -416,7 +416,6 @@ const emit = defineEmits<{
   (e: 'create-mgmt-link', devId: string): void
   (e: 'create-link-from-port', payload: { deviceId: string; interfaceId: string }): void
   (e: 'edit-link', link: ProjectLink): void
-  (e: 'batch-length-selected', ids: string[]): void
   (e: 'restore-topology'): void
 }>()
 
@@ -457,6 +456,8 @@ const linkTagScopeOptions = [
 
 // ===================== Subview 1: Links Ledger =====================
 const selectedLinkIds = ref<string[]>([])
+const linkBatchAttrVisible = ref(false)
+const linkBatchAttrIds = ref<string[]>([])
 const batchDeletingLinks = ref(false)
 const linkFilters = reactive<{
   keyword: string
@@ -822,9 +823,10 @@ async function softDeleteSingleLink(linkID: string) {
   }
 }
 
-function editSelectedLinks() {
-  if (linkQueryBlocked.value) return
-  emit('batch-length-selected', [...selectedLinkIds.value])
+function openLinkBatchAttrModal() {
+  if (linkQueryBlocked.value || selectedLinkIds.value.length === 0) return
+  linkBatchAttrIds.value = [...selectedLinkIds.value]
+  linkBatchAttrVisible.value = true
 }
 
 function selectAllFilteredLinks() {
@@ -1632,12 +1634,6 @@ function applyIntentNow() {
   if (intent.openEditLinkId) {
     const lnk = store.links.find((l) => l.id === intent.openEditLinkId)
     if (lnk) emit('edit-link', lnk)
-  }
-  if (intent.openBatchLengthModal && !linkQueryBlocked.value) {
-    const targetIds = intent.onlyMissingLength
-      ? store.links.filter((l) => l.cable_length === null).map((l) => l.id)
-      : [...selectedLinkIds.value]
-    emit('batch-length-selected', targetIds)
   }
   if (intent.openBatchLinkModal) {
     emit('create-link')

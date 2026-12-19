@@ -677,7 +677,10 @@ func (s *ProjectService) readProjectSettingsDB(pdb projectSettingsReader) (*mode
 		if err := decodeProjectSettingsJSON("settings_link_color_rules_json", raw, &parsed, '{'); err != nil {
 			return nil, err
 		}
-		normalized, err := model.NormalizeLinkColorRulesConfig(parsed)
+		// Stored legacy configs may still carry removed condition types; drop only
+		// the now-invalid rules so the project keeps loading with the valid ones.
+		sanitized := model.SanitizeLegacyLinkColorRulesConfig(parsed)
+		normalized, err := model.NormalizeLinkColorRulesConfig(sanitized)
 		if err != nil {
 			return nil, fmt.Errorf("settings_link_color_rules_json 无效: %w", err)
 		}

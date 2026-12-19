@@ -504,31 +504,31 @@ describe('TopologyCanvas advanced integration with real X6', () => {
 describe('TopologyCanvas link color export integration', () => {
   it('injects the bound link legend into exported SVG and expands only the export viewBox', async () => {
     const links = roomLinks()
-    links[0].link_usage = 'mgmt'
+    links[0].tags = ['核心']
     const fixture = await setup(undefined, links)
     const { graph, canvas, state, store, wrapper } = fixture
     store.projectSettings = {
       ...store.projectSettings,
       link_color_rules: {
         schema_version: 1, legend: { only_matched: true },
-        rules: [{ id: 'mgmt', name: 'mgmt', enabled: true, color: '#16a34a', legend_label: 'MGMT', conditions: [{ type: 'link_usage', values: ['mgmt'] }] }]
+        rules: [{ id: 'core', name: '核心', enabled: true, color: '#16a34a', legend_label: '核心', conditions: [{ type: 'link_tag', mode: 'any', tags: ['核心'] }] }]
       } as any
     }
     await flushPromises()
     state.flushPendingGraphBuild?.()
     await flushPromises()
     expect(physicalEdge(graph, 'internal').attr('line/stroke')).toBe('#16a34a')
-    expect(wrapper.find('[data-testid="link-legend"]').text()).toContain('MGMT')
+    expect(wrapper.find('[data-testid="link-legend"]').text()).toContain('核心')
     const base = state.canvasContentViewBox()
     const liveTransform = graph.view.viewport.getAttribute('transform')
     const svg = await (canvas.vm as any).exportSVGString()
     expect(svg).toContain('data-lt-link-legend="1"')
-    expect(svg).toContain('MGMT')
+    expect(svg).toContain('核心')
     const doc = new DOMParser().parseFromString(svg, 'image/svg+xml')
     expect(doc.querySelector('parsererror')).toBeNull()
     expect(doc.querySelectorAll('[data-lt-link-legend="1"]').length).toBe(1)
     const legend = doc.querySelector('[data-lt-link-legend="1"]')!
-    expect(legend.textContent).toContain('MGMT')
+    expect(legend.textContent).toContain('核心')
     expect(legend.textContent).toContain('链路图例')
     const vb = (doc.documentElement.getAttribute('viewBox') || '').split(/\s+/).map(Number)
     expect(vb).toHaveLength(4)
@@ -536,5 +536,121 @@ describe('TopologyCanvas link color export integration', () => {
     expect(vb[3]).toBeCloseTo(base.height, 5)
     // The live viewport is untouched by export-time legend injection.
     expect(graph.view.viewport.getAttribute('transform')).toBe(liveTransform)
+  })
+})
+
+describe('TopologyCanvas link tag canvas filter', () => {
+  function taggedRoomLinks() {
+    const links = roomLinks()
+    links[0].tags = ['核心']          // internal
+    links[1].tags = ['核心', '骨干']   // cross-1
+    links[2].tags = ['备份']          // cross-2
+    links[3].tags = []                // cross-3
+    return links
+  }
+
+  it('hides only links that miss the link-tag filter and restores them when rules are bypassed', async () => {
+    const fixture = await setup(undefined, taggedRoomLinks(), { filter: { enabled: true, linkTags: ['核心'] } })
+    const { graph, state } = fixture
+    const visibleLinkIds = () => graph.getEdges().filter((edge) => edge.isVisible())
+      .flatMap((edge) => [...(edge.getData().linkIds || [])]).sort()
+    expect(visibleLinkIds()).toEqual(['cross-1', 'internal'])
+    for (const id of ['a1', 'a2', 'b1', 'b2']) expect(deviceNode(graph, id).isVisible()).toBe(true)
+    expect(state.visibleCanvasLinkCount).toBe(2)
+    expect(state.totalCanvasLinkCount).toBe(4)
+
+    state.prefs.filter.linkTagMode = 'all'
+    state.prefs.filter.linkTags = ['核心', '骨干']
+    await flushPromises()
+    state.flushPendingGraphBuild?.()
+    await flushPromises()
+    expect(visibleLinkIds()).toEqual(['cross-1'])
+
+    state.prefs.filter.linkTagMode = 'exclude'
+    state.prefs.filter.linkTags = ['核心']
+    await flushPromises()
+    state.flushPendingGraphBuild?.()
+    await flushPromises()
+    expect(visibleLinkIds()).toEqual(['cross-2', 'cross-3'])
+
+    // The master filter switch bypasses link-tag rules without dropping the stored selection.
+    state.prefs.filter.enabled = false
+    await flushPromises()
+    state.flushPendingGraphBuild?.()
+    await flushPromises()
+    expect(visibleLinkIds()).toEqual(['cross-1', 'cross-2', 'cross-3', 'internal'])
+    expect(state.prefs.filter.linkTags).toEqual(['核心'])
+
+    state.prefs.filter.enabled = true
+    state.prefs.filter.linkTags = []
+    await flushPromises()
+    state.flushPendingGraphBuild?.()
+    await flushPromises()
+    expect(visibleLinkIds()).toEqual(['cross-1', 'cross-2', 'cross-3', 'internal'])
+    expectNoPhysicalWrites()
+  })
+
+  it('limits the link color legend to the links that pass the link-tag filter', async () => {
+    const fixture = await setup(undefined, taggedRoomLinks(), { filter: { enabled: true, linkTags: ['核心'] } })
+    const { store, state, wrapper } = fixture
+    store.projectSettings = {
+      ...store.projectSettings,
+      link_color_rules: {
+        schema_version: 1, legend: { only_matched: true },
+        rules: [
+          { id: 'core', name: '核心', enabled: true, color: '#16a34a', legend_label: '核心链路', conditions: [{ type: 'link_tag', mode: 'any', tags: ['核心'] }] },
+          { id: 'backup', name: '备份', enabled: true, color: '#f59e0b', legend_label: '备份链路', conditions: [{ type: 'link_tag', mode: 'any', tags: ['备份'] }] }
+        ]
+      } as any
+    }
+    await flushPromises()
+    state.flushPendingGraphBuild?.()
+    await flushPromises()
+    expect(wrapper.find('[data-testid="link-legend"]').text()).toContain('核心链路')
+    expect(wrapper.find('[data-testid="link-legend"]').text()).not.toContain('备份链路')
+    state.prefs.filter.linkTags = []
+    await flushPromises()
+    state.flushPendingGraphBuild?.()
+    await flushPromises()
+    expect(wrapper.find('[data-testid="link-legend"]').text()).toContain('备份链路')
+  })
+  it('shows the link-tag filter in the filter panel instead of the removed usage highlight', async () => {
+    const fixture = await setup(undefined, taggedRoomLinks())
+    const { wrapper, state } = fixture
+    const filterButton = wrapper.findAll('.canvas-hud-top button').find((button) => button.text().includes('筛选'))
+    expect(filterButton).toBeTruthy()
+    await filterButton!.trigger('click')
+    await flushPromises()
+    const panelText = document.body.textContent || ''
+    expect(panelText).toContain('链路标签筛选')
+    expect(panelText).toContain('只筛连线，不隐藏设备')
+    expect(panelText).toContain('当前显示 4 / 4 条链路')
+    expect(panelText).not.toContain('仅高亮链路')
+    expect((state as any).usageFilter).toBeUndefined()
+    expect(state.canvasLinkTagFilterOptions[0]).toMatchObject({ value: '__untagged__', count: 1 })
+    const optionValues = state.canvasLinkTagFilterOptions.map((option: any) => option.value)
+    expect(optionValues).toHaveLength(4)
+    expect(optionValues).toEqual(expect.arrayContaining(['__untagged__', '备份', '核心', '骨干']))
+  })
+  it('keeps aggregate bundles and collapsed projections limited to the filtered link subset', async () => {
+    const links = [makeLink('x1', 'a1', 'b1'), makeLink('x2', 'a1', 'b1'), makeLink('x3', 'a2', 'b1')]
+    links[0].tags = ['核心']
+    links[1].tags = ['备份']
+    links[2].tags = ['核心']
+    const fixture = await setup(undefined, links, { aggregateLinksMode: true, filter: { enabled: true, linkTags: ['核心'] } })
+    const { graph, state } = fixture
+    expect(graph.getEdges().filter((edge) => edge.isVisible()).map((edge) => [...edge.getData().linkIds].sort()).sort())
+      .toEqual([['x1'], ['x3']])
+
+    await collapse(fixture, 'a1')
+    expect(visualEdges(graph).map((edge) => [...edge.getData().linkIds].sort()))
+      .toEqual([['x1', 'x3']])
+
+    state.prefs.filter.linkTags = []
+    await flushPromises()
+    state.flushPendingGraphBuild?.()
+    await flushPromises()
+    expect(visualEdges(graph).map((edge) => [...edge.getData().linkIds].sort()))
+      .toEqual([['x1', 'x2', 'x3']])
   })
 })

@@ -606,7 +606,7 @@ type HealthCheckIssue struct {
 	ObjectID   string `json:"object_id"`
 	ObjectName string `json:"object_name"`
 	Message    string `json:"message"`
-	FixAction  string `json:"fix_action"` // open_racks | config_chassis | edit_device | batch_length | edit_link | place_canvas | project_settings | manual
+	FixAction  string `json:"fix_action"` // open_racks | config_chassis | edit_device | filter_missing_length | edit_link | place_canvas | project_settings | manual
 	FixLabel   string `json:"fix_label"`
 }
 
@@ -875,6 +875,8 @@ type BatchLinkUpdateRequest struct {
 	TargetUsage        string   `json:"target_usage"`
 	UpdateGroup        bool     `json:"update_group"`
 	TargetGroup        string   `json:"target_group"`
+	UpdateRemark       bool     `json:"update_remark"`
+	TargetRemark       string   `json:"target_remark"`
 	UpdateMedia        bool     `json:"update_media"`
 	TargetPartCategory string   `json:"target_part_category"`
 	TargetSrcOptic     string   `json:"target_src_optic"`
@@ -884,6 +886,25 @@ type BatchLinkUpdateRequest struct {
 	UpdateTags         bool     `json:"update_tags"`
 	TagOp              string   `json:"tag_op"`
 	Tags               []string `json:"tags"`
+}
+
+// BatchUpdateLinkAttributesRequest applies direct attribute edits to explicitly selected links
+// (mirrors device batch attribute editing). Pointer fields distinguish "absent = keep" from
+// "present = set", so empty link_group / remark clear the stored value. cable_length is never
+// part of this contract.
+type BatchUpdateLinkAttributesRequest struct {
+	LinkIDs       []string `json:"link_ids"`
+	LinkUsage     *string  `json:"link_usage"`
+	LinkGroup     *string  `json:"link_group"`
+	Remark        *string  `json:"remark"`
+	TagOp         string   `json:"tag_op"`
+	Tags          []string `json:"tags"`
+	UpdateMedia   bool     `json:"update_media"`
+	PartCategory  string   `json:"part_category"`
+	SrcOpticType  string   `json:"src_optic_type"`
+	DstOpticType  string   `json:"dst_optic_type"`
+	FiberType     string   `json:"fiber_type"`
+	ForceOverride bool     `json:"force_override"`
 }
 
 // ExcelImportPreviewRow describes preflight analysis of one row in device Excel import (C10).

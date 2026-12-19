@@ -570,3 +570,32 @@ func TestCanvasFilterLayoutsShareDeviceRead(t *testing.T) {
 		requireCanvasFilterSummary(t, item, 1, 1, "")
 	}
 }
+
+func TestCanvasFilterLinkTagPrefsPersistAndSummarize(t *testing.T) {
+	s, mgr, pid := newCanvasCorruptionFixture(t)
+	db, err := mgr.GetProjectDB(pid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	canvasFilterExec(t, db, `INSERT INTO project_devices (id,hostname,category,model,on_canvas,tags_json) VALUES
+		('a','a','switch','m',1,'["LAN"]'), ('b','b','switch','m',1,'[]')`)
+	prefs := json.RawMessage(`{"nodeStyle":"card","filter":{"enabled":true,"linkTags":[" 核心 ","__UNTAGGED__"],"linkTagMode":"exclude"}}`)
+	if err := s.SaveCanvasPrefs(pid, prefs); err != nil {
+		t.Fatalf("SaveCanvasPrefs rejected link tag filter fields: %v", err)
+	}
+	state, err := s.GetCanvasState(pid)
+	if err != nil || !strings.Contains(string(state.Prefs), `"linkTags":[" 核心 ","__UNTAGGED__"]`) {
+		t.Fatalf("saved link tag filter preferences did not round-trip: %s %v", state.Prefs, err)
+	}
+	summary, err := s.SaveCanvasLayout(pid, &model.SaveCanvasLayoutRequest{Name: "链路筛选视图", Prefs: prefs})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// A link tag filter must not change the device visibility summary.
+	requireCanvasFilterSummary(t, *summary, 2, 2, "排除链路标签: 核心、未打标签")
+	for _, bad := range []string{`{"filter":{"linkTagMode":"none"}}`, `{"filter":{"linkTags":[" "]}}`} {
+		if err := s.SaveCanvasPrefs(pid, json.RawMessage(bad)); err == nil {
+			t.Fatalf("malformed link tag filter was accepted: %s", bad)
+		}
+	}
+}

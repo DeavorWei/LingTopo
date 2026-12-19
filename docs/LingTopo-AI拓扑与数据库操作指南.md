@@ -156,7 +156,7 @@ LingTopo 在 Go 驱动层注册了两个确定性自定义函数，并直接用�
 | `settings_default_region` / `settings_default_room` | 纯文本 | 新建设备默认区域/机房 |
 | `settings_default_rack_u` | 整数字符串（`4`~`60`，默认 `"42"`） | 默认机柜 U 高 |
 | `settings_setup_completed` | `"0"` 或 `"1"`（也兼容 `"true"`/`"false"`） | 项目初始化向导是否完成 |
-| `settings_tag_colors_json` | JSON 对象：`{"LAN A":"#2563eb"}` | 自定义标签颜色（色值须为 `#RGB` 或 `#RRGGBB`） |
+| `settings_tag_colors_json` | JSON 对象：`{"LAN A":"#2563eb"}` | 自定义标签颜色（色值须为 `#RGB` 或 `#RRGGBB`）；兼容旧数据保留，项目标签管理已无配色编辑入口 |
 | `settings_health_disabled_rules_json` | JSON 字符串数组：`["R-20"]` | 已禁用的自检规则编号列表 |
 | `settings_hostname_regex` | 正则字符串 | 设备命名规范正则（R-18） |
 | `settings_mgmt_subnet_cidr` | IPv4 CIDR，如 `"10.0.0.0/24"` | 预设带外管理网段（R-16） |
@@ -701,7 +701,7 @@ def finalize_ltopo(conn: sqlite3.Connection) -> None:
      ```
      *(注：后端会自动执行端口速率协商；若遇到特殊非标介质且用户明确要求强行忽略字典校验，才传 `"force_override": true`)*。
   3. 改链：`PUT /api/v1/projects/:pid/links/:id`（支持局部更新，未传字段保留；传 `cable_length: null` 清除长度）。
-  4. 按区域对/机房对批量改长度或批量改属性：必须**两步法**——先 `POST /api/v1/projects/:pid/links/batch-length/preview`（或 `/links/batch-update/preview`）获取 `preview_token`，再 `PATCH /api/v1/projects/:pid/links/batch-length`（或 `/links/batch-update`）带回 `preview_token`。
+  4. 批量修改已勾选连线属性（链路用途 / 逻辑组 / 备注 / 链路标签 / 部件与光模块 / 光纤介质；**不修改线缆长度**）：`PATCH /api/v1/projects/:pid/links/batch-attributes`，Body 示例 `{"link_ids": ["lnk_..."], "link_usage": "mgmt", "link_group": "Eth-Trunk1", "remark": "...", "tag_op": "append", "tags": ["核心"], "update_media": false}`。缺省字段保持原值；`link_group`/`remark` 传空串表示清空；`tag_op` 为 `append`/`remove`/`replace`（替换传空数组清空标签）；`update_media: true` 时再传 `part_category`/`src_optic_type`/`dst_optic_type`/`fiber_type`。旧的按区域对/机房对批量改长度与 `/links/batch-length*`、`/links/batch-update*` 预览接口仍保留兼容，但界面不再提供批量改线长入口。
   5. 切换单端口速率：`PATCH /api/v1/projects/:pid/interfaces/:iid`，Body `{"port_rate": "100G", "confirm_linked": true}`。
   6. 删链：`DELETE /api/v1/projects/:pid/links/:id` 或 `POST /api/v1/projects/:pid/links/batch-delete`。
 - **离线 SQL（事务内）**：
@@ -714,7 +714,7 @@ def finalize_ltopo(conn: sqlite3.Connection) -> None:
 ### SOP 5：设备打标、多子网筛选与命名拓扑视图
 - **在线 API**：
   - 批量追加/移除/覆盖标签：`PATCH /api/v1/projects/:pid/devices/batch-update`，Body `{"device_ids": [...], "tag_op": "append", "tags": ["LAN A", "核心"]}`（`tag_op` 为 `append` \| `remove` \| `replace`）。
-  - 项目级全局重命名/移除标签（自动联动设备、颜色与所有视图筛选）：`PUT /api/v1/projects/:pid/tags/rename`（`{"old_tag":"...","new_tag":"..."}`）、`DELETE /api/v1/projects/:pid/tags?tag=<URL编码>`。
+  - 项目级全局重命名/移除标签（自动联动设备、标签配色与所有视图筛选；设备标签不再影响链路染色规则，染色仅按链路标签）：`PUT /api/v1/projects/:pid/tags/rename`（`{"old_tag":"...","new_tag":"..."}`）、`DELETE /api/v1/projects/:pid/tags?tag=<URL编码>`。
   - 更新当前画布筛选与偏好：`PUT /api/v1/projects/:pid/canvas/prefs`。
   - 保存/覆盖命名视图：`POST /api/v1/projects/:pid/canvas/layouts`（传 `name`, `description`, `viewport`, `prefs`，覆盖传 `overwrite_id`）；或 `PUT /api/v1/projects/:pid/canvas/layouts/:lid`（传 `update_snapshot: true`）。
   - 切换命名视图：`POST /api/v1/projects/:pid/canvas/layouts/:lid/apply`；切回“全部/实时”模式：`DELETE /api/v1/projects/:pid/canvas/active-layout`。
@@ -793,7 +793,7 @@ def finalize_ltopo(conn: sqlite3.Connection) -> None:
 | **系统/工程** | `GET /system/info` | 探活、版本与数据目录 |
 | | `GET /projects` \| `POST /projects` | 列出 / 新建项目 |
 | | `GET /projects/:pid/snapshot` | **一次拉取全项目完整状态**（设备/连线/机柜/BOM/设置/自检/画布） |
-| | `GET\|PUT /projects/:pid/settings` | 读写区域、机房、默认机柜 U 高、标签色、命名正则、管理网段 |
+| | `GET\|PUT /projects/:pid/settings` | 读写区域、机房、默认机柜 U 高、标签色、命名正则、管理网段、链路染色规则（`link_color_rules`，仅 `link_tag` 条件） |
 | **设备中心** | `GET /device-center/interface-types` | 查询 22 种标准接口规格及推荐部件矩阵 |
 | | `GET\|POST /device-center/templates` | 查询 / 新建自定义设备模板 |
 | | `POST /device-center/templates/:tid/clone` | 克隆内置或已有模板 |
@@ -810,7 +810,7 @@ def finalize_ltopo(conn: sqlite3.Connection) -> None:
 | | `POST /projects/:pid/devices/:id/change-template/preview` & `POST /projects/:pid/devices/:id/change-template` | 设备换型预检与端口迁移 |
 | | `PATCH /projects/:pid/devices/:id/rack-slot` | 调整设备机柜 / U 位 / 半宽槽位 |
 | | `POST /projects/:pid/devices/allocate-mgmt-ip` | 按 CIDR 顺序自动分配管理 IP（支持 `dry_run: true`） |
-| **标签管理** | `PUT /projects/:pid/tags/rename` | 项目级原子重命名/合并标签（联动设备+视图+颜色） |
+| **标签管理** | `PUT /projects/:pid/tags/rename` | 项目级原子重命名/合并标签（联动设备+视图+标签配色；不影响链路染色规则） |
 | | `DELETE /projects/:pid/tags?tag=...` | 项目级原子移除标签（不删设备） |
 | **接口与连线** | `GET /projects/:pid/devices/:id/interfaces` | 查询单台设备全量端口及占用状态 |
 | | `GET /projects/:pid/interfaces` | 分页/条件筛选全项目端口（支持 `occupied=free`、`tag`、`port_rate`） |
@@ -818,8 +818,9 @@ def finalize_ltopo(conn: sqlite3.Connection) -> None:
 | | `GET\|POST /projects/:pid/links` | 列出 / 创建单条或批量连线 |
 | | `PUT\|DELETE /projects/:pid/links/:id` | 更新 / 软删除单条连线 |
 | | `POST /projects/:pid/links/batch-delete` | 批量软删除连线 |
-| | `POST /projects/:pid/links/batch-length/preview` → `PATCH /projects/:pid/links/batch-length` | 按区域对/机房对/机柜对批量改线长（需 `preview_token`） |
-| | `POST /projects/:pid/links/batch-update/preview` → `PATCH /projects/:pid/links/batch-update` | 批量改连线用途/聚合组/介质/长度（需 `preview_token`） |
+| | `PATCH /projects/:pid/links/batch-attributes` | 按已勾选 `link_ids` 批量改连线属性（用途/逻辑组/备注/标签/部件与介质；不改线缆长度，无需预览令牌） |
+| | `POST /projects/:pid/links/batch-length/preview` → `PATCH /projects/:pid/links/batch-length` | 旧版按区域对/机房对/机柜对批量改线长（兼容保留，界面不再提供） |
+| | `POST /projects/:pid/links/batch-update/preview` → `PATCH /projects/:pid/links/batch-update` | 旧版按多维筛选批量改连线属性/长度（兼容保留，界面不再提供） |
 | **机柜与 BOM** | `GET\|POST /projects/:pid/racks` \| `PUT\|DELETE /projects/:pid/racks/:id` | 机柜列表、创建、更新、删除 |
 | | `PATCH /projects/:pid/racks/:id/capacities` \| `PATCH /projects/:pid/racks/batch-u` | 调整机柜功耗/承重上限或批量改 U 高 |
 | | `GET /projects/:pid/stats/bom` | 获取实时光模块、线缆、设备、线卡 BOM 统计 |

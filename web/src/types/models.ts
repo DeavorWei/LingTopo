@@ -187,16 +187,14 @@ export interface DeviceInterface {
 
 export type LinkUsageType = 'peer-link' | 'dad' | 'stack-link' | 'normal' | 'mgmt' | 'console'
 
-export type LinkMediaClass = 'sm_fiber' | 'mm_fiber' | 'single_core' | 'multi_core' | 'copper_cable' | 'unknown'
+export type LinkTagMatchMode = 'any' | 'all'
 
-export type LinkColorCondition =
-  | { type: 'link_tag'; mode: 'any' | 'all' | 'none'; tags: string[] }
-  | { type: 'link_usage'; values: LinkUsageType[] }
-  | { type: 'cross_room'; value: 'yes' | 'no' | 'unknown' }
-  | { type: 'bandwidth'; values: string[] }
-  | { type: 'link_type'; values: LinkMediaClass[] }
-  | { type: 'device_tag'; tags: string[]; tag_mode: 'any' | 'all'; endpoint: 'any' | 'both' }
-  | { type: 'device'; device_ids: string[]; endpoint: 'any' | 'both' }
+/** Link coloring is tag-only: one link_tag condition per rule, combining tags with OR (any) or AND (all). */
+export interface LinkColorCondition {
+  type: 'link_tag'
+  mode: LinkTagMatchMode
+  tags: string[]
+}
 
 export interface LinkColorRule {
   id: string
@@ -338,25 +336,29 @@ export interface DeleteCabinetResult {
   cabinet_label: string
 }
 
-export interface BatchLinkPreviewResult {
-  count: number
-  links: ProjectLink[]
-  preview_token: string
+/** Direct batch edit for selected links (mirrors device batch attribute editing); never changes cable_length. */
+export interface BatchUpdateLinkAttributesRequest {
+  link_ids: string[]
+  /** Present = set usage; absent = keep. */
+  link_usage?: LinkUsageType
+  /** Present = set group ('' clears); absent = keep. */
+  link_group?: string
+  /** Present = set remark ('' clears); absent = keep. */
+  remark?: string
+  tag_op?: 'append' | 'remove' | 'replace'
+  tags?: string[]
+  /** When true, replace part category / optics / fiber type as one media bundle. */
+  update_media?: boolean
+  part_category?: string
+  src_optic_type?: string
+  dst_optic_type?: string
+  fiber_type?: string
+  force_override?: boolean
 }
 
-export interface BatchLengthFilter {
-  preview_token?: string
-  dimension: 'region_pair' | 'room_pair' | 'cabinet_pair' | 'space_type' | 'link_ids'
-  endpoint_a: string
-  endpoint_b: string
-  bidirectional: boolean
-  room_scope: string
-  space_type: string
-  fiber_type: string
-  usage_filter?: string
-  only_empty: boolean
-  link_ids: string[]
-  target_length: number | null
+export interface BatchUpdateLinkAttributesResult {
+  affected_count: number
+  media_warnings: string[]
 }
 
 export interface OpticsBOMItem {
@@ -1034,23 +1036,6 @@ export interface BatchChassisCardsRequest {
 export interface BatchChassisCardsResult {
   updated_count: number
   devices: ProjectDevice[]
-}
-
-export interface BatchLinkUpdateRequest extends BatchLengthFilter {
-  update_length: boolean
-  update_usage: boolean
-  target_usage: string
-  update_group: boolean
-  target_group: string
-  update_media: boolean
-  target_part_category: string
-  target_src_optic: string
-  target_dst_optic: string
-  target_fiber_type: string
-  force_override: boolean
-  update_tags?: boolean
-  tag_op?: 'append' | 'remove' | 'replace'
-  tags?: string[]
 }
 
 export interface ExcelImportPreviewRow {

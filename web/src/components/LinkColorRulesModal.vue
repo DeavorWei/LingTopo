@@ -8,7 +8,7 @@
     @update:show="onUpdateShow"
   >
     <div class="lcr-hint">
-      规则按列表从上到下匹配，<strong>首条满足全部条件的规则生效</strong>。未命中任何规则的链路使用主题默认颜色；颜色不写回链路，链路属性变化后自动重算。
+      染色仅依据链路标签：每条规则配置一个标签条件，多个标签之间可选择<strong>包含任一（OR）</strong>或<strong>同时包含全部（AND）</strong>。规则按列表从上到下匹配，<strong>首条满足条件的规则生效</strong>；未命中任何规则的链路使用主题默认颜色，颜色不写回链路，链路标签变化后自动重算。
     </div>
     <div class="lcr-toolbar">
       <label class="lcr-switch-line">
@@ -24,7 +24,7 @@
           <span class="lcr-order">{{ rIdx + 1 }}</span>
           <n-switch v-model:value="rule.enabled" size="small" aria-label="启用规则" />
           <n-input v-model:value="rule.name" size="small" placeholder="规则名称（仅用于管理列表）" style="max-width: 210px" maxlength="60" />
-          <span class="lcr-count">条件命中 {{ rulePreview[rule.id]?.count ?? 0 }} 条</span>
+          <span class="lcr-count">标签命中 {{ rulePreview[rule.id]?.count ?? 0 }} 条</span>
           <div class="lcr-rule-actions">
             <n-button text size="tiny" :disabled="rIdx === 0" @click="moveRule(rIdx, -1)">上移</n-button>
             <n-button text size="tiny" :disabled="rIdx === draft.rules.length - 1" @click="moveRule(rIdx, 1)">下移</n-button>
@@ -43,7 +43,7 @@
                 :key="c"
                 type="button"
                 class="lcr-swatch"
-                :class="{ active: rule.color.toLowerCase() === c }"
+                :class="{ active: (rule.color || '').toLowerCase() === c }"
                 :style="{ background: c }"
                 :aria-label="'使用颜色 ' + c"
                 :title="c"
@@ -56,56 +56,37 @@
             <n-input v-model:value="rule.legend_label" size="small" placeholder="例如 MGMT；留空则只染色、不进图例" maxlength="32" style="max-width: 300px" />
           </div>
           <div class="lcr-row lcr-row-top">
-            <label class="lcr-label">条件（全部满足）</label>
-            <div class="lcr-conditions">
-              <div v-for="(cond, cIdx) in rule.conditions" :key="cIdx" class="lcr-condition-row" :data-condition-type="cond.type">
-                <n-select to="body"
-                  :value="cond.type"
+            <label class="lcr-label">链路标签</label>
+            <div class="lcr-condition">
+              <div class="lcr-condition-row" data-condition-type="link_tag">
+                <n-select
+                  to="body"
+                  :value="rule.conditions?.[0]?.mode ?? 'any'"
                   size="small"
-                  :options="conditionTypeOptions(rule, cIdx)"
-                  style="width: 118px; flex: 0 0 118px"
-                  @update:value="changeConditionType(rule, cIdx, $event)"
+                  :options="tagModeOptions"
+                  aria-label="链路标签匹配方式"
+                  style="width: 204px; flex: 0 0 204px"
+                  @update:value="setTagMode(rule, $event)"
                 />
-                <template v-if="cond.type === 'link_tag'">
-                  <n-select to="body" v-model:value="cond.mode" size="small" :options="linkTagModeOptions" style="width: 108px; flex: 0 0 108px" />
-                  <n-select to="body" v-model:value="cond.tags" multiple filterable tag clearable size="small" :options="linkTagOptions" placeholder="选择或输入链路标签" style="min-width: 180px; flex: 1" />
-                </template>
-                <template v-else-if="cond.type === 'device_tag'">
-                  <n-select to="body" v-model:value="cond.tags" multiple filterable tag clearable size="small" :options="deviceTagOptions" placeholder="选择设备标签" style="min-width: 160px; flex: 1" />
-                  <n-select to="body" v-model:value="cond.tag_mode" size="small" :options="deviceTagModeOptions" style="width: 136px; flex: 0 0 136px" />
-                  <n-select to="body" v-model:value="cond.endpoint" size="small" :options="endpointOptions" title="任一端命中 = 该设备所有关联线缆；两端都命中 = 这些设备之间互联的链路" style="width: 172px; flex: 0 0 172px" />
-                </template>
-                <template v-else-if="cond.type === 'device'">
-                  <n-select to="body" v-model:value="cond.device_ids" multiple filterable clearable size="small" :options="deviceOptions" placeholder="选择设备" style="min-width: 190px; flex: 1" />
-                  <n-select to="body" v-model:value="cond.endpoint" size="small" :options="endpointOptions" title="任一端命中 = 该设备所有关联线缆；两端都命中 = 这些设备之间互联的链路" style="width: 172px; flex: 0 0 172px" />
-                </template>
-                <template v-else-if="cond.type === 'link_usage'">
-                  <n-select to="body" v-model:value="cond.values" multiple clearable size="small" :options="linkUsageOptions" placeholder="选择链路用途" style="min-width: 200px; flex: 1" />
-                </template>
-                <template v-else-if="cond.type === 'cross_room'">
-                  <n-select to="body" v-model:value="cond.value" size="small" :options="LINK_CROSS_ROOM_OPTIONS" style="width: 172px" />
-                </template>
-                <template v-else-if="cond.type === 'bandwidth'">
-                  <n-select to="body" v-model:value="cond.values" multiple filterable tag clearable size="small" :options="bandwidthOptions" placeholder="选择或输入链路带宽，如 10G" style="min-width: 200px; flex: 1" />
-                </template>
-                <template v-else-if="cond.type === 'link_type'">
-                  <n-select to="body" v-model:value="cond.values" multiple clearable size="small" :options="LINK_MEDIA_CLASS_OPTIONS" placeholder="选择链路类型" style="min-width: 200px; flex: 1" />
-                </template>
-                <n-button text size="tiny" type="error" @click="rule.conditions.splice(cIdx, 1)">删除</n-button>
+                <n-select
+                  to="body"
+                  :value="rule.conditions?.[0]?.tags ?? []"
+                  multiple
+                  filterable
+                  clearable
+                  size="small"
+                  :options="linkTagOptions"
+                  placeholder="选择链路标签（支持 AND / OR）"
+                  aria-label="选择链路标签"
+                  style="min-width: 200px; flex: 1"
+                  @update:value="setTagSelection(rule, $event)"
+                />
               </div>
-              <n-select to="body"
-                :value="null"
-                size="small"
-                placeholder="＋ 添加条件"
-                :options="addableConditionOptions(rule)"
-                :disabled="addableConditionOptions(rule).length === 0"
-                style="width: 150px"
-                @update:value="addCondition(rule, $event)"
-              />
+              <div v-if="!hasProjectLinkTags" class="lcr-tag-empty-hint">当前工程还没有链路标签，请先在连线台账为连线打标签</div>
             </div>
           </div>
           <div v-if="previewRuleId === rule.id" class="lcr-preview">
-            <div class="lcr-preview-title">条件命中预览（按条件独立统计，前 30 条）</div>
+            <div class="lcr-preview-title">标签命中预览（前 30 条）</div>
             <div v-if="!(rulePreview[rule.id]?.links.length)" class="lcr-preview-empty">当前条件下没有命中链路</div>
             <div v-else class="lcr-preview-table-wrap">
               <table class="lcr-preview-table">
@@ -145,85 +126,47 @@ import { api } from '@/api/client'
 import { useWorkspaceStore } from '@/stores/workspace'
 import {
   LINK_COLOR_PRESETS,
-  LINK_CROSS_ROOM_OPTIONS,
-  LINK_MEDIA_CLASS_OPTIONS,
-  LINK_USAGE_OPTIONS,
-  LINK_UNTAGGED_TAG,
   linkMatchesColorRule,
-  linkMediaClasses,
-  makeLinkColorEvalContext,
   normalizeLinkColorRulesConfig,
 } from '@/utils/link_color'
-import { projectTagOptions } from '@/utils/device_tags'
-import type { LinkColorCondition, LinkColorRule, LinkColorRulesConfig, ProjectLink } from '@/types/models'
+import type { LinkColorCondition, LinkColorRule, LinkColorRulesConfig, LinkTagMatchMode, ProjectLink } from '@/types/models'
 
 const props = defineProps<{ show: boolean }>()
 const emit = defineEmits<{ (e: 'update:show', value: boolean): void }>()
 const store = useWorkspaceStore()
 const message = useMessage()
 
-// Deliberately loose during editing: Naive UI binds fields that only exist on one
-// discriminated-union member, and the server does the final validation.
+// Deliberately loose during editing: Naive UI binds fields, and the server does final validation.
 const draft = ref<any>({ schema_version: 1, rules: [], legend: { only_matched: true } })
 const saving = ref(false)
 const previewRuleId = ref<string>('')
 let sequence = 0
 const session = shallowRef<{ sequence: number; context: NonNullable<ReturnType<typeof store.captureProjectContext>> } | null>(null)
 
-const linkUsageOptions = LINK_USAGE_OPTIONS.map((item) => ({ ...item }))
-const linkTagModeOptions = [
-  { label: '包含任一 (OR)', value: 'any' },
-  { label: '包含全部 (AND)', value: 'all' },
-  { label: '不包含', value: 'none' }
-]
-const deviceTagModeOptions = [
-  { label: '任一标签 (OR)', value: 'any' },
-  { label: '全部标签 (AND)', value: 'all' }
-]
-const endpointOptions = [
-  { label: '任一端命中 (OR)', value: 'any' },
-  { label: '两端都命中 (AND)', value: 'both' }
-]
-const conditionTypeCatalog = [
-  { label: '设备标签', value: 'device_tag' },
-  { label: '链路标签', value: 'link_tag' },
-  { label: '链路用途', value: 'link_usage' },
-  { label: '是否跨机房', value: 'cross_room' },
-  { label: '链路带宽', value: 'bandwidth' },
-  { label: '链路类型', value: 'link_type' },
-  { label: '指定设备', value: 'device' }
+/** Reserved canvas-filter placeholder; never offered as a color condition tag. */
+const UNTAGGED_PLACEHOLDER = '__untagged__'
+const tagModeOptions: { label: string; value: LinkTagMatchMode }[] = [
+  { label: '包含任一标签 (OR)', value: 'any' },
+  { label: '同时包含全部标签 (AND)', value: 'all' }
 ]
 
-const linkTagOptions = computed(() => {
+const projectLinkTags = computed(() => {
   const seen = new Map<string, string>()
   for (const link of store.links) {
     for (const raw of link.tags || []) {
-      const tag = raw.trim()
+      const tag = (typeof raw === 'string' ? raw : '').trim()
       if (!tag) continue
       const key = tag.toLowerCase()
-      if (!seen.has(key)) seen.set(key, tag)
+      if (key === UNTAGGED_PLACEHOLDER || seen.has(key)) continue
+      seen.set(key, tag)
     }
   }
-  return [
-    { label: '未打标签（链路无任何标签）', value: LINK_UNTAGGED_TAG },
-    ...[...seen.values()].sort((a, b) => a.localeCompare(b, 'zh-CN')).map((tag) => ({ label: tag, value: tag }))
-  ]
+  return [...seen.values()].sort((a, b) => a.localeCompare(b, 'zh-CN'))
 })
-const deviceTagOptions = computed(() => projectTagOptions(store.devices).map((item) => ({ label: item.label + ' (' + item.count + ')', value: item.value })))
-const deviceOptions = computed(() => store.devices.map((device) => ({ label: device.hostname + (device.room ? ' · ' + device.room : ''), value: device.id })))
-const bandwidthOptions = computed(() => {
-  const values = new Set<string>(['1G', '2.5G', '10G', '25G', '40G', '100G', '200G', '400G', '800G'])
-  for (const link of store.links) {
-    const value = (link.src_port_rate || '').trim()
-    if (value) values.add(value)
-  }
-  return [...values].sort((a, b) => rateRank(a) - rateRank(b) || a.localeCompare(b)).map((value) => ({ label: value, value }))
-})
-
-function rateRank(value: string): number {
-  const match = value.trim().toUpperCase().match(/^([0-9]+(?:\.[0-9]+)?)\s*G/)
-  return match ? Number(match[1]) : Number.MAX_SAFE_INTEGER
-}
+const hasProjectLinkTags = computed(() => projectLinkTags.value.length > 0)
+// Selection is limited to existing link tags. Naive UI falls back to the raw value for a
+// selected tag that no longer exists on any link, so stale draft values remain removable.
+const linkTagOptions = computed(() => projectLinkTags.value.map((tag) => ({ label: tag, value: tag })))
 
 function newRuleId(): string {
   const body = typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
@@ -232,34 +175,23 @@ function newRuleId(): string {
   return 'lcr_' + body
 }
 
-function defaultCondition(type: string): any {
-  switch (type) {
-    case 'link_tag': return { type: 'link_tag', mode: 'any', tags: [] }
-    case 'device_tag': return { type: 'device_tag', tags: [], tag_mode: 'any', endpoint: 'any' }
-    case 'device': return { type: 'device', device_ids: [], endpoint: 'any' }
-    case 'link_usage': return { type: 'link_usage', values: [] }
-    case 'cross_room': return { type: 'cross_room', value: 'yes' }
-    case 'bandwidth': return { type: 'bandwidth', values: [] }
-    case 'link_type': return { type: 'link_type', values: [] }
-    default: return { type }
+function ensureTagCondition(rule: any): LinkColorCondition {
+  if (!Array.isArray(rule.conditions)) rule.conditions = []
+  const current = rule.conditions[0]
+  if (rule.conditions.length !== 1 || !current || current.type !== 'link_tag') {
+    rule.conditions = [{ type: 'link_tag', mode: 'any', tags: [] }]
   }
+  const cond = rule.conditions[0] as LinkColorCondition
+  if (cond.mode !== 'any' && cond.mode !== 'all') cond.mode = 'any'
+  if (!Array.isArray(cond.tags)) cond.tags = []
+  return cond
 }
-
-function conditionTypeOptions(rule: any, currentIndex: number) {
-  const used = new Set(rule.conditions.map((cond: any, index: number) => index === currentIndex ? '' : cond.type))
-  return conditionTypeCatalog.filter((item) => item.value === rule.conditions[currentIndex]?.type || !used.has(item.value))
+function setTagMode(rule: any, mode: string | null) {
+  if (mode !== 'any' && mode !== 'all') return
+  ensureTagCondition(rule).mode = mode
 }
-function addableConditionOptions(rule: any) {
-  const used = new Set(rule.conditions.map((cond: any) => cond.type))
-  return conditionTypeCatalog.filter((item) => !used.has(item.value))
-}
-function addCondition(rule: any, type: string | null) {
-  if (!type) return
-  rule.conditions.push(defaultCondition(String(type)))
-}
-function changeConditionType(rule: any, index: number, type: string) {
-  if (!type || rule.conditions[index]?.type === type) return
-  rule.conditions.splice(index, 1, defaultCondition(String(type)))
+function setTagSelection(rule: any, tags: string[] | null) {
+  ensureTagCondition(rule).tags = Array.isArray(tags) ? tags : []
 }
 
 function resetDraft() {
@@ -287,13 +219,10 @@ onBeforeUnmount(() => { session.value = null })
 
 const rulePreview = computed<Record<string, { count: number; links: ProjectLink[] }>>(() => {
   const out: Record<string, { count: number; links: ProjectLink[] }> = {}
-  const ctx = makeLinkColorEvalContext(store.devices, store.fiberTypes)
-  const mediaCache = new Map<string, any[]>()
   for (const rule of draft.value.rules as LinkColorRule[]) {
     const preview = { count: 0, links: [] as ProjectLink[] }
     for (const link of store.links) {
-      const classes = linkMediaClasses(link.fiber_type, ctx, mediaCache)
-      if (linkMatchesColorRule(rule, link, ctx, classes)) {
+      if (linkMatchesColorRule(rule, link)) {
         preview.count++
         if (preview.links.length < 30) preview.links.push(link)
       }
@@ -326,7 +255,7 @@ function addRule() {
     enabled: true,
     color: LINK_COLOR_PRESETS[draft.value.rules.length % LINK_COLOR_PRESETS.length],
     legend_label: '',
-    conditions: [defaultCondition('device_tag')]
+    conditions: [{ type: 'link_tag', mode: 'any', tags: [] }]
   })
 }
 function removeRule(index: number) {
@@ -350,21 +279,26 @@ function togglePreview(ruleId: string) {
 }
 
 function validateDraft(): string {
-  const rules = draft.value.rules as LinkColorRule[]
+  const rules = (draft.value.rules || []) as LinkColorRule[]
   if (rules.length > 200) return '染色规则不能超过 200 条'
   for (let i = 0; i < rules.length; i++) {
-    const rule = rules[i]
-    if (!rule.name || !rule.name.trim()) return '第 ' + (i + 1) + ' 条规则缺少规则名称'
+    const rule = rules[i] as any
+    if (!rule || !rule.name || !String(rule.name).trim()) return '第 ' + (i + 1) + ' 条规则缺少规则名称'
     if (!/^#[0-9a-fA-F]{6}$/.test(rule.color || '')) return '规则「' + rule.name + '」的颜色必须为 #rrggbb 格式'
-    if (Array.from(rule.legend_label || '').length > 32) return '规则「' + rule.name + '」的图例名称不能超过 32 个字符'
-    if (!rule.conditions.length) return '规则「' + rule.name + '」至少需要一个条件'
-    for (const cond of rule.conditions) {
-      const c = cond as any
-      if (c.type === 'cross_room') { if (!c.value) return '规则「' + rule.name + '」的是否跨机房条件未选择' ; continue }
-      if (c.type === 'device') { if (!(c.device_ids || []).length) return '规则「' + rule.name + '」的指定设备条件未选择设备'; continue }
-      if (c.type === 'link_tag' || c.type === 'device_tag') { if (!(c.tags || []).length) return '规则「' + rule.name + '」的标签条件未选择标签'; continue }
-      if (!(c.values || []).length) return '规则「' + rule.name + '」存在未填写的条件取值'
+    if (Array.from(String(rule.legend_label || '')).length > 32) return '规则「' + rule.name + '」的图例名称不能超过 32 个字符'
+    const conditions = Array.isArray(rule.conditions) ? rule.conditions : []
+    if (conditions.length !== 1 || conditions[0]?.type !== 'link_tag') return '规则「' + rule.name + '」必须且只能配置一个链路标签条件'
+    const cond = conditions[0] as LinkColorCondition
+    if (cond.mode !== 'any' && cond.mode !== 'all') return '规则「' + rule.name + '」的链路标签匹配方式无效'
+    const rawTags = Array.isArray(cond.tags) ? cond.tags : []
+    const tags: string[] = []
+    for (const raw of rawTags) {
+      const tag = typeof raw === 'string' ? raw.trim() : ''
+      if (!tag) continue
+      if (tag.toLowerCase() === UNTAGGED_PLACEHOLDER) return '规则「' + rule.name + '」不能选择未打标签占位'
+      tags.push(tag)
     }
+    if (!tags.length) return '规则「' + rule.name + '」请至少选择一个链路标签'
   }
   return ''
 }
@@ -416,9 +350,9 @@ async function save() {
 .lcr-color-group { display: flex; align-items: center; gap: 4px; flex-wrap: wrap; }
 .lcr-swatch { width: 18px; height: 18px; border-radius: 50%; border: 2px solid transparent; cursor: pointer; padding: 0; }
 .lcr-swatch.active { border-color: #0f172a; box-shadow: 0 0 0 2px #fff inset; }
-.lcr-conditions { display: flex; flex-direction: column; gap: 6px; flex: 1; min-width: 0; }
+.lcr-condition { display: flex; flex-direction: column; gap: 4px; flex: 1; min-width: 0; }
 .lcr-condition-row { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
-.lcr-condition-inputs { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; flex: 1; min-width: 0; }
+.lcr-tag-empty-hint { color: #b45309; font-size: 12px; line-height: 1.5; }
 .lcr-preview { border-radius: 8px; background: #f8fafc; border: 1px solid #e2e8f0; padding: 8px 10px; }
 .lcr-preview-title { font-size: 12px; font-weight: 700; color: #334155; margin-bottom: 4px; }
 .lcr-preview-empty { font-size: 12px; color: #64748b; }

@@ -362,29 +362,6 @@ func (s *DeviceService) mutateProjectTag(projectID, oldTag, newTag string, remov
 			return 0, err
 		}
 	}
-	ruleRows, err := readDeviceTagJSONRows(tx, "SELECT key, value FROM project_meta WHERE key='settings_link_color_rules_json'")
-	if err != nil {
-		return 0, err
-	}
-	for _, row := range ruleRows {
-		var cfg model.LinkColorRulesConfig
-		if err := json.Unmarshal([]byte(row.raw), &cfg); err != nil {
-			return 0, fmt.Errorf("读取设备标签染色条件失败: %w", err)
-		}
-		nextCfg, changed, err := model.RewriteDeviceTagConditionsForTag(cfg, oldTag, newTag, remove)
-		if err != nil {
-			return 0, fmt.Errorf("更新设备标签染色条件失败: %w", err)
-		}
-		if changed {
-			encoded, err := json.Marshal(nextCfg)
-			if err != nil {
-				return 0, err
-			}
-			if _, err := tx.Exec("UPDATE project_meta SET value=? WHERE key=?", string(encoded), row.id); err != nil {
-				return 0, err
-			}
-		}
-	}
 	if err := tx.Commit(); err != nil {
 		return 0, err
 	}
