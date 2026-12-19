@@ -922,7 +922,7 @@ export function collectAffectedRouteEdgeIds(edges: readonly RoutingEdge[], moved
 }
 
 export function buildDragRoutingConfig(affectedEdgeCount: number, prefs?: CanvasEdgeRoutingPrefs | unknown): EdgeRoutingConfig {
-  const routerMode = prefs ? normalizeCanvasEdgeRoutingPrefs(prefs).routerMode : 'manhattan'
+  const routerMode = prefs ? normalizeCanvasEdgeRoutingPrefs(prefs).routerMode : 'direct'
   if (routerMode === 'direct') {
     return { router: { name: 'normal' }, connector: { name: 'normal' } }
   }

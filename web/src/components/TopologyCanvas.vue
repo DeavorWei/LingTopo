@@ -1197,6 +1197,7 @@ import { tagBadgeColors } from '@/utils/tag_palette'
 import { buildLinkLegend, normalizeLinkColorRulesConfig, resolveEffectiveLinkRules } from '@/utils/link_color'
 import { injectLinkLegendIntoSVG, legendPaletteForTheme, planLinkLegendExport, type LinkLegendExportPlan } from '@/utils/link_legend_export'
 import { getCanvasVisibility, matchesCanvasLinkFilter, normalizeCanvasFilterState, offsetLayoutAroundHidden, visibleConnectedComponent } from '@/utils/canvas_filter'
+import { SYSTEM_FONT_FAMILY } from '@/utils/system_font'
 import {
   CANVAS_THEMES,
   DEFAULT_CANVAS_PREFS,
@@ -2444,8 +2445,8 @@ async function applyLayoutTransfer(payload: { plan: TransferPlan; sourceDetail?:
   }
 }
 const edgeRouterOptions = [
-  { label: '智能避障正交（推荐）', value: 'manhattan' }, { label: '基础正交', value: 'orth' },
-  { label: 'ELK 正交路径', value: 'elk_orth' }, { label: '直线', value: 'direct' }
+  { label: '直线', value: 'direct' }, { label: '智能避障正交', value: 'manhattan' },
+  { label: '基础正交', value: 'orth' }, { label: 'ELK 正交路径', value: 'elk_orth' }
 ]
 const edgeConnectorOptions = [{ label: '圆角', value: 'rounded' }, { label: '跨线跳线', value: 'jumpover' }, { label: '直角', value: 'normal' }]
 const layoutTransferVisible = ref(false)
@@ -5803,7 +5804,7 @@ function buildIndividualLinkLabels(
           paintOrder: 'stroke',
           fontSize: 10.5,
           fontWeight: 700,
-          fontFamily: 'Consolas, Microsoft YaHei, sans-serif',
+          fontFamily: SYSTEM_FONT_FAMILY,
           display: prefs.portLabelMode === 'all' ? '' : 'none',
           opacity: 1
         }
@@ -5825,7 +5826,7 @@ function buildIndividualLinkLabels(
           paintOrder: 'stroke',
           fontSize: 10.5,
           fontWeight: 700,
-          fontFamily: 'Consolas, Microsoft YaHei, sans-serif',
+          fontFamily: SYSTEM_FONT_FAMILY,
           display: prefs.portLabelMode === 'all' ? '' : 'none',
           opacity: 1
         }
@@ -5852,7 +5853,7 @@ function buildAggregatedEdgeLabel(label: string, textColor: string, strokeColor:
           fill: isDark ? '#f8fafc' : textColor,
           fontSize: 11,
           fontWeight: 600,
-          fontFamily: 'Consolas, Microsoft YaHei, sans-serif'
+          fontFamily: SYSTEM_FONT_FAMILY
         },
         body: {
           fill: isDark ? '#1e293b' : '#ffffff',
@@ -6011,7 +6012,7 @@ function collectLabelObstacles(): LabelObstacleRect[] {
       lines.forEach((line, i) => {
         const fontSize = i === 0 ? 11.5 : 10.5
         const fontWeight = i === 0 ? 700 : 500
-        const fontFamily = i === 0 ? 'Microsoft YaHei, sans-serif' : 'Consolas, Microsoft YaHei, sans-serif'
+        const fontFamily = i === 0 ? SYSTEM_FONT_FAMILY : SYSTEM_FONT_FAMILY
         const w = measureCanvasTextWidth(line, fontSize, fontWeight, fontFamily) + 12
         const cy = pos.y + COMPACT_ICON_H + 14 + i * 15
         obstacles.push({
@@ -6557,7 +6558,7 @@ function buildDeviceTagAttrs(dev: ProjectDevice, cardHeight: number): Record<str
     attrs['tagTitle' + i] = { text: chip?.title || '' }
     attrs['tagBody' + i] = { x: chip?.x || 0, y: chip?.y || 0, width: chip?.width || 0, height: 18, rx: 6, ry: 6, fill: colors.color, stroke: colors.borderColor, strokeWidth: 1 }
     // Override the rect shape's default text reference: chip x/y are absolute.
-    attrs['tagText' + i] = { text: chip?.text || '', refX: 0, refY: 0, x: (chip?.x || 0) + (chip?.width || 0) / 2, y: (chip?.y || 0) + 9, textAnchor: 'middle', textVerticalAnchor: 'middle', fill: colors.textColor, fontSize: 10, fontWeight: 600, fontFamily: 'Microsoft YaHei, sans-serif' }
+    attrs['tagText' + i] = { text: chip?.text || '', refX: 0, refY: 0, x: (chip?.x || 0) + (chip?.width || 0) / 2, y: (chip?.y || 0) + 9, textAnchor: 'middle', textVerticalAnchor: 'middle', fill: colors.textColor, fontSize: 10, fontWeight: 600, fontFamily: SYSTEM_FONT_FAMILY }
   }
   return attrs
 }
@@ -6634,7 +6635,7 @@ function buildCompactNodeAttrs(
       fill: theme.isLightBg ? theme.textDark : '#ffffff',
       fontSize: shortCode.length >= 3 ? 15 : 17,
       fontWeight: 800,
-      fontFamily: 'Consolas, Microsoft YaHei, sans-serif'
+      fontFamily: SYSTEM_FONT_FAMILY
     },
     conflictDot: {
       cx: COMPACT_ICON_W - 9,
@@ -6680,7 +6681,7 @@ function buildCompactNodeAttrs(
       paintOrder: 'stroke',
       fontSize: i === 0 ? 11.5 : 10.5,
       fontWeight: i === 0 ? 700 : 500,
-      fontFamily: i === 0 ? 'Microsoft YaHei, sans-serif' : 'Consolas, Microsoft YaHei, sans-serif',
+      fontFamily: SYSTEM_FONT_FAMILY,
       display: line ? '' : 'none'
     }
   }
@@ -6749,7 +6750,7 @@ function buildCardNodeAttrs(
       fill: '#ffffff',
       fontSize: 10.5,
       fontWeight: 700,
-      fontFamily: 'Microsoft YaHei, sans-serif'
+      fontFamily: SYSTEM_FONT_FAMILY
     },
     locText: {
       text: truncateText(locStr, 18),
@@ -6759,7 +6760,7 @@ function buildCardNodeAttrs(
       textVerticalAnchor: 'middle',
       fill: '#e2e8f0',
       fontSize: 10,
-      fontFamily: 'Consolas, Microsoft YaHei, sans-serif'
+      fontFamily: SYSTEM_FONT_FAMILY
     },
     hostText: {
       text: prefs.labelFields.hostname ? layout.text : dev.model,
@@ -6771,7 +6772,7 @@ function buildCardNodeAttrs(
       fill: theme.isLightBg ? '#0f172a' : '#f8fafc',
       fontSize: 13,
       fontWeight: 700,
-      fontFamily: 'Microsoft YaHei, sans-serif'
+      fontFamily: SYSTEM_FONT_FAMILY
     },
     subText: {
       text: subParts.join(' · '),
@@ -6781,7 +6782,7 @@ function buildCardNodeAttrs(
       textVerticalAnchor: 'middle',
       fill: theme.isLightBg ? '#475569' : '#cbd5e1',
       fontSize: 10.5,
-      fontFamily: 'Consolas, Microsoft YaHei, sans-serif'
+      fontFamily: SYSTEM_FONT_FAMILY
     },
     extraText: {
       text: extraStr,
@@ -6791,7 +6792,7 @@ function buildCardNodeAttrs(
       textVerticalAnchor: 'middle',
       fill: theme.isLightBg ? '#64748b' : '#cbd5e1',
       fontSize: 10,
-      fontFamily: 'Consolas, Microsoft YaHei, sans-serif',
+      fontFamily: SYSTEM_FONT_FAMILY,
       display: extraStr ? '' : 'none'
     },
     portTrack: {
@@ -7054,7 +7055,7 @@ function addAnnotationNodeAndEdge(ann: CanvasAnnotation, onCanvasSet: Set<string
       fill: txtColor,
       fontSize: 12,
       fontWeight: 700,
-      fontFamily: 'Microsoft YaHei, sans-serif'
+      fontFamily: SYSTEM_FONT_FAMILY
     }
   }
 
@@ -7069,7 +7070,7 @@ function addAnnotationNodeAndEdge(ann: CanvasAnnotation, onCanvasSet: Set<string
       fill: txtColor,
       opacity: 0.8,
       fontSize: 10.5,
-      fontFamily: 'Microsoft YaHei, sans-serif'
+      fontFamily: SYSTEM_FONT_FAMILY
     }
   }
 
@@ -8106,7 +8107,7 @@ function renderFrameOverlaysBase() {
           fill: opts.titleColor,
           fontSize: opts.fontSize,
           fontWeight: 700,
-          fontFamily: 'Microsoft YaHei, sans-serif',
+          fontFamily: SYSTEM_FONT_FAMILY,
           style: titleStyle
         }
       }
@@ -8568,8 +8569,6 @@ async function autoLayoutWithElk() {
       frames, edges: physicalEdges.map((edge) => ({ id: edge.id, source: edge.getSourceCellId(), target: edge.getTargetCellId() })), direction: 'RIGHT', origin
     }, { contextKey, isCurrent: current })
     if (!current()) return
-    const beforeRouting = structuredClone(serializeCanvasPrefsPayload().edgeRouting)
-    const afterRouting = { ...beforeRouting, routerMode: 'elk_orth' as const }
     const installPaths = (value?: ElkLayoutResult) => {
       // Match X6's two-decimal terminal anchors so fractional ELK sections stay orthogonal.
       elkRoutePaths = new Map((value?.edges || []).map((edge) => [edge.id, [edge.sourcePoint, ...edge.vertices, edge.targetPoint]
@@ -8591,20 +8590,16 @@ async function autoLayoutWithElk() {
         }
         recordViewEffect(async (forward) => {
           if (canvasProjectId !== pid) return
-          prefs.edgeRouting = normalizeCanvasEdgeRoutingPrefs(forward ? afterRouting : beforeRouting)
           renderFrameOverlays()
           installPaths(forward ? result : undefined)
-          scheduleSaveCanvasPrefs()
         })
       })
     } finally { suppressPosHandler = false }
     const patches = result.positions.map((position) => ({ id: position.id, canvas_x: position.x, canvas_y: position.y }))
     queueDevicePatches(pid, patches)
-    prefs.edgeRouting = normalizeCanvasEdgeRoutingPrefs(afterRouting)
     renderFrameOverlays()
     installPaths(result)
     updateUndoRedoFlags()
-    scheduleSaveCanvasPrefs()
     await flushPendingSaves(false, pid)
     if (canvasProjectId === pid) message.success('已完成智能正交分层排版，可一步撤销')
   } catch (error: any) {
@@ -10088,7 +10083,7 @@ onBeforeUnmount(() => {
   cursor: pointer;
 }
 .hex-lbl {
-  font-family: Consolas, monospace;
+  font-family: var(--lt-font);
   font-size: 11px;
 }
 .canvas-hud-right {
@@ -10294,7 +10289,7 @@ onBeforeUnmount(() => {
   border-radius: 4px;
   background: rgba(255, 255, 255, 0.16);
   border: 1px solid rgba(255, 255, 255, 0.28);
-  font-family: Consolas, monospace;
+  font-family: var(--lt-font);
   font-size: 10.5px;
   font-weight: 700;
 }
@@ -10358,7 +10353,7 @@ onBeforeUnmount(() => {
 }
 .connect-mode-banner code {
   color: #38bdf8;
-  font-family: Consolas, monospace;
+  font-family: var(--lt-font);
 }
 .hover-link-detail-card {
   width: fit-content;
@@ -10440,7 +10435,7 @@ onBeforeUnmount(() => {
   border-right: 1px solid rgba(148, 163, 184, 0.12);
 }
 .hover-link-table code {
-  font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+  font-family: var(--lt-font);
   font-size: 11.5px;
   color: #38bdf8;
   background: rgba(56, 189, 248, 0.12);
@@ -10551,7 +10546,7 @@ onBeforeUnmount(() => {
 }
 .connect-hover-hint .chh-meta {
   color: #cbd5e1;
-  font-family: Consolas, Microsoft YaHei, sans-serif;
+  font-family: var(--lt-font);
 }
 .connect-hover-hint .chh-action {
   color: #93c5fd;
@@ -10673,7 +10668,7 @@ onBeforeUnmount(() => {
   display: inline-flex;
   align-items: center;
   gap: 6px;
-  font-family: Consolas, monospace;
+  font-family: var(--lt-font);
 }
 .pp-occ {
   font-size: 10.5px;
@@ -10682,7 +10677,7 @@ onBeforeUnmount(() => {
 .pp-rate {
   font-size: 10.5px;
   color: #38bdf8;
-  font-family: Consolas, monospace;
+  font-family: var(--lt-font);
 }
 .canvas-ctx-menu {
   position: absolute;

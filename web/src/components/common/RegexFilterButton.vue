@@ -19,5 +19,5 @@ const emit = defineEmits<{ (event: 'update:enabled', enabled: boolean): void }>(
 </script>
 
 <style scoped>
-.regex-filter-button { min-width: 30px; font-family: monospace; font-weight: 700; }
+.regex-filter-button { min-width: 30px; font-family: var(--lt-font); font-weight: 700; }
 </style>

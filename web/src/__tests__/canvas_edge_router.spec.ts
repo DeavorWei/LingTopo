@@ -140,17 +140,17 @@ describe('real X6 smart-router configuration', () => {
   it('keeps third-party frames and uses asymmetric compact padding plus real orth fallback', () => {
     const source = node('a', 0, 0, { frameId: 'A' }), target = node('b', 320, 160, { frameId: 'B' })
     const frames = ['A', 'B', 'C'].map((id, i) => ({ id, x: i * 200, y: 0, width: 180, height: 300 }))
-    const config = buildX6EdgeRoutingConfig({}, { source, target, nodes: [source, target, node('tall-label', 0, 0, { bottomExtra: 75 })], frames, sourceDirection: 'right', targetDirection: 'left' })
+    const config = buildX6EdgeRoutingConfig({ routerMode: 'manhattan' }, { source, target, nodes: [source, target, node('tall-label', 0, 0, { bottomExtra: 75 })], frames, sourceDirection: 'right', targetDirection: 'left' })
     const router = config.router as Registry.Router.NativeItem<'manhattan'>
     expect(router.name).toBe('manhattan')
     expect(router.args).toMatchObject({ step: 16, maxLoopCount: 800, padding: { top: 16, left: 16, right: 16, bottom: 85 }, excludeNodes: ['A', 'B'], excludeTerminals: ['source', 'target'], startDirections: ['right'], endDirections: ['left'] })
     expect(router.args!.fallbackRouter).toBe(Registry.Router.presets.orth)
-    expect((buildX6EdgeRoutingConfig({ avoidThirdPartyRooms: false }, { source, target, frames }).router as typeof router).args!.excludeNodes).toEqual(['A', 'B', 'C'])
+    expect((buildX6EdgeRoutingConfig({ routerMode: 'manhattan', avoidThirdPartyRooms: false }, { source, target, frames }).router as typeof router).args!.excludeNodes).toEqual(['A', 'B', 'C'])
   })
   it('runs local X6 Manhattan around a third-party obstacle with orthogonal segments', () => {
     const blocker = { x: 130, y: 20, width: 100, height: 180 }
     const { view } = realRouterScene(blocker)
-    const router = buildX6EdgeRoutingConfig({}, { sourceDirection: 'right', targetDirection: 'left' }).router as Registry.Router.NativeItem<'manhattan'>
+    const router = buildX6EdgeRoutingConfig({ routerMode: 'manhattan' }, { sourceDirection: 'right', targetDirection: 'left' }).router as Registry.Router.NativeItem<'manhattan'>
     const vertices = Registry.Router.presets.manhattan.call(view, [], router.args!, view)
     const points = [view.sourceAnchor, ...vertices, view.targetAnchor]
     expect(isOrthogonalRoute(points)).toBe(true)
@@ -164,7 +164,7 @@ describe('real X6 smart-router configuration', () => {
       { id: 'frame-c', x: 120, y: -20, width: 120, height: 240 }
     ]
     frames.forEach((frame) => model.addCell(new Shape.Rect(frame)))
-    const router = buildX6EdgeRoutingConfig({}, {
+    const router = buildX6EdgeRoutingConfig({ routerMode: 'manhattan' }, {
       source: node('a', 0, 0, { frameId: 'frame-a' }), target: node('b', 320, 160, { frameId: 'frame-b' }),
       frames, sourceDirection: 'right', targetDirection: 'left'
     }).router as Registry.Router.NativeItem<'manhattan'>
@@ -184,7 +184,7 @@ describe('real X6 smart-router configuration', () => {
         sourceAnchor: axis === 'horizontal' ? new Point(68, 9) : new Point(12.24, 121),
         targetAnchor: axis === 'horizontal' ? new Point(320, 201) : new Point(375.76, 160)
       } as unknown as EdgeView
-      const router = buildX6EdgeRoutingConfig({}, {
+      const router = buildX6EdgeRoutingConfig({ routerMode: 'manhattan' }, {
         sourceDirection: axis === 'horizontal' ? 'right' : 'bottom', targetDirection: axis === 'horizontal' ? 'left' : 'top'
       }).router as Registry.Router.NativeItem<'manhattan'>
       const vertices = Registry.Router.presets.manhattan.call(view, [], router.args!, view)
@@ -193,7 +193,7 @@ describe('real X6 smart-router configuration', () => {
   })
   it('executes callable orth fallback when local X6 exhausts Manhattan search', () => {
     const { view } = realRouterScene({ x: 70, y: -1000, width: 200, height: 2000 })
-    const router = buildX6EdgeRoutingConfig({}).router as Registry.Router.NativeItem<'manhattan'>
+    const router = buildX6EdgeRoutingConfig({ routerMode: 'manhattan' }).router as Registry.Router.NativeItem<'manhattan'>
     const fallback = vi.fn(Registry.Router.presets.orth)
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
     try {
@@ -203,6 +203,7 @@ describe('real X6 smart-router configuration', () => {
     } finally { warn.mockRestore() }
   })
   it('supports all 4 router modes and all 3 connectors without invented X6 values', () => {
+    expect(buildX6EdgeRoutingConfig({}).router).toEqual({ name: 'normal' })
     expect(buildX6EdgeRoutingConfig({ routerMode: 'direct' }).router).toEqual({ name: 'normal' })
     expect(buildX6EdgeRoutingConfig({ routerMode: 'orth' }).router).toEqual({ name: 'orth', args: { padding: 16 } })
     expect(buildX6EdgeRoutingConfig({ routerMode: 'elk_orth' }).router).toEqual({ name: 'orth', args: { padding: 16 } })
@@ -399,8 +400,8 @@ describe('path labels, drag degradation and route cache', () => {
   })
   it('only degrades incident edges, keeps direct mode straight, and switches to normal above sixty', () => {
     expect(collectAffectedRouteEdgeIds([edge('one', 'a', 'b'), edge('two', 'b', 'c'), edge('three', 'c', 'd')], ['a'])).toEqual(['one'])
-    expect(buildDragRoutingConfig(60)).toEqual({ router: { name: 'orth', args: { padding: 12 } }, connector: { name: 'normal' } })
-    expect(buildDragRoutingConfig(61)).toEqual({ router: { name: 'normal' }, connector: { name: 'normal' } })
+    expect(buildDragRoutingConfig(60, { routerMode: 'manhattan' })).toEqual({ router: { name: 'orth', args: { padding: 12 } }, connector: { name: 'normal' } })
+    expect(buildDragRoutingConfig(61, { routerMode: 'manhattan' })).toEqual({ router: { name: 'normal' }, connector: { name: 'normal' } })
     expect(buildDragRoutingConfig(10, { routerMode: 'direct' })).toEqual({ router: { name: 'normal' }, connector: { name: 'normal' } })
     const { model, e } = realRouterScene()
     const untouched = new Shape.Edge({ id: 'untouched', source: { cell: 'a' }, target: { cell: 'b' }, router: { name: 'manhattan' }, connector: { name: 'jumpover' } })
@@ -408,7 +409,7 @@ describe('path labels, drag degradation and route cache', () => {
     e.setRouter('manhattan'); e.setConnector('rounded'); e.setVertices([{ x: 100, y: 24 }])
     const graph = { getCellById: (id: string) => model.getCell(id), batchUpdate: (_name: string, fn: () => void) => fn() } as unknown as Graph
     const recompute = vi.fn()
-    const restore = withDragRoutingDegradation(graph, ['e'], recompute)
+    const restore = withDragRoutingDegradation(graph, ['e'], recompute, { routerMode: 'manhattan' })
     expect(e.getRouter()).toEqual({ name: 'orth', args: { padding: 12 } })
     expect(e.getConnector()).toEqual({ name: 'normal' })
     expect(untouched.getConnector()).toEqual({ name: 'jumpover' })

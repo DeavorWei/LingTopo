@@ -1,5 +1,6 @@
 import type { CanvasFilterState, ProjectDevice } from '@/types/models'
 import { normalizeCanvasFilterState } from '@/utils/canvas_filter'
+import { SYSTEM_FONT_FAMILY } from '@/utils/system_font'
 
 export type CanvasNodeStyle = 'compact' | 'card'
 export type CanvasThemePreset = 'light_grid' | 'pure_white' | 'eye_care' | 'dark_tech' | 'custom'
@@ -90,7 +91,7 @@ export interface CanvasEdgeRoutingPrefs {
 }
 
 export const DEFAULT_EDGE_ROUTING_PREFS: CanvasEdgeRoutingPrefs = {
-  routerMode: 'manhattan',
+  routerMode: 'direct',
   connectorMode: 'rounded',
   avoidThirdPartyRooms: true,
   corridorTrackSeparation: true,
@@ -103,7 +104,7 @@ export function normalizeCanvasEdgeRoutingPrefs(raw: unknown): CanvasEdgeRouting
   const value = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw as Record<string, unknown> : {}
   const defaults = DEFAULT_EDGE_ROUTING_PREFS
   return {
-    routerMode: value.routerMode === 'orth' || value.routerMode === 'elk_orth' || value.routerMode === 'direct'
+    routerMode: value.routerMode === 'manhattan' || value.routerMode === 'orth' || value.routerMode === 'elk_orth' || value.routerMode === 'direct'
       ? value.routerMode : defaults.routerMode,
     connectorMode: value.connectorMode === 'jumpover' || value.connectorMode === 'normal'
       ? value.connectorMode : defaults.connectorMode,
@@ -471,7 +472,7 @@ export function measureCanvasTextWidth(
   text: string,
   fontSize: number,
   fontWeight = 500,
-  fontFamily = 'Microsoft YaHei, sans-serif'
+  fontFamily = SYSTEM_FONT_FAMILY
 ): number {
   if (!text) return 0
   const cacheKey = `${fontWeight}|${fontSize}|${fontFamily}|${text}`
@@ -511,7 +512,7 @@ export function measureCanvasTextWidth(
  * Computes minimum width of a group frame so its header title never overflows the right border.
  */
 export function estimateFrameMinWidth(title: string, fontSize: number, refX: number, baseMinW: number): number {
-  const titleW = measureCanvasTextWidth(title, fontSize, 700, 'Microsoft YaHei, sans-serif')
+  const titleW = measureCanvasTextWidth(title, fontSize, 700, SYSTEM_FONT_FAMILY)
   return Math.max(baseMinW, Math.ceil(titleW + refX + 18))
 }
 
@@ -559,7 +560,7 @@ export function computeNodeTotalBounds(
   lines.forEach((line, i) => {
     const fontSize = i === 0 ? 11.5 : 10.5
     const fontWeight = i === 0 ? 700 : 500
-    const fontFamily = i === 0 ? 'Microsoft YaHei, sans-serif' : 'Consolas, Microsoft YaHei, sans-serif'
+    const fontFamily = SYSTEM_FONT_FAMILY
     // +8 accounts for 3.5px paintOrder stroke halo on both ends
     const w = measureCanvasTextWidth(line, fontSize, fontWeight, fontFamily) + 8
     if (w > maxLineW) maxLineW = w

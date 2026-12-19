@@ -238,7 +238,7 @@ afterEach(async () => {
 
 describe('TopologyCanvas advanced integration with real X6', () => {
   it('collapses a room into a summary with lossless physical links and expands to the exact original coordinates', async () => {
-    const fixture = await setup()
+    const fixture = await setup(undefined, undefined, { edgeRouting: { routerMode: 'manhattan' } })
     const { graph, store, state } = fixture
     const before = physicalSnapshot(fixture)
     const positions = ['a1', 'a2', 'b1', 'b2'].map((id) => ({ id, ...deviceNode(graph, id).getPosition() }))
@@ -375,7 +375,7 @@ describe('TopologyCanvas advanced integration with real X6', () => {
   })
 
   it('keeps smart port metadata unchanged through repeated hide and manual hover operations', async () => {
-    const { graph, state } = await setup()
+    const { graph, state } = await setup(undefined, undefined, { edgeRouting: { routerMode: 'manhattan' } })
     const node = deviceNode(graph, 'b1')
     const smartPorts = () => JSON.parse(JSON.stringify(node.getPorts().filter((port) => port.id?.startsWith('auto_route_'))))
     const before = smartPorts()

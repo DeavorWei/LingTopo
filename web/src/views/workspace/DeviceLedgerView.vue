@@ -33,6 +33,10 @@
         <n-button size="small" secondary @click="openMgmtIPModal(false)">
           分配 IP
         </n-button>
+        <n-button size="small" secondary data-testid="open-column-settings" @click="columnSettingsVisible = true">
+          <template #icon><Settings2 :size="14" /></template>
+          列设置
+        </n-button>
       </div>
     </div>
 
@@ -125,7 +129,7 @@
           size="tiny"
           quaternary
           type="primary"
-          @click="selectedRowKeys = filteredDevices.map((d) => d.id)"
+          @click="selectAllFilteredDevices"
         >
           全选当前筛选 ({{ filteredDevices.length }})
         </n-button>
@@ -442,6 +446,13 @@
       </template>
     </n-modal>
     <ProjectTagManager v-model:show="tagManagerVisible" />
+    <TableColumnSettingsModal
+      v-model:show="columnSettingsVisible"
+      table-label="设备管理"
+      :columns="columnDefinitions"
+      :setting="columnSetting"
+      @update:setting="updateColumnSetting"
+    />
   </div>
 </template>
 
@@ -469,7 +480,7 @@ import {
   useNotification,
   type DataTableColumns
 } from 'naive-ui'
-import { Plus, Search, ChevronDown } from 'lucide-vue-next'
+import { Plus, Search, ChevronDown, Settings2 } from 'lucide-vue-next'
 import { useWorkspaceStore, type WorkspaceProjectContext } from '@/stores/workspace'
 import { api } from '@/api/client'
 import { NODE_COLOR_PRESETS } from '@/utils/canvas_theme'
@@ -477,6 +488,7 @@ import { matchesDeviceTags, projectTagOptions } from '@/utils/device_tags'
 import DeviceTagBadges from '@/components/common/DeviceTagBadges.vue'
 import DeviceTagInput from '@/components/common/DeviceTagInput.vue'
 import DeviceTagFilter from '@/components/common/DeviceTagFilter.vue'
+import TableColumnSettingsModal from '@/components/common/TableColumnSettingsModal.vue'
 import ProjectTagManager from '@/components/common/ProjectTagManager.vue'
 import RegexFilterButton from '@/components/common/RegexFilterButton.vue'
 import KeywordFieldSelect from '@/components/common/KeywordFieldSelect.vue'
@@ -490,6 +502,14 @@ import type {
   TagFilterMode,
   ProjectDevice
 } from '@/types/models'
+import {
+  applyTableColumnSettings,
+  loadTableColumnSetting,
+  normalizeTableColumnSetting,
+  saveTableColumnSetting,
+  tableColumnDefinitions,
+  type TableColumnSetting
+} from '@/utils/table_column_settings'
 
 const emit = defineEmits<{
   (e: 'create-device'): void
@@ -507,6 +527,13 @@ const notification = useNotification()
 
 const searchInputRef = ref<any>(null)
 const selectedRowKeys = ref<string[]>([])
+const columnSettingsVisible = ref(false)
+const columnSetting = ref<TableColumnSetting>(loadTableColumnSetting('devices'))
+function updateColumnSetting(next: TableColumnSetting) {
+  const normalized = normalizeTableColumnSetting(next)
+  columnSetting.value = normalized
+  saveTableColumnSetting('devices', normalized)
+}
 let batchSelectionGeneration = 0
 let batchDisposed = false
 interface BatchSelectionContext {
@@ -702,6 +729,39 @@ const pagedDevices = computed(() => {
   const start = (page.value - 1) * pageSize.value
   return filteredDevices.value.slice(start, start + pageSize.value)
 })
+
+const filteredDeviceIdSet = computed(() => new Set(filteredDevices.value.map((d) => d.id)))
+const selectedFilteredDeviceCount = computed(() => {
+  const selected = new Set(selectedRowKeys.value)
+  return filteredDevices.value.reduce((count, device) => count + (selected.has(device.id) ? 1 : 0), 0)
+})
+const allFilteredDevicesSelected = computed(() =>
+  filteredDevices.value.length > 0 && selectedFilteredDeviceCount.value === filteredDevices.value.length
+)
+const someFilteredDevicesSelected = computed(() =>
+  selectedFilteredDeviceCount.value > 0 && !allFilteredDevicesSelected.value
+)
+function selectAllFilteredDevices() {
+  if (keywordBlocked.value || !filteredDevices.value.length) return
+  selectedRowKeys.value = filteredDevices.value.map((device) => device.id)
+}
+function toggleAllFilteredDevices(checked: boolean) {
+  if (keywordBlocked.value) return
+  if (checked) {
+    selectAllFilteredDevices()
+    return
+  }
+  const visible = filteredDeviceIdSet.value
+  selectedRowKeys.value = selectedRowKeys.value.filter((id) => !visible.has(id))
+}
+function toggleDeviceSelection(id: string, checked: boolean) {
+  if (keywordBlocked.value) return
+  if (checked) {
+    if (!selectedRowKeys.value.includes(id)) selectedRowKeys.value = [...selectedRowKeys.value, id]
+    return
+  }
+  selectedRowKeys.value = selectedRowKeys.value.filter((key) => key !== id)
+}
 
 function consumeIncomingIntent() {
   if (store.activeView !== 'devices') return
@@ -918,8 +978,7 @@ const statusLabelMap: Record<DeviceStatus, { label: string; type: 'info' | 'defa
   retired: { label: '退网', type: 'error' }
 }
 
-const columns: DataTableColumns<ProjectDevice> = [
-  { type: 'selection', width: 40, fixed: 'left', disabled: () => keywordBlocked.value },
+const baseColumns: DataTableColumns<ProjectDevice> = [
   {
     title: '设备名称',
     key: 'hostname',
@@ -1003,6 +1062,34 @@ const columns: DataTableColumns<ProjectDevice> = [
     }
   }
 ]
+
+const selectionColumn: DataTableColumns<ProjectDevice>[number] & { disabled: () => boolean } = {
+  key: '__selection__',
+  width: 40,
+  fixed: 'left',
+  align: 'center',
+  disabled: () => keywordBlocked.value,
+  title: () =>
+    h(NCheckbox, {
+      checked: allFilteredDevicesSelected.value,
+      indeterminate: someFilteredDevicesSelected.value,
+      disabled: keywordBlocked.value || filteredDevices.value.length === 0,
+      'aria-label': '全选当前筛选设备',
+      'onUpdate:checked': (checked: boolean) => toggleAllFilteredDevices(checked)
+    }),
+  render: (row) =>
+    h(NCheckbox, {
+      checked: selectedRowKeys.value.includes(row.id),
+      disabled: keywordBlocked.value,
+      'aria-label': `选择设备 ${row.hostname}`,
+      'onUpdate:checked': (checked: boolean) => toggleDeviceSelection(row.id, checked)
+    })
+}
+const columnDefinitions = computed(() => tableColumnDefinitions(baseColumns))
+const columns = computed<DataTableColumns<ProjectDevice>>(() => [
+  selectionColumn,
+  ...applyTableColumnSettings(baseColumns, columnSetting.value)
+])
 
 // --- I/O Menu (Template / Import / Filtered Export) ---
 const ioMenuOptions = computed(() => [

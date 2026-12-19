@@ -8,6 +8,7 @@ import RegexFilterButton from '@/components/common/RegexFilterButton.vue'
 import KeywordFieldSelect from '@/components/common/KeywordFieldSelect.vue'
 import { useWorkspaceStore } from '@/stores/workspace'
 import type { ProjectDevice, ProjectInterfaceRow, ProjectInterfacesPage, ProjectLink } from '@/types/models'
+import { TABLE_COLUMN_SETTINGS_STORAGE_KEY } from '@/utils/table_column_settings'
 
 const mocks = vi.hoisted(() => ({
   filterMatches: vi.fn(), listProjectInterfaces: vi.fn(), exportTableXLSX: vi.fn(),
@@ -695,5 +696,46 @@ describe('server-paged port query lifecycle', () => {
     expect(lastSignal.aborted).toBe(true)
     last.resolve(portPage(99)); await loading
     expect(mocks.error).not.toHaveBeenCalled()
+  })
+
+  it('selects every filtered link from the header toggle across pages and persists per-table column settings globally', async () => {
+    localStorage.clear()
+    const { state, store } = open()
+    store.links = Array.from({ length: 120 }, (_, index) =>
+      link('l' + index, { link_usage: index < 60 ? 'normal' : 'mgmt' })
+    )
+    await nextTick()
+    state.linkFilters.usage = 'normal'
+    state.linkPagination.pageSize = 25
+    await nextTick()
+    expect(state.filteredLinks).toHaveLength(60)
+    expect(state.pagedLinks).toHaveLength(25)
+    state.toggleAllFilteredLinks(true)
+    expect(state.selectedLinkIds).toEqual(state.filteredLinks.map((row: ProjectLink) => row.id))
+    expect(state.selectedLinkIds).toHaveLength(60)
+    expect(state.allFilteredLinksSelected).toBe(true)
+
+    state.updateColumnSetting({ widths: { src_hostname: 222 }, hidden: ['src_loc'] })
+    await nextTick()
+    expect(state.linkColumns.some((column: any) => column.key === 'src_loc')).toBe(false)
+    expect(state.linkColumns.find((column: any) => column.key === 'src_hostname').width).toBe(222)
+
+    state.activeSubTab = 'ports'
+    await flushPromises()
+    state.updateColumnSetting({ widths: { port_name: 210 }, hidden: ['slot_no'] })
+    await nextTick()
+    expect(state.portColumns.some((column: any) => column.key === 'slot_no')).toBe(false)
+    expect(state.portColumns.find((column: any) => column.key === 'port_name').width).toBe(210)
+
+    state.activeSubTab = 'links'
+    await nextTick()
+    expect(state.linkColumns.some((column: any) => column.key === 'src_loc')).toBe(false)
+    expect(state.linkColumns.find((column: any) => column.key === 'src_hostname').width).toBe(222)
+    const saved = JSON.parse(localStorage.getItem(TABLE_COLUMN_SETTINGS_STORAGE_KEY)!)
+    expect(saved.links).toEqual({ widths: { src_hostname: 222 }, hidden: ['src_loc'] })
+    expect(saved.ports).toEqual({ widths: { port_name: 210 }, hidden: ['slot_no'] })
+
+    state.toggleAllFilteredLinks(false)
+    expect(state.selectedLinkIds).toEqual([])
   })
 })

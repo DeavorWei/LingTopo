@@ -444,8 +444,8 @@ LingTopo 的前端（`renderFrameOverlaysBase`）会自动按设备的 `region`�
   - `true`（概览图推荐）：同设备对 + 同 `link_usage` + 同 `link_group` 折叠为单条加粗连线并标注 `Eth-Trunk1 (×2)` / `peer-link (×2)`；
   - `false`（端口详图推荐）：每条物理线独立平行展开，两端标注物理端口名（配合 `portLabelMode`: `"all"` | `"focus"` | `"hidden"`）。
 - **智能路由（`canvas_prefs.edgeRouting`）**：
-  - 中小规模规整拓扑（≤80 设备，机房框不重叠）：推荐 `routerMode: "manhattan"`, `connectorMode: "rounded"`（或 `"jumpover"` 跨桥弧）, `avoidThirdPartyRooms: true`, `corridorTrackSeparation: true`。
-  - 大规模或密集直连视图（>150 设备）：推荐 `routerMode: "orth"` 或 `"direct"`，或开启 `crossRoomTrunkBundling: true`（`trunkMinLinkCount` 为 `2~50` 整数）汇聚跨机房干线。
+  - 新项目与未显式配置的视图默认 `routerMode: "direct"`（直线）；`connectorMode` 默认 `"rounded"`（配直线时为点对点直线）。
+  - 需要正交/避障时由用户显式选择 `manhattan`、`orth` 或 `elk_orth`；自动排版只移动设备坐标，不会修改连线类型。可选 `crossRoomTrunkBundling: true`（`trunkMinLinkCount` 为 `2~50` 整数）汇聚跨机房干线。
 
 ### 5.5 显式网络层级（`tier`）关键字约定
 前端 `classifyDeviceTier` 优先识别 `project_devices.tier`（不区分大小写，包含以下关键词即精准归层）：
@@ -514,7 +514,7 @@ LingTopo 的前端（`renderFrameOverlaysBase`）会自动按设备的 `region`�
     "snapToGrid": false
   },
   "edgeRouting": {
-    "routerMode": "manhattan",
+    "routerMode": "direct",
     "connectorMode": "rounded",
     "avoidThirdPartyRooms": true,
     "corridorTrackSeparation": true,
@@ -534,7 +534,7 @@ LingTopo 的前端（`renderFrameOverlaysBase`）会自动按设备的 `region`�
 - `filter.tagMode`：`any` \| `all` \| `exclude`
 - `filter.formFactors` 元素：`fixed` \| `chassis`
 - `filter.statuses` 元素：`new` \| `reused` \| `relocated` \| `retired`
-- `edgeRouting.routerMode`：`manhattan` \| `orth` \| `elk_orth` \| `direct`
+- `edgeRouting.routerMode`：`direct`（默认直线） \| `manhattan` \| `orth` \| `elk_orth`
 - `edgeRouting.connectorMode`：`rounded` \| `jumpover` \| `normal`
 - `edgeRouting.trunkMinLinkCount`：`2` ~ `50` 的精确整数
 - `collapsedFrameKeys`：最多 200 项，每项 `<= 128` 字符，不含控制符

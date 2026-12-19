@@ -1124,7 +1124,7 @@ onMounted(() => {
   font-size: 12px;
 }
 .rule-id-code {
-  font-family: ui-monospace, monospace;
+  font-family: var(--lt-font);
   font-weight: 700;
   color: #1e293b;
   margin-right: 4px;

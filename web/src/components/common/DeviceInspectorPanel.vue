@@ -1425,7 +1425,7 @@ defineExpose({
 .port-num {
   font-size: 9px;
   color: #cbd5e1;
-  font-family: Consolas, monospace;
+  font-family: var(--lt-font);
 }
 .port-socket {
   width: 20px;
@@ -1460,7 +1460,7 @@ defineExpose({
 .port-rate {
   font-size: 8px;
   color: #94a3b8;
-  font-family: Consolas, monospace;
+  font-family: var(--lt-font);
 }
 .port-detail-card {
   background: #f8fafc;

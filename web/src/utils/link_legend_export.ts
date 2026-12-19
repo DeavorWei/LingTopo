@@ -1,4 +1,5 @@
 import type { LinkLegendItem } from './link_color'
+import { SYSTEM_FONT_FAMILY } from './system_font'
 
 export interface LinkLegendBox { x: number; y: number; width: number; height: number }
 
@@ -15,7 +16,7 @@ export interface LinkLegendExportPlan {
   markup: string
 }
 
-export const LINK_LEGEND_FONT_FAMILY = 'Microsoft YaHei, PingFang SC, Arial, sans-serif'
+export const LINK_LEGEND_FONT_FAMILY = SYSTEM_FONT_FAMILY
 export const LINK_LEGEND_TITLE = '链路图例'
 
 const PAD = 12

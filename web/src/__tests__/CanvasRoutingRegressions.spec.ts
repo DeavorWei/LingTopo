@@ -349,7 +349,7 @@ describe('TopologyCanvas routing regressions with real X6', () => {
   })
 
   it.each(['device', 'frame'] as const)('F08 completes a no-move %s mouseup and restores jumpover without blur or export', async (kind) => {
-    const fixture = await setup(undefined, undefined, { edgeRouting: { connectorMode: 'jumpover' } })
+    const fixture = await setup(undefined, undefined, { edgeRouting: { routerMode: 'manhattan', connectorMode: 'jumpover' } })
     const { graph, state } = fixture
     const node = kind === 'device' ? deviceNode(graph, 'a1') : frameFor(graph, 'a1')
     const edge = physicalEdge(graph, 'cross-1')
@@ -374,7 +374,7 @@ describe('TopologyCanvas routing regressions with real X6', () => {
   })
 
   it.each(['device', 'frame'] as const)('F08 keeps %s routes degraded throughout real movement and restores once on release', async (kind) => {
-    const fixture = await setup(undefined, undefined, { edgeRouting: { connectorMode: 'jumpover' } })
+    const fixture = await setup(undefined, undefined, { edgeRouting: { routerMode: 'manhattan', connectorMode: 'jumpover' } })
     const { graph, state } = fixture
     const node = kind === 'device' ? deviceNode(graph, 'a1') : frameFor(graph, 'a1')
     const edge = physicalEdge(graph, 'cross-1')

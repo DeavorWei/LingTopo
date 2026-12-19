@@ -1,0 +1,175 @@
+import type { DataTableColumns } from 'naive-ui'
+
+export interface TableColumnSetting {
+  /** Manual column widths in px; columns without an entry use adaptive width. */
+  widths: Record<string, number>
+  /** Hidden column keys. */
+  hidden: string[]
+}
+
+export interface TableColumnDefinition {
+  key: string
+  title: string
+}
+
+export const TABLE_COLUMN_SETTINGS_STORAGE_KEY = 'lingtopo.table-column-settings.v1'
+export const TABLE_COLUMN_WIDTH_MIN = 40
+export const TABLE_COLUMN_WIDTH_MAX = 1200
+
+export function emptyTableColumnSetting(): TableColumnSetting {
+  return { widths: {}, hidden: [] }
+}
+
+function normalizeWidth(value: unknown): number | null {
+  if (typeof value !== 'number' || !Number.isFinite(value)) return null
+  return Math.min(TABLE_COLUMN_WIDTH_MAX, Math.max(TABLE_COLUMN_WIDTH_MIN, Math.round(value)))
+}
+
+export function normalizeTableColumnSetting(raw: unknown): TableColumnSetting {
+  const result = emptyTableColumnSetting()
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return result
+  const source = raw as { widths?: unknown; hidden?: unknown }
+  if (source.widths && typeof source.widths === 'object' && !Array.isArray(source.widths)) {
+    for (const [key, value] of Object.entries(source.widths)) {
+      if (!key) continue
+      const width = normalizeWidth(value)
+      if (width !== null) result.widths[key] = width
+    }
+  }
+  if (Array.isArray(source.hidden)) {
+    const seen = new Set<string>()
+    for (const value of source.hidden) {
+      if (typeof value !== 'string' || !value || seen.has(value)) continue
+      seen.add(value)
+      result.hidden.push(value)
+    }
+  }
+  return result
+}
+
+function defaultStorage(): Storage | null {
+  try {
+    return typeof window !== 'undefined' ? window.localStorage : null
+  } catch {
+    return null
+  }
+}
+
+export function readTableColumnSettingsMap(storage: Storage | null = defaultStorage()): Record<string, TableColumnSetting> {
+  if (!storage) return {}
+  try {
+    const raw = storage.getItem(TABLE_COLUMN_SETTINGS_STORAGE_KEY)
+    if (!raw) return {}
+    const parsed: unknown = JSON.parse(raw)
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {}
+    const result: Record<string, TableColumnSetting> = {}
+    for (const [tableId, value] of Object.entries(parsed)) {
+      if (!tableId) continue
+      result[tableId] = normalizeTableColumnSetting(value)
+    }
+    return result
+  } catch {
+    return {}
+  }
+}
+
+export function loadTableColumnSetting(tableId: string, storage: Storage | null = defaultStorage()): TableColumnSetting {
+  return readTableColumnSettingsMap(storage)[tableId] ?? emptyTableColumnSetting()
+}
+
+export function saveTableColumnSetting(tableId: string, setting: TableColumnSetting, storage: Storage | null = defaultStorage()): void {
+  if (!storage) return
+  try {
+    const all = readTableColumnSettingsMap(storage)
+    all[tableId] = normalizeTableColumnSetting(setting)
+    storage.setItem(TABLE_COLUMN_SETTINGS_STORAGE_KEY, JSON.stringify(all))
+  } catch {
+    // Ignore private-mode / quota failures; the in-memory setting still applies for this session.
+  }
+}
+
+function columnTitleText(column: unknown): string {
+  const title = (column as { title?: unknown } | null)?.title
+  return typeof title === 'string' ? title : ''
+}
+
+/** Approximate natural header width: CJK glyphs are wider than ASCII, plus cell padding. */
+export function adaptiveColumnWidth(title: string): number {
+  let width = 0
+  for (const char of title) {
+    width += /[\u2E80-\u9FFF\uF900-\uFAFF\uFF00-\uFFEF]/.test(char) ? 13 : 7
+  }
+  return Math.max(40, Math.ceil(width + 24))
+}
+
+export function tableColumnDefinitions<T extends Record<string, any>>(columns: DataTableColumns<T>): TableColumnDefinition[] {
+  const result: TableColumnDefinition[] = []
+  for (const column of columns) {
+    const key = (column as { key?: unknown }).key
+    const title = columnTitleText(column)
+    if (key === undefined || key === null || !title) continue
+    result.push({ key: String(key), title })
+  }
+  return result
+}
+
+/**
+ * Applies global column width/visibility settings.
+ * Without a manual width, columns adapt to their header/content; fixed columns keep a
+ * numeric baseline width because Naive UI uses it to calculate pinned offsets.
+ */
+export function applyTableColumnSettings<T extends Record<string, any>>(
+  columns: DataTableColumns<T>,
+  setting: TableColumnSetting
+): DataTableColumns<T> {
+  const normalized = normalizeTableColumnSetting(setting)
+  const hidden = new Set(normalized.hidden)
+  const output: DataTableColumns<T> = []
+  for (const column of columns) {
+    const raw = column as Record<string, any>
+    const key = raw.key === undefined || raw.key === null ? '' : String(raw.key)
+    if (key && hidden.has(key)) continue
+    if (raw.type === 'selection' || raw.type === 'expand') {
+      output.push(column)
+      continue
+    }
+    const manual = key ? normalized.widths[key] : undefined
+    if (manual !== undefined) {
+      const { minWidth: _minWidth, maxWidth: _maxWidth, ...rest } = raw
+      output.push({ ...rest, width: manual } as DataTableColumns<T>[number])
+      continue
+    }
+    const title = columnTitleText(column)
+    const headerWidth = adaptiveColumnWidth(title)
+    if (raw.fixed) {
+      const baseline = typeof raw.width === 'number' && Number.isFinite(raw.width) ? raw.width : headerWidth
+      output.push({ ...raw, width: Math.max(baseline, headerWidth) } as DataTableColumns<T>[number])
+      continue
+    }
+    const { width: _width, maxWidth: _maxWidth, minWidth, ...rest } = raw
+    const declaredMin = typeof minWidth === 'number' && Number.isFinite(minWidth) ? minWidth : 0
+    output.push({ ...rest, minWidth: Math.max(declaredMin, headerWidth) } as DataTableColumns<T>[number])
+  }
+  return output
+}
+
+export function updateColumnVisibility(setting: TableColumnSetting, key: string, visible: boolean): TableColumnSetting {
+  const next = normalizeTableColumnSetting(setting)
+  const hidden = new Set(next.hidden)
+  if (visible) hidden.delete(key)
+  else hidden.add(key)
+  next.hidden = Array.from(hidden)
+  return next
+}
+
+export function updateColumnWidth(setting: TableColumnSetting, key: string, width: number | null | undefined): TableColumnSetting {
+  const next = normalizeTableColumnSetting(setting)
+  const normalized = width === null || width === undefined ? null : normalizeWidth(width)
+  if (normalized === null) delete next.widths[key]
+  else next.widths[key] = normalized
+  return next
+}
+
+export function resetTableColumnSetting(): TableColumnSetting {
+  return emptyTableColumnSetting()
+}

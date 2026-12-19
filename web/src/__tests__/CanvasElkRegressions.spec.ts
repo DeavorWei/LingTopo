@@ -397,7 +397,7 @@ describe('ELK live graph input guards (F05)', () => {
     await worker.complete()
     await pending
     await flushPromises()
-    expect(f.state.prefs.edgeRouting.routerMode).toBe('elk_orth')
+    expect(f.state.prefs.edgeRouting.routerMode).toBe('direct')
     expect(worker.terminate).toHaveBeenCalledOnce()
   })
 
@@ -414,7 +414,7 @@ describe('ELK live graph input guards (F05)', () => {
 
 describe('ELK body attachment and native history (F06)', () => {
   it.each([true, false])('keeps real compact sections and X6 port anchors on body sides (external labels: %s)', async labels => {
-    const f = await setup(undefined, undefined, { nodeStyle: 'compact', ...(!labels ? {
+    const f = await setup(undefined, undefined, { nodeStyle: 'compact', edgeRouting: { routerMode: 'elk_orth' }, ...(!labels ? {
       labelFields: { hostname: false, location: false, ports: false, status: false }
     } : {}) })
     const physicalBefore = physicalSnapshot(f)
@@ -460,7 +460,7 @@ describe('ELK body attachment and native history (F06)', () => {
     expect(f.graph.getCellById('off')).toBeNull()
   })
 
-  it('applies normal ELK layout and routing in one real X6 undo/redo transaction', async () => {
+  it('applies normal ELK layout without changing routing in one real X6 undo/redo transaction', async () => {
     const f = await setup()
     const before = positions(f.graph)
     const beforeRouting = f.state.prefs.edgeRouting.routerMode
@@ -471,7 +471,8 @@ describe('ELK body attachment and native history (F06)', () => {
     await flushPromises()
     const after = positions(f.graph)
     expect(after).not.toEqual(before)
-    expect(f.state.prefs.edgeRouting.routerMode).toBe('elk_orth')
+    expect(beforeRouting).toBe('direct')
+    expect(f.state.prefs.edgeRouting.routerMode).toBe(beforeRouting)
     expect(f.graph.canUndo()).toBe(true)
     pressKey('z', { ctrlKey: true })
     await flushPromises()
@@ -483,7 +484,7 @@ describe('ELK body attachment and native history (F06)', () => {
     await flushPromises()
     await f.state.flushPendingSaves()
     expect(positions(f.graph)).toEqual(after)
-    expect(f.state.prefs.edgeRouting.routerMode).toBe('elk_orth')
+    expect(f.state.prefs.edgeRouting.routerMode).toBe(beforeRouting)
     expect(f.graph.canUndo()).toBe(true)
     expect(JSON.stringify(f.store.links)).toBe(JSON.stringify(beforePhysical.links))
     expect(f.store.devices.find(device => device.id === 'off')).toEqual(beforePhysical.devices.find((device: ProjectDevice) => device.id === 'off'))

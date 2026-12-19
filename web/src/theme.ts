@@ -1,4 +1,5 @@
 import type { GlobalThemeOverrides } from 'naive-ui'
+import { SYSTEM_FONT_FAMILY } from '@/utils/system_font'
 
 export const lingTopoThemeOverrides: GlobalThemeOverrides = {
   common: {
@@ -18,9 +19,8 @@ export const lingTopoThemeOverrides: GlobalThemeOverrides = {
     errorColor: '#DC2626',
     errorColorHover: '#EF4444',
     errorColorPressed: '#B91C1C',
-    fontFamily:
-      '"Inter", "PingFang SC", "Microsoft YaHei", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif',
-    fontFamilyMono: '"JetBrains Mono", "Cascadia Code", Consolas, Monaco, monospace',
+    fontFamily: SYSTEM_FONT_FAMILY,
+    fontFamilyMono: SYSTEM_FONT_FAMILY,
     borderRadius: '8px',
     borderRadiusSmall: '6px',
     borderColor: '#E2E8F0',

@@ -60,6 +60,10 @@
           <template #icon><Download :size="13" /></template>
           导出 .xlsx
         </n-button>
+        <n-button size="small" secondary data-testid="open-column-settings" @click="columnSettingsVisible = true">
+          <template #icon><Settings2 :size="13" /></template>
+          列设置
+        </n-button>
       </div>
     </div>
 
@@ -261,7 +265,6 @@
     <div class="lm-table-wrap">
       <n-data-table
         v-if="activeSubTab === 'links'"
-        v-model:checked-row-keys="selectedLinkIds"
         :columns="linkColumns"
         :data="pagedLinks"
         :loading="linkQueryPending"
@@ -367,6 +370,13 @@
     </div>
     <LinkColorRulesModal v-model:show="linkColorRulesVisible" />
     <LinkBatchAttrModal v-model="linkBatchAttrVisible" :link-ids="linkBatchAttrIds" />
+    <TableColumnSettingsModal
+      v-model:show="columnSettingsVisible"
+      :table-label="activeColumnTableLabel"
+      :columns="columnDefinitions"
+      :setting="activeColumnSetting"
+      @update:setting="updateColumnSetting"
+    />
   </div>
 </template>
 
@@ -386,7 +396,7 @@ import {
   useNotification,
   type DataTableColumns
 } from 'naive-ui'
-import { Cable, Cpu, ShieldAlert, Search, Plus, Network, Download, Palette } from 'lucide-vue-next'
+import { Cable, Cpu, ShieldAlert, Search, Plus, Network, Download, Palette, Settings2 } from 'lucide-vue-next'
 import { storeToRefs } from 'pinia'
 import { useWorkspaceStore } from '@/stores/workspace'
 import { useNavigationStore } from '@/stores/navigation'
@@ -397,6 +407,7 @@ import DeviceTagBadges from '@/components/common/DeviceTagBadges.vue'
 import RegexFilterButton from '@/components/common/RegexFilterButton.vue'
 import KeywordFieldSelect from '@/components/common/KeywordFieldSelect.vue'
 import LinkBatchAttrModal from '@/components/LinkBatchAttrModal.vue'
+import TableColumnSettingsModal from '@/components/common/TableColumnSettingsModal.vue'
 const LinkColorRulesModal = defineAsyncComponent(() => import('@/components/LinkColorRulesModal.vue'))
 const linkColorRulesVisible = ref(false)
 import { keywordPlaceholder, matchesKeywordText, type LinkKeywordField, type PortKeywordField, type OOBKeywordField } from '@/utils/keyword_fields'
@@ -410,6 +421,14 @@ import type {
   TableExportQuery,
   ProjectLink
 } from '@/types/models'
+import {
+  applyTableColumnSettings,
+  loadTableColumnSetting,
+  normalizeTableColumnSetting,
+  saveTableColumnSetting,
+  tableColumnDefinitions,
+  type TableColumnSetting
+} from '@/utils/table_column_settings'
 
 const emit = defineEmits<{
   (e: 'create-link'): void
@@ -426,6 +445,27 @@ const notification = useNotification()
 
 const { linkTab: activeSubTab } = storeToRefs(useNavigationStore())
 const exportingTab = ref(false)
+type LinkColumnTable = 'links' | 'ports' | 'oob'
+const columnSettingsVisible = ref(false)
+const columnSettings = reactive<Record<LinkColumnTable, TableColumnSetting>>({
+  links: loadTableColumnSetting('links'),
+  ports: loadTableColumnSetting('ports'),
+  oob: loadTableColumnSetting('oob')
+})
+const activeColumnTable = computed<LinkColumnTable>(() =>
+  activeSubTab.value === 'ports' ? 'ports' : activeSubTab.value === 'oob' ? 'oob' : 'links'
+)
+const activeColumnTableLabel = computed(() =>
+  activeColumnTable.value === 'links' ? '物理连线台账' : activeColumnTable.value === 'ports' ? '全量端口矩阵' : 'OOB 管理矩阵'
+)
+const activeColumnSetting = computed(() => columnSettings[activeColumnTable.value])
+function updateColumnSetting(next: TableColumnSetting) {
+  const tableId = activeColumnTable.value
+  const normalized = normalizeTableColumnSetting(next)
+  columnSettings[tableId] = normalized
+  saveTableColumnSetting(tableId, normalized)
+}
+watch(activeSubTab, () => { columnSettingsVisible.value = false })
 const tagOptions = computed(() => projectTagOptions(store.devices))
 const linkOwnTagOptions = computed(() => {
   const counts = new Map<string, { label: string; count: number }>()
@@ -582,6 +622,57 @@ const pagedLinks = computed(() => {
   return filteredLinks.value.slice(start, start + linkPagination.pageSize)
 })
 
+const filteredLinkIdSet = computed(() => new Set(filteredLinks.value.map((link) => link.id)))
+const selectedFilteredLinkCount = computed(() => {
+  const selected = new Set(selectedLinkIds.value)
+  return filteredLinks.value.reduce((count, link) => count + (selected.has(link.id) ? 1 : 0), 0)
+})
+const allFilteredLinksSelected = computed(() =>
+  filteredLinks.value.length > 0 && selectedFilteredLinkCount.value === filteredLinks.value.length
+)
+const someFilteredLinksSelected = computed(() =>
+  selectedFilteredLinkCount.value > 0 && !allFilteredLinksSelected.value
+)
+function toggleLinkSelection(id: string, checked: boolean) {
+  if (linkQueryBlocked.value) return
+  if (checked) {
+    if (!selectedLinkIds.value.includes(id)) selectedLinkIds.value = [...selectedLinkIds.value, id]
+    return
+  }
+  selectedLinkIds.value = selectedLinkIds.value.filter((key) => key !== id)
+}
+function toggleAllFilteredLinks(checked: boolean) {
+  if (linkQueryBlocked.value) return
+  if (checked) {
+    selectAllFilteredLinks()
+    return
+  }
+  const visible = filteredLinkIdSet.value
+  selectedLinkIds.value = selectedLinkIds.value.filter((id) => !visible.has(id))
+}
+const linkSelectionColumn: DataTableColumns<ProjectLink>[number] & { disabled: () => boolean } = {
+  key: '__selection__',
+  width: 40,
+  fixed: 'left',
+  align: 'center',
+  disabled: () => linkQueryBlocked.value,
+  title: () =>
+    h(NCheckbox, {
+      checked: allFilteredLinksSelected.value,
+      indeterminate: someFilteredLinksSelected.value,
+      disabled: linkQueryBlocked.value || filteredLinks.value.length === 0,
+      'aria-label': '全选当前筛选连线',
+      'onUpdate:checked': (checked: boolean) => toggleAllFilteredLinks(checked)
+    }),
+  render: (row) =>
+    h(NCheckbox, {
+      checked: selectedLinkIds.value.includes(row.id),
+      disabled: linkQueryBlocked.value,
+      'aria-label': `选择连线 ${row.src_hostname} ↔ ${row.dst_hostname}`,
+      'onUpdate:checked': (checked: boolean) => toggleLinkSelection(row.id, checked)
+    })
+}
+
 watch(
   () => [filteredLinks.value.length, linkPagination.pageSize],
   () => {
@@ -605,8 +696,7 @@ function usageTagType(u: string): 'error' | 'warning' | 'success' | 'default' {
   return 'default'
 }
 
-const linkColumns = computed<DataTableColumns<ProjectLink>>(() => [
-  { type: 'selection', width: 40, disabled: () => linkQueryBlocked.value },
+const baseLinkColumns: DataTableColumns<ProjectLink> = [
   {
     title: '#',
     key: 'seq',
@@ -741,6 +831,10 @@ const linkColumns = computed<DataTableColumns<ProjectLink>>(() => [
         )
       ])
   }
+]
+const linkColumns = computed<DataTableColumns<ProjectLink>>(() => [
+  linkSelectionColumn,
+  ...applyTableColumnSettings(baseLinkColumns, columnSettings.links)
 ])
 
 async function quickSaveLength(row: ProjectLink, rawVal: string) {
@@ -1213,7 +1307,7 @@ async function handlePortRowSwitchRate(row: ProjectInterfaceRow, rate: string) {
   }
 }
 
-const portColumns = computed<DataTableColumns<ProjectInterfaceRow>>(() => [
+const basePortColumns: DataTableColumns<ProjectInterfaceRow> = [
   {
     title: '设备主机名',
     key: 'hostname',
@@ -1347,7 +1441,10 @@ const portColumns = computed<DataTableColumns<ProjectInterfaceRow>>(() => [
             { default: () => '发起连线' }
           )
   }
-])
+]
+const portColumns = computed<DataTableColumns<ProjectInterfaceRow>>(() =>
+  applyTableColumnSettings(basePortColumns, columnSettings.ports)
+)
 
 // ===================== Subview 3: OOB Management Matrix =====================
 interface OOBRow {
@@ -1463,7 +1560,7 @@ watch([() => store.currentProject?.id, () => store.projectEpoch], () => {
   queuePortQuery()
 }, { flush: 'sync' })
 
-const oobColumns: DataTableColumns<OOBRow> = [
+const baseOobColumns: DataTableColumns<OOBRow> = [
   {
     title: '设备名称',
     key: 'hostname',
@@ -1510,6 +1607,14 @@ const oobColumns: DataTableColumns<OOBRow> = [
       )
   }
 ]
+const oobColumns = computed<DataTableColumns<OOBRow>>(() =>
+  applyTableColumnSettings(baseOobColumns, columnSettings.oob)
+)
+const columnDefinitions = computed(() => {
+  if (activeColumnTable.value === 'ports') return tableColumnDefinitions(basePortColumns)
+  if (activeColumnTable.value === 'oob') return tableColumnDefinitions(baseOobColumns)
+  return tableColumnDefinitions(baseLinkColumns)
+})
 
 const currentQueryBlocked = computed(() => activeSubTab.value === 'links' ? linkQueryBlocked.value
   : activeSubTab.value === 'ports' ? portQueryBlocked.value : oobQueryBlocked.value)

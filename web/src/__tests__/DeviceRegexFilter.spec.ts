@@ -5,6 +5,7 @@ import { nextTick } from 'vue'
 import DeviceLedgerView from '@/views/workspace/DeviceLedgerView.vue'
 import { useWorkspaceStore } from '@/stores/workspace'
 import type { ProjectDevice } from '@/types/models'
+import { TABLE_COLUMN_SETTINGS_STORAGE_KEY } from '@/utils/table_column_settings'
 
 const mocks = vi.hoisted(() => ({
   filterMatches: vi.fn(), exportTableXLSX: vi.fn(),
@@ -375,5 +376,29 @@ describe('device batch query-generation safety', () => {
     expect(state.committingIP).toBe(false)
     expect(store.reloadProjectAll).toHaveBeenCalledTimes(1)
     expect(mocks.success).toHaveBeenCalledTimes(1)
+  })
+
+  it('selects every filtered device from the header toggle across pages and saves global column settings', async () => {
+    localStorage.clear()
+    const { state, store } = open()
+    store.devices = Array.from({ length: 120 }, (_, index) => device('D' + index, index < 60 ? 'A' : 'B'))
+    state.pageSize = 100
+    await nextTick()
+    expect(state.filteredDevices).toHaveLength(120)
+    expect(state.pagedDevices).toHaveLength(100)
+    state.toggleAllFilteredDevices(true)
+    expect(state.selectedRowKeys).toEqual(state.filteredDevices.map((row: ProjectDevice) => row.id))
+    expect(state.selectedRowKeys).toHaveLength(120)
+    expect(state.allFilteredDevicesSelected).toBe(true)
+    expect(state.pagedDevices.every((row: ProjectDevice) => state.selectedRowKeys.includes(row.id))).toBe(true)
+
+    state.updateColumnSetting({ widths: { hostname: 260 }, hidden: ['vendor'] })
+    expect(state.columns.some((column: any) => column.key === 'vendor')).toBe(false)
+    expect(state.columns.find((column: any) => column.key === 'hostname').width).toBe(260)
+    const saved = JSON.parse(localStorage.getItem(TABLE_COLUMN_SETTINGS_STORAGE_KEY)!)
+    expect(saved.devices).toEqual({ widths: { hostname: 260 }, hidden: ['vendor'] })
+
+    state.toggleAllFilteredDevices(false)
+    expect(state.selectedRowKeys).toEqual([])
   })
 })
