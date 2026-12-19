@@ -126,6 +126,7 @@ vi.mock('@antv/x6', async (original) => {
       if (id) this.nodesById.delete(id)
     })
     addEdge = vi.fn((cfg: any) => {
+      let curZIndex = cfg?.zIndex ?? 0
       const edge = {
         id: cfg?.id || 'e1',
         cfg,
@@ -134,6 +135,11 @@ vi.mock('@antv/x6', async (original) => {
         isVisible: () => cfg.visible !== false,
         show: vi.fn(() => { cfg.visible = true }),
         hide: vi.fn(() => { cfg.visible = false }),
+        getZIndex: () => curZIndex,
+        setZIndex: vi.fn((z: number) => {
+          curZIndex = z
+          cfg.zIndex = z
+        }),
         getSource: () => typeof cfg.source === 'string' ? { cell: cfg.source } : cfg.source,
         getTarget: () => typeof cfg.target === 'string' ? { cell: cfg.target } : cfg.target,
         getSourceCellId: () => typeof cfg.source === 'string' ? cfg.source : cfg.source?.cell,
@@ -245,6 +251,8 @@ vi.mock('@/api/client', async (original) => ({
   CLIENT_ID: 'test-client',
   api: {
     cloneDevice: vi.fn(),
+    deleteLink: vi.fn().mockResolvedValue({ deleted: true }),
+    batchDeleteLinks: vi.fn().mockResolvedValue({ deleted_link_count: 1 }),
     getSystemInfo: vi.fn(),
     getProject: vi.fn(),
     updateAnnotation: vi.fn(),
@@ -404,6 +412,7 @@ describe('TopologyCanvas view and filter regressions', () => {
 
   it('flushes an outstanding drag before clearing the persisted active view', async () => {
     const { store, state, graph } = await setup({ filter: { enabled: true, keyword: 'A' } })
+    state.setInteractionMode('select')
     const saving = deferred()
     vi.mocked(api.patchPositions).mockImplementationOnce(() => saving.promise)
     const node = graph.getCellById('shared')
@@ -527,6 +536,7 @@ describe('TopologyCanvas view and filter regressions', () => {
 
   it('hydrates filtered device and annotation cells for undo without showing them or dropping history', async () => {
     const { store, state, graph, canvasRef } = await setup()
+    state.setInteractionMode('select')
     store.annotations[0].linked_device_id = 'shared'
     state.prefs.filter = { ...structuredClone(DEFAULT_CANVAS_PREFS.filter), pinnedHiddenIds: ['shared'] }
     await flushPromises()
@@ -551,6 +561,7 @@ describe('TopologyCanvas view and filter regressions', () => {
 
   it('does not round or persist an unrelated filtered device during undo and redo', async () => {
     const { store, state, graph, canvasRef } = await setup()
+    state.setInteractionMode('select')
     store.devices.push(makeDevice('untouched', 'Untouched', -3200.25, 4700.75))
     state.prefs.filter = { ...structuredClone(DEFAULT_CANVAS_PREFS.filter), pinnedHiddenIds: ['untouched'] }
     await flushPromises()
@@ -926,11 +937,14 @@ describe('TopologyCanvas view and filter regressions', () => {
     } as any]
     await flushPromises()
 
-    // Preview button is first above 选择/框选/连线/标注/外部
+    // Preview button is first above 选择/框选/连线/标注/外部 and active by default
     const stripBtns = wrapper.findAll('.canvas-tool-strip .tool-btn')
     expect(stripBtns.map((b) => b.text().trim())).toEqual(['预览', '选择', '框选', '连线', '标注', '外部'])
+    expect(state.interactionMode).toBe('preview')
+    expect(wrapper.find('.canvas-wrapper').classes()).toContain('preview-mode')
 
-    // Multi-select before entering preview mode -> cleared on entry
+    // Multi-select before re-entering preview mode -> cleared on entry
+    state.setInteractionMode('select')
     store.selectedDeviceIds = ['shared', 'peer']
     store.selectedDeviceId = 'shared'
     await flushPromises()
@@ -1035,5 +1049,194 @@ describe('TopologyCanvas view and filter regressions', () => {
     await flushPromises()
     expect(store.inspectorVisible).toBe(false)
     expect(state.interactionMode).toBe('preview')
+  })
+
+  it('shows top floating link detail card with 4 split columns and endpoint modules (incl. RJ45), promotes zIndex on hover, edits on single click, and confirms delete on Del', async () => {
+    const { store, state, wrapper, graph } = await setup()
+    store.currentProject = { id: 'p_hover', name: 'HoverDemo', db_filename: 'p_hover.ltopo' } as any
+    store.devices = [
+      makeDevice('sw1', 'ATCB034-RDN-S5732-Access-1-A', 120, 120),
+      makeDevice('srv1', 'ATCB034-RDN-SPS-1-A', 360, 120)
+    ]
+    store.links = [
+      {
+        id: 'lnk_copper_mix',
+        src_device_id: 'sw1',
+        src_interface_id: 'if_1',
+        dst_device_id: 'srv1',
+        dst_interface_id: 'if_2',
+        part_category: 'copper_module',
+        src_optic_type: 'GE-SFP-Copper-RJ45 (千兆光电模块)',
+        dst_optic_type: '',
+        fiber_type: 'Cat6非屏蔽网线',
+        cable_length: 3,
+        link_group: 'Eth-Trunk1',
+        link_usage: 'normal',
+        space_type: 'intra_cabinet',
+        is_cross_room: '否',
+        is_cross_cabinet: '否',
+        remark: '核心上联链路',
+        created_at: '',
+        updated_at: '',
+        src_hostname: 'ATCB034-RDN-S5732-Access-1-A',
+        src_model: 'S5732',
+        src_region: '',
+        src_room: '',
+        src_cabinet: '',
+        src_u_text: '',
+        src_port_name: 'GE1/0/1',
+        src_connector: 'SFP',
+        src_port_rate: '1G',
+        src_supported_rates: ['1G'],
+        dst_hostname: 'ATCB034-RDN-SPS-1-A',
+        dst_model: 'Server',
+        dst_region: '',
+        dst_room: '',
+        dst_cabinet: '',
+        dst_u_text: '',
+        dst_port_name: 'port1',
+        dst_connector: 'RJ45',
+        dst_port_rate: '1G',
+        dst_supported_rates: ['1G'],
+        media_warning: ''
+      },
+      {
+        id: 'lnk_rj45',
+        src_device_id: 'sw1',
+        src_interface_id: 'if_3',
+        dst_device_id: 'srv1',
+        dst_interface_id: 'if_4',
+        part_category: 'rj45_cable',
+        src_optic_type: '',
+        dst_optic_type: '',
+        fiber_type: 'Cat6A屏蔽网线',
+        cable_length: null,
+        link_group: '',
+        link_usage: 'mgmt',
+        space_type: 'intra_cabinet',
+        is_cross_room: '否',
+        is_cross_cabinet: '否',
+        remark: '',
+        created_at: '',
+        updated_at: '',
+        src_hostname: 'ATCB034-RDN-S5732-Access-1-A',
+        src_model: 'S5732',
+        src_region: '',
+        src_room: '',
+        src_cabinet: '',
+        src_u_text: '',
+        src_port_name: 'GE1/0/2',
+        src_connector: 'RJ45',
+        src_port_rate: '1G',
+        src_supported_rates: ['1G'],
+        dst_hostname: 'ATCB034-RDN-SPS-1-A',
+        dst_model: 'Server',
+        dst_region: '',
+        dst_room: '',
+        dst_cabinet: '',
+        dst_u_text: '',
+        dst_port_name: 'meth',
+        dst_connector: 'RJ45',
+        dst_port_rate: '1G',
+        dst_supported_rates: ['1G'],
+        media_warning: ''
+      }
+    ] as any
+    store.reloadProjectAll = vi.fn().mockResolvedValue(undefined)
+    await flushPromises()
+    const canvasComp = wrapper.findComponent(TopologyCanvas)
+    expect(state.interactionMode).toBe('preview')
+    const mixEdge = graph.getEdges().find((e: any) => e.id === 'edge_lnk_lnk_copper_mix')
+    const rj45Edge = graph.getEdges().find((e: any) => e.id === 'edge_lnk_lnk_rj45')
+    expect(mixEdge).toBeDefined()
+    expect(rj45Edge).toBeDefined()
+    expect(mixEdge.getZIndex()).toBe(6)
+
+    // 1. Hovering mixed copper_module edge promotes zIndex & renders floating card
+    graph.emitMock('edge:mouseenter', { edge: mixEdge })
+    await flushPromises()
+    expect(mixEdge.getZIndex()).toBe(50)
+    const card = wrapper.find('[data-testid="hover-link-detail-card"]')
+    expect(card.exists()).toBe(true)
+    const headText = card.find('.hover-link-card-head').text()
+    expect(headText).toContain('链路明细')
+    expect(headText).not.toContain('ATCB034-RDN-S5732-Access-1-A(GE1/0/1)')
+    expect(headText).not.toContain('↔')
+    const headers = card.findAll('th').map((th) => th.text())
+    expect(headers).toEqual([
+      '源设备',
+      '源端口',
+      '源端模块',
+      '目的设备',
+      '目的端口',
+      '目的端模块',
+      '用途',
+      '逻辑组',
+      '线缆类型',
+      '长度(m)',
+      '备注'
+    ])
+    const cells = card.findAll('tbody tr td').map((td) => td.text())
+    expect(cells).toEqual([
+      'ATCB034-RDN-S5732-Access-1-A',
+      'GE1/0/1',
+      'GE-SFP-Copper-RJ45 (千兆光电模块)',
+      'ATCB034-RDN-SPS-1-A',
+      'port1',
+      'RJ45内置电口',
+      'normal',
+      'Eth-Trunk1',
+      'Cat6非屏蔽网线',
+      '3m',
+      '核心上联链路'
+    ])
+    expect(state.bundleColumns.map((c: any) => c.title)).toContain('备注')
+
+    // 2. Switching hover to pure RJ45 edge restores previous zIndex & promotes new edge
+    graph.emitMock('edge:mouseenter', { edge: rj45Edge })
+    await flushPromises()
+    expect(mixEdge.getZIndex()).toBe(6)
+    expect(rj45Edge.getZIndex()).toBe(50)
+    const rjCells = wrapper.findAll('[data-testid="hover-link-detail-card"] tbody tr td').map((td) => td.text())
+    expect(rjCells[2]).toBe('RJ45内置电口')
+    expect(rjCells[5]).toBe('RJ45内置电口')
+    expect(rjCells[10]).toBe('-')
+
+    // 3. Preview mode ignores Delete while hovering
+    mockDialogWarning.mockClear()
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Delete' }))
+    await flushPromises()
+    expect(mockDialogWarning).not.toHaveBeenCalled()
+
+    // 4. Switch to select mode -> pressing Delete while hovering opens confirm dialog; cancel does not delete
+    state.setInteractionMode('select')
+    mockDialogWarning.mockClear()
+    vi.mocked(api.deleteLink).mockClear()
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Delete' }))
+    await flushPromises()
+    expect(mockDialogWarning).toHaveBeenCalledTimes(1)
+    const firstOpts = mockDialogWarning.mock.calls[0]![0]
+    firstOpts.onNegativeClick?.()
+    expect(api.deleteLink).not.toHaveBeenCalled()
+
+    // 5. Confirming Delete deletes the snapshotted link even after mouseleave
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Delete' }))
+    await flushPromises()
+    expect(mockDialogWarning).toHaveBeenCalledTimes(2)
+    const secondOpts = mockDialogWarning.mock.calls[1]![0]
+    graph.emitMock('edge:mouseleave', { edge: rj45Edge })
+    await flushPromises()
+    expect(rj45Edge.getZIndex()).toBe(6)
+    expect(wrapper.find('[data-testid="hover-link-detail-card"]').exists()).toBe(false)
+    await secondOpts.onPositiveClick()
+    expect(api.deleteLink).toHaveBeenCalledWith('p_hover', 'lnk_rj45')
+
+    // 6. Normal mode single-click emits edit-link directly without opening bundle modal
+    state.bundleDialogVisible = false
+    graph.emitMock('edge:click', { edge: mixEdge })
+    await flushPromises()
+    expect(state.bundleDialogVisible).toBe(false)
+    expect(canvasComp.emitted('edit-link')?.[0]?.[0]).toMatchObject({ id: 'lnk_copper_mix' })
+    expect(mixEdge.getZIndex()).toBe(6)
   })
 })

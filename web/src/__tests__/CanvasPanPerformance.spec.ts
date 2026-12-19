@@ -275,6 +275,7 @@ describe('TopologyCanvas GPU-composited panning regressions with real X6', () =>
     flushRaf()
     const canvas = wrapper.findComponent(TopologyCanvas)
     const state = (canvas.vm as any).$.setupState
+    state.setInteractionMode('select')
     const graph = graphs.at(-1)!
     return { store, wrapper, canvas, state, graph }
   }

@@ -542,6 +542,55 @@
               取消 (Esc)
             </n-button>
           </div>
+          <!-- Floating Link Detail Card on Edge Hover -->
+          <div
+            v-if="showHoverLinkCard"
+            class="hover-link-detail-card"
+            data-testid="hover-link-detail-card"
+            role="status"
+          >
+            <div class="hover-link-card-head">
+              <div class="hover-link-card-title">
+                <span>链路明细</span>
+                <span v-if="hoveredEdgeLinks.length > 1" class="hover-link-count">共 {{ hoveredEdgeLinks.length }} 条</span>
+              </div>
+              <span class="hover-link-card-hint">{{ isPreviewMode ? '预览模式' : '单击编辑 · 按 Del 删除' }}</span>
+            </div>
+            <div class="hover-link-table-wrap">
+              <table class="hover-link-table">
+                <thead>
+                  <tr>
+                    <th>源设备</th>
+                    <th>源端口</th>
+                    <th>源端模块</th>
+                    <th>目的设备</th>
+                    <th>目的端口</th>
+                    <th>目的端模块</th>
+                    <th>用途</th>
+                    <th>逻辑组</th>
+                    <th>线缆类型</th>
+                    <th>长度(m)</th>
+                    <th>备注</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  <tr v-for="lnk in hoveredEdgeLinks" :key="lnk.id">
+                    <td class="hl-strong">{{ lnk.src_hostname }}</td>
+                    <td><code>{{ lnk.src_port_name }}</code></td>
+                    <td class="hl-module">{{ formatLinkEndpointModule(lnk, 'src') }}</td>
+                    <td class="hl-strong">{{ lnk.dst_hostname }}</td>
+                    <td><code>{{ lnk.dst_port_name }}</code></td>
+                    <td class="hl-module">{{ formatLinkEndpointModule(lnk, 'dst') }}</td>
+                    <td><span class="hl-usage-chip">{{ lnk.link_usage }}</span></td>
+                    <td>{{ lnk.link_group || '-' }}</td>
+                    <td class="hl-fiber">{{ lnk.fiber_type || '-' }}</td>
+                    <td class="hl-center">{{ lnk.cable_length !== null ? `${lnk.cable_length}m` : '未填' }}</td>
+                    <td class="hl-remark">{{ lnk.remark?.trim() || '-' }}</td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+          </div>
           <div v-if="initialGraphPending" class="canvas-building-pill" role="status" aria-live="polite">
             <span class="cbp-spinner" aria-hidden="true"></span>
             <span>正在绘制拓扑画布...</span>
@@ -834,8 +883,8 @@
     <n-modal
       v-model:show="bundleDialogVisible"
       preset="card"
-      :title="`链路明细 (${activeBundleTitle})`"
-      style="width: min(1040px, 92vw)"
+      title="链路明细"
+      :style="{ width: isPreviewMode ? 'min(940px, 90vw)' : 'min(1040px, 92vw)' }"
     >
       <div class="bundle-bar">
         <span>共包含 <strong>{{ activeBundleLinks.length }}</strong> 条物理端口连线</span>
@@ -850,12 +899,14 @@
         </n-button>
       </div>
       <n-data-table
+        class="bundle-detail-table"
         :columns="bundleColumns"
         :data="activeBundleLinks"
         :row-key="(r: ProjectLink) => r.id"
         size="small"
         :bordered="true"
         :single-line="false"
+        :scroll-x="isPreviewMode ? 900 : 1000"
         max-height="420"
         style="margin-top: 12px"
       />
@@ -1022,42 +1073,103 @@ const message = useMessage()
 const dialog = useDialog()
 const notification = useNotification()
 
+function formatLinkEndpointModule(link: ProjectLink, side: 'src' | 'dst'): string {
+  const optic = (side === 'src' ? link.src_optic_type : link.dst_optic_type)?.trim() || ''
+  if (optic) return optic
+  const conn = (side === 'src' ? link.src_connector : link.dst_connector)?.trim().toUpperCase() || ''
+  const role = (side === 'src' ? link.src_port_role : link.dst_port_role)?.trim().toLowerCase() || ''
+  const cat = (link.part_category || '').trim().toLowerCase()
+  if (cat === 'rj45_cable' || conn === 'RJ45' || (cat === 'copper_module' && conn.includes('RJ45'))) {
+    return 'RJ45内置电口'
+  }
+  if (cat === 'console_cable' || role === 'console') {
+    return 'Console口'
+  }
+  if (cat === 'dac') return 'DAC直连(无模块)'
+  if (cat === 'aoc') return 'AOC一体化'
+  if (cat === 'stack_cable') return '堆叠线(无模块)'
+  return '-'
+}
+
 const bundleColumns = computed<DataTableColumns<ProjectLink>>(() => {
   const cols: DataTableColumns<ProjectLink> = [
     {
-      title: '源设备 : 源端口',
-      key: 'src',
-      minWidth: 180,
-      render: (row) => h('span', [h('strong', row.src_hostname), ' : ', h('code', row.src_port_name)])
+      title: '源设备',
+      key: 'src_hostname',
+      minWidth: 110,
+      ellipsis: { tooltip: true },
+      render: (row) => h('strong', row.src_hostname)
     },
     {
-      title: '目的设备 : 目的端口',
-      key: 'dst',
-      minWidth: 180,
-      render: (row) => h('span', [h('strong', row.dst_hostname), ' : ', h('code', row.dst_port_name)])
+      title: '源端口',
+      key: 'src_port_name',
+      width: 78,
+      ellipsis: { tooltip: true },
+      render: (row) => h('code', row.src_port_name)
+    },
+    {
+      title: '源端模块',
+      key: 'src_module',
+      minWidth: 100,
+      ellipsis: { tooltip: true },
+      render: (row) => formatLinkEndpointModule(row, 'src')
+    },
+    {
+      title: '目的设备',
+      key: 'dst_hostname',
+      minWidth: 110,
+      ellipsis: { tooltip: true },
+      render: (row) => h('strong', row.dst_hostname)
+    },
+    {
+      title: '目的端口',
+      key: 'dst_port_name',
+      width: 78,
+      ellipsis: { tooltip: true },
+      render: (row) => h('code', row.dst_port_name)
+    },
+    {
+      title: '目的端模块',
+      key: 'dst_module',
+      minWidth: 100,
+      ellipsis: { tooltip: true },
+      render: (row) => formatLinkEndpointModule(row, 'dst')
     },
     {
       title: '用途',
       key: 'link_usage',
-      width: 100,
+      width: 66,
       align: 'center',
       render: (row) => h(NTag, { size: 'small', bordered: false }, { default: () => row.link_usage })
     },
-    { title: '逻辑组', key: 'link_group', width: 110, ellipsis: { tooltip: true } },
-    { title: '线缆类型', key: 'fiber_type', minWidth: 150, ellipsis: { tooltip: true } },
+    {
+      title: '逻辑组',
+      key: 'link_group',
+      width: 80,
+      ellipsis: { tooltip: true },
+      render: (row) => row.link_group || '-'
+    },
+    { title: '线缆类型', key: 'fiber_type', minWidth: 105, ellipsis: { tooltip: true } },
     {
       title: '长度(m)',
       key: 'cable_length',
-      width: 85,
+      width: 64,
       align: 'center',
       render: (row) => (row.cable_length !== null ? `${row.cable_length}m` : '未填')
+    },
+    {
+      title: '备注',
+      key: 'remark',
+      minWidth: 90,
+      ellipsis: { tooltip: true },
+      render: (row) => row.remark?.trim() || '-'
     }
   ]
   if (!isPreviewMode.value) {
     cols.push({
       title: '操作',
       key: 'actions',
-      width: 115,
+      width: 96,
       align: 'center',
       render: (row) =>
         h('div', { style: 'display: flex; gap: 10px; justify-content: center;' }, [
@@ -1298,12 +1410,82 @@ watch(
 const themeColors = computed(() => resolveCanvasTheme(prefs.canvasTheme, prefs.customBgColor))
 const themeOptions = computed(() => Object.values(CANVAS_THEMES))
 
-const interactionMode = ref<'preview' | 'select' | 'box_select' | 'connect'>('select')
+const interactionMode = ref<'preview' | 'select' | 'box_select' | 'connect'>('preview')
 const isPreviewMode = computed(() => interactionMode.value === 'preview')
 const spacePanActive = ref(false)
 const hoveredConnectDeviceId = ref<string | null>(null)
 const hoveredDeviceId = ref<string | null>(null)
 const hoveredEdgeId = ref<string | null>(null)
+const HOVERED_EDGE_TOP_Z_INDEX = 50
+let promotedHoveredEdgeId: string | null = null
+let promotedHoveredEdgePrevZIndex: number | null = null
+let confirmingHoveredEdgeDelete = false
+
+function defaultEdgeZIndex(data: any): number {
+  if (data?.isVisualEdge && data?.usage === 'business') return 8
+  return 6
+}
+
+function restoreHoveredEdgeZIndex() {
+  if (!promotedHoveredEdgeId) {
+    promotedHoveredEdgePrevZIndex = null
+    return
+  }
+  if (graph) {
+    const cell = graph.getCellById(promotedHoveredEdgeId)
+    if (cell?.isEdge() && promotedHoveredEdgePrevZIndex !== null) {
+      cell.setZIndex?.(promotedHoveredEdgePrevZIndex)
+    }
+  }
+  promotedHoveredEdgeId = null
+  promotedHoveredEdgePrevZIndex = null
+}
+
+function promoteHoveredEdgeZIndex(edge: any) {
+  if (!edge || promotedHoveredEdgeId === edge.id) return
+  restoreHoveredEdgeZIndex()
+  const rawZ = typeof edge.getZIndex === 'function' ? edge.getZIndex() : undefined
+  promotedHoveredEdgePrevZIndex =
+    typeof rawZ === 'number' && rawZ !== HOVERED_EDGE_TOP_Z_INDEX ? rawZ : defaultEdgeZIndex(edge.getData())
+  promotedHoveredEdgeId = edge.id
+  edge.setZIndex?.(HOVERED_EDGE_TOP_Z_INDEX)
+}
+
+function clearHoveredEdgeState(refresh = false) {
+  const prevId = hoveredEdgeId.value
+  hoveredEdgeId.value = null
+  restoreHoveredEdgeZIndex()
+  if (refresh && prevId) {
+    refreshNodeHighlights(false, [prevId])
+  }
+}
+
+const hoveredEdgeLinks = computed<ProjectLink[]>(() => {
+  const edgeId = hoveredEdgeId.value
+  if (!edgeId || !graph) return []
+  const edge = graph.getCellById(edgeId)
+  if (!edge?.isEdge()) return []
+  const data = edge.getData()
+  if (!data || data.isSchematic || !data.linkIds?.length) return []
+  const linkById = new Map(store.links.map((l) => [l.id, l]))
+  const out: ProjectLink[] = []
+  for (const id of data.linkIds as string[]) {
+    const found = linkById.get(id)
+    if (found) out.push(found)
+  }
+  return out
+})
+
+const showHoverLinkCard = computed(
+  () =>
+    hoveredEdgeLinks.value.length > 0 &&
+    !spacePanActive.value &&
+    !bundleDialogVisible.value &&
+    !annModalVisible.value &&
+    !layoutModalVisible.value &&
+    !batchTagModalVisible.value &&
+    !tagManagerVisible.value
+)
 const usageFilter = ref<string>('')
 const canUndo = ref(false)
 const canRedo = ref(false)
@@ -3450,6 +3632,62 @@ function onGlobalKeyDown(ev: KeyboardEvent) {
     }
     return
   }
+  if (
+    ev.key === 'Delete' &&
+    !ev.ctrlKey &&
+    !ev.metaKey &&
+    !ev.altKey &&
+    !spacePanActive.value &&
+    !confirmingHoveredEdgeDelete &&
+    !annModalVisible.value &&
+    !bundleDialogVisible.value &&
+    !layoutModalVisible.value &&
+    !batchTagModalVisible.value &&
+    !tagManagerVisible.value &&
+    !document.querySelector('.n-modal-mask') &&
+    hoveredEdgeLinks.value.length > 0
+  ) {
+    if (isPreviewMode.value) return
+    ev.preventDefault()
+    const pid = store.currentProject?.id
+    if (!pid) return
+    const targetLinks = [...hoveredEdgeLinks.value]
+    confirmingHoveredEdgeDelete = true
+    const resetConfirm = () => {
+      confirmingHoveredEdgeDelete = false
+    }
+    const isSingle = targetLinks.length === 1
+    const single = targetLinks[0]
+    dialog.warning({
+      title: isSingle ? '确认删除连线' : '确认删除聚合连线',
+      content: isSingle
+        ? `确定要删除该条物理连线吗？\n${single.src_hostname} (${single.src_port_name}) ↔ ${single.dst_hostname} (${single.dst_port_name})（${single.fiber_type || single.part_category}）\n删除后将释放两端端口，可在回收站中恢复。`
+        : `当前悬浮的聚合线缆包含 ${targetLinks.length} 条物理连线，确定全部删除吗？删除后将释放对应端口，可在回收站中恢复。`,
+      positiveText: '确认删除',
+      negativeText: '取消',
+      onNegativeClick: resetConfirm,
+      onClose: resetConfirm,
+      onMaskClick: resetConfirm,
+      onAfterLeave: resetConfirm,
+      onPositiveClick: async () => {
+        try {
+          if (isSingle) {
+            await api.deleteLink(pid, single.id)
+          } else {
+            await api.batchDeleteLinks(pid, targetLinks.map((x) => x.id))
+          }
+          clearHoveredEdgeState(false)
+          await store.reloadProjectAll(pid)
+          message.success(isSingle ? '已删除该条物理连线' : `已删除 ${targetLinks.length} 条物理连线`)
+        } catch (e: any) {
+          message.error(e?.message || '删除连线失败')
+        } finally {
+          resetConfirm()
+        }
+      }
+    })
+    return
+  }
   if (ev.key === 'Delete' && store.selectedDeviceIds.length > 0 && !annModalVisible.value && !bundleDialogVisible.value) {
     if (isPreviewMode.value) return
     ev.preventDefault()
@@ -3688,14 +3926,15 @@ function initGraph() {
 
   graph.use(
     new Selection({
-      enabled: true,
+      enabled: interactionMode.value !== 'preview',
       multiple: true,
       rubberband: false,
-      movable: true,
+      movable: interactionMode.value !== 'preview',
       showNodeSelectionBox: true,
       filter: (cell) => Boolean(cell.isNode() && cell.getData()?.deviceId)
     })
   )
+  applyGraphInteractionState()
 
   graph.on('history:change', () => {
     updateUndoRedoFlags()
@@ -4021,9 +4260,20 @@ function initGraph() {
       return
     }
     if (!data?.linkIds?.length) return
-    const idSet = new Set<string>(data.linkIds)
-    activeBundleLinks.value = store.links.filter((l) => idSet.has(l.id))
-    activeBundleTitle.value = data.title || `${activeBundleLinks.value.length} 条连线`
+    const linkById = new Map(store.links.map((l) => [l.id, l]))
+    const links: ProjectLink[] = []
+    for (const id of data.linkIds as string[]) {
+      const found = linkById.get(id)
+      if (found) links.push(found)
+    }
+    if (links.length === 0) return
+    if (!isPreviewMode.value && links.length === 1) {
+      clearHoveredEdgeState(true)
+      emit('edit-link', links[0])
+      return
+    }
+    activeBundleLinks.value = links
+    activeBundleTitle.value = data.title || `${links.length} 条连线`
     activeBundlePair.value = data.pair || null
     bundleDialogVisible.value = true
   })
@@ -4047,6 +4297,7 @@ function initGraph() {
     const prevHovered = hoveredEdgeId.value
     if (prevHovered !== edge.id) {
       hoveredEdgeId.value = edge.id
+      promoteHoveredEdgeZIndex(edge)
       refreshNodeHighlights(false, prevHovered ? [prevHovered, edge.id] : [edge.id])
     }
   })
@@ -4054,6 +4305,7 @@ function initGraph() {
   graph.on('edge:mouseleave', ({ edge }) => {
     if (hoveredEdgeId.value === edge.id) {
       hoveredEdgeId.value = null
+      restoreHoveredEdgeZIndex()
       refreshNodeHighlights(false, [edge.id])
     }
   })
@@ -6308,7 +6560,7 @@ function syncGraphFromStore(opts?: { immediate?: boolean; progressiveEdges?: boo
       hoveredConnectDeviceId.value = null
     }
     hoveredDeviceId.value = null
-    hoveredEdgeId.value = null
+    clearHoveredEdgeState(false)
     const activeHighlightId = portPicker.visible ? portPicker.deviceId : pendingSrc.value?.deviceId || ''
     const selectedSet = new Set(store.selectedDeviceIds)
     if (store.selectedDeviceId) selectedSet.add(store.selectedDeviceId)
@@ -7075,7 +7327,12 @@ function refreshVisualProjection() {
             lastEdgeHighlightSig.delete(edge.id)
             changed = true
           }
-          if (typeof existing.getZIndex === 'function' && existing.getZIndex() !== zIndex) { existing.setZIndex?.(zIndex); changed = true }
+          if (existing.id === promotedHoveredEdgeId) {
+            promotedHoveredEdgePrevZIndex = zIndex
+          } else if (typeof existing.getZIndex === 'function' && existing.getZIndex() !== zIndex) {
+            existing.setZIndex?.(zIndex)
+            changed = true
+          }
         } else {
           graph!.addEdge({
             id: edge.id,
@@ -8376,7 +8633,7 @@ async function exportSVGString(): Promise<string> {
     if (dirtyLabelFields) updateDeviceLabelFieldsInPlace(true)
     hoveredConnectDeviceId.value = null
     hoveredDeviceId.value = null
-    hoveredEdgeId.value = null
+    clearHoveredEdgeState(false)
     refreshNodeHighlights()
     setAllPortMagnetsOpacity(0)
     let settled = false
@@ -8422,7 +8679,7 @@ async function exportPNGDataURL(scale = 2): Promise<string> {
     if (dirtyLabelFields) updateDeviceLabelFieldsInPlace(true)
     hoveredConnectDeviceId.value = null
     hoveredDeviceId.value = null
-    hoveredEdgeId.value = null
+    clearHoveredEdgeState(false)
     refreshNodeHighlights()
     setAllPortMagnetsOpacity(0)
     let settled = false
@@ -8639,6 +8896,11 @@ watch(
     dirtyMovedDeviceIds.clear()
     dirtyMovedAnnotationIds.clear()
     activeFrameDrag = null
+    if (oldPid && oldPid !== pid && interactionMode.value !== 'preview') {
+      interactionMode.value = 'preview'
+      spacePanActive.value = false
+      applyGraphInteractionState()
+    }
     applySavedCanvasPrefs(canvasProjectId, pid ? pendingPrefsSave.get(pid) ?? store.savedCanvasPrefs : null)
     if (oldPid && oldPid !== pid) void flushPendingSaves(false, oldPid).catch(() => {})
     // During setup, initGraph() owns the first build after these preferences are applied.
@@ -8784,7 +9046,7 @@ watch(
     cancelElkLayout()
     finishSmartRouteDrag()
     hoveredDeviceId.value = null
-    hoveredEdgeId.value = null
+    clearHoveredEdgeState(false)
   },
   { flush: 'sync' }
 )
@@ -8893,6 +9155,7 @@ onBeforeUnmount(() => {
   panController = null
   cssGridController?.dispose()
   cssGridController = null
+  clearHoveredEdgeState(false)
   graph?.dispose()
   graph = null
 })
@@ -9438,6 +9701,157 @@ onBeforeUnmount(() => {
   color: #38bdf8;
   font-family: Consolas, monospace;
 }
+.hover-link-detail-card {
+  width: fit-content;
+  max-width: 100%;
+  min-width: 0;
+  pointer-events: none;
+  background: rgba(15, 23, 42, 0.92);
+  backdrop-filter: blur(10px);
+  border: 1px solid rgba(148, 163, 184, 0.3);
+  border-top: 2px solid #38bdf8;
+  border-radius: 10px;
+  box-shadow: 0 12px 32px rgba(15, 23, 42, 0.28), 0 0 0 1px rgba(56, 189, 248, 0.12);
+  overflow: hidden;
+  color: #e2e8f0;
+}
+.hover-link-card-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  padding: 6px 12px;
+  background: rgba(30, 41, 59, 0.85);
+  border-bottom: 1px solid rgba(148, 163, 184, 0.2);
+  font-size: 12px;
+}
+.hover-link-card-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-weight: 700;
+  color: #f8fafc;
+}
+.hover-link-count {
+  font-size: 11px;
+  font-weight: 600;
+  color: #e0f2fe;
+  background: rgba(56, 189, 248, 0.22);
+  border: 1px solid rgba(56, 189, 248, 0.35);
+  padding: 1px 6px;
+  border-radius: 999px;
+}
+.hover-link-card-hint {
+  font-size: 11px;
+  color: #94a3b8;
+  white-space: nowrap;
+}
+.hover-link-table-wrap {
+  max-height: 220px;
+  overflow: auto;
+}
+.hover-link-table {
+  border-collapse: collapse;
+  width: max-content;
+  min-width: 100%;
+  font-size: 12px;
+}
+.hover-link-table th,
+.hover-link-table td {
+  padding: 5px 10px;
+  border-bottom: 1px solid rgba(148, 163, 184, 0.12);
+  border-right: 1px solid rgba(148, 163, 184, 0.1);
+  white-space: nowrap;
+  text-align: left;
+  color: #e2e8f0;
+}
+.hover-link-table th:last-child,
+.hover-link-table td:last-child {
+  border-right: none;
+}
+.hover-link-table tbody tr:last-child td {
+  border-bottom: none;
+}
+.hover-link-table th {
+  font-weight: 600;
+  font-size: 11.5px;
+  color: #94a3b8;
+  background: rgba(15, 23, 42, 0.55);
+  border-bottom: 1px solid rgba(148, 163, 184, 0.18);
+  border-right: 1px solid rgba(148, 163, 184, 0.12);
+}
+.hover-link-table code {
+  font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+  font-size: 11.5px;
+  color: #38bdf8;
+  background: rgba(56, 189, 248, 0.12);
+  padding: 1px 5px;
+  border-radius: 4px;
+}
+.hover-link-table .hl-strong {
+  font-weight: 600;
+  color: #ffffff;
+}
+.hover-link-table .hl-module,
+.hover-link-table .hl-fiber,
+.hover-link-table .hl-remark {
+  max-width: 240px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.hover-link-table .hl-center {
+  text-align: center;
+}
+.hl-usage-chip {
+  display: inline-block;
+  padding: 1px 6px;
+  border-radius: 4px;
+  font-size: 11px;
+  background: rgba(148, 163, 184, 0.18);
+  color: #f1f5f9;
+}
+.dark-stage .hover-link-detail-card {
+  background: rgba(2, 6, 23, 0.94);
+  border-color: rgba(56, 189, 248, 0.55);
+  border-top-color: #38bdf8;
+  color: #e2e8f0;
+  box-shadow: 0 14px 36px rgba(0, 0, 0, 0.65), 0 0 0 1px rgba(56, 189, 248, 0.28);
+}
+.dark-stage .hover-link-card-head {
+  background: rgba(15, 23, 42, 0.92);
+  border-bottom-color: rgba(56, 189, 248, 0.22);
+}
+.dark-stage .hover-link-card-title {
+  color: #f8fafc;
+}
+.dark-stage .hover-link-count {
+  color: #e0f2fe;
+  background: rgba(56, 189, 248, 0.24);
+  border-color: rgba(56, 189, 248, 0.42);
+}
+.dark-stage .hover-link-card-hint {
+  color: #94a3b8;
+}
+.dark-stage .hover-link-table th {
+  color: #94a3b8;
+  background: rgba(15, 23, 42, 0.72);
+  border-color: rgba(51, 65, 85, 0.75);
+}
+.dark-stage .hover-link-table td {
+  border-color: rgba(30, 41, 59, 0.85);
+  color: #e2e8f0;
+}
+.dark-stage .hover-link-table .hl-strong {
+  color: #ffffff;
+}
+.dark-stage .hover-link-table code {
+  color: #38bdf8;
+  background: rgba(56, 189, 248, 0.14);
+}
+.dark-stage .hl-usage-chip {
+  background: rgba(148, 163, 184, 0.2);
+  color: #f1f5f9;
+}
 .connect-preview-overlay {
   position: absolute;
   inset: 0;
@@ -9703,6 +10117,11 @@ onBeforeUnmount(() => {
   display: flex;
   justify-content: space-between;
   align-items: center;
+}
+.bundle-detail-table :deep(.n-data-table-th),
+.bundle-detail-table :deep(.n-data-table-td) {
+  padding: 6px 8px;
+  font-size: 12px;
 }
 .layout-switcher-btn {
   max-width: 196px;

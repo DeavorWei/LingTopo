@@ -109,6 +109,7 @@ async function setup(devices = [makeDevice('d1', 10, 20), makeDevice('d2', 510, 
   await flushPromises()
   const canvas = wrapper.findComponent(TopologyCanvas)
   const state = (canvas.vm as any).$.setupState
+  state.setInteractionMode('select')
   const graph = graphs.at(-1)!
   const panel = wrapper.findComponent(CanvasArrangePopover)
   return { store, wrapper, canvas, state, graph, panel }

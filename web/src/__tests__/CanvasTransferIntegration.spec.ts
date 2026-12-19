@@ -98,6 +98,7 @@ async function setup() {
   await flushPromises()
   const canvas = wrapper.findComponent(TopologyCanvas)
   const state = (canvas.vm as any).$.setupState
+  state.setInteractionMode('select')
   const graph = graphs.at(-1)!
   await state.flushPendingSaves()
   let cloneSequence = 0

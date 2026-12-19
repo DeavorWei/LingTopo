@@ -121,6 +121,7 @@ async function setup(devices = roomDevices(), links = roomLinks(), savedPrefs: R
   await flushPromises()
   const canvas = wrapper.findComponent(TopologyCanvas)
   const state = (canvas.vm as any).$.setupState
+  state.setInteractionMode('select')
   const graph = graphs.at(-1)!
   return { store, wrapper, canvas, state, graph, active }
 }

@@ -81,7 +81,16 @@ vi.mock('@antv/x6', async (original) => {
           center: { x: curX + curW / 2, y: curY + curH / 2 }
         }),
         attr: vi.fn(),
-        setAttrs: vi.fn(),
+        setAttrs: vi.fn((patch: Record<string, any>) => {
+          cfg.attrs = cfg.attrs || {}
+          for (const [k, v] of Object.entries(patch || {})) {
+            if (v && typeof v === 'object' && !Array.isArray(v)) {
+              cfg.attrs[k] = { ...(cfg.attrs[k] || {}), ...v }
+            } else {
+              cfg.attrs[k] = v
+            }
+          }
+        }),
         resize: vi.fn((w: number, h: number) => {
           curW = w
           curH = h
@@ -140,7 +149,16 @@ vi.mock('@antv/x6', async (original) => {
         },
         getData: () => cfg?.data || {},
         attr: vi.fn(),
-        setAttrs: vi.fn(),
+        setAttrs: vi.fn((patch: Record<string, any>) => {
+          cfg.attrs = cfg.attrs || {}
+          for (const [k, v] of Object.entries(patch || {})) {
+            if (v && typeof v === 'object' && !Array.isArray(v)) {
+              cfg.attrs[k] = { ...(cfg.attrs[k] || {}), ...v }
+            } else {
+              cfg.attrs[k] = v
+            }
+          }
+        }),
         setLabels: vi.fn((value: any[]) => { cfg.labels = value })
       }
       this.edgesById.set(edge.id, edge)
@@ -364,6 +382,8 @@ describe('TopologyCanvas.vue keep-alive & lifecycle guards', () => {
     })
     const wrapper = mount(Wrapper, attachToBody ? { attachTo: document.body } : undefined)
     mounted.push(wrapper)
+    const state = (wrapper.findComponent(TopologyCanvas).vm as any)?.$.setupState
+    state?.setInteractionMode?.('select')
     return { wrapper, active, canvasRef }
   }
 
@@ -1682,6 +1702,7 @@ describe('TopologyCanvas.vue keep-alive & lifecycle guards', () => {
     await flushPromises()
     showProject('B', { canvasTheme: 'eye_care' })
     await flushPromises()
+    state.setInteractionMode('select')
     move(graph, kind === 'device' ? 'shared' : 'ann_node_shared', 70, 80)
     const flushingB = canvasRef.value.flushPendingSaves()
     await flushPromises()
