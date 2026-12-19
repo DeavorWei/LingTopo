@@ -1461,7 +1461,7 @@ func NewRouter(deps *ServerDeps) *gin.Engine {
 
 			// Excel Import & 6-Sheet LLD / PDF Export
 			proj.GET("/excel/template", func(c *gin.Context) {
-				b, err := deps.ExcelImpSvc.GenerateDeviceImportTemplate()
+				b, err := deps.ExcelImpSvc.GenerateDeviceImportTemplateForProject(c.Param("pid"))
 				if err != nil {
 					errResp(c, http.StatusInternalServerError, err)
 					return

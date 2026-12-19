@@ -383,9 +383,13 @@ type ProjectSettings struct {
 	HostnameRegex        string               `json:"hostname_regex"`
 	MgmtSubnetCIDR       string               `json:"mgmt_subnet_cidr"`
 	AutoRoundCableLength bool                 `json:"auto_round_cable_length"`
-	StandardCableLengths map[string][]float64 `json:"standard_cable_lengths,omitempty"`
-	TitleBlock           TitleBlockConfig     `json:"title_block"`
-	MediaWarnings        []string             `json:"media_warnings,omitempty"`
+	StandardCableLengths    map[string][]float64 `json:"standard_cable_lengths,omitempty"`
+	TitleBlock              TitleBlockConfig     `json:"title_block"`
+	AllowedTemplateIDs      []string             `json:"allowed_template_ids"`
+	AllowedOpticModels      []string             `json:"allowed_optic_models"`
+	TemplateScopeRestricted bool                 `json:"template_scope_restricted"`
+	OpticScopeRestricted    bool                 `json:"optic_scope_restricted"`
+	MediaWarnings           []string             `json:"media_warnings,omitempty"`
 }
 
 // UpdateProjectSettingsRequest updates project-level regions/rooms/rack-U and cascades renames or batch rack U updates across devices, cabinets, and links.
@@ -407,6 +411,10 @@ type UpdateProjectSettingsRequest struct {
 	AutoRoundCableLength bool                 `json:"auto_round_cable_length"`
 	StandardCableLengths map[string][]float64 `json:"standard_cable_lengths,omitempty"`
 	TitleBlock           *TitleBlockConfig    `json:"title_block,omitempty"`
+	AllowedTemplateIDs   *[]string            `json:"allowed_template_ids,omitempty"`
+	AllowedOpticModels   *[]string            `json:"allowed_optic_models,omitempty"`
+	ResetTemplateScope   bool                 `json:"reset_template_scope,omitempty"`
+	ResetOpticScope      bool                 `json:"reset_optic_scope,omitempty"`
 }
 
 // TopologyRestoreOptions configures how a link-matrix Excel restores links and canvas layout.

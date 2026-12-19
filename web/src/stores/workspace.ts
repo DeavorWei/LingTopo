@@ -52,7 +52,7 @@ export interface WorkspaceViewIntent {
   openBatchLengthModal?: boolean
   rackRoom?: string
   highlightCabinetId?: string
-  settingsTab?: 'meta' | 'space' | 'rules' | 'health'
+  settingsTab?: 'meta' | 'space' | 'catalog' | 'rules' | 'health'
 }
 
 function emptyBOM(): BOMSummaryResponse {
@@ -65,8 +65,20 @@ function emptyBOM(): BOMSummaryResponse {
 }
 
 function emptyProjectSettings(): ProjectSettings {
-  return { regions: [], rooms: [], default_region: '', default_room: '', default_rack_u: 42,
-    setup_completed: true, health_disabled_rules: [], hostname_regex: '' }
+  return {
+    regions: [],
+    rooms: [],
+    default_region: '',
+    default_room: '',
+    default_rack_u: 42,
+    setup_completed: true,
+    health_disabled_rules: [],
+    hostname_regex: '',
+    allowed_template_ids: [],
+    allowed_optic_models: [],
+    template_scope_restricted: false,
+    optic_scope_restricted: false
+  }
 }
 
 export const useWorkspaceStore = defineStore('workspace', () => {
@@ -323,6 +335,72 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     }
     return m
   })
+
+  const projectTemplateScopeRestricted = computed(() => Boolean(projectSettings.value.template_scope_restricted))
+  const projectOpticScopeRestricted = computed(() => Boolean(projectSettings.value.optic_scope_restricted))
+
+  const allowedTemplateIdSet = computed(() => new Set(projectSettings.value.allowed_template_ids || []))
+  const allowedOpticModelSet = computed(() => {
+    const exact = new Set<string>()
+    const lower = new Set<string>()
+    for (const m of projectSettings.value.allowed_optic_models || []) {
+      const clean = m.trim()
+      if (!clean) continue
+      exact.add(clean)
+      lower.add(clean.toLowerCase())
+    }
+    return { exact, lower }
+  })
+
+  const projectTemplates = computed(() => {
+    if (!projectTemplateScopeRestricted.value) return templates.value
+    const allowed = allowedTemplateIdSet.value
+    return templates.value.filter((t) => allowed.has(t.id))
+  })
+  const projectFixedTemplates = computed(() => projectTemplates.value.filter((t) => t.form_factor === 'fixed'))
+  const projectChassisTemplates = computed(() => projectTemplates.value.filter((t) => t.form_factor === 'chassis'))
+
+  function isOpticModelAllowedInProject(rawModel: string): boolean {
+    if (!projectOpticScopeRestricted.value) return true
+    const clean = (rawModel || '').trim()
+    if (!clean) return false
+    const { exact, lower } = allowedOpticModelSet.value
+    if (exact.has(clean) || lower.has(clean.toLowerCase())) return true
+    const resolved = opticModuleMap.value[clean] || opticModuleMap.value[clean.split('(')[0].trim()]
+    if (resolved) {
+      if (exact.has(resolved.model) || lower.has(resolved.model.toLowerCase())) return true
+    }
+    return false
+  }
+
+  const projectOpticModules = computed(() => {
+    if (!projectOpticScopeRestricted.value) return opticModules.value
+    return opticModules.value.filter((om) => isOpticModelAllowedInProject(om.model))
+  })
+
+  function opticFitsFiber(om: OpticModuleDict, ft: FiberTypeDict): boolean {
+    if (om.fiber_mode === 'MM' && ft.fiber_mode !== 'MM') return false
+    if ((om.fiber_mode === 'SM' || om.fiber_mode === 'BiDi') && ft.fiber_mode !== 'SM') return false
+    if (om.optical_interface === 'LC' && ft.optical_interface.startsWith('MPO')) return false
+    if (om.optical_interface.startsWith('MPO') && ft.optical_interface === 'LC') return false
+    if (om.optical_interface === 'MPO-16' && ft.optical_interface === 'MPO-12' && ft.fiber_cores < 16) return false
+    return true
+  }
+
+  function isOpticalFiberAllowedInProject(fiberName: string, selectedOpticModel?: string): boolean {
+    const clean = (fiberName || '').trim()
+    if (!clean) return false
+    const ft = fiberTypeMap.value[clean]
+    if (!ft) return !projectOpticScopeRestricted.value
+    // Cables (Copper, DAC, AOC, Stack, Console) are always unrestricted.
+    if (ft.fiber_mode !== 'MM' && ft.fiber_mode !== 'SM') return true
+    if (!projectOpticScopeRestricted.value) return true
+    if (selectedOpticModel?.trim()) {
+      const om = opticModuleMap.value[selectedOpticModel.trim()] || opticModuleMap.value[selectedOpticModel.split('(')[0].trim()]
+      if (om) return opticFitsFiber(om, ft)
+    }
+    return projectOpticModules.value.some((om) => opticFitsFiber(om, ft))
+  }
 
   const fiberTypeMap = computed(() => {
     const m: Record<string, FiberTypeDict> = {}
@@ -808,6 +886,15 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     templates,
     fixedTemplates,
     chassisTemplates,
+    projectTemplateScopeRestricted,
+    projectOpticScopeRestricted,
+    allowedTemplateIdSet,
+    projectTemplates,
+    projectFixedTemplates,
+    projectChassisTemplates,
+    projectOpticModules,
+    isOpticModelAllowedInProject,
+    isOpticalFiberAllowedInProject,
     linecards,
     devices,
     projectChassisDevices,

@@ -16,6 +16,7 @@
       <n-tabs v-if="!initMode" v-model:value="activeTab" type="line" style="margin-bottom: 12px">
         <n-tab name="space">区域与机房设置</n-tab>
         <n-tab name="meta">项目基础信息</n-tab>
+        <n-tab name="catalog">设备与光模块</n-tab>
         <n-tab name="health">自检规则与命名规范</n-tab>
       </n-tabs>
 
@@ -191,6 +192,21 @@
         </n-form>
       </div>
 
+      <!-- Tab: Allowed Device Models & Optic Modules -->
+      <div v-if="!initMode && activeTab === 'catalog'" class="catalog-panel">
+        <ProjectCatalogSettingsPanel
+          v-model:selected-template-ids="selectedTemplateIds"
+          v-model:selected-optic-models="selectedOpticModels"
+          :template-restricted="templateScopeRestricted && !resetTemplateScope"
+          :optic-restricted="opticScopeRestricted && !resetOpticScope"
+          :used-template-counts="usedTemplateCounts"
+          @touch-templates="onTouchTemplates"
+          @touch-optics="onTouchOptics"
+          @reset-template-scope="onResetTemplateScope"
+          @reset-optic-scope="onResetOpticScope"
+        />
+      </div>
+
       <!-- Tab 3: Health Check Rules, Mgmt Subnet & Cable Rounding (A1 / B4 / B6) -->
       <div v-if="!initMode && activeTab === 'health'" class="health-panel">
         <section class="cfg-card" style="margin-bottom: 12px">
@@ -306,6 +322,7 @@ import {
   type DataTableColumns
 } from 'naive-ui'
 import RackUHeightPicker from '@/components/RackUHeightPicker.vue'
+import ProjectCatalogSettingsPanel from '@/components/ProjectCatalogSettingsPanel.vue'
 import { useWorkspaceStore } from '@/stores/workspace'
 import { api } from '@/api/client'
 import type { ProjectSettings } from '@/types/models'
@@ -328,7 +345,7 @@ const props = defineProps<{
   modelValue: boolean
   initMode?: boolean
   targetProjectId?: string
-  initialTab?: 'space' | 'meta' | 'health'
+  initialTab?: 'space' | 'meta' | 'catalog' | 'health'
 }>()
 
 const emit = defineEmits<{
@@ -339,7 +356,7 @@ const emit = defineEmits<{
 const store = useWorkspaceStore()
 const message = useMessage()
 
-const activeTab = ref<'space' | 'meta' | 'health'>('space')
+const activeTab = ref<'space' | 'meta' | 'catalog' | 'health'>('space')
 const loadingData = ref(false)
 const saving = ref(false)
 let uidSeq = 1
@@ -375,6 +392,47 @@ const disabledHealthRules = ref<string[]>([])
 const hostnameRegex = ref('')
 const mgmtSubnetCIDR = ref('')
 const autoRoundCableLength = ref(false)
+const selectedTemplateIds = ref<string[]>([])
+const selectedOpticModels = ref<string[]>([])
+const templateScopeRestricted = ref(false)
+const opticScopeRestricted = ref(false)
+const catalogTemplatesTouched = ref(false)
+const catalogOpticsTouched = ref(false)
+const resetTemplateScope = ref(false)
+const resetOpticScope = ref(false)
+
+const usedTemplateCounts = computed<Record<string, number>>(() => {
+  if (store.currentProject?.id !== effectivePid.value) return {}
+  const counts: Record<string, number> = {}
+  for (const d of store.devices) {
+    if (!d.template_id) continue
+    counts[d.template_id] = (counts[d.template_id] || 0) + 1
+  }
+  return counts
+})
+
+function onTouchTemplates() {
+  catalogTemplatesTouched.value = true
+  resetTemplateScope.value = false
+  templateScopeRestricted.value = true
+}
+function onTouchOptics() {
+  catalogOpticsTouched.value = true
+  resetOpticScope.value = false
+  opticScopeRestricted.value = true
+}
+function onResetTemplateScope() {
+  resetTemplateScope.value = true
+  catalogTemplatesTouched.value = false
+  templateScopeRestricted.value = false
+  selectedTemplateIds.value = store.templates.filter((t) => t.is_builtin).map((t) => t.id)
+}
+function onResetOpticScope() {
+  resetOpticScope.value = true
+  catalogOpticsTouched.value = false
+  opticScopeRestricted.value = false
+  selectedOpticModels.value = store.opticModules.filter((om) => om.is_builtin).map((om) => om.model)
+}
 const stdLengthsText = reactive<Record<string, string>>({
   dac: '1,2,3,5,7',
   aoc: '3,5,7,10,15,20,30',
@@ -655,6 +713,22 @@ watch(
       hostnameRegex.value = settings.hostname_regex || ''
       mgmtSubnetCIDR.value = settings.mgmt_subnet_cidr || ''
       autoRoundCableLength.value = !!settings.auto_round_cable_length
+      templateScopeRestricted.value = Boolean(settings.template_scope_restricted)
+      opticScopeRestricted.value = Boolean(settings.optic_scope_restricted)
+      selectedTemplateIds.value = settings.allowed_template_ids?.length
+        ? [...settings.allowed_template_ids]
+        : settings.template_scope_restricted
+          ? []
+          : store.templates.filter((t) => t.is_builtin).map((t) => t.id)
+      selectedOpticModels.value = settings.allowed_optic_models?.length
+        ? [...settings.allowed_optic_models]
+        : settings.optic_scope_restricted
+          ? []
+          : store.opticModules.filter((om) => om.is_builtin).map((om) => om.model)
+      catalogTemplatesTouched.value = false
+      catalogOpticsTouched.value = false
+      resetTemplateScope.value = false
+      resetOpticScope.value = false
       const std = settings.standard_cable_lengths || {}
       stdLengthsText.dac = (std.dac?.length ? std.dac : [1, 2, 3, 5, 7]).join(',')
       stdLengthsText.aoc = (std.aoc?.length ? std.aoc : [3, 5, 7, 10, 15, 20, 30]).join(',')
@@ -751,7 +825,17 @@ async function saveSettings() {
       hostname_regex: hostnameRegex.value.trim(),
       mgmt_subnet_cidr: mgmtSubnetCIDR.value.trim(),
       auto_round_cable_length: autoRoundCableLength.value,
-      standard_cable_lengths: stdPayload
+      standard_cable_lengths: stdPayload,
+      ...(resetTemplateScope.value
+        ? { reset_template_scope: true }
+        : catalogTemplatesTouched.value || templateScopeRestricted.value
+          ? { allowed_template_ids: [...selectedTemplateIds.value] }
+          : {}),
+      ...(resetOpticScope.value
+        ? { reset_optic_scope: true }
+        : catalogOpticsTouched.value || opticScopeRestricted.value
+          ? { allowed_optic_models: [...selectedOpticModels.value] }
+          : {})
     })
     if (!props.initMode && metaForm.name.trim()) {
       await api.updateProject(pid, {

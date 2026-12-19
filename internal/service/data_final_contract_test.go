@@ -236,8 +236,8 @@ func TestDataFinalBuiltinCatalogConsumption(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(templates) != 334 || len(cards) != 25 {
-		t.Fatalf("catalog=%d templates/%d cards want334/25", len(templates), len(cards))
+	if len(templates) != 330 || len(cards) != 25 {
+		t.Fatalf("catalog=%d templates/%d cards want330/25", len(templates), len(cards))
 	}
 	for _, tpl := range templates {
 		if _, err := dc.GetTemplate(tpl.ID); err != nil {

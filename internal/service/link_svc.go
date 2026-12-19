@@ -356,6 +356,11 @@ func (s *LinkService) CreateLinks(projectID string, inputs []CreateLinkInput) ([
 	}
 	defer func() { _ = tx.Rollback() }()
 
+	scope, err := LoadProjectCatalogScopeWithDevCenter(tx, s.devCenter)
+	if err != nil {
+		return nil, err
+	}
+
 	var createdIDs []any
 	var placeholders []string
 	rateWarnByID := make(map[string]string)
@@ -411,6 +416,9 @@ func (s *LinkService) CreateLinks(projectID string, inputs []CreateLinkInput) ([
 		partCat, srcOptic, dstOptic, fiber := normalizeLinkParts(in.PartCategory, in.SrcOpticType, in.DstOpticType, in.FiberType)
 		usage := normalizeLinkUsage(in.LinkUsage)
 		sp, cr, cc := ComputeSpaceClassification(srcInfo.region, srcInfo.room, srcInfo.cabinet, dstInfo.region, dstInfo.room, dstInfo.cabinet)
+		if err := scope.ValidateLinkMediaAllowed(partCat, srcOptic, dstOptic, fiber, opticMap, fiberMap); err != nil {
+			return nil, fmt.Errorf("第 %d 条连线受项目选型限制：%w", idx+1, err)
+		}
 
 		remark := strings.TrimSpace(in.Remark)
 		mediaCtx := LinkMediaContext{
@@ -524,6 +532,11 @@ func (s *LinkService) UpdateLink(projectID, linkID string, in CreateLinkInput) (
 	}
 	defer func() { _ = tx.Rollback() }()
 
+	scope, err := LoadProjectCatalogScopeWithDevCenter(tx, s.devCenter)
+	if err != nil {
+		return nil, err
+	}
+
 	var oldSrcIf, oldDstIf, oldPartCat, oldSrcOpt, oldDstOpt, oldFiber, oldRemark, oldGroup, oldUsage string
 	var oldLength sql.NullFloat64
 	err = tx.QueryRow(`SELECT src_interface_id, dst_interface_id, part_category, src_optic_type, dst_optic_type, fiber_type, remark, link_group, link_usage, cable_length FROM project_links WHERE id = ?`, linkID).
@@ -602,6 +615,13 @@ func (s *LinkService) UpdateLink(projectID, linkID string, in CreateLinkInput) (
 	usage := normalizeLinkUsage(in.LinkUsage)
 	sp, cr, cc := ComputeSpaceClassification(srcInfo.region, srcInfo.room, srcInfo.cabinet, dstInfo.region, dstInfo.room, dstInfo.cabinet)
 	remark := strings.TrimSpace(in.Remark)
+
+	mediaChanged := oldPartCat != partCat || oldSrcOpt != srcOptic || oldDstOpt != dstOptic || oldFiber != fiber
+	if mediaChanged {
+		if err := scope.ValidateLinkMediaAllowed(partCat, srcOptic, dstOptic, fiber, opticMap, fiberMap); err != nil {
+			return nil, fmt.Errorf("受项目选型限制：%w", err)
+		}
+	}
 
 	mediaCtx := LinkMediaContext{
 		SrcHostname:          srcInfo.hostname,
@@ -1071,6 +1091,14 @@ func (s *LinkService) ApplyBatchLinkUpdate(projectID string, req model.BatchLink
 	}
 	defer func() { _ = tx.Rollback() }()
 
+	var scope *ProjectCatalogScope
+	if req.UpdateMedia {
+		scope, err = LoadProjectCatalogScopeWithDevCenter(tx, s.devCenter)
+		if err != nil {
+			return 0, nil, err
+		}
+	}
+
 	all, err := queryEnrichedLinks(tx, "", nil)
 	if err != nil {
 		return 0, nil, err
@@ -1107,6 +1135,9 @@ func (s *LinkService) ApplyBatchLinkUpdate(projectID string, req model.BatchLink
 				catIn = l.PartCategory
 			}
 			partCat, srcOpt, dstOpt, fiber = normalizeLinkParts(catIn, req.TargetSrcOptic, req.TargetDstOptic, req.TargetFiberType)
+			if err := scope.ValidateLinkMediaAllowed(partCat, srcOpt, dstOpt, fiber, opticMap, fiberMap); err != nil {
+				return 0, nil, fmt.Errorf("连线 [%s:%s ↔ %s:%s] 受项目选型限制：%w", l.SrcHostname, l.SrcPortName, l.DstHostname, l.DstPortName, err)
+			}
 
 			mediaCtx := LinkMediaContext{
 				SrcHostname:          l.SrcHostname,

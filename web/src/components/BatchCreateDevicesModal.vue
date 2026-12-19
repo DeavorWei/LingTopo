@@ -184,7 +184,7 @@ const cfg = reactive<{
 })
 
 const templateOptions = computed(() =>
-  store.templates.map((t) => ({ label: `${t.model} (${t.u_height}U · ${t.total_ports}口)`, value: t.id }))
+  store.projectTemplates.map((t) => ({ label: `${t.model} (${t.u_height}U · ${t.total_ports}口)`, value: t.id }))
 )
 const regionOptions = computed(() => store.uniqueRegions.map((r) => ({ label: r, value: r })))
 const roomOptions = computed(() => store.uniqueRooms.map((r) => ({ label: r, value: r })))
@@ -227,8 +227,8 @@ watch(
   () => props.modelValue,
   (open) => {
     if (!open) return
-    if (!cfg.template_id && store.fixedTemplates.length > 0) {
-      cfg.template_id = store.fixedTemplates[0].id
+    if (!cfg.template_id || !store.projectTemplates.some((t) => t.id === cfg.template_id)) {
+      cfg.template_id = store.projectFixedTemplates[0]?.id || store.projectTemplates[0]?.id || ''
     }
     cfg.region = store.projectSettings.default_region || store.uniqueRegions[0] || null
     cfg.room = store.projectSettings.default_room || store.uniqueRooms[0] || null
@@ -257,7 +257,7 @@ function incrementIPv4(baseIP: string, offset: number): string {
 }
 
 const baseGeneratedRows = computed<PreviewRow[]>(() => {
-  const tpl = store.templates.find((t) => t.id === cfg.template_id)
+  const tpl = store.projectTemplates.find((t) => t.id === cfg.template_id) || store.templates.find((t) => t.id === cfg.template_id)
   const uH = tpl?.u_height || 1
   const existingHosts = new Set(store.devices.map((d) => d.hostname.toLowerCase()))
   const defaultMaxU = store.projectSettings.default_rack_u || 42

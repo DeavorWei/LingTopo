@@ -712,7 +712,7 @@ const roomOptions = computed(() => store.uniqueRooms.map((r) => ({ label: r, val
 const cabinetOptions = computed(() => store.uniqueCabinets.map((c) => ({ label: c, value: c })))
 
 const allTemplateOptions = computed(() =>
-  store.templates.map((t) => ({
+  store.projectTemplates.map((t) => ({
     label: `[${t.form_factor === 'chassis' ? '框式' : '盒式'}] ${t.category} · ${t.model} (${t.u_height}U)`,
     value: t.id
   }))
@@ -855,9 +855,13 @@ function openCreateDeviceModal(
   onCanvas: boolean,
   autoSpot = false
 ) {
-  const chosenTpl = tpl || store.fixedTemplates[0] || store.templates[0]
+  const chosenTpl = tpl || store.projectFixedTemplates[0] || store.projectTemplates[0]
   if (!chosenTpl) {
-    message.warning('请先在全局设备中心添加设备机型模板')
+    message.warning(
+      store.projectTemplateScopeRestricted
+        ? '当前项目尚未启用任何设备型号，请先在「项目设置 → 设备与光模块」中启用'
+        : '请先在全局设备中心添加设备机型模板'
+    )
     return
   }
   useAutoSpotOnCreate.value = autoSpot
@@ -885,7 +889,7 @@ function openCreateDeviceModal(
 }
 
 function onCreateTemplateChanged() {
-  const tpl = store.templates.find((t) => t.id === createForm.template_id)
+  const tpl = store.projectTemplates.find((t) => t.id === createForm.template_id)
   if (tpl) applyTemplateDefaultsToCreateForm(tpl)
 }
 

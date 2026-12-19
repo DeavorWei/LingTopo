@@ -43,6 +43,42 @@ type ExcelImportReport struct {
 
 // GenerateDeviceImportTemplate creates a styled .xlsx template populated with live Device Center models dropdown.
 func (s *ExcelImportService) GenerateDeviceImportTemplate() ([]byte, error) {
+	templates, err := s.devCenter.ListTemplates("", "", "")
+	if err != nil {
+		return nil, err
+	}
+	return s.buildDeviceImportTemplate(templates)
+}
+
+// GenerateDeviceImportTemplateForProject creates a styled .xlsx template filtered by the project's allowed device models when restricted.
+func (s *ExcelImportService) GenerateDeviceImportTemplateForProject(projectID string) ([]byte, error) {
+	templates, err := s.devCenter.ListTemplates("", "", "")
+	if err != nil {
+		return nil, err
+	}
+	if strings.TrimSpace(projectID) != "" {
+		pdb, err := s.projMgr.GetProjectDB(projectID)
+		if err != nil {
+			return nil, err
+		}
+		scope, err := LoadProjectCatalogScopeWithDevCenter(pdb, s.devCenter)
+		if err != nil {
+			return nil, err
+		}
+		if scope.TemplateScopeRestricted {
+			filtered := make([]model.DeviceTemplate, 0, len(templates))
+			for _, t := range templates {
+				if scope.ValidateTemplateIDAllowed(t.ID, t.Model) == nil {
+					filtered = append(filtered, t)
+				}
+			}
+			templates = filtered
+		}
+	}
+	return s.buildDeviceImportTemplate(templates)
+}
+
+func (s *ExcelImportService) buildDeviceImportTemplate(templates []model.DeviceTemplate) ([]byte, error) {
 	f := excelize.NewFile()
 	defer func() { _ = f.Close() }()
 
@@ -88,11 +124,7 @@ func (s *ExcelImportService) GenerateDeviceImportTemplate() ([]byte, error) {
 		}
 	}
 
-	// Populate reference sheet with all Device Center templates
-	templates, err := s.devCenter.ListTemplates("", "", "")
-	if err != nil {
-		return nil, err
-	}
+	// Populate reference sheet with available device templates
 	refHeaders := []string{"设备型号 (复制或下拉选择)", "厂商", "类别", "形态", "默认U高", "固定端口数", "说明"}
 	refWidths := []float64{38, 14, 14, 12, 10, 12, 48}
 	for i, h := range refHeaders {
@@ -308,6 +340,11 @@ func (s *ExcelImportService) importDevicesExcel(projectID string, fileBytes []by
 	}
 	defer func() { _ = tx.Rollback() }()
 
+	scope, err := LoadProjectCatalogScopeWithDevCenter(tx, s.devCenter)
+	if err != nil {
+		return nil, err
+	}
+
 	report := &ExcelImportReport{
 		MediaWarnings: []string{},
 		RowErrors:     []string{},
@@ -511,6 +548,10 @@ func (s *ExcelImportService) importDevicesExcel(projectID string, fileBytes []by
 			}
 			if tpl == nil {
 				report.RowErrors = append(report.RowErrors, fmt.Sprintf("第 %d 行 [%s]：设备型号 [%s] 未在全局设备中心找到，请先在设备中心创建该型号", excelRowNo, hostname, modelName))
+				return
+			}
+			if err := scope.ValidateTemplateIDAllowed(tpl.ID, tpl.Model); err != nil {
+				report.RowErrors = append(report.RowErrors, fmt.Sprintf("第 %d 行 [%s]：%v", excelRowNo, hostname, err))
 				return
 			}
 

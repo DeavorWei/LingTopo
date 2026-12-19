@@ -634,6 +634,10 @@ func buildAndValidateTopologyPlan(
 	if err != nil {
 		return nil, err
 	}
+	scope, err := LoadProjectCatalogScope(q, nil)
+	if err != nil {
+		return nil, err
+	}
 
 	devByHostLower := make(map[string]*planDeviceRecord, len(devs))
 	for i := range devs {
@@ -940,6 +944,7 @@ func buildAndValidateTopologyPlan(
 		// Topology imports cannot mint authorization. Only complete structured
 		// evidence matching the final endpoints, capabilities and issue set can pass.
 		confirmed := false
+		sameMedia := false
 		if existingPair != nil {
 			remarkRaw = preserveTopologyRemark(remarkRaw, existingPair.Remark)
 			evidence, err := LoadLinkMediaConfirmation(q, existingPair.ID)
@@ -957,7 +962,7 @@ func buildAndValidateTopologyPlan(
 			if existingPair.SrcInterfaceID != srcIf.ID {
 				oldSrcOptic, oldDstOptic = oldDstOptic, oldSrcOptic
 			}
-			sameMedia := existingPair.PartCategory == partCat && oldSrcOptic == srcOptic && oldDstOptic == dstOptic && existingPair.FiberType == fiberType
+			sameMedia = existingPair.PartCategory == partCat && oldSrcOptic == srcOptic && oldDstOptic == dstOptic && existingPair.FiberType == fiberType
 			if !confirmed && (!sameMedia || len(valRes.Errors) > 0) {
 				remarkRaw = strings.ReplaceAll(remarkRaw, "[人工确认]", "[原人工确认]")
 			}
@@ -965,6 +970,16 @@ func buildAndValidateTopologyPlan(
 			remarkRaw = preserveTopologyRemark(remarkRaw, "")
 		}
 		mediaBlocked := false
+		if existingPair == nil || !sameMedia {
+			if scopeErr := scope.ValidateLinkMediaAllowed(partCat, srcOptic, dstOptic, fiberType, opticMap, fiberMap); scopeErr != nil {
+				resp.RowIssues = append(resp.RowIssues, model.LinkPlanRowIssue{
+					RowNo: excelRowNo, IssueType: "project_scope_violation",
+					EndpointDesc: fmt.Sprintf("%s:%s ↔ %s:%s", srcDev.Hostname, srcIf.PortName, dstDev.Hostname, dstIf.PortName),
+					Message:      scopeErr.Error(),
+				})
+				mediaBlocked = true
+			}
+		}
 		for _, eMsg := range valRes.Errors {
 			if confirmed {
 				addWarn(fmt.Sprintf("第 %d 行 [已人工确认]: %s", excelRowNo, eMsg))

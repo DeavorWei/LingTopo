@@ -268,13 +268,19 @@
           </n-form-item-gi>
         </n-grid>
 
+        <div v-if="needsStandaloneOptic && store.projectOpticScopeRestricted && opticCandidates.length === 0" class="diag-banner warn" style="margin-bottom: 10px">
+          当前项目已限定光模块范围，且当前端口没有可用的已启用光模块。请前往「项目设置 → 设备与光模块」启用对应模块，或改选 DAC / AOC / 堆叠线 / 网线等电缆方案。
+        </div>
+
         <n-grid v-if="needsStandaloneOptic" :cols="2" :x-gap="14">
           <n-form-item-gi label="源端模块型号">
             <n-select
               v-model:value="form.src_optic_type"
               :options="opticCandidates.map((m) => ({ label: m, value: m }))"
               filterable
-              tag
+              :tag="!store.projectOpticScopeRestricted"
+              :clearable="store.projectOpticScopeRestricted"
+              :placeholder="store.projectOpticScopeRestricted ? '仅限项目已启用光模块' : '选择或输入光模块型号'"
               @update:value="onSrcOpticChanged"
             />
           </n-form-item-gi>
@@ -283,7 +289,9 @@
               v-model:value="form.dst_optic_type"
               :options="opticCandidates.map((m) => ({ label: m, value: m }))"
               filterable
-              tag
+              :tag="!store.projectOpticScopeRestricted"
+              :clearable="store.projectOpticScopeRestricted"
+              :placeholder="store.projectOpticScopeRestricted ? '仅限项目已启用光模块' : '选择或输入光模块型号'"
             />
           </n-form-item-gi>
         </n-grid>
@@ -294,7 +302,8 @@
               v-model:value="form.fiber_type"
               :options="cableCandidates.map((c) => ({ label: c, value: c }))"
               filterable
-              tag
+              :tag="!isFiberRestricted"
+              :placeholder="isFiberRestricted ? '仅限匹配项目光模块的标准光纤' : '选择或输入线缆类型'"
             />
           </n-form-item-gi>
           <n-form-item-gi label="线缆长度 (米)">
@@ -557,7 +566,7 @@ function onSrcOpticChanged(val: string) {
   if (!form.dst_optic_type || form.part_category === 'optic_fiber') {
     const om = store.opticModuleMap[val] || store.opticModuleMap[val?.split('(')[0].trim()]
     if (om && om.fiber_mode === 'BiDi' && om.pair_group) {
-      const peer = store.opticModules.find((x) => x.pair_group === om.pair_group && x.interop_group !== om.interop_group)
+      const peer = store.projectOpticModules.find((x) => x.pair_group === om.pair_group && x.interop_group !== om.interop_group)
       if (peer) form.dst_optic_type = peer.model
     } else if (!form.dst_optic_type || store.opticModuleMap[form.dst_optic_type]) {
       form.dst_optic_type = val
@@ -567,8 +576,12 @@ function onSrcOpticChanged(val: string) {
       const matchFiber = cableCandidates.value.find((c) => {
         const ft = store.fiberTypeMap[c]
         return ft && ft.fiber_mode === wantMode && ft.optical_interface === om.optical_interface
-      }) || store.fiberTypes.find((ft) => ft.fiber_mode === wantMode && ft.optical_interface === om.optical_interface)?.name
-      if (matchFiber) form.fiber_type = matchFiber
+      }) || cableCandidates.value[0]
+      if (matchFiber) {
+        form.fiber_type = matchFiber
+      } else if (isFiberRestricted.value) {
+        form.fiber_type = ''
+      }
     }
   }
 }
@@ -612,39 +625,139 @@ const partSelectOptions = computed(() =>
   availablePartOptions.value.map((opt, idx) => ({ label: opt.label, value: idx }))
 )
 
+function connectorFamilyAndRank(conn: string): [string, number] {
+  const u = (conn || '').toUpperCase().trim()
+  if (u.includes('OSFP800')) return ['OSFP', 800]
+  if (u.includes('QSFP-DD') || u.includes('QSFP112')) return ['QSFP', 400]
+  if (u.includes('QSFP56')) return ['QSFP', 200]
+  if (u.includes('QSFP28')) return ['QSFP', 100]
+  if (u.includes('QSFP+')) return ['QSFP', 40]
+  if (u.includes('DSFP')) return ['SFP', 100]
+  if (u.includes('SFP56')) return ['SFP', 50]
+  if (u.includes('SFP28')) return ['SFP', 25]
+  if (u.includes('SFP+')) return ['SFP', 10]
+  if (u.includes('ESFP') || u === 'SFP' || u.includes('RJ45/SFP')) return ['SFP', 1]
+  if (u.includes('CFP2')) return ['CFP2', 160]
+  return ['', 0]
+}
+
+function isOpticCompatibleWithPort(port: DeviceInterface | null, opticModel: string, partCategory: string): boolean {
+  const om = store.opticModuleMap[opticModel] || store.opticModuleMap[opticModel.split('(')[0].trim()]
+  if (!om) return !store.projectOpticScopeRestricted
+  if (partCategory === 'optic_fiber' && om.fiber_mode === 'Copper') return false
+  if (partCategory === 'copper_module' && om.fiber_mode !== 'Copper') return false
+  if (!port) return true
+  const portConn = (port.connector || '').trim()
+  if (portConn && om.connector && portConn.toLowerCase() !== om.connector.toLowerCase()) {
+    if (!(portConn.toUpperCase().includes('SFP') && om.connector.toUpperCase().includes('SFP'))) {
+      return false
+    }
+    const [pFam, pRank] = connectorFamilyAndRank(portConn)
+    const [oFam, oRank] = connectorFamilyAndRank(om.connector)
+    if (!pFam || pFam !== oFam || oRank > pRank) return false
+  }
+  const supported = port.supported_rates?.length ? port.supported_rates : port.port_rate ? [port.port_rate] : []
+  if (om.rate && supported.length > 0 && !supported.some((r) => r.toLowerCase() === om.rate.toLowerCase())) {
+    return false
+  }
+  return true
+}
+
 const currentPartOpt = computed(() => availablePartOptions.value[selectedPartIdx.value] || availablePartOptions.value[0])
 const needsStandaloneOptic = computed(
   () => form.part_category === 'optic_fiber' || form.part_category === 'copper_module'
 )
-const opticCandidates = computed(() => currentPartOpt.value?.optic_models || [])
-const cableCandidates = computed(
-  () => currentPartOpt.value?.cable_types || ['LC-LC OM3多模双芯光纤', 'LC-LC OS2单模双芯光纤', 'Cat6非屏蔽网线']
+const isFiberRestricted = computed(
+  () => store.projectOpticScopeRestricted && form.part_category === 'optic_fiber'
 )
+
+const opticCandidates = computed(() => {
+  const raw = currentPartOpt.value?.optic_models || []
+  const seen = new Set<string>()
+  const out: string[] = []
+  const add = (m: string) => {
+    const clean = (m || '').trim()
+    if (!clean || seen.has(clean)) return
+    if (store.projectOpticScopeRestricted && !store.isOpticModelAllowedInProject(clean)) return
+    seen.add(clean)
+    out.push(clean)
+  }
+  for (const m of raw) add(m)
+  if (needsStandaloneOptic.value) {
+    const p = primarySrcPort.value || srcPorts.value[0] || null
+    for (const om of store.projectOpticModules) {
+      if (isOpticCompatibleWithPort(p, om.model, form.part_category)) {
+        add(om.model)
+      }
+    }
+  }
+  return out
+})
+
+const cableCandidates = computed(() => {
+  const base = currentPartOpt.value?.cable_types || ['LC-LC OM3多模双芯光纤', 'LC-LC OS2单模双芯光纤', 'Cat6非屏蔽网线']
+  // Cables (rj45_cable, dac, aoc, stack_cable, console_cable, copper_module) are never restricted.
+  if (!isFiberRestricted.value) {
+    return base
+  }
+  const seen = new Set<string>()
+  const out: string[] = []
+  const selOptic = (form.src_optic_type || '').trim()
+  const add = (name: string) => {
+    if (!name || seen.has(name)) return
+    const ft = store.fiberTypeMap[name]
+    if (!ft || (ft.fiber_mode !== 'MM' && ft.fiber_mode !== 'SM')) return
+    if (!store.isOpticalFiberAllowedInProject(name, selOptic || undefined)) return
+    seen.add(name)
+    out.push(name)
+  }
+  for (const c of base) add(c)
+  for (const ft of store.fiberTypes) {
+    if (ft.fiber_mode === 'MM' || ft.fiber_mode === 'SM') {
+      add(ft.name)
+    }
+  }
+  return out
+})
 
 function applyPartOption() {
   const opt = currentPartOpt.value
   if (!opt) return
   form.part_category = opt.part_category
   const isCrossRoom = spacePreview.value.type === 'cross_room'
-  if (opt.optic_models && opt.optic_models.length > 0) {
-    let pick = opt.optic_models[0]
-    if (isCrossRoom) {
-      const sm = opt.optic_models.find((m) => m.includes('LR') || m.includes('LX') || m.includes('单模'))
-      if (sm) pick = sm
+  if (needsStandaloneOptic.value) {
+    const pool = opticCandidates.value
+    if (pool.length > 0) {
+      let pick = pool[0]
+      if (isCrossRoom) {
+        const sm = pool.find((m) => m.includes('LR') || m.includes('LX') || m.includes('单模'))
+        if (sm) pick = sm
+      }
+      form.src_optic_type = pick
+      form.dst_optic_type = pick
+      const om = store.opticModuleMap[pick] || store.opticModuleMap[pick.split('(')[0].trim()]
+      if (om && om.fiber_mode === 'BiDi' && om.pair_group) {
+        const peer = store.projectOpticModules.find((x) => x.pair_group === om.pair_group && x.interop_group !== om.interop_group)
+        if (peer) form.dst_optic_type = peer.model
+      }
+    } else {
+      form.src_optic_type = ''
+      form.dst_optic_type = ''
     }
-    form.src_optic_type = pick
-    form.dst_optic_type = pick
   } else {
     form.src_optic_type = ''
     form.dst_optic_type = ''
   }
-  if (opt.cable_types && opt.cable_types.length > 0) {
-    let cPick = opt.cable_types[0]
+  const cPool = isFiberRestricted.value ? cableCandidates.value : (opt.cable_types || [])
+  if (cPool.length > 0) {
+    let cPick = cPool[0]
     if (isCrossRoom) {
-      const os2 = opt.cable_types.find((c) => c.includes('OS2') || c.includes('单模'))
+      const os2 = cPool.find((c) => c.includes('OS2') || c.includes('单模'))
       if (os2) cPick = os2
     }
     form.fiber_type = cPick
+  } else if (isFiberRestricted.value) {
+    form.fiber_type = ''
   }
 }
 
@@ -753,9 +866,20 @@ function recallLastLinkParts() {
     const idx = availablePartOptions.value.findIndex((o) => o.part_category === last.part_category)
     if (idx >= 0) selectedPartIdx.value = idx
     if (last.part_category) form.part_category = last.part_category
-    form.src_optic_type = last.src_optic_type || ''
-    form.dst_optic_type = last.dst_optic_type || ''
-    if (last.fiber_type) form.fiber_type = last.fiber_type
+    if (store.projectOpticScopeRestricted && (form.part_category === 'optic_fiber' || form.part_category === 'copper_module')) {
+      form.src_optic_type = last.src_optic_type && store.isOpticModelAllowedInProject(last.src_optic_type) ? last.src_optic_type : (opticCandidates.value[0] || '')
+      form.dst_optic_type = last.dst_optic_type && store.isOpticModelAllowedInProject(last.dst_optic_type) ? last.dst_optic_type : (opticCandidates.value[0] || '')
+    } else {
+      form.src_optic_type = last.src_optic_type || ''
+      form.dst_optic_type = last.dst_optic_type || ''
+    }
+    if (isFiberRestricted.value) {
+      form.fiber_type = last.fiber_type && store.isOpticalFiberAllowedInProject(last.fiber_type, form.src_optic_type)
+        ? last.fiber_type
+        : (cableCandidates.value[0] || '')
+    } else if (last.fiber_type) {
+      form.fiber_type = last.fiber_type
+    }
     if (last.cable_length !== null && last.cable_length !== undefined) {
       cableLengthInput.value = String(last.cable_length)
     }
@@ -1000,6 +1124,29 @@ async function submitLinks() {
     message.warning('请选择部件类别（根据端口封装自动推荐）')
     return
   }
+  if (isFiberRestricted.value) {
+    if (!form.src_optic_type || !store.isOpticModelAllowedInProject(form.src_optic_type)) {
+      message.warning('源端光模块未在当前项目允许范围内，请重新选择或前往「项目设置 → 设备与光模块」启用')
+      return
+    }
+    if (!form.dst_optic_type || !store.isOpticModelAllowedInProject(form.dst_optic_type)) {
+      message.warning('目的端光模块未在当前项目允许范围内，请重新选择或前往「项目设置 → 设备与光模块」启用')
+      return
+    }
+    if (!form.fiber_type || !store.isOpticalFiberAllowedInProject(form.fiber_type, form.src_optic_type)) {
+      message.warning('所选光纤类型与当前项目允许的光模块不匹配，请重新选择')
+      return
+    }
+  } else if (store.projectOpticScopeRestricted && form.part_category === 'copper_module') {
+    if (form.src_optic_type && !store.isOpticModelAllowedInProject(form.src_optic_type)) {
+      message.warning('源端模块未在当前项目允许范围内，请重新选择')
+      return
+    }
+    if (form.dst_optic_type && !store.isOpticModelAllowedInProject(form.dst_optic_type)) {
+      message.warning('目的端模块未在当前项目允许范围内，请重新选择')
+      return
+    }
+  }
   if (!form.fiber_type) {
     message.warning(`请选择当前部件类别对应的${form.part_category === 'rj45_cable' || form.part_category === 'console_cable' ? '线缆' : '光纤/线缆'}类型`)
     return
@@ -1075,7 +1222,9 @@ async function executeSubmitLinks(request: LinkSubmission, forceOverride: boolea
   } catch (e: any) {
     if (!ownsSubmission(request)) return
     const errText = e?.message || '保存连线失败'
-    if (!forceOverride && (errText.includes('介质/模块校验') || errText.includes('互通组') || errText.includes('BiDi'))) {
+    if (errText.includes('未在当前项目允许') || errText.includes('受项目选型限制')) {
+      message.error(errText)
+    } else if (!forceOverride && (errText.includes('介质/模块校验') || errText.includes('互通组') || errText.includes('BiDi'))) {
       let consumed = false
       dialog.warning({
         title: '介质与模块一致性校验不通过',

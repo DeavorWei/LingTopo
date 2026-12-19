@@ -458,6 +458,10 @@ export interface ProjectSettings {
   standard_cable_lengths?: Record<string, number[]>
   title_block?: TitleBlockConfig
   tag_colors?: Record<string, string>
+  allowed_template_ids?: string[]
+  allowed_optic_models?: string[]
+  template_scope_restricted?: boolean
+  optic_scope_restricted?: boolean
   media_warnings?: string[]
 }
 
@@ -465,6 +469,8 @@ export interface UpdateProjectSettingsPayload extends Partial<ProjectSettings> {
   apply_rack_u_to_all?: boolean
   region_renames?: Record<string, string>
   room_renames?: Record<string, string>
+  reset_template_scope?: boolean
+  reset_optic_scope?: boolean
 }
 
 export interface TopologyRestoreOptions {

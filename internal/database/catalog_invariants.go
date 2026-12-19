@@ -12,7 +12,7 @@ import (
 	"lingtopo/internal/model"
 )
 
-const builtinDataVersion = "2026-12-audit-1"
+const builtinDataVersion = "2026-12-audit-2"
 
 // NormalizeName is the single definition used by services, migrations and SQL
 // expression indexes. SQLite's built-in TRIM/LOWER do not cover Unicode whitespace

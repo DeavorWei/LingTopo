@@ -76,6 +76,17 @@
             <template #prefix><Search :size="13" class="text-muted" /></template>
           </n-input>
 
+          <div v-if="store.projectTemplateScopeRestricted" class="palette-scope-bar">
+            <span>项目已限定 {{ store.projectTemplates.length }} 款机型</span>
+            <button
+              type="button"
+              class="palette-scope-link"
+              @click="void store.navigateToView('settings', { settingsTab: 'catalog' })"
+            >
+              去设置
+            </button>
+          </div>
+
           <div class="ff-filter-row">
             <button
               v-for="ff in formFactorPills"
@@ -101,6 +112,9 @@
           </div>
 
           <div ref="tplListRef" class="tpl-list" @scroll="onPaletteListScroll">
+            <div v-if="filteredPaletteTemplates.length === 0" class="empty-chassis">
+              {{ store.projectTemplateScopeRestricted && store.projectTemplates.length === 0 ? '当前项目尚未启用任何设备型号，请前往「项目设置 → 设备与光模块」勾选启用' : '无匹配设备型号' }}
+            </div>
             <div
               v-for="tpl in visiblePaletteTemplates"
               :key="tpl.id"
@@ -382,7 +396,7 @@ const paletteCategories = [
 
 const filteredPaletteTemplates = computed(() => {
   const kw = paletteSearch.value.trim().toLowerCase()
-  return store.templates.filter((t) => {
+  return store.projectTemplates.filter((t) => {
     if (paletteFormFactor.value && t.form_factor !== paletteFormFactor.value) return false
     if (paletteCategory.value && t.category !== paletteCategory.value) return false
     if (!kw) return true
@@ -450,9 +464,11 @@ function onDragStartExistingDevice(ev: DragEvent, dev: ProjectDevice) {
 }
 
 function emitDropTemplate(templateId: string, x: number, y: number) {
-  const tpl = store.templates.find((t) => t.id === templateId)
+  const tpl = store.projectTemplates.find((t) => t.id === templateId)
   if (tpl) {
     emit('create-from-template', { template: tpl, x, y, onCanvas: true, autoSpot: false })
+  } else if (store.projectTemplateScopeRestricted) {
+    message.warning('该设备型号未在当前项目允许范围内，请先在「项目设置 → 设备与光模块」中启用')
   }
 }
 
@@ -666,6 +682,28 @@ defineExpose({
   flex-direction: column;
   padding: 8px;
   min-height: 0;
+}
+.palette-scope-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-top: 6px;
+  padding: 4px 8px;
+  border-radius: 5px;
+  background: #eff6ff;
+  border: 1px solid #bfdbfe;
+  font-size: 11px;
+  color: #1d4ed8;
+}
+.palette-scope-link {
+  border: none;
+  background: transparent;
+  padding: 0;
+  font-size: 11px;
+  font-weight: 600;
+  color: #1e40af;
+  cursor: pointer;
+  text-decoration: underline;
 }
 .text-muted {
   color: #94a3b8;

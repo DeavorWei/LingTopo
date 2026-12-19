@@ -74,10 +74,10 @@ func makeSamplePNGDataURL(w, h int) string {
 func TestPhase5_SchemaV4_E1_E2_E3(t *testing.T) {
 	_, projMgr, dc, projSvc, devSvc, rackSvc, linkSvc, healthSvc, lldSvc, _, _, _ := setupPhase5Env(t)
 
-	// 1. Verify 5 builtin zero-port Accessory templates exist
+	// 1. Verify remaining builtin zero-port Accessory template exists (ODF/PDU/cable manager/blank retired)
 	accTpls, err := dc.ListTemplates("Accessory", "", "")
-	if err != nil || len(accTpls) < 5 {
-		t.Fatalf("expected >= 5 builtin Accessory templates, got %d err=%v", len(accTpls), err)
+	if err != nil || len(accTpls) != 1 || accTpls[0].ID != "builtin_acc_patch_24" {
+		t.Fatalf("expected only builtin_acc_patch_24 Accessory template, got %+v err=%v", accTpls, err)
 	}
 
 	// Verify Schema v4 project creation
@@ -124,7 +124,7 @@ func TestPhase5_SchemaV4_E1_E2_E3(t *testing.T) {
 		t.Fatal(err)
 	}
 	acc, err := devSvc.CreateDevice(proj.ID, CreateDeviceRequest{
-		Hostname: "ODF-01", TemplateID: "builtin_acc_odf_24", Region: "核心区", Room: "机房A", Cabinet: "A01",
+		Hostname: "ODF-01", TemplateID: "builtin_acc_patch_24", Region: "核心区", Room: "机房A", Cabinet: "A01",
 		UStart: &u22, OnCanvas: false,
 	})
 	if err != nil {

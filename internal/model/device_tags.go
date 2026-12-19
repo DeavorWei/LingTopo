@@ -222,6 +222,27 @@ func (r *UpdateProjectSettingsRequest) UnmarshalJSON(data []byte) error {
 			}
 		}
 	}
+	for _, fieldName := range []string{"allowed_template_ids", "allowed_optic_models"} {
+		for k, raw := range fields {
+			if !strings.EqualFold(k, fieldName) {
+				continue
+			}
+			trimmed := strings.TrimSpace(string(raw))
+			if len(trimmed) == 0 || trimmed[0] != '[' {
+				return fmt.Errorf("%s 必须为数组", fieldName)
+			}
+			var arr []json.RawMessage
+			if err := json.Unmarshal([]byte(trimmed), &arr); err != nil {
+				return fmt.Errorf("%s 必须为字符串数组", fieldName)
+			}
+			for _, elem := range arr {
+				et := strings.TrimSpace(string(elem))
+				if len(et) == 0 || et[0] != '"' {
+					return fmt.Errorf("%s 必须为字符串数组", fieldName)
+				}
+			}
+		}
+	}
 	*r = UpdateProjectSettingsRequest(value)
 	r.present = fields
 	return nil

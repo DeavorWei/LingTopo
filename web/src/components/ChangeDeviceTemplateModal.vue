@@ -123,7 +123,7 @@ const updateUHeight = ref(false)
 const deleteUnmatched = ref(false)
 
 const templateOptions = computed(() =>
-  store.templates
+  store.projectTemplates
     .filter((t) => t.id !== props.device?.template_id)
     .map((t) => ({
       label: `[${t.category}/${t.form_factor === 'chassis' ? '框式' : '盒式'}] ${t.vendor} ${t.model} (${t.u_height}U · ${t.total_ports}口)`,

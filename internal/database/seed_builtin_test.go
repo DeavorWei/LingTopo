@@ -29,8 +29,8 @@ func TestSeedBuiltinHuaweiSwitchesAndCards(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ListTemplates failed: %v", err)
 	}
-	if len(tpls) != 334 {
-		t.Fatalf("expected exactly 334 builtin device templates, got %d", len(tpls))
+	if len(tpls) != 330 {
+		t.Fatalf("expected exactly 330 builtin device templates, got %d", len(tpls))
 	}
 
 	foundTarget := false
@@ -123,6 +123,76 @@ func TestSeedBuiltinHuaweiSwitchesAndCards(t *testing.T) {
 		if _, err := service.ExpandPortGroups(c.PortGroups, "1"); err != nil {
 			t.Errorf("linecard %s (%s) ExpandPortGroups failed: %v", c.ID, c.CardModel, err)
 		}
+	}
+}
+
+func TestRetiredBuiltinAccessoriesRemoved(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "global.db")
+	db, err := database.OpenGlobalDB(dbPath)
+	if err != nil {
+		t.Fatalf("OpenGlobalDB failed: %v", err)
+	}
+	defer db.Close()
+
+	retired := []struct {
+		id    string
+		model string
+	}{
+		{"builtin_acc_cable_mgr_1u", "1U水平理线器"},
+		{"builtin_acc_odf_24", "1U 24口ODF光纤配线架"},
+		{"builtin_acc_pdu_1u", "1U机柜PDU电源分配单元"},
+		{"builtin_acc_blank_1u", "1U机柜盲板/预留位"},
+	}
+
+	assertRetiredAbsent := func(phase string) {
+		t.Helper()
+		for _, item := range retired {
+			var count int
+			if err := db.QueryRow(`SELECT COUNT(*) FROM device_templates WHERE id = ?`, item.id).Scan(&count); err != nil {
+				t.Fatalf("%s query %s failed: %v", phase, item.id, err)
+			}
+			if count != 0 {
+				t.Fatalf("%s expected retired builtin %s to be deleted, got count=%d", phase, item.id, count)
+			}
+		}
+		var patchCount int
+		if err := db.QueryRow(`SELECT COUNT(*) FROM device_templates WHERE id = 'builtin_acc_patch_24' AND is_builtin = 1`).Scan(&patchCount); err != nil {
+			t.Fatalf("%s query patch panel failed: %v", phase, err)
+		}
+		if patchCount != 1 {
+			t.Fatalf("%s expected builtin_acc_patch_24 to remain, got count=%d", phase, patchCount)
+		}
+	}
+
+	assertRetiredAbsent("fresh_open")
+
+	// Simulate an existing global.db that still contains the retired builtin rows plus a custom accessory.
+	for _, item := range retired {
+		if _, err := db.Exec(`
+			INSERT INTO device_templates (id, vendor, category, form_factor, model, display_name, u_height, power_w, weight_kg, icon_type, port_groups_json, chassis_slots_json, remark, is_builtin, created_at, updated_at)
+			VALUES (?, 'Generic', 'Accessory', 'fixed', ?, ?, 1, 0, 1, 'accessory', '[]', '{}', '', 1, '', '')
+		`, item.id, item.model, item.model); err != nil {
+			t.Fatalf("seed legacy retired row %s failed: %v", item.id, err)
+		}
+	}
+	if _, err := db.Exec(`
+		INSERT INTO device_templates (id, vendor, category, form_factor, model, display_name, u_height, power_w, weight_kg, icon_type, port_groups_json, chassis_slots_json, remark, is_builtin, created_at, updated_at)
+		VALUES ('custom_odf_user', 'Custom', 'Accessory', 'fixed', '用户自定义ODF-48', '用户自定义ODF-48', 1, 0, 2, 'accessory', '[]', '{}', '', 0, '', '')
+	`); err != nil {
+		t.Fatalf("seed custom accessory failed: %v", err)
+	}
+
+	if err := database.SeedBuiltinData(db); err != nil {
+		t.Fatalf("re-seed failed: %v", err)
+	}
+	assertRetiredAbsent("reseed_cleanup")
+
+	var customCount int
+	if err := db.QueryRow(`SELECT COUNT(*) FROM device_templates WHERE id = 'custom_odf_user' AND is_builtin = 0`).Scan(&customCount); err != nil {
+		t.Fatalf("query custom accessory failed: %v", err)
+	}
+	if customCount != 1 {
+		t.Fatalf("expected custom accessory to be preserved, got count=%d", customCount)
 	}
 }
 

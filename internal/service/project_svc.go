@@ -730,6 +730,15 @@ func (s *ProjectService) readProjectSettingsDB(pdb projectSettingsReader) (*mode
 		settings.TitleBlock = *globalTB
 	}
 
+	scope, err := LoadProjectCatalogScope(pdb, s.globalDB)
+	if err != nil {
+		return nil, err
+	}
+	settings.AllowedTemplateIDs = scope.AllowedTemplateIDs
+	settings.AllowedOpticModels = scope.AllowedOpticModels
+	settings.TemplateScopeRestricted = scope.TemplateScopeRestricted
+	settings.OpticScopeRestricted = scope.OpticScopeRestricted
+
 	// Normalize only explicit entries. Nothing observed below may register a location.
 	regions := []string{}
 	regionSet := make(map[string]bool)
@@ -1084,6 +1093,36 @@ func (s *ProjectService) UpdateProjectSettings(projectID string, req model.Updat
 		if !req.HasField(field) {
 			delete(pairs, key)
 		}
+	}
+	if req.ResetTemplateScope {
+		if _, err := tx.Exec(`DELETE FROM project_meta WHERE key = ?`, metaKeyAllowedTemplateIDs); err != nil {
+			return nil, err
+		}
+	} else if req.AllowedTemplateIDs != nil {
+		norm, err := NormalizeStringListSetting(*req.AllowedTemplateIDs, "allowed_template_ids")
+		if err != nil {
+			return nil, err
+		}
+		b, err := json.Marshal(norm)
+		if err != nil {
+			return nil, fmt.Errorf("编码项目允许设备型号失败: %w", err)
+		}
+		pairs[metaKeyAllowedTemplateIDs] = string(b)
+	}
+	if req.ResetOpticScope {
+		if _, err := tx.Exec(`DELETE FROM project_meta WHERE key = ?`, metaKeyAllowedOpticModels); err != nil {
+			return nil, err
+		}
+	} else if req.AllowedOpticModels != nil {
+		norm, err := NormalizeStringListSetting(*req.AllowedOpticModels, "allowed_optic_models")
+		if err != nil {
+			return nil, err
+		}
+		b, err := json.Marshal(norm)
+		if err != nil {
+			return nil, fmt.Errorf("编码项目允许光模块失败: %w", err)
+		}
+		pairs[metaKeyAllowedOpticModels] = string(b)
 	}
 	for k, v := range pairs {
 		if _, err := tx.Exec(`INSERT INTO project_meta(key, value) VALUES(?, ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value`, k, v); err != nil {

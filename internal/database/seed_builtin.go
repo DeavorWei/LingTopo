@@ -58,6 +58,18 @@ func SeedBuiltinData(db *sql.DB) error {
 	}
 
 	templates := builtinDeviceTemplates(now)
+	// Remove retired generic rack accessory placeholders from existing global.db files.
+	if _, err := tx.Exec(`
+		DELETE FROM device_templates
+		WHERE is_builtin = 1 AND id IN (
+			'builtin_acc_cable_mgr_1u',
+			'builtin_acc_odf_24',
+			'builtin_acc_pdu_1u',
+			'builtin_acc_blank_1u'
+		)
+	`); err != nil {
+		return fmt.Errorf("清理已下线内置附件模板失败: %w", err)
+	}
 	if err := ensureUniqueTemplateModels(tx, templates); err != nil {
 		return err
 	}
@@ -998,34 +1010,6 @@ func builtinDeviceTemplates(now string) []model.DeviceTemplate {
 		},
 		// E2: Builtin zero-port rack accessory placeholders
 		{
-			ID:          "builtin_acc_cable_mgr_1u",
-			Vendor:      "Generic",
-			Category:    "Accessory",
-			FormFactor:  "fixed",
-			Model:       "1U水平理线器",
-			DisplayName: "1U 机柜标准金属水平理线架",
-			UHeight:     1,
-			PowerW:      0,
-			WeightKg:    1.2,
-			IconType:    "accessory",
-			Remark:      "机柜占位附件：不占物理连线端口，计入机柜 U 位与附件采购清单",
-			PortGroups:  []model.PortGroupDef{},
-		},
-		{
-			ID:          "builtin_acc_odf_24",
-			Vendor:      "Generic",
-			Category:    "Accessory",
-			FormFactor:  "fixed",
-			Model:       "1U 24口ODF光纤配线架",
-			DisplayName: "1U 机架式 24芯 LC 双工 ODF 配线单元",
-			UHeight:     1,
-			PowerW:      0,
-			WeightKg:    2.5,
-			IconType:    "accessory",
-			Remark:      "机柜占位附件：光纤配线架占位",
-			PortGroups:  []model.PortGroupDef{},
-		},
-		{
 			ID:          "builtin_acc_patch_24",
 			Vendor:      "Generic",
 			Category:    "Accessory",
@@ -1037,34 +1021,6 @@ func builtinDeviceTemplates(now string) []model.DeviceTemplate {
 			WeightKg:    2.0,
 			IconType:    "accessory",
 			Remark:      "机柜占位附件：网线配线架占位",
-			PortGroups:  []model.PortGroupDef{},
-		},
-		{
-			ID:          "builtin_acc_pdu_1u",
-			Vendor:      "Generic",
-			Category:    "Accessory",
-			FormFactor:  "fixed",
-			Model:       "1U机柜PDU电源分配单元",
-			DisplayName: "1U 8位国标防雷机架式 PDU",
-			UHeight:     1,
-			PowerW:      0,
-			WeightKg:    3.0,
-			IconType:    "accessory",
-			Remark:      "机柜占位附件：机柜横向安装 PDU",
-			PortGroups:  []model.PortGroupDef{},
-		},
-		{
-			ID:          "builtin_acc_blank_1u",
-			Vendor:      "Generic",
-			Category:    "Accessory",
-			FormFactor:  "fixed",
-			Model:       "1U机柜盲板/预留位",
-			DisplayName: "1U 挡风盲板 / 扩容预留 U 位",
-			UHeight:     1,
-			PowerW:      0,
-			WeightKg:    0.8,
-			IconType:    "accessory",
-			Remark:      "机柜占位附件：冷热通道封堵或预留空位",
 			PortGroups:  []model.PortGroupDef{},
 		},
 	}

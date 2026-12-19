@@ -391,6 +391,14 @@ func (s *DeviceService) CreateDevice(projectID string, req CreateDeviceRequest) 
 	}
 	defer func() { _ = tx.Rollback() }()
 
+	scope, err := LoadProjectCatalogScopeWithDevCenter(tx, s.devCenter)
+	if err != nil {
+		return nil, err
+	}
+	if err := scope.ValidateTemplateIDAllowed(tpl.ID, tpl.Model); err != nil {
+		return nil, err
+	}
+
 	var dupCount int
 	if err := tx.QueryRow(`SELECT COUNT(*) FROM project_devices WHERE LOWER(hostname) = LOWER(?)`, req.Hostname).Scan(&dupCount); err != nil {
 		return nil, err
@@ -2000,6 +2008,13 @@ func (s *DeviceService) CloneDevice(projectID, sourceDeviceID string, offsetX, o
 	if err != nil {
 		return nil, err
 	}
+	scope, err := LoadProjectCatalogScopeWithDevCenter(tx, s.devCenter)
+	if err != nil {
+		return nil, err
+	}
+	if err := scope.ValidateTemplateIDAllowed(src.TemplateID, src.Model); err != nil {
+		return nil, err
+	}
 	names, err := loadCloneHostnamesTx(tx)
 	if err != nil {
 		return nil, err
@@ -2050,10 +2065,17 @@ func (s *DeviceService) BatchCloneDevices(projectID string, req model.BatchClone
 		return nil, err
 	}
 	createdIDs := make([]string, 0, len(ids)*countPer)
+	scope, err := LoadProjectCatalogScopeWithDevCenter(tx, s.devCenter)
+	if err != nil {
+		return nil, err
+	}
 	now := time.Now().Format("2006-01-02 15:04:05")
 	for _, srcID := range ids {
 		src, err := s.loadCloneSourceTx(tx, srcID)
 		if err != nil {
+			return nil, err
+		}
+		if err := scope.ValidateTemplateIDAllowed(src.TemplateID, src.Model); err != nil {
 			return nil, err
 		}
 		for copyIdx := 1; copyIdx <= countPer; copyIdx++ {
@@ -2336,6 +2358,14 @@ func (s *DeviceService) BatchCreateDevices(projectID string, req model.BatchCrea
 		return nil, err
 	}
 	defer func() { _ = tx.Rollback() }()
+
+	scope, err := LoadProjectCatalogScopeWithDevCenter(tx, s.devCenter)
+	if err != nil {
+		return nil, err
+	}
+	if err := scope.ValidateTemplateIDAllowed(tpl.ID, tpl.Model); err != nil {
+		return nil, err
+	}
 
 	// Preload existing hostnames case-insensitively + current canvas count
 	existingHosts := make(map[string]bool)
@@ -2989,6 +3019,14 @@ func (s *DeviceService) ChangeDeviceTemplate(projectID, deviceID string, req mod
 		return nil, err
 	}
 	defer func() { _ = tx.Rollback() }()
+
+	scope, err := LoadProjectCatalogScopeWithDevCenter(tx, s.devCenter)
+	if err != nil {
+		return nil, err
+	}
+	if err := scope.ValidateTemplateIDAllowed(tpl.ID, tpl.Model); err != nil {
+		return nil, err
+	}
 
 	var hostname, region, room, cabinet, rackSlot string
 	var uStartSQL sql.NullInt64

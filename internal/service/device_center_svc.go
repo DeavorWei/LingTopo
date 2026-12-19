@@ -128,6 +128,42 @@ func (s *DeviceCenterService) ReorderInterfaceTypes(codes []string) ([]model.Int
 	return s.ListInterfaceTypes()
 }
 
+// ListBuiltinTemplateIDs returns all builtin device template IDs from global.db.
+func (s *DeviceCenterService) ListBuiltinTemplateIDs() ([]string, error) {
+	rows, err := s.globalDB.Query(`SELECT id FROM device_templates WHERE is_builtin = 1 ORDER BY category ASC, model ASC`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	ids := []string{}
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		ids = append(ids, id)
+	}
+	return ids, rows.Err()
+}
+
+// ListBuiltinOpticModels returns all builtin optic module model names from global.db.
+func (s *DeviceCenterService) ListBuiltinOpticModels() ([]string, error) {
+	rows, err := s.globalDB.Query(`SELECT model FROM optic_module_dict WHERE is_builtin = 1 ORDER BY model ASC`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	models := []string{}
+	for rows.Next() {
+		var m string
+		if err := rows.Scan(&m); err != nil {
+			return nil, err
+		}
+		models = append(models, m)
+	}
+	return models, rows.Err()
+}
+
 // ListTemplates queries all device templates (builtin + custom) in global.db.
 func (s *DeviceCenterService) ListTemplates(category, formFactor, keyword string) ([]model.DeviceTemplate, error) {
 	query := `

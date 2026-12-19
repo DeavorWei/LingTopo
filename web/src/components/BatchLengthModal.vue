@@ -124,7 +124,7 @@
               :disabled="!needsOptic"
               :options="opticOptions"
               filterable
-              tag
+              :tag="!store.projectOpticScopeRestricted"
               clearable
             />
           </n-form-item-gi>
@@ -134,12 +134,17 @@
               :disabled="!needsOptic"
               :options="opticOptions"
               filterable
-              tag
+              :tag="!store.projectOpticScopeRestricted"
               clearable
             />
           </n-form-item-gi>
           <n-form-item-gi label="目标光纤/线缆类型">
-            <n-select v-model:value="patch.target_fiber_type" :options="fiberDictOptions" filterable tag />
+            <n-select
+              v-model:value="patch.target_fiber_type"
+              :options="fiberDictOptions"
+              filterable
+              :tag="!isFiberRestricted"
+            />
           </n-form-item-gi>
         </n-grid>
       </div>
@@ -301,8 +306,42 @@ const partCategoryOptions = [
   { label: '内置电口网线', value: 'rj45_cable' }
 ]
 
-const opticOptions = computed(() => store.opticModules.map((m) => ({ label: m.model, value: m.model })))
-const fiberDictOptions = computed(() => store.fiberTypes.map((f) => ({ label: f.name, value: f.name })))
+const isFiberRestricted = computed(
+  () => store.projectOpticScopeRestricted && patch.target_part_category === 'optic_fiber'
+)
+const opticOptions = computed(() => store.projectOpticModules.map((m) => ({ label: m.model, value: m.model })))
+const fiberDictOptions = computed(() => {
+  if (!isFiberRestricted.value) {
+    return store.fiberTypes.map((f) => ({ label: f.name, value: f.name }))
+  }
+  return store.fiberTypes
+    .filter((f) => (f.fiber_mode === 'MM' || f.fiber_mode === 'SM') && store.isOpticalFiberAllowedInProject(f.name, patch.target_src_optic || undefined))
+    .map((f) => ({ label: f.name, value: f.name }))
+})
+
+function syncRestrictedBatchMediaDefaults() {
+  if (!store.projectOpticScopeRestricted) return
+  if (patch.target_part_category === 'optic_fiber' || patch.target_part_category === 'copper_module') {
+    const allowedOptics = store.projectOpticModules.map((m) => m.model)
+    if (patch.target_src_optic && !store.isOpticModelAllowedInProject(patch.target_src_optic)) {
+      patch.target_src_optic = allowedOptics[0] || ''
+    }
+    if (patch.target_dst_optic && !store.isOpticModelAllowedInProject(patch.target_dst_optic)) {
+      patch.target_dst_optic = allowedOptics[0] || ''
+    }
+  }
+  if (patch.target_part_category === 'optic_fiber') {
+    const allowedFibers = fiberDictOptions.value.map((o) => o.value)
+    if (!allowedFibers.includes(patch.target_fiber_type)) {
+      patch.target_fiber_type = allowedFibers[0] || ''
+    }
+  }
+}
+
+watch(
+  [() => patch.target_part_category, () => patch.target_src_optic, () => store.projectOpticScopeRestricted],
+  () => syncRestrictedBatchMediaDefaults()
+)
 
 const uniqueFiberTypes = computed(() => {
   const s = new Set<string>()
@@ -363,6 +402,7 @@ watch(
     patch.update_usage = false
     patch.update_group = false
     patch.update_media = false
+    syncRestrictedBatchMediaDefaults()
     if (props.preselectedIds && props.preselectedIds.length > 0) {
       filter.dimension = 'link_ids'
       filter.link_ids = [...props.preselectedIds]
@@ -468,7 +508,9 @@ async function applyBatchChanges(forceOverride: boolean) {
       return
     }
     const errText = e?.message || '批量修改失败'
-    if (!forceOverride && errText.includes('介质校验不通过')) {
+    if (errText.includes('未在当前项目允许') || errText.includes('受项目选型限制')) {
+      message.error(errText)
+    } else if (!forceOverride && errText.includes('介质校验不通过')) {
       dialog.warning({
         title: '批量介质一致性校验拦截',
         content: `${errText}\n\n若确认全部按此特殊组合下发，可点击「强制应用并备注」。`,
