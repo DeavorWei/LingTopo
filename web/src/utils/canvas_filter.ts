@@ -1,11 +1,13 @@
-import type { CanvasFilterState, ProjectDevice, ProjectLink, DeviceStatus } from '@/types/models'
-import { matchesDeviceTags } from '@/utils/device_tags'
+import type { CanvasFilterState, ProjectDevice, ProjectLink, DeviceStatus, TagFilterMode } from '@/types/models'
+import { matchesDeviceTags, UNTAGGED_TAG } from '@/utils/device_tags'
 
 export const DEFAULT_CANVAS_FILTER: CanvasFilterState = {
   enabled: false,
   tagMode: 'any',
   tags: [],
   includeUntagged: false,
+  linkTags: [],
+  linkTagMode: 'any',
   regions: [],
   rooms: [],
   tiers: [],
@@ -34,6 +36,8 @@ export function normalizeCanvasFilterState(raw: unknown): CanvasFilterState {
     tagMode: value.tagMode === 'all' || value.tagMode === 'exclude' ? value.tagMode : 'any',
     tags: stringList(value.tags),
     includeUntagged: value.includeUntagged === true,
+    linkTags: stringList(value.linkTags),
+    linkTagMode: value.linkTagMode === 'all' || value.linkTagMode === 'exclude' ? value.linkTagMode : 'any',
     regions: stringList(value.regions),
     rooms: stringList(value.rooms),
     tiers: stringList(value.tiers),
@@ -67,6 +71,36 @@ export function matchesCanvasFilter(device: ProjectDevice, state: CanvasFilterSt
   const keyword = state.keyword.trim().toLowerCase()
   if (keyword && ![device.hostname, device.mgmt_ip, device.model, device.cabinet].some((field) => (field || '').toLowerCase().includes(keyword))) return false
   return true
+}
+
+/** Same matching rules as the `link_tag` condition of link color rules. */
+function matchesCanvasLinkTags(linkTags: readonly string[] | undefined, selected: readonly string[], mode: TagFilterMode): boolean {
+  const have = new Set((linkTags || []).map((tag) => tag.trim().toLowerCase()).filter(Boolean))
+  const wanted = new Set<string>()
+  let includeUntagged = false
+  for (const raw of selected) {
+    const key = (raw || '').trim().toLowerCase()
+    if (!key) continue
+    if (key === UNTAGGED_TAG) includeUntagged = true
+    else wanted.add(key)
+  }
+  if (!includeUntagged && wanted.size === 0) return true
+  if (mode === 'exclude') {
+    if (includeUntagged && have.size === 0) return false
+    return [...wanted].every((tag) => !have.has(tag))
+  }
+  if (mode === 'all') {
+    if (includeUntagged && have.size > 0) return false
+    return [...wanted].every((tag) => have.has(tag))
+  }
+  return (includeUntagged && have.size === 0) || [...wanted].some((tag) => have.has(tag))
+}
+
+/** Link tag filters only affect links; device visibility is governed by matchesCanvasFilter. */
+export function matchesCanvasLinkFilter(link: Pick<ProjectLink, 'tags'>, state: CanvasFilterState): boolean {
+  if (!state.enabled) return true
+  if (state.linkTags.length === 0) return true
+  return matchesCanvasLinkTags(link.tags, state.linkTags, state.linkTagMode)
 }
 
 export function getCanvasVisibility(devices: readonly ProjectDevice[], state: CanvasFilterState) {

@@ -1,6 +1,6 @@
 <template>
   <span class="device-tag-badges">
-    <n-tag v-for="tag in visibleTags" :key="tag.toLowerCase()" size="small" round :color="tagBadgeColors(tag, store.projectSettings.tag_colors)">{{ tag }}</n-tag>
+    <n-tag v-for="tag in visibleTags" :key="tag.toLowerCase()" size="small" round :color="tagBadgeColors(tag, useProjectColors ? store.projectSettings.tag_colors : {})">{{ tag }}</n-tag>
     <n-tooltip v-if="hiddenTags.length > 0">
       <template #trigger><n-tag size="small" round :bordered="false" class="device-tag-overflow">+{{ hiddenTags.length }}</n-tag></template>
       {{ normalizedTags.join('、') }}
@@ -15,7 +15,7 @@ import { NTag, NTooltip } from 'naive-ui'
 import { useWorkspaceStore } from '@/stores/workspace'
 import { tagBadgeColors } from '@/utils/tag_palette'
 
-const props = withDefaults(defineProps<{ tags?: string[]; max?: number }>(), { max: 2 })
+const props = withDefaults(defineProps<{ tags?: string[]; max?: number; useProjectColors?: boolean }>(), { max: 2, useProjectColors: true })
 const store = useWorkspaceStore()
 const normalizedTags = computed(() => {
   const seen = new Set<string>()

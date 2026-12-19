@@ -238,6 +238,11 @@ func MigrateProjectDB(db *sql.DB, dbPath string) error {
 		}
 	}
 
+	// v10: independent link tags (not shared with the device tag dictionary).
+	if err := addColumnIfMissing(tx, "project_links", "tags_json", "TEXT NOT NULL DEFAULT '[]'"); err != nil {
+		return err
+	}
+
 	// Keep the same invariants on normal open, direct migration, import and
 	// recovery paths, including databases already at the current schema version.
 	if err := EnsureProjectDataInvariants(tx); err != nil {

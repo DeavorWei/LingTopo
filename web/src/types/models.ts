@@ -114,6 +114,9 @@ export interface CanvasFilterState {
   tagMode: TagFilterMode
   tags: string[]
   includeUntagged: boolean
+  /** Link-owned tag filters are independent from device tags and only hide links. */
+  linkTags: string[]
+  linkTagMode: TagFilterMode
   regions: string[]
   rooms: string[]
   tiers: string[]
@@ -184,6 +187,32 @@ export interface DeviceInterface {
 
 export type LinkUsageType = 'peer-link' | 'dad' | 'stack-link' | 'normal' | 'mgmt' | 'console'
 
+export type LinkMediaClass = 'sm_fiber' | 'mm_fiber' | 'single_core' | 'multi_core' | 'copper_cable' | 'unknown'
+
+export type LinkColorCondition =
+  | { type: 'link_tag'; mode: 'any' | 'all' | 'none'; tags: string[] }
+  | { type: 'link_usage'; values: LinkUsageType[] }
+  | { type: 'cross_room'; value: 'yes' | 'no' | 'unknown' }
+  | { type: 'bandwidth'; values: string[] }
+  | { type: 'link_type'; values: LinkMediaClass[] }
+  | { type: 'device_tag'; tags: string[]; tag_mode: 'any' | 'all'; endpoint: 'any' | 'both' }
+  | { type: 'device'; device_ids: string[]; endpoint: 'any' | 'both' }
+
+export interface LinkColorRule {
+  id: string
+  name: string
+  enabled: boolean
+  color: string
+  legend_label: string
+  conditions: LinkColorCondition[]
+}
+
+export interface LinkColorRulesConfig {
+  schema_version: number
+  rules: LinkColorRule[]
+  legend: { only_matched: boolean }
+}
+
 // Server-issued evidence; remark text never grants confirmation.
 export interface LinkMediaConfirmation {
   version: number
@@ -194,6 +223,8 @@ export interface LinkMediaConfirmation {
 
 export interface ProjectLink {
   id: string
+  /** Link-owned tags. Older mocks may omit this field; API responses always return an array. */
+  tags?: string[]
   src_device_id: string
   src_interface_id: string
   dst_device_id: string
@@ -458,6 +489,7 @@ export interface ProjectSettings {
   standard_cable_lengths?: Record<string, number[]>
   title_block?: TitleBlockConfig
   tag_colors?: Record<string, string>
+  link_color_rules?: LinkColorRulesConfig
   allowed_template_ids?: string[]
   allowed_optic_models?: string[]
   template_scope_restricted?: boolean
@@ -1016,6 +1048,9 @@ export interface BatchLinkUpdateRequest extends BatchLengthFilter {
   target_dst_optic: string
   target_fiber_type: string
   force_override: boolean
+  update_tags?: boolean
+  tag_op?: 'append' | 'remove' | 'replace'
+  tags?: string[]
 }
 
 export interface ExcelImportPreviewRow {

@@ -16,6 +16,8 @@ type canvasFilterState struct {
 	TagMode          string
 	Tags             []string
 	IncludeUntagged  bool
+	LinkTagMode      string
+	LinkTags         []string
 	Regions          []string
 	Rooms            []string
 	Tiers            []string
@@ -129,10 +131,11 @@ func decodeCanvasFilterPrefs(raw json.RawMessage) (*canvasFilterState, error) {
 	if err != nil {
 		return nil, fmt.Errorf("画布 filter 配置无效: %w", err)
 	}
-	filter := &canvasFilterState{TagMode: "any"}
+	filter := &canvasFilterState{TagMode: "any", LinkTagMode: "any"}
 	arrays := map[string]*[]string{
 		"tags": &filter.Tags, "regions": &filter.Regions, "rooms": &filter.Rooms,
-		"tiers": &filter.Tiers, "categories": &filter.Categories,
+		"linkTags": &filter.LinkTags,
+		"tiers":    &filter.Tiers, "categories": &filter.Categories,
 		"formFactors": &filter.FormFactors, "statuses": &filter.Statuses,
 		"roles": &filter.Roles, "pinnedVisibleIds": &filter.PinnedVisibleIDs,
 		"pinnedHiddenIds": &filter.PinnedHiddenIDs,
@@ -157,6 +160,8 @@ func decodeCanvasFilterPrefs(raw json.RawMessage) (*canvasFilterState, error) {
 			err = json.Unmarshal(value, &filter.IncludeUntagged)
 		case "tagMode":
 			err = json.Unmarshal(value, &filter.TagMode)
+		case "linkTagMode":
+			err = json.Unmarshal(value, &filter.LinkTagMode)
 		case "keyword":
 			err = json.Unmarshal(value, &filter.Keyword)
 		default:
@@ -166,7 +171,7 @@ func decodeCanvasFilterPrefs(raw json.RawMessage) (*canvasFilterState, error) {
 			return nil, fmt.Errorf("画布 filter.%s 类型无效: %w", key, err)
 		}
 	}
-	for _, values := range [][]string{filter.Tags, filter.PinnedVisibleIDs, filter.PinnedHiddenIDs} {
+	for _, values := range [][]string{filter.Tags, filter.LinkTags, filter.PinnedVisibleIDs, filter.PinnedHiddenIDs} {
 		for _, value := range values {
 			if trimCanvasFilterString(value) == "" {
 				return nil, fmt.Errorf("画布筛选标签和设备 ID 不能为空")
@@ -182,6 +187,11 @@ func decodeCanvasFilterPrefs(raw json.RawMessage) (*canvasFilterState, error) {
 	case "any", "all", "exclude":
 	default:
 		return nil, fmt.Errorf("画布 filter.tagMode 无效: %s", filter.TagMode)
+	}
+	switch filter.LinkTagMode {
+	case "any", "all", "exclude":
+	default:
+		return nil, fmt.Errorf("画布 filter.linkTagMode 无效: %s", filter.LinkTagMode)
 	}
 	for _, formFactor := range filter.FormFactors {
 		if formFactor != "fixed" && formFactor != "chassis" {
@@ -210,6 +220,10 @@ func decodeCanvasFilterPrefs(raw json.RawMessage) (*canvasFilterState, error) {
 		}
 	}
 	filter.Tags = tags
+	filter.LinkTags, err = model.NormalizeLinkTagFilter(filter.LinkTags)
+	if err != nil {
+		return nil, fmt.Errorf("画布 filter.linkTags 无效: %w", err)
+	}
 	filter.Keyword = trimCanvasFilterString(filter.Keyword)
 	return filter, nil
 }
@@ -342,6 +356,23 @@ func (filter *canvasFilterState) summary() string {
 			}
 		} else if filter.IncludeUntagged {
 			parts = append(parts, "标签: 未打标签")
+		}
+		if len(filter.LinkTags) > 0 {
+			label := "链路标签"
+			if filter.LinkTagMode == "all" {
+				label = "链路标签(全部)"
+			} else if filter.LinkTagMode == "exclude" {
+				label = "排除链路标签"
+			}
+			display := make([]string, len(filter.LinkTags))
+			for i, tag := range filter.LinkTags {
+				if tag == "__untagged__" {
+					display[i] = "未打标签"
+				} else {
+					display[i] = tag
+				}
+			}
+			parts = append(parts, label+": "+strings.Join(display, "、"))
 		}
 		for _, dimension := range []struct {
 			label  string

@@ -500,3 +500,41 @@ describe('TopologyCanvas advanced integration with real X6', () => {
     expectNoPhysicalWrites()
   })
 })
+
+describe('TopologyCanvas link color export integration', () => {
+  it('injects the bound link legend into exported SVG and expands only the export viewBox', async () => {
+    const links = roomLinks()
+    links[0].link_usage = 'mgmt'
+    const fixture = await setup(undefined, links)
+    const { graph, canvas, state, store, wrapper } = fixture
+    store.projectSettings = {
+      ...store.projectSettings,
+      link_color_rules: {
+        schema_version: 1, legend: { only_matched: true },
+        rules: [{ id: 'mgmt', name: 'mgmt', enabled: true, color: '#16a34a', legend_label: 'MGMT', conditions: [{ type: 'link_usage', values: ['mgmt'] }] }]
+      } as any
+    }
+    await flushPromises()
+    state.flushPendingGraphBuild?.()
+    await flushPromises()
+    expect(physicalEdge(graph, 'internal').attr('line/stroke')).toBe('#16a34a')
+    expect(wrapper.find('[data-testid="link-legend"]').text()).toContain('MGMT')
+    const base = state.canvasContentViewBox()
+    const liveTransform = graph.view.viewport.getAttribute('transform')
+    const svg = await (canvas.vm as any).exportSVGString()
+    expect(svg).toContain('data-lt-link-legend="1"')
+    expect(svg).toContain('MGMT')
+    const doc = new DOMParser().parseFromString(svg, 'image/svg+xml')
+    expect(doc.querySelector('parsererror')).toBeNull()
+    expect(doc.querySelectorAll('[data-lt-link-legend="1"]').length).toBe(1)
+    const legend = doc.querySelector('[data-lt-link-legend="1"]')!
+    expect(legend.textContent).toContain('MGMT')
+    expect(legend.textContent).toContain('链路图例')
+    const vb = (doc.documentElement.getAttribute('viewBox') || '').split(/\s+/).map(Number)
+    expect(vb).toHaveLength(4)
+    expect(vb[2]).toBeGreaterThan(base.width + 30)
+    expect(vb[3]).toBeCloseTo(base.height, 5)
+    // The live viewport is untouched by export-time legend injection.
+    expect(graph.view.viewport.getAttribute('transform')).toBe(liveTransform)
+  })
+})

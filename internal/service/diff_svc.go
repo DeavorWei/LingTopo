@@ -62,6 +62,8 @@ type diffLinkSnap struct {
 	LinkUsage    string
 	LinkGroup    string
 	Remark       string
+	Tags         string
+	TagsJSON     string
 }
 
 // Every comparison reads a private SQLite snapshot, so file replacement and live
@@ -136,6 +138,28 @@ func loadSnapshotState(dbPath string) (map[string]diffDeviceSnap, map[string]dif
 	}
 	colRows.Close()
 
+	// Link tags are a v10 column; older backups must still load as [].
+	hasLinkTags := false
+	linkColRows, err := tx.Query(`PRAGMA table_info(project_links)`)
+	if err != nil {
+		return nil, nil, err
+	}
+	for linkColRows.Next() {
+		var cid, notNull, pk int
+		var name, colType string
+		var dflt sql.NullString
+		if err := linkColRows.Scan(&cid, &name, &colType, &notNull, &dflt, &pk); err != nil {
+			linkColRows.Close()
+			return nil, nil, err
+		}
+		hasLinkTags = hasLinkTags || name == "tags_json"
+	}
+	if err := linkColRows.Err(); err != nil {
+		linkColRows.Close()
+		return nil, nil, err
+	}
+	linkColRows.Close()
+
 	powerExpr, weightExpr := "0.0", "0.0"
 	if hasPW {
 		powerExpr = "COALESCE(power_w,0)"
@@ -197,10 +221,14 @@ func loadSnapshotState(dbPath string) (map[string]diffDeviceSnap, map[string]dif
 	}
 	dRows.Close()
 
+	linkTagsExpr := "'[]'"
+	if hasLinkTags {
+		linkTagsExpr = "l.tags_json"
+	}
 	linkSQL := `
 		SELECT sd.hostname, si.port_name, dd.hostname, di.port_name,
 		       l.part_category, l.src_optic_type, l.dst_optic_type, l.fiber_type,
-		       l.cable_length, l.link_usage, l.link_group, l.remark
+		       l.cable_length, l.link_usage, l.link_group, l.remark, ` + linkTagsExpr + `
 		FROM project_links l
 		JOIN project_devices sd ON sd.id = l.src_device_id
 		JOIN device_interfaces si ON si.id = l.src_interface_id
@@ -215,10 +243,22 @@ func loadSnapshotState(dbPath string) (map[string]diffDeviceSnap, map[string]dif
 
 	links := make(map[string]diffLinkSnap)
 	for lRows.Next() {
-		var sh, sp, dh, dp, part, sOpt, dOpt, fiber, usage, grp, rem string
+		var sh, sp, dh, dp, part, sOpt, dOpt, fiber, usage, grp, rem, tagsJSON string
 		var lenNull sql.NullFloat64
-		if err := lRows.Scan(&sh, &sp, &dh, &dp, &part, &sOpt, &dOpt, &fiber, &lenNull, &usage, &grp, &rem); err != nil {
+		if err := lRows.Scan(&sh, &sp, &dh, &dp, &part, &sOpt, &dOpt, &fiber, &lenNull, &usage, &grp, &rem, &tagsJSON); err != nil {
 			return nil, nil, err
+		}
+		linkTags, err := model.DecodeLinkTagsJSON(tagsJSON)
+		if err != nil {
+			return nil, nil, fmt.Errorf("读取快照连线 [%s:%s <-> %s:%s] 标签失败: %w", sh, sp, dh, dp, err)
+		}
+		encodedLinkTags, _ := json.Marshal(linkTags)
+		linkTagsText := strings.Join(linkTags, "、")
+		for _, tag := range linkTags {
+			if strings.Contains(tag, "、") {
+				linkTagsText = string(encodedLinkTags)
+				break
+			}
 		}
 		endA := sh + ":" + sp
 		endB := dh + ":" + dp
@@ -243,6 +283,8 @@ func loadSnapshotState(dbPath string) (map[string]diffDeviceSnap, map[string]dif
 			LinkUsage:    usage,
 			LinkGroup:    grp,
 			Remark:       rem,
+			Tags:         linkTagsText,
+			TagsJSON:     string(encodedLinkTags),
 		}
 	}
 
@@ -415,6 +457,9 @@ func (s *DesignDiffService) CompareSnapshots(projectID, baseID, targetID string)
 		addLField("link_usage", "链路用途", b.LinkUsage, t.LinkUsage)
 		addLField("link_group", "逻辑组", b.LinkGroup, t.LinkGroup)
 		addLField("remark", "备注", b.Remark, t.Remark)
+		if b.TagsJSON != t.TagsJSON {
+			changes = append(changes, model.FieldDiff{Field: "tags", Label: "链路标签", Before: b.Tags, After: t.Tags})
+		}
 		if len(changes) > 0 {
 			rep.ModifiedLinks++
 			var parts []string

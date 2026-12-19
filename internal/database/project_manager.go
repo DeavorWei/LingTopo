@@ -102,6 +102,7 @@ CREATE TABLE IF NOT EXISTS project_links (
     is_cross_room    TEXT NOT NULL DEFAULT '否',
     is_cross_cabinet TEXT NOT NULL DEFAULT '否',
     remark           TEXT NOT NULL DEFAULT '',
+    tags_json        TEXT NOT NULL DEFAULT '[]',
     created_at       TEXT NOT NULL DEFAULT '',
     updated_at       TEXT NOT NULL DEFAULT '',
     CHECK (src_device_id != dst_device_id OR src_interface_id != dst_interface_id)

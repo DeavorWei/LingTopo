@@ -561,3 +561,60 @@ describe('TopologyCanvas projection regressions with real X6 History', () => {
     expectPhysicalUnchanged(f, before)
   })
 })
+
+describe('link color rules integration', () => {
+  it('colors links by first matching rule and renders the bound legend without usage presets', async () => {
+    const links = roomLinks()
+    links[0].link_usage = 'mgmt'
+    const devices = roomDevices().map((device) => device.id === 'a1' ? { ...device, tags: ['MGMT-A'] } : device)
+    const f = await setup(devices, links)
+    expect(f.wrapper.find('[data-testid="link-legend"]').exists()).toBe(false)
+    // Without rules the old cross-room red must be gone: cross-1 is now the theme default.
+    expect(physicalEdge(f.graph, 'cross-1').attr('line/stroke')).toBe('#1e293b')
+    expect(physicalEdge(f.graph, 'cross-1').attr('line/strokeDasharray')).toBeFalsy()
+
+    const rules = {
+      schema_version: 1,
+      legend: { only_matched: true },
+      rules: [
+        { id: 'mgmt-green', name: 'mgmt', enabled: true, color: '#16a34a', legend_label: 'MGMT', conditions: [{ type: 'link_usage', values: ['mgmt'] }] },
+        { id: 'mgmt-a-red', name: 'MGMT-A devices', enabled: true, color: '#dc2626', legend_label: 'RED', conditions: [{ type: 'device_tag', tags: ['MGMT-A'], tag_mode: 'any', endpoint: 'any' }] }
+      ]
+    }
+    f.store.projectSettings = { ...f.store.projectSettings, link_color_rules: rules as any }
+    await flushPromises()
+    f.state.flushPendingGraphBuild?.()
+    await flushPromises()
+
+    expect(physicalEdge(f.graph, 'internal').attr('line/stroke')).toBe('#16a34a')
+    // MGMT-A is on a1: every non-mgmt normal cable touching it becomes red (OR / either endpoint).
+    expect(physicalEdge(f.graph, 'cross-1').attr('line/stroke')).toBe('#dc2626')
+    // cross-2 (a2-b1) and cross-3 (a2-b2) do not touch a1 and match no rule: theme default.
+    expect(physicalEdge(f.graph, 'cross-2').attr('line/stroke')).toBe('#1e293b')
+    expect(physicalEdge(f.graph, 'cross-3').attr('line/stroke')).toBe('#1e293b')
+    expect(physicalEdge(f.graph, 'internal').attr('line/strokeDasharray')).toBeFalsy()
+    expect(f.wrapper.find('[data-testid="link-legend"]').text()).toContain('MGMT')
+    expect(f.wrapper.find('[data-testid="link-legend"]').text()).toContain('RED')
+    expect(f.wrapper.find('[data-testid="link-legend"]').text()).not.toContain('普通')
+  })
+
+  it('AND device_tag colors only links whose both endpoints are in the matched device set', async () => {
+    const devices = roomDevices().map((device) => device.id === 'a1' || device.id === 'b1' ? { ...device, tags: ['MGMT-A'] } : device)
+    const f = await setup(devices, roomLinks())
+    f.store.projectSettings = {
+      ...f.store.projectSettings,
+      link_color_rules: {
+        schema_version: 1, legend: { only_matched: true },
+        rules: [{ id: 'between', name: 'between', enabled: true, color: '#7c3aed', legend_label: 'A-B 互联', conditions: [{ type: 'device_tag', tags: ['MGMT-A'], tag_mode: 'any', endpoint: 'both' }] }]
+      } as any
+    }
+    await flushPromises()
+    f.state.flushPendingGraphBuild?.()
+    await flushPromises()
+    // cross-1 is a1-b1 where both endpoints carry MGMT-A.
+    expect(physicalEdge(f.graph, 'cross-1').attr('line/stroke')).toBe('#7c3aed')
+    // cross-2 is a2-b1 and internal is a1-a2: only one endpoint qualifies.
+    expect(physicalEdge(f.graph, 'cross-2').attr('line/stroke')).toBe('#1e293b')
+    expect(physicalEdge(f.graph, 'internal').attr('line/stroke')).toBe('#1e293b')
+  })
+})

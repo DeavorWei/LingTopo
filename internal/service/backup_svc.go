@@ -382,6 +382,7 @@ type recycleInterfaceRow struct {
 
 type recycleLinkSnapshot struct {
 	ID                string                       `json:"id"`
+	Tags              []string                     `json:"tags,omitempty"`
 	SrcDeviceID       string                       `json:"src_device_id"`
 	SrcInterfaceID    string                       `json:"src_interface_id"`
 	DstDeviceID       string                       `json:"dst_device_id"`
@@ -525,7 +526,7 @@ func SnapshotDeviceToRecycleBinDetailTx(tx *sql.Tx, deviceID, batchID string) (s
 		SELECT l.id, l.src_device_id, l.src_interface_id, l.dst_device_id, l.dst_interface_id,
 		       l.part_category, l.src_optic_type, l.dst_optic_type, l.fiber_type, l.cable_length,
 		       l.link_group, l.link_usage, l.space_type, l.is_cross_room, l.is_cross_cabinet,
-		       l.remark, l.created_at, l.updated_at,
+		       l.remark, l.tags_json, l.created_at, l.updated_at,
 		       sd.hostname, si.port_name, dd.hostname, di.port_name
 		FROM project_links l
 		JOIN project_devices sd ON l.src_device_id = sd.id
@@ -540,15 +541,21 @@ func SnapshotDeviceToRecycleBinDetailTx(tx *sql.Tx, deviceID, batchID string) (s
 	for lRows.Next() {
 		var lk recycleLinkSnapshot
 		var cl sql.NullFloat64
+		var tagsJSON string
 		if err := lRows.Scan(
 			&lk.ID, &lk.SrcDeviceID, &lk.SrcInterfaceID, &lk.DstDeviceID, &lk.DstInterfaceID,
 			&lk.PartCategory, &lk.SrcOpticType, &lk.DstOpticType, &lk.FiberType, &cl,
 			&lk.LinkGroup, &lk.LinkUsage, &lk.SpaceType, &lk.IsCrossRoom, &lk.IsCrossCabinet,
-			&lk.Remark, &lk.CreatedAt, &lk.UpdatedAt,
+			&lk.Remark, &tagsJSON, &lk.CreatedAt, &lk.UpdatedAt,
 			&lk.SrcHostname, &lk.SrcPortName, &lk.DstHostname, &lk.DstPortName,
 		); err != nil {
 			lRows.Close()
 			return "", "", 0, err
+		}
+		lk.Tags, err = model.DecodeLinkTagsJSON(tagsJSON)
+		if err != nil {
+			lRows.Close()
+			return "", "", 0, fmt.Errorf("连线 [%s] 标签损坏: %w", lk.ID, err)
 		}
 		if cl.Valid {
 			v := cl.Float64
@@ -599,11 +606,12 @@ func SnapshotLinkToRecycleBinWithBatchTx(tx *sql.Tx, linkID, batchID string) err
 func SnapshotLinkToRecycleBinDetailTx(tx *sql.Tx, linkID, batchID string) (string, string, error) {
 	var lk recycleLinkSnapshot
 	var cl sql.NullFloat64
+	var tagsJSON string
 	err := tx.QueryRow(`
 		SELECT l.id, l.src_device_id, l.src_interface_id, l.dst_device_id, l.dst_interface_id,
 		       l.part_category, l.src_optic_type, l.dst_optic_type, l.fiber_type, l.cable_length,
 		       l.link_group, l.link_usage, l.space_type, l.is_cross_room, l.is_cross_cabinet,
-		       l.remark, l.created_at, l.updated_at,
+		       l.remark, l.tags_json, l.created_at, l.updated_at,
 		       sd.hostname, si.port_name, dd.hostname, di.port_name
 		FROM project_links l
 		JOIN project_devices sd ON l.src_device_id = sd.id
@@ -615,7 +623,7 @@ func SnapshotLinkToRecycleBinDetailTx(tx *sql.Tx, linkID, batchID string) (strin
 		&lk.ID, &lk.SrcDeviceID, &lk.SrcInterfaceID, &lk.DstDeviceID, &lk.DstInterfaceID,
 		&lk.PartCategory, &lk.SrcOpticType, &lk.DstOpticType, &lk.FiberType, &cl,
 		&lk.LinkGroup, &lk.LinkUsage, &lk.SpaceType, &lk.IsCrossRoom, &lk.IsCrossCabinet,
-		&lk.Remark, &lk.CreatedAt, &lk.UpdatedAt,
+		&lk.Remark, &tagsJSON, &lk.CreatedAt, &lk.UpdatedAt,
 		&lk.SrcHostname, &lk.SrcPortName, &lk.DstHostname, &lk.DstPortName,
 	)
 	if err == sql.ErrNoRows {
@@ -623,6 +631,10 @@ func SnapshotLinkToRecycleBinDetailTx(tx *sql.Tx, linkID, batchID string) (strin
 	}
 	if err != nil {
 		return "", "", err
+	}
+	lk.Tags, err = model.DecodeLinkTagsJSON(tagsJSON)
+	if err != nil {
+		return "", "", fmt.Errorf("连线 [%s] 标签损坏: %w", lk.ID, err)
 	}
 	if cl.Valid {
 		v := cl.Float64
@@ -1362,17 +1374,22 @@ func tryRestoreLinkTx(tx *sql.Tx, lk recycleLinkSnapshot, now string, opticMap m
 		}
 	}
 	if !exists {
+		restoredTags, tagErr := model.NormalizeLinkTags(lk.Tags)
+		if tagErr != nil {
+			return false, "", fmt.Errorf("恢复连线标签失败: %w", tagErr)
+		}
+		restoredTagsJSON, _ := json.Marshal(restoredTags)
 		if _, err := tx.Exec(`
 			INSERT INTO project_links (
 				id, src_device_id, src_interface_id, dst_device_id, dst_interface_id,
 				part_category, src_optic_type, dst_optic_type, fiber_type, cable_length,
 				link_group, link_usage, space_type, is_cross_room, is_cross_cabinet,
-				remark, created_at, updated_at
-			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+				remark, tags_json, created_at, updated_at
+			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		`, lk.ID, lk.SrcDeviceID, lk.SrcInterfaceID, lk.DstDeviceID, lk.DstInterfaceID,
 			lk.PartCategory, lk.SrcOpticType, lk.DstOpticType, lk.FiberType, lk.CableLength,
 			lk.LinkGroup, lk.LinkUsage, lk.SpaceType, lk.IsCrossRoom, lk.IsCrossCabinet,
-			lk.Remark, lk.CreatedAt, now); err != nil {
+			lk.Remark, string(restoredTagsJSON), lk.CreatedAt, now); err != nil {
 			return false, "", fmt.Errorf("恢复连线记录失败: %w", err)
 		}
 	}

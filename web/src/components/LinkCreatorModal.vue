@@ -312,6 +312,17 @@
           <n-form-item-gi label="备注">
             <n-input v-model:value="form.remark" placeholder="选填链路用途说明" />
           </n-form-item-gi>
+          <n-form-item-gi label="链路标签">
+            <n-select
+              v-model:value="form.tags"
+              multiple
+              filterable
+              tag
+              clearable
+              :options="linkTagOptions"
+              placeholder="选择或输入链路标签（回车创建）"
+            />
+          </n-form-item-gi>
         </n-grid>
       </n-form>
     </div>
@@ -430,6 +441,7 @@ const form = reactive<{
   link_group: string | null
   link_usage: LinkUsageType
   remark: string
+  tags: string[]
 }>({
   part_category: 'optic_fiber',
   src_optic_type: '',
@@ -437,7 +449,21 @@ const form = reactive<{
   fiber_type: '',
   link_group: null,
   link_usage: 'normal',
-  remark: ''
+  remark: '',
+  tags: []
+})
+
+const linkTagOptions = computed(() => {
+  const seen = new Map<string, string>()
+  for (const link of store.links) {
+    for (const raw of link.tags || []) {
+      const tag = raw.trim()
+      if (!tag) continue
+      const key = tag.toLowerCase()
+      if (!seen.has(key)) seen.set(key, tag)
+    }
+  }
+  return [...seen.values()].sort((a, b) => a.localeCompare(b, 'zh-CN')).map((tag) => ({ label: tag, value: tag }))
 })
 
 const deviceOptions = computed(() =>
@@ -1062,6 +1088,7 @@ watch(
       form.link_group = lnk.link_group || null
       form.link_usage = lnk.link_usage
       form.remark = lnk.remark
+      form.tags = [...(lnk.tags || [])]
       cableLengthInput.value =
         lnk.cable_length !== null && lnk.cable_length !== undefined ? String(lnk.cable_length) : ''
       const matchIdx = availablePartOptions.value.findIndex((o) => o.part_category === lnk.part_category)
@@ -1085,6 +1112,7 @@ watch(
       form.link_usage = 'normal'
       form.link_group = null
       form.remark = ''
+      form.tags = []
       cableLengthInput.value = ''
       selectedPartIdx.value = 0
       applyPartOption()
@@ -1180,7 +1208,8 @@ async function submitLinks() {
     cable_length: parsedLength,
     link_group: form.link_group || '',
     link_usage: form.link_usage,
-    remark: form.remark
+    remark: form.remark,
+    tags: [...form.tags]
   }))
   const request: LinkSubmission = {
     session, sequence: ++submitSequence, revision: formRevision, signature: linkFormSignature(),

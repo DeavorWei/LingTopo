@@ -392,6 +392,7 @@ export const api = {
       link_group: string
       link_usage: string
       remark: string
+      tags?: string[]
       force_override?: boolean
     }[]
   ) => http.post<any, ProjectLink[]>(`/projects/${pid}/links`, { links }),

@@ -18,6 +18,7 @@
     <!-- Normal flow keeps the tools below the HUD, including when its controls wrap. -->
     <div class="canvas-controls" :class="{ 'has-multi-selection': store.selectedDeviceIds.length >= 2 && !isPreviewMode }">
       <div class="canvas-hud-top">
+        <div class="canvas-hud-left">
         <div class="hud-pill">
           <!-- Node Style Quick Toggle (#6 + D7) -->
           <n-tooltip trigger="hover" placement="bottom">
@@ -151,6 +152,11 @@
               </div>
             </div>
           </n-popover>
+
+          <n-button size="tiny" secondary :disabled="isPreviewMode" @click="openLinkColorRules">
+            <template #icon><Paintbrush :size="13" /></template>
+            链路染色
+          </n-button>
 
           <div class="hud-sep"></div>
 
@@ -310,7 +316,7 @@
             </template>
             <div class="pop-section canvas-filter-panel">
               <div class="pop-title-row"><span>当前画布筛选</span><n-switch v-model:value="prefs.filter.enabled" size="small" /></div>
-              <small>隐藏的设备仍在台账中；关闭筛选会暂时绕过规则，手动隐藏除外。</small>
+              <small>隐藏的设备仍在台账中；关闭筛选会暂时绕过设备与链路规则，手动隐藏除外。</small>
               <div class="canvas-filter-actions"><n-button size="tiny" @click="resetCanvasFilter">清除筛选</n-button><n-button size="tiny" @click="restoreCanvasHidden">恢复手动隐藏</n-button></div>
               <div class="canvas-filter-tag-header"><label class="canvas-filter-label">标签</label><n-button size="tiny" quaternary @click="tagManagerVisible = true">管理标签</n-button></div>
               <n-radio-group v-model:value="prefs.filter.tagMode" size="small" @update:value="enableCanvasRules">
@@ -335,89 +341,23 @@
                 <n-select @update:value="enableCanvasRules" v-model:value="prefs.filter.roles" multiple clearable size="small" placeholder="角色" :options="filterOptions('role')" />
               </div>
               <n-input @update:value="enableCanvasRules" v-model:value="prefs.filter.keyword" size="small" clearable placeholder="名称 / 管理 IP / 型号 / 机柜" />
+              <div class="pop-divider"></div>
+              <div class="pop-title-row">
+                <span>链路标签筛选</span>
+                <small class="canvas-filter-hint">只筛连线，不隐藏设备</small>
+              </div>
+              <DeviceTagFilter
+                @update:model-value="enableCanvasRules"
+                @update:mode="enableCanvasRules"
+                v-model="prefs.filter.linkTags"
+                v-model:mode="prefs.filter.linkTagMode"
+                :options="canvasLinkTagFilterOptions"
+                placeholder="按链路标签筛选连线"
+              />
+              <small>当前显示 {{ visibleCanvasLinkCount }} / {{ totalCanvasLinkCount }} 条链路</small>
               <small>手动隐藏 {{ prefs.filter.pinnedHiddenIds.length }} · 强制显示 {{ prefs.filter.pinnedVisibleIds.length }}</small>
             </div>
           </n-popover>
-        </div>
-
-        <!-- Right HUD: Search, Usage Filter Legend, Save Status, Undo/Redo, Zoom -->
-        <div class="hud-pill">
-          <span v-if="saveStatus !== 'idle'" class="save-status-chip" :class="saveStatus">
-            {{ saveStatus === 'saving' ? '正在保存位置...' : '位置已保存' }}
-          </span>
-          <n-select
-            ref="searchSelectRef"
-            :value="null"
-            :options="searchDeviceOptions"
-            filterable
-            clearable
-            size="tiny"
-            placeholder="定位设备 (Ctrl+F)"
-            class="hud-search-select"
-            @update:value="onSearchSelectDevice"
-          >
-            <template #arrow><Search :size="12" /></template>
-          </n-select>
-
-          <div class="hud-sep"></div>
-
-          <span class="usage-legend">
-            <button
-              v-for="lg in usageLegendItems"
-              :key="lg.key"
-              type="button"
-              class="legend-btn"
-              :class="{ active: usageFilter === lg.key, dimmed: usageFilter && usageFilter !== lg.key }"
-              :title="`点击仅高亮「${lg.label}」连线`"
-              @click="toggleUsageFilter(lg.key)"
-            >
-              <i class="dot" :class="lg.cls"></i>{{ lg.label }}
-            </button>
-          </span>
-
-          <div class="hud-sep"></div>
-
-          <n-button-group size="tiny">
-            <n-tooltip trigger="hover">
-              <template #trigger>
-                <n-button :disabled="!canUndo || isPreviewMode" @click="doUndo">
-                  <template #icon><Undo2 :size="13" /></template>
-                </n-button>
-              </template>
-              撤销拖拽移动 (Ctrl+Z)
-            </n-tooltip>
-            <n-tooltip trigger="hover">
-              <template #trigger>
-                <n-button :disabled="!canRedo || isPreviewMode" @click="doRedo">
-                  <template #icon><Redo2 :size="13" /></template>
-                </n-button>
-              </template>
-              重做移动 (Ctrl+Shift+Z)
-            </n-tooltip>
-          </n-button-group>
-
-          <n-button-group size="tiny">
-            <n-tooltip trigger="hover">
-              <template #trigger>
-                <n-button @click="zoomBy(-0.15)">
-                  <template #icon><ZoomOut :size="14" /></template>
-                </n-button>
-              </template>
-              缩小画布
-            </n-tooltip>
-            <n-button @click="fitView">
-              <template #icon><Maximize2 :size="13" /></template>
-              自适应
-            </n-button>
-            <n-tooltip trigger="hover">
-              <template #trigger>
-                <n-button @click="zoomBy(0.15)">
-                  <template #icon><ZoomIn :size="14" /></template>
-                </n-button>
-              </template>
-              放大画布
-            </n-tooltip>
-          </n-button-group>
         </div>
 
         <div class="canvas-view-bar-row">
@@ -480,6 +420,91 @@
             </button>
           </div>
         </div>
+        </div>
+
+        <!-- Right HUD: Search, Save Status, Undo/Redo, Zoom + link color legend -->
+        <div class="canvas-hud-right">
+        <div class="hud-pill">
+          <span v-if="saveStatus !== 'idle'" class="save-status-chip" :class="saveStatus">
+            {{ saveStatus === 'saving' ? '正在保存位置...' : '位置已保存' }}
+          </span>
+          <n-select
+            ref="searchSelectRef"
+            :value="null"
+            :options="searchDeviceOptions"
+            filterable
+            clearable
+            size="tiny"
+            placeholder="定位设备 (Ctrl+F)"
+            class="hud-search-select"
+            @update:value="onSearchSelectDevice"
+          >
+            <template #arrow><Search :size="12" /></template>
+          </n-select>
+
+          <div class="hud-sep"></div>
+
+          <n-button-group size="tiny">
+            <n-tooltip trigger="hover">
+              <template #trigger>
+                <n-button :disabled="!canUndo || isPreviewMode" @click="doUndo">
+                  <template #icon><Undo2 :size="13" /></template>
+                </n-button>
+              </template>
+              撤销拖拽移动 (Ctrl+Z)
+            </n-tooltip>
+            <n-tooltip trigger="hover">
+              <template #trigger>
+                <n-button :disabled="!canRedo || isPreviewMode" @click="doRedo">
+                  <template #icon><Redo2 :size="13" /></template>
+                </n-button>
+              </template>
+              重做移动 (Ctrl+Shift+Z)
+            </n-tooltip>
+          </n-button-group>
+
+          <n-button-group size="tiny">
+            <n-tooltip trigger="hover">
+              <template #trigger>
+                <n-button @click="zoomBy(-0.15)">
+                  <template #icon><ZoomOut :size="14" /></template>
+                </n-button>
+              </template>
+              缩小画布
+            </n-tooltip>
+            <n-button @click="fitView">
+              <template #icon><Maximize2 :size="13" /></template>
+              自适应
+            </n-button>
+            <n-tooltip trigger="hover">
+              <template #trigger>
+                <n-button @click="zoomBy(0.15)">
+                  <template #icon><ZoomIn :size="14" /></template>
+                </n-button>
+              </template>
+              放大画布
+            </n-tooltip>
+          </n-button-group>
+        </div>
+        <div
+          v-if="linkLegendItems.length"
+          class="link-legend-card"
+          data-testid="link-legend"
+          :style="{ background: linkLegendPalette.background, borderColor: linkLegendPalette.border, color: linkLegendPalette.text }"
+        >
+          <div class="link-legend-head">
+            <span>链路图例</span>
+            <n-button v-if="!isPreviewMode" text size="tiny" @click="openLinkColorRules">管理</n-button>
+          </div>
+          <div class="link-legend-items">
+            <div v-for="item in linkLegendItems" :key="item.key" class="link-legend-item">
+              <i class="link-legend-sample" :style="{ backgroundColor: item.color }"></i>
+              <span>{{ item.label }}</span>
+            </div>
+          </div>
+        </div>
+        </div>
+
       </div>
 
       <div class="canvas-interaction-controls">
@@ -607,6 +632,7 @@
                     <th>用途</th>
                     <th>逻辑组</th>
                     <th>线缆类型</th>
+                    <th>标签</th>
                     <th>长度(m)</th>
                     <th>备注</th>
                   </tr>
@@ -622,6 +648,7 @@
                     <td><span class="hl-usage-chip">{{ lnk.link_usage }}</span></td>
                     <td>{{ lnk.link_group || '-' }}</td>
                     <td class="hl-fiber">{{ lnk.fiber_type || '-' }}</td>
+                    <td class="hl-tags">{{ (lnk.tags || []).join('、') || '-' }}</td>
                     <td class="hl-center">{{ lnk.cable_length !== null ? `${lnk.cable_length}m` : '未填' }}</td>
                     <td class="hl-remark">{{ lnk.remark?.trim() || '-' }}</td>
                   </tr>
@@ -955,6 +982,7 @@
                 <th class="lp-th">用途</th>
                 <th class="lp-th">逻辑组</th>
                 <th class="lp-th">线缆类型</th>
+                <th class="lp-th">标签</th>
                 <th class="lp-th lp-th-center">长度(m)</th>
                 <th class="lp-th">备注</th>
               </tr>
@@ -993,6 +1021,9 @@
                 </td>
                 <td class="lp-td">
                   <span class="lp-ellipsis lp-fiber" :title="lnk.fiber_type || ''">{{ lnk.fiber_type || '-' }}</span>
+                </td>
+                <td class="lp-td">
+                  <span class="lp-ellipsis lp-tags" :title="(lnk.tags || []).join('、')">{{ (lnk.tags || []).join('、') || '-' }}</span>
                 </td>
                 <td class="lp-td lp-td-center">
                   <span class="lp-length" :class="{ 'lp-length--empty': lnk.cable_length === null }">{{
@@ -1041,6 +1072,8 @@
     </n-modal>
 
     <ProjectTagManager v-model:show="tagManagerVisible" />
+
+    <LinkColorRulesModal v-model:show="linkColorRulesVisible" />
 
     <LayoutTransferModal
       v-if="layoutTransferVisible"
@@ -1122,6 +1155,7 @@ import {
   Plus,
   SlidersHorizontal,
   Palette,
+  Paintbrush,
   Undo2,
   Redo2,
   Search,
@@ -1144,6 +1178,7 @@ import { feLogger } from '@/utils/fe_logger'
 const CanvasAnnotationModal = defineAsyncComponent(() => import('@/components/CanvasAnnotationModal.vue'))
 import CanvasArrangePopover from '@/components/CanvasArrangePopover.vue'
 const LayoutTransferModal = defineAsyncComponent(() => import('@/components/LayoutTransferModal.vue'))
+const LinkColorRulesModal = defineAsyncComponent(() => import('@/components/LinkColorRulesModal.vue'))
 import type { TransferPlan, TransferOptions, LayoutTransferTemplate } from '@/utils/canvas_layout_transfer'
 import { allocateDirectionalPorts, installDirectionalPorts, buildX6EdgeRoutingConfig, buildFastOrthogonalRoute, separateCorridorTracks, buildRouteLabelPositions, resolvePortLabelLayouts, captureX6RoutePath, withDragRoutingDegradation, EdgeRouteCache, createRouteCacheKey, type RoutingNode, type RoutingEdge, type RoutingObstacle, type RoutingPoint, type RoutePath, type LabelObstacleRect, type PortLabelLayoutItem, type RouteLabelPositions } from '@/utils/canvas_edge_router'
 import { buildVisualTopology, type VisualTopologyFrameInput } from '@/utils/canvas_visual_topology'
@@ -1160,7 +1195,9 @@ import ProjectTagManager from '@/components/common/ProjectTagManager.vue'
 import { matchesDeviceTags, projectTagOptions, UNTAGGED_TAG } from '@/utils/device_tags'
 import type { CanvasFilterState } from '@/types/models'
 import { tagBadgeColors } from '@/utils/tag_palette'
-import { getCanvasVisibility, normalizeCanvasFilterState, offsetLayoutAroundHidden, visibleConnectedComponent } from '@/utils/canvas_filter'
+import { buildLinkLegend, makeLinkColorEvalContext, normalizeLinkColorRulesConfig, resolveEffectiveLinkRules } from '@/utils/link_color'
+import { injectLinkLegendIntoSVG, legendPaletteForTheme, planLinkLegendExport, type LinkLegendExportPlan } from '@/utils/link_legend_export'
+import { getCanvasVisibility, matchesCanvasLinkFilter, normalizeCanvasFilterState, offsetLayoutAroundHidden, visibleConnectedComponent } from '@/utils/canvas_filter'
 import {
   CANVAS_THEMES,
   DEFAULT_CANVAS_PREFS,
@@ -1301,6 +1338,13 @@ const bundleColumns = computed<DataTableColumns<ProjectLink>>(() => {
       render: (row) => row.link_group || '-'
     },
     { title: '线缆类型', key: 'fiber_type', minWidth: 105, ellipsis: { tooltip: true } },
+    {
+      title: '标签',
+      key: 'tags',
+      minWidth: 100,
+      ellipsis: { tooltip: true },
+      render: (row) => (row.tags || []).join('、') || '-'
+    },
     {
       title: '长度(m)',
       key: 'cable_length',
@@ -1702,7 +1746,6 @@ const showHoverLinkCard = computed(
     !batchTagModalVisible.value &&
     !tagManagerVisible.value
 )
-const usageFilter = ref<string>('')
 const canUndo = ref(false)
 const canRedo = ref(false)
 const viewportTick = ref(0)
@@ -2034,14 +2077,6 @@ const layoutMenuOptions = computed(() => [
   { label: '智能正交分层排版（ELK）', key: 'elk' }
 ])
 
-const usageLegendItems = [
-  { key: 'normal', label: '普通', cls: 'normal' },
-  { key: 'peer-link', label: 'peer-link', cls: 'peer' },
-  { key: 'dad', label: 'dad', cls: 'dad' },
-  { key: 'stack-link', label: 'stack-link', cls: 'stack' },
-  { key: 'cross_room', label: '跨机房', cls: 'cross' }
-]
-
 const searchDeviceOptions = computed(() =>
   store.devices
     .filter((d) => d.on_canvas)
@@ -2093,10 +2128,6 @@ function applyFieldPreset(mode: 'minimal' | 'standard' | 'full') {
       tags: true
     }
   }
-}
-
-function toggleUsageFilter(key: string) {
-  usageFilter.value = usageFilter.value === key ? '' : key
 }
 
 function handleLayoutCommand(key: string) {
@@ -3421,6 +3452,46 @@ const totalCanvasDevicesCount = computed(() => store.devices.filter((device) => 
 const visibleAnnotations = computed(() => store.annotations.filter((annotation) => !annotation.linked_device_id || visibleCanvasDeviceIdSet.value.has(annotation.linked_device_id)))
 const filterTagOptions = computed(() => projectTagOptions(store.devices))
 const tagManagerVisible = ref(false)
+const linkColorRulesVisible = ref(false)
+function openLinkColorRules() {
+  if (isPreviewMode.value) return
+  linkColorRulesVisible.value = true
+}
+const linkColorRulesConfig = computed(() => normalizeLinkColorRulesConfig(store.projectSettings.link_color_rules))
+const linkColorEvalContext = computed(() => makeLinkColorEvalContext(store.devices, store.fiberTypes))
+const effectiveLinkRules = computed(() => resolveEffectiveLinkRules(store.links, linkColorRulesConfig.value, linkColorEvalContext.value))
+const visibleCanvasLinks = computed(() => {
+  const visible = visibleCanvasDeviceIdSet.value
+  return store.links.filter((link) =>
+    visible.has(link.src_device_id) && visible.has(link.dst_device_id) && matchesCanvasLinkFilter(link, prefs.filter)
+  )
+})
+const visibleCanvasLinkIdSet = computed(() => new Set(visibleCanvasLinks.value.map((link) => link.id)))
+const visibleCanvasLinkCount = computed(() => visibleCanvasLinks.value.length)
+const totalCanvasLinkCount = computed(() => store.links.length)
+const canvasLinkTagFilterOptions = computed(() => {
+  const counts = new Map<string, { label: string; count: number }>()
+  let untaggedCount = 0
+  for (const link of store.links) {
+    const seen = new Set<string>()
+    for (const raw of link.tags || []) {
+      const label = raw.trim()
+      const key = label.toLowerCase()
+      if (!key || seen.has(key)) continue
+      seen.add(key)
+      const entry = counts.get(key)
+      if (entry) entry.count++
+      else counts.set(key, { label, count: 1 })
+    }
+    if (seen.size === 0) untaggedCount++
+  }
+  return [
+    { label: '未打标签', value: UNTAGGED_TAG, count: untaggedCount },
+    ...[...counts.values()].sort((a, b) => a.label.localeCompare(b.label, 'zh-CN')).map((entry) => ({ label: entry.label, value: entry.label, count: entry.count }))
+  ]
+})
+const linkLegendItems = computed(() => buildLinkLegend(linkColorRulesConfig.value.rules, effectiveLinkRules.value, visibleCanvasLinkIdSet.value, linkColorRulesConfig.value.legend.only_matched))
+const linkLegendPalette = computed(() => legendPaletteForTheme(themeColors.value))
 const untaggedDeviceCount = computed(() => store.devices.filter((device) => matchesDeviceTags(device.tags, [UNTAGGED_TAG])).length)
 const canvasUntaggedSelected = computed(() => prefs.filter.includeUntagged || prefs.filter.tags.some((tag) => tag.trim().toLowerCase() === UNTAGGED_TAG))
 function isCanvasTagSelected(tag: string) {
@@ -3506,7 +3577,7 @@ function hideCanvasDevices(ids: readonly string[]) {
 }
 function selectCanvasConnected(deviceId: string) {
   flushPendingGraphBuild()
-  const ids = visibleConnectedComponent(deviceId, store.links, visibleCanvasDeviceIdSet.value)
+const ids = visibleConnectedComponent(deviceId, visibleCanvasLinks.value, visibleCanvasDeviceIdSet.value)
   store.selectedDeviceIds = ids
   store.selectedDeviceId = ids[0] || null
   graph?.cleanSelection?.()
@@ -3765,7 +3836,7 @@ function refreshNodeHighlights(force = false, onlyEdgeIds?: Iterable<string>) {
   const primaryId = store.selectedDeviceId
   if (prefs.neighborHighlight && primaryId) {
     neighborSet = new Set([primaryId])
-    for (const l of store.links) {
+    for (const l of visibleCanvasLinks.value) {
       if (l.src_device_id === primaryId) neighborSet.add(l.dst_device_id)
       if (l.dst_device_id === primaryId) neighborSet.add(l.src_device_id)
     }
@@ -3888,9 +3959,6 @@ function refreshNodeHighlights(force = false, onlyEdgeIds?: Iterable<string>) {
         if (neighborSet !== null && primaryId && linkedId) {
           schDimmed = !neighborSet.has(linkedId)
         }
-        if (usageFilter.value) {
-          schDimmed = true
-        }
         nextOpacity = schDimmed ? 0.16 : 1
       } else {
         const srcId = edata?.nodeA
@@ -3898,10 +3966,6 @@ function refreshNodeHighlights(force = false, onlyEdgeIds?: Iterable<string>) {
         let edgeDimmed = false
         if (neighborSet !== null && primaryId) {
           edgeDimmed = srcId !== primaryId && dstId !== primaryId
-        }
-        if (usageFilter.value) {
-          const matchUsage = usageFilter.value === 'cross_room' ? edata?.isCrossRoom : edata?.usage === usageFilter.value
-          if (!matchUsage) edgeDimmed = true
         }
         nextOpacity = isEdgeHovered ? 1 : edgeDimmed ? 0.16 : 1
       }
@@ -3935,7 +3999,7 @@ function refreshNodeHighlights(force = false, onlyEdgeIds?: Iterable<string>) {
       if (!edata?.isSchematic) {
         const baseW = typeof edata?.baseStrokeWidth === 'number'
           ? edata.baseStrokeWidth
-          : edgeVisualStyle(edata?.usage || '', Boolean(edata?.isCrossRoom), edata?.linkIds?.length || 1, Boolean(edata?.isIndividual)).width
+          : edgeVisualStyle(edata?.linkIds, edata?.linkIds?.length || 1, Boolean(edata?.isIndividual)).width
         edge.setAttrs({
           line: {
             opacity: nextOpacity,
@@ -7000,7 +7064,7 @@ function updateCanvasThemeInPlace() {
       for (const edge of graph!.getEdges()) {
         const d = edge.getData()
         if (!d || d.isSchematic) continue
-        const style = edgeVisualStyle(d.usage, d.isCrossRoom, d.linkIds?.length || 1, Boolean(d.isIndividual))
+        const style = edgeVisualStyle(d.linkIds, d.linkIds?.length || 1, Boolean(d.isIndividual))
         d.strokeColor = style.stroke
         d.textColor = style.textColor
         edge.attr('line/stroke', style.stroke)
@@ -7026,6 +7090,10 @@ function updateCanvasThemeInPlace() {
             }
           }
           edge.setLabels(nextLabels)
+        } else if (typeof d.edgeLabel === 'string') {
+          // Aggregated and visual-projection labels use theme-derived colors too: rebuild
+          // them so a light/dark switch cannot leave stale text or badge borders.
+          edge.setLabels(d.edgeLabel ? buildAggregatedEdgeLabel(d.edgeLabel, style.textColor, style.stroke) : [])
         }
       }
       lastAppliedRouteKey = ''
@@ -7205,9 +7273,7 @@ function syncGraphFromStore(opts?: { immediate?: boolean; progressiveEdges?: boo
       }
     }
 
-    const visibleLinks = store.links.filter(
-      (l) => onCanvasSet.has(l.src_device_id) && onCanvasSet.has(l.dst_device_id)
-    )
+    const visibleLinks = visibleCanvasLinks.value
 
     const buildEdgesStage = () => {
       if (!graph || buildSeq !== graphBuildSeq) return
@@ -7236,7 +7302,8 @@ function syncGraphFromStore(opts?: { immediate?: boolean; progressiveEdges?: boo
           const bundleMap = new Map<string, ProjectLink[]>()
           for (const l of visibleLinks) {
             const [a, b] = l.src_device_id < l.dst_device_id ? [l.src_device_id, l.dst_device_id] : [l.dst_device_id, l.src_device_id]
-            const key = `${a}||${b}||${l.link_usage}||${l.link_group || ''}`
+            const colorKey = effectiveLinkRules.value.get(l.id)?.id || 'default'
+            const key = `${a}||${b}||${l.link_usage}||${l.link_group || ''}||${colorKey}`
             const arr = bundleMap.get(key) || []
             arr.push(l)
             bundleMap.set(key, arr)
@@ -7306,7 +7373,7 @@ function syncGraphFromStore(opts?: { immediate?: boolean; progressiveEdges?: boo
             const metrics = computePairParallelMetrics(group[0].pairA, group[0].pairB, total)
 
             group.forEach((desc, idx) => {
-              const style = edgeVisualStyle(desc.usage, desc.isCrossRoom, desc.linkIds.length, desc.isIndividual)
+              const style = edgeVisualStyle(desc.linkIds, desc.linkIds.length, desc.isIndividual)
               const offset = (idx - (total - 1) / 2) * metrics.spacing
               const ox = Math.round(metrics.nx * offset * 10) / 10
               const oy = Math.round(metrics.ny * offset * 10) / 10
@@ -7338,6 +7405,7 @@ function syncGraphFromStore(opts?: { immediate?: boolean; progressiveEdges?: boo
                   isIndividual: desc.isIndividual,
                   srcPortName: desc.srcPortName,
                   dstPortName: desc.dstPortName,
+                  edgeLabel: desc.label,
                   strokeColor: style.stroke,
                   textColor: style.textColor,
                   baseStrokeWidth: style.width
@@ -7374,7 +7442,6 @@ function syncGraphFromStore(opts?: { immediate?: boolean; progressiveEdges?: boo
           hoveredEdgeId.value ||
           activeHighlightId ||
           (prefs.neighborHighlight && store.selectedDeviceId) ||
-          usageFilter.value ||
           prefs.portLabelMode !== 'all'
         )
         if (hasExtraHighlight) {
@@ -7390,7 +7457,14 @@ function syncGraphFromStore(opts?: { immediate?: boolean; progressiveEdges?: boo
         updateUndoRedoFlags()
 
         if (needsFitView) {
-          setTimeout(() => fitView(), 60)
+          // Deferred fit must not overwrite a viewport the user (or a test) changed in the meantime.
+          const scheduledZoom = graph.zoom()
+          const scheduledTranslate = graph.translate()
+          setTimeout(() => {
+            if (!graph) return
+            const currentTranslate = graph.translate()
+            if (graph.zoom() === scheduledZoom && currentTranslate.tx === scheduledTranslate.tx && currentTranslate.ty === scheduledTranslate.ty) fitView()
+          }, 60)
         }
         notifyViewportObservers(true)
         graphLayoutTick.value++
@@ -7425,24 +7499,33 @@ function syncGraphFromStore(opts?: { immediate?: boolean; progressiveEdges?: boo
   }
 }
 
-function edgeVisualStyle(usage: string, isCrossRoom: boolean, count: number, isIndividual: boolean) {
+/**
+ * A regular aggregate edge only contains links of one effective color rule. Schematic
+ * projection edges can mix links: all-same uses that color, otherwise the theme neutral
+ * stroke is used (the label gets a 混合色 suffix by the projection builder).
+ */
+function resolveEdgeLinkColor(linkIds: string[] | undefined): { stroke: string; mixed: boolean; ruleId: string | null } {
   const th = themeColors.value
-  switch (usage) {
-    case 'peer-link':
-      return { stroke: '#9333ea', width: isIndividual ? 2.2 : 3.4, dash: undefined, textColor: th.isDark ? '#d8b4fe' : '#6b21a8' }
-    case 'dad':
-      return { stroke: '#d97706', width: 1.8, dash: '6 4', textColor: th.isDark ? '#fcd34d' : '#92400e' }
-    case 'stack-link':
-      return { stroke: '#059669', width: isIndividual ? 2.2 : 3.2, dash: '9 3 2 3', textColor: th.isDark ? '#6ee7b7' : '#065f46' }
-    case 'mgmt':
-    case 'console':
-      return { stroke: '#64748b', width: 1.5, dash: '4 4', textColor: th.isDark ? '#cbd5e1' : '#475569' }
-    default:
-      if (isCrossRoom) {
-        return { stroke: '#ef4444', width: isIndividual ? 1.8 : count > 1 ? 2.8 : 2, dash: undefined, textColor: th.isDark ? '#fca5a5' : '#991b1b' }
-      }
-      return { stroke: th.normalEdgeStroke, width: isIndividual ? 1.7 : count > 1 ? 2.8 : 1.9, dash: undefined, textColor: th.normalEdgeText }
+  if (!linkIds || linkIds.length === 0) return { stroke: th.normalEdgeStroke, mixed: false, ruleId: null }
+  let color = ''
+  let ruleId: string | null = null
+  let mixed = false
+  for (let i = 0; i < linkIds.length; i++) {
+    const rule = effectiveLinkRules.value.get(linkIds[i])
+    const nextColor = (rule?.color || '').toLowerCase()
+    if (i === 0) { color = nextColor; ruleId = rule?.id || null }
+    else if (nextColor !== color) { mixed = true; break }
   }
+  if (mixed) return { stroke: th.normalEdgeStroke, mixed: true, ruleId: null }
+  return { stroke: color || th.normalEdgeStroke, mixed: false, ruleId }
+}
+
+// Q4: no usage or cross-room visual presets remain — geometry only. Color comes from
+// the project's link-color rules; unmatched links use the theme's normal edge color.
+function edgeVisualStyle(linkIds: string[] | undefined, count: number, isIndividual: boolean) {
+  const th = themeColors.value
+  const resolved = resolveEdgeLinkColor(linkIds)
+  return { stroke: resolved.stroke, width: isIndividual ? 1.7 : count > 1 ? 2.8 : 1.9, dash: undefined, textColor: th.normalEdgeText }
 }
 
 function resolveDeviceRegion(data: { region?: string; room?: string }): string {
@@ -7771,11 +7854,10 @@ function refreshVisualProjection() {
           regionKey: regionByDevId.get(node.id)
         }
       })
-      const ids = new Set(nodes.map((node) => node.id))
       const plan = buildVisualTopology({
         nodes,
         frames,
-        links: store.links.filter((link) => ids.has(link.src_device_id) && ids.has(link.dst_device_id)),
+        links: visibleCanvasLinks.value,
         collapsedFrameKeys: prefs.collapsedFrameKeys,
         crossRoomTrunkBundling: prefs.edgeRouting.crossRoomTrunkBundling,
         trunkMinLinkCount: prefs.edgeRouting.trunkMinLinkCount
@@ -7904,29 +7986,39 @@ function refreshVisualProjection() {
       }
 
       for (const edge of desiredVisualEdges.values()) {
-        const color = edge.kind === 'trunk' ? '#e11d48' : '#64748b'
+        const resolvedColor = resolveEdgeLinkColor(edge.linkIds)
+        const color = resolvedColor.stroke
+        const textColor = themeColors.value.normalEdgeText
         const zIndex = edge.kind === 'trunk' ? 8 : 6
-        const title = edge.label || '跨机房物理连线'
+        const baseLabel = edge.label || ''
+        const labelText = resolvedColor.mixed ? (baseLabel ? baseLabel + ' · 混合色' : '混合色') : baseLabel
+        const title = labelText || '跨机房物理连线'
         const data = {
           isVisualEdge: true,
           linkIds: edge.linkIds,
           title,
+          edgeLabel: labelText,
           usage: 'business',
           isCrossRoom: true,
           nodeA: edge.source,
           nodeB: edge.target,
-          baseStrokeWidth: edge.strokeWidth
+          baseStrokeWidth: edge.strokeWidth,
+          strokeColor: color,
+          textColor,
+          isMixedColor: resolvedColor.mixed
         }
         const existing = graph!.getCellById(edge.id)
         if (existing?.isEdge()) {
           const prevData = existing.getData() || {}
           if (prevData.title !== title || prevData.baseStrokeWidth !== edge.strokeWidth
+            || prevData.strokeColor !== color || prevData.textColor !== textColor
+            || Boolean(prevData.isMixedColor) !== resolvedColor.mixed
             || (prevData.linkIds?.length || 0) !== edge.linkIds.length
             || JSON.stringify(prevData.linkIds) !== JSON.stringify(edge.linkIds)) {
             existing.setData(data, { overwrite: true })
             existing.attr('line/stroke', color)
             existing.attr('line/strokeWidth', edge.strokeWidth)
-            existing.setLabels(edge.label ? buildAggregatedEdgeLabel(edge.label, color, color) : [])
+            existing.setLabels(labelText ? buildAggregatedEdgeLabel(labelText, textColor, color) : [])
             lastEdgeHighlightSig.delete(edge.id)
             changed = true
           }
@@ -7946,7 +8038,7 @@ function refreshVisualProjection() {
             zIndex,
             data,
             attrs: { line: { stroke: color, strokeWidth: edge.strokeWidth, targetMarker: null, sourceMarker: null, style: { cursor: 'pointer' } } },
-            labels: edge.label ? buildAggregatedEdgeLabel(edge.label, color, color) : []
+            labels: labelText ? buildAggregatedEdgeLabel(labelText, textColor, color) : []
           })
           lastEdgeHighlightSig.set(edge.id, '1|0||1|10.5')
           changed = true
@@ -7960,7 +8052,7 @@ function refreshVisualProjection() {
     if (changed) lastAppliedRouteKey = ''
     if (unhiddenEdgeIds.length && (
       hoveredEdgeId.value || hoveredDeviceId.value || store.selectedDeviceId || store.selectedDeviceIds.length
-      || prefs.neighborHighlight || usageFilter.value || prefs.portLabelMode !== 'all'
+      || prefs.neighborHighlight || prefs.portLabelMode !== 'all'
     )) {
       refreshNodeHighlights(false, unhiddenEdgeIds)
     }
@@ -9247,6 +9339,14 @@ async function exportSVGString(): Promise<string> {
       }
     }, 4000)
     try {
+      const baseViewBox = canvasContentViewBox()
+      const legendPlan: LinkLegendExportPlan | null = baseViewBox
+        ? planLinkLegendExport(baseViewBox, linkLegendItems.value, legendPaletteForTheme(themeColors.value))
+        : null
+      const beforeSerialize = (svg: SVGSVGElement) => {
+        normalizeCanvasExportSVG(svg)
+        injectLinkLegendIntoSVG(svg, legendPlan)
+      }
       graph.toSVG(
         (svgStr: string) => {
           if (!settled) {
@@ -9255,7 +9355,7 @@ async function exportSVGString(): Promise<string> {
             resolve(svgStr || '')
           }
         },
-        { preserveDimensions: true, copyStyles: false, viewBox: canvasContentViewBox(), beforeSerialize: normalizeCanvasExportSVG }
+        { preserveDimensions: true, copyStyles: false, viewBox: legendPlan?.viewBox ?? baseViewBox, beforeSerialize }
       )
     } catch {
       if (!settled) {
@@ -9293,6 +9393,14 @@ async function exportPNGDataURL(scale = 2): Promise<string> {
       }
     }, 5000)
     try {
+      const baseViewBox = canvasContentViewBox()
+      const legendPlan: LinkLegendExportPlan | null = baseViewBox
+        ? planLinkLegendExport(baseViewBox, linkLegendItems.value, legendPaletteForTheme(themeColors.value))
+        : null
+      const beforeSerialize = (svg: SVGSVGElement) => {
+        normalizeCanvasExportSVG(svg)
+        injectLinkLegendIntoSVG(svg, legendPlan)
+      }
       graph.toPNG(
         (dataUri: string) => {
           if (!settled) {
@@ -9303,8 +9411,8 @@ async function exportPNGDataURL(scale = 2): Promise<string> {
         },
         {
           padding: 64,
-          viewBox: canvasContentViewBox(),
-          beforeSerialize: normalizeCanvasExportSVG,
+          viewBox: legendPlan?.viewBox ?? baseViewBox,
+          beforeSerialize,
           backgroundColor: themeColors.value.isDark ? themeColors.value.bg : '#ffffff',
           ratio: String(scale),
           quality: 1,
@@ -9365,7 +9473,7 @@ function computeCanvasSyncFingerprint(includeView = true): string {
   const linkSig = store.links
     .map(
       (l) =>
-        `${l.id}|${l.src_device_id}|${l.dst_device_id}|${l.src_port_name}|${l.dst_port_name}|${l.src_port_rate}|${l.link_usage}|${l.link_group}|${l.space_type}`
+        `${l.id}|${l.src_device_id}|${l.dst_device_id}|${l.src_port_name}|${l.dst_port_name}|${l.src_port_rate}|${l.link_usage}|${l.link_group}|${l.space_type}|${l.fiber_type}|${JSON.stringify(l.tags || [])}`
     )
     .join(';')
   const annSig = store.annotations
@@ -9387,7 +9495,9 @@ function computeCanvasSyncFingerprint(includeView = true): string {
     prefs.frameGroupMode,
     prefs.edgeRouting,
     prefs.collapsedFrameKeys,
-    store.aggregateLinksMode
+    store.aggregateLinksMode,
+    store.projectSettings.link_color_rules ?? null,
+    store.fiberTypes.map((ft) => [ft.name, ft.fiber_mode, ft.fiber_cores])
   ])
   return `${structure}##${prefsSig}##${JSON.stringify(prefs.filter)}`
 }
@@ -9576,7 +9686,9 @@ watch(
     store.annotations,
     store.aggregateLinksMode,
     prefs.nodeStyle,
-    prefs.filter
+    prefs.filter,
+    store.projectSettings.link_color_rules,
+    store.fiberTypes
   ],
   () => {
     if (suppressDeviceSyncCount > 0) return
@@ -9677,7 +9789,7 @@ watch(
 )
 
 watch(
-  () => [store.selectedDeviceId, store.selectedDeviceIds, prefs.neighborHighlight, prefs.portLabelMode, usageFilter.value],
+  () => [store.selectedDeviceId, store.selectedDeviceIds, prefs.neighborHighlight, prefs.portLabelMode],
   () => {
     refreshNodeHighlights()
   },
@@ -9771,7 +9883,7 @@ onBeforeUnmount(() => {
 
 <style scoped>
 .canvas-view-bar-row {
-  flex: 1 0 100%;
+  width: 100%;
   min-width: 0;
   display: flex;
   align-items: flex-start;
@@ -9839,6 +9951,7 @@ onBeforeUnmount(() => {
 .canvas-filter-panel { display: flex; flex-direction: column; gap: 10px; max-height: min(640px, 75vh); overflow-y: auto; }
 .canvas-filter-actions, .canvas-filter-tag-header { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
 .canvas-filter-label { font-size: 12px; font-weight: 600; }
+.canvas-filter-hint { font-size: 11px; font-weight: 400; color: #64748b; }
 .canvas-filter-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
 .canvas-tag-shortcuts { display: flex; flex-wrap: wrap; gap: 6px; max-height: 160px; overflow-y: auto; }
 .canvas-tag-chip { display: inline-flex; align-items: center; gap: 5px; padding: 4px 9px; border: 1px solid var(--border-color); border-radius: 999px; color: var(--text-color-2); background: var(--bg-color); cursor: pointer; font-size: 12px; }
@@ -9937,10 +10050,22 @@ onBeforeUnmount(() => {
   min-width: 0;
   display: flex;
   justify-content: space-between;
-  align-items: center;
+  align-items: flex-start;
   flex-wrap: wrap;
   pointer-events: none;
   gap: 8px;
+}
+/* The left toolbar and view bar form their own column, so the taller right HUD
+   (search pill + link legend) can never stretch the first row or push them apart. */
+.canvas-hud-left {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 12px;
+  flex: 1 1 0;
+  min-width: min(320px, 100%);
+  max-width: 100%;
+  pointer-events: none;
 }
 .hud-pill {
   flex: 0 1 auto;
@@ -10068,55 +10193,66 @@ onBeforeUnmount(() => {
   font-family: Consolas, monospace;
   font-size: 11px;
 }
-.usage-legend {
-  display: inline-flex;
+.canvas-hud-right {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 8px;
+  min-width: 0;
+  max-width: 100%;
+  margin-left: auto;
+  flex: 0 0 auto;
+  pointer-events: none;
+}
+.canvas-hud-right > .hud-pill {
+  pointer-events: auto;
+}
+.link-legend-card {
+  pointer-events: none;
+  min-width: 140px;
+  max-width: min(280px, 100%);
+  border: 1px solid;
+  border-radius: 10px;
+  padding: 8px 12px;
+  box-shadow: 0 4px 14px rgba(15, 23, 42, .08);
+  font-size: 12px;
+  line-height: 1.4;
+}
+.link-legend-head {
+  display: flex;
   align-items: center;
-  gap: 4px;
+  justify-content: space-between;
+  gap: 8px;
+  font-weight: 700;
+  margin-bottom: 4px;
 }
-.legend-btn {
-  border: 1px solid transparent;
-  background: transparent;
-  padding: 2px 5px;
-  border-radius: 5px;
-  display: inline-flex;
+.link-legend-head .n-button {
+  pointer-events: auto;
+}
+.link-legend-items {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  max-height: 320px;
+  overflow: auto;
+  /* Keep wheel/touch scrolling usable even though the card and canvas are pass-through. */
+  pointer-events: auto;
+}
+.link-legend-item {
+  display: flex;
   align-items: center;
-  gap: 4px;
-  font-size: 11.5px;
-  color: #334155;
-  cursor: pointer;
+  gap: 8px;
+  min-width: 0;
 }
-.legend-btn:hover {
-  background: #f1f5f9;
+.link-legend-item > span {
+  overflow-wrap: anywhere;
 }
-.legend-btn.active {
-  background: #eff6ff;
-  border-color: #93c5fd;
-  color: #1d4ed8;
-  font-weight: 600;
-}
-.legend-btn.dimmed {
-  opacity: 0.45;
-}
-.dot {
+.link-legend-sample {
   display: inline-block;
-  width: 9px;
+  width: 16px;
   height: 3px;
-  border-radius: 2px;
-}
-.dot.normal {
-  background: #1e293b;
-}
-.dot.peer {
-  background: #9333ea;
-}
-.dot.dad {
-  background: #d97706;
-}
-.dot.stack {
-  background: #059669;
-}
-.dot.cross {
-  background: #ef4444;
+  border-radius: 999px;
+  flex: 0 0 16px;
 }
 .multi-select-bar {
   position: absolute;

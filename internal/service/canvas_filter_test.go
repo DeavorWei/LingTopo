@@ -233,11 +233,13 @@ func TestCanvasFilterPrefsStrictValidation(t *testing.T) {
 		`{"filter":{"enabled":"true"}}`, `{"filter":{"enabled":null}}`,
 		`{"filter":{"includeUntagged":1}}`, `{"filter":{"includeUntagged":null}}`,
 		`{"filter":{"tagMode":"ALL"}}`, `{"filter":{"tagMode":null}}`,
+		`{"filter":{"linkTagMode":"ALL"}}`, `{"filter":{"linkTagMode":null}}`,
+		`{"filter":{"linkTags":[" "]}}`,
 		`{"filter":{"keyword":[]}}`, `{"filter":{"keyword":null}}`,
 		`{"filter":{"formFactors":["rack"]}}`, `{"filter":{"statuses":["active"]}}`,
 		`{"filter":{"tags":[" "]}}`, `{"filter":{"pinnedVisibleIds":[""]}}`,
 	}
-	for _, field := range []string{"tags", "regions", "rooms", "tiers", "categories", "formFactors", "statuses", "roles", "pinnedVisibleIds", "pinnedHiddenIds"} {
+	for _, field := range []string{"tags", "linkTags", "regions", "rooms", "tiers", "categories", "formFactors", "statuses", "roles", "pinnedVisibleIds", "pinnedHiddenIds"} {
 		for _, value := range []string{"null", "{}", `"LAN"`, `["LAN",null]`, `["LAN",1]`} {
 			bad = append(bad, fmt.Sprintf(`{"filter":{"%s":%s}}`, field, value))
 		}
@@ -248,5 +250,35 @@ func TestCanvasFilterPrefsStrictValidation(t *testing.T) {
 				t.Fatal("malformed filter was silently accepted")
 			}
 		})
+	}
+}
+
+func TestCanvasFilterLinkTagPrefsDecodeAndSummary(t *testing.T) {
+	filter, err := decodeCanvasFilterPrefs(json.RawMessage(
+		`{"filter":{"enabled":true,"linkTags":[" 核心 ","core","核心","__UNTAGGED__"],"linkTagMode":"exclude"}}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if filter.LinkTagMode != "exclude" || strings.Join(filter.LinkTags, ",") != "核心,core,__untagged__" {
+		t.Fatalf("link tag filter was not decoded and normalized: %+v", filter)
+	}
+	if summary := filter.summary(); !strings.Contains(summary, "排除链路标签: 核心、core、未打标签") {
+		t.Fatalf("link tag filter summary=%q", summary)
+	}
+	// Link tag filters never hide devices; the device summary keeps its existing semantics.
+	if !filter.visible(canvasFilterDevice{ID: "lan", Tags: []string{"LAN"}}, true) {
+		t.Fatal("a link tag filter must not hide devices")
+	}
+	filter, err = decodeCanvasFilterPrefs(json.RawMessage(`{"filter":{"enabled":true}}`))
+	if err != nil || filter.LinkTagMode != "any" || len(filter.LinkTags) != 0 {
+		t.Fatalf("missing link tag fields must keep defaults: %+v %v", filter, err)
+	}
+	for _, tt := range []struct{ mode, want string }{
+		{"any", "链路标签: 核心"}, {"all", "链路标签(全部): 核心"},
+	} {
+		filter, err = decodeCanvasFilterPrefs(json.RawMessage(`{"filter":{"enabled":true,"linkTags":["核心"],"linkTagMode":"` + tt.mode + `"}}`))
+		if err != nil || !strings.Contains(filter.summary(), tt.want) {
+			t.Fatalf("mode %s summary=%v err=%v", tt.mode, filter, err)
+		}
 	}
 }

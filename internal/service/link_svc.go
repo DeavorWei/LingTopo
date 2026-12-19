@@ -45,6 +45,7 @@ type CreateLinkInput struct {
 	LinkGroup      string   `json:"link_group"`
 	LinkUsage      string   `json:"link_usage"` // peer-link | dad | stack-link | normal | mgmt | console
 	Remark         string   `json:"remark"`
+	Tags           []string `json:"tags"`
 	ForceOverride  bool     `json:"force_override"`
 	providedFields map[string]bool
 }
@@ -59,6 +60,13 @@ func (in *CreateLinkInput) UnmarshalJSON(data []byte) error {
 	var fields map[string]json.RawMessage
 	if err := json.Unmarshal(data, &fields); err != nil {
 		return err
+	}
+	if raw, ok := fields["tags"]; ok {
+		tags, err := model.DecodeLinkTagsField(raw)
+		if err != nil {
+			return err
+		}
+		decoded.Tags = tags
 	}
 	*in = CreateLinkInput(decoded)
 	in.providedFields = make(map[string]bool, len(fields))
@@ -240,7 +248,7 @@ func queryEnrichedLinks(pdb interface {
 		SELECT l.id, l.src_device_id, l.src_interface_id, l.dst_device_id, l.dst_interface_id,
 		       l.part_category, l.src_optic_type, l.dst_optic_type, l.fiber_type, l.cable_length,
 		       l.link_group, l.link_usage, l.space_type, l.is_cross_room, l.is_cross_cabinet,
-		       l.remark, l.created_at, l.updated_at,
+		       l.remark, l.tags_json, l.created_at, l.updated_at,
 		       sd.hostname, sd.model, sd.region, sd.room, sd.cabinet, sd.u_start, sd.u_height,
 		       si.port_name, si.connector, si.port_rate, si.supported_rates_json, si.interface_spec_code, si.port_role,
 		       dd.hostname, dd.model, dd.region, dd.room, dd.cabinet, dd.u_start, dd.u_height,
@@ -268,18 +276,22 @@ func queryEnrichedLinks(pdb interface {
 		var cableLen sql.NullFloat64
 		var suStart, duStart sql.NullInt64
 		var suHeight, duHeight int
-		var srcSuppJSON, dstSuppJSON string
+		var srcSuppJSON, dstSuppJSON, tagsJSON string
 		if err := rows.Scan(
 			&l.ID, &l.SrcDeviceID, &l.SrcInterfaceID, &l.DstDeviceID, &l.DstInterfaceID,
 			&l.PartCategory, &l.SrcOpticType, &l.DstOpticType, &l.FiberType, &cableLen,
 			&l.LinkGroup, &l.LinkUsage, &l.SpaceType, &l.IsCrossRoom, &l.IsCrossCabinet,
-			&l.Remark, &l.CreatedAt, &l.UpdatedAt,
+			&l.Remark, &tagsJSON, &l.CreatedAt, &l.UpdatedAt,
 			&l.SrcHostname, &l.SrcModel, &l.SrcRegion, &l.SrcRoom, &l.SrcCabinet, &suStart, &suHeight,
 			&l.SrcPortName, &l.SrcConnector, &l.SrcPortRate, &srcSuppJSON, &l.SrcInterfaceSpecCode, &l.SrcPortRole,
 			&l.DstHostname, &l.DstModel, &l.DstRegion, &l.DstRoom, &l.DstCabinet, &duStart, &duHeight,
 			&l.DstPortName, &l.DstConnector, &l.DstPortRate, &dstSuppJSON, &l.DstInterfaceSpecCode, &l.DstPortRole,
 		); err != nil {
 			return nil, err
+		}
+		l.Tags, err = model.DecodeLinkTagsJSON(tagsJSON)
+		if err != nil {
+			return nil, fmt.Errorf("连线 [%s] 标签损坏: %w", l.ID, err)
 		}
 		l.SrcSupportedRates, err = model.DecodeSupportedRatesJSON(srcSuppJSON)
 		if err != nil {
@@ -421,6 +433,14 @@ func (s *LinkService) CreateLinks(projectID string, inputs []CreateLinkInput) ([
 		}
 
 		remark := strings.TrimSpace(in.Remark)
+		tags, err := model.NormalizeLinkTags(in.Tags)
+		if err != nil {
+			return nil, fmt.Errorf("第 %d 条连线标签无效：%w", idx+1, err)
+		}
+		tagsJSON, err := json.Marshal(tags)
+		if err != nil {
+			return nil, err
+		}
 		mediaCtx := LinkMediaContext{
 			SrcHostname:          srcInfo.hostname,
 			SrcPortName:          srcInfo.portName,
@@ -455,12 +475,12 @@ func (s *LinkService) CreateLinks(projectID string, inputs []CreateLinkInput) ([
 				id, src_device_id, src_interface_id, dst_device_id, dst_interface_id,
 				part_category, src_optic_type, dst_optic_type, fiber_type, cable_length,
 				link_group, link_usage, space_type, is_cross_room, is_cross_cabinet,
-				remark, created_at, updated_at
-			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+				remark, tags_json, created_at, updated_at
+			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		`, linkID, srcInfo.devID, in.SrcInterfaceID, dstInfo.devID, in.DstInterfaceID,
 			partCat, srcOptic, dstOptic, fiber, in.CableLength,
 			strings.TrimSpace(in.LinkGroup), usage, sp, cr, cc,
-			remark, now, now)
+			remark, string(tagsJSON), now, now)
 		if err != nil {
 			return nil, fmt.Errorf("保存连线失败: %w", err)
 		}
@@ -539,8 +559,9 @@ func (s *LinkService) UpdateLink(projectID, linkID string, in CreateLinkInput) (
 
 	var oldSrcIf, oldDstIf, oldPartCat, oldSrcOpt, oldDstOpt, oldFiber, oldRemark, oldGroup, oldUsage string
 	var oldLength sql.NullFloat64
-	err = tx.QueryRow(`SELECT src_interface_id, dst_interface_id, part_category, src_optic_type, dst_optic_type, fiber_type, remark, link_group, link_usage, cable_length FROM project_links WHERE id = ?`, linkID).
-		Scan(&oldSrcIf, &oldDstIf, &oldPartCat, &oldSrcOpt, &oldDstOpt, &oldFiber, &oldRemark, &oldGroup, &oldUsage, &oldLength)
+	var oldTagsJSON string
+	err = tx.QueryRow(`SELECT src_interface_id, dst_interface_id, part_category, src_optic_type, dst_optic_type, fiber_type, remark, link_group, link_usage, cable_length, tags_json FROM project_links WHERE id = ?`, linkID).
+		Scan(&oldSrcIf, &oldDstIf, &oldPartCat, &oldSrcOpt, &oldDstOpt, &oldFiber, &oldRemark, &oldGroup, &oldUsage, &oldLength, &oldTagsJSON)
 	if err == sql.ErrNoRows {
 		return nil, fmt.Errorf("连线不存在")
 	}
@@ -564,6 +585,22 @@ func (s *LinkService) UpdateLink(projectID, linkID string, in CreateLinkInput) (
 		preserveOmitted("link_group", &in.LinkGroup, oldGroup)
 		preserveOmitted("link_usage", &in.LinkUsage, oldUsage)
 		preserveOmitted("remark", &in.Remark, oldRemark)
+	}
+
+	oldTags, err := model.DecodeLinkTagsJSON(oldTagsJSON)
+	if err != nil {
+		return nil, fmt.Errorf("连线标签数据损坏: %w", err)
+	}
+	updatedTags := oldTags
+	if in.providedFields == nil || in.providedFields["tags"] {
+		updatedTags, err = model.NormalizeLinkTags(in.Tags)
+		if err != nil {
+			return nil, err
+		}
+	}
+	tagsJSON, err := json.Marshal(updatedTags)
+	if err != nil {
+		return nil, err
 	}
 
 	newSrcIf := strings.TrimSpace(in.SrcInterfaceID)
@@ -685,12 +722,12 @@ func (s *LinkService) UpdateLink(projectID, linkID string, in CreateLinkInput) (
 			src_device_id=?, src_interface_id=?, dst_device_id=?, dst_interface_id=?,
 			part_category=?, src_optic_type=?, dst_optic_type=?, fiber_type=?, cable_length=?,
 			link_group=?, link_usage=?, space_type=?, is_cross_room=?, is_cross_cabinet=?,
-			remark=?, updated_at=?
+			remark=?, tags_json=?, updated_at=?
 		WHERE id=?
 	`, srcInfo.devID, newSrcIf, dstInfo.devID, newDstIf,
 		partCat, srcOptic, dstOptic, fiber, in.CableLength,
 		strings.TrimSpace(in.LinkGroup), usage, sp, cr, cc,
-		remark, now, linkID)
+		remark, string(tagsJSON), now, linkID)
 	if err != nil {
 		return nil, err
 	}
@@ -1067,8 +1104,16 @@ func (s *LinkService) ApplyBatchLinkUpdate(projectID string, req model.BatchLink
 	if req.UpdateLength && req.TargetLength != nil && !isFinitePositive(*req.TargetLength) {
 		return 0, nil, fmt.Errorf("目标线缆长度必须大于 0 米（若需清空长度请传空值）")
 	}
-	if !req.UpdateLength && !req.UpdateUsage && !req.UpdateGroup && !req.UpdateMedia {
+	if !req.UpdateLength && !req.UpdateUsage && !req.UpdateGroup && !req.UpdateMedia && !req.UpdateTags {
 		return 0, nil, fmt.Errorf("请至少勾选一项要批量修改的属性")
+	}
+	if req.UpdateTags {
+		if req.TagOp != "append" && req.TagOp != "remove" && req.TagOp != "replace" {
+			return 0, nil, fmt.Errorf("链路标签批量操作仅支持 append、remove 或 replace")
+		}
+		if _, err := model.NormalizeLinkTags(req.Tags); err != nil {
+			return 0, nil, err
+		}
 	}
 
 	var opticMap map[string]model.OpticModuleDict
@@ -1129,6 +1174,17 @@ func (s *LinkService) ApplyBatchLinkUpdate(projectID string, req model.BatchLink
 		}
 		partCat, srcOpt, dstOpt, fiber := l.PartCategory, l.SrcOpticType, l.DstOpticType, l.FiberType
 		remark := l.Remark
+		tags := l.Tags
+		if req.UpdateTags {
+			tags, err = model.ApplyLinkTagOperation(l.Tags, req.TagOp, req.Tags)
+			if err != nil {
+				return 0, nil, err
+			}
+		}
+		tagsJSON, err := json.Marshal(tags)
+		if err != nil {
+			return 0, nil, err
+		}
 		if req.UpdateMedia {
 			catIn := strings.TrimSpace(req.TargetPartCategory)
 			if catIn == "" {
@@ -1193,9 +1249,9 @@ func (s *LinkService) ApplyBatchLinkUpdate(projectID string, req model.BatchLink
 		res, err := tx.Exec(`
 			UPDATE project_links SET
 				cable_length=?, link_usage=?, link_group=?, part_category=?,
-				src_optic_type=?, dst_optic_type=?, fiber_type=?, remark=?, updated_at=?
+				src_optic_type=?, dst_optic_type=?, fiber_type=?, remark=?, tags_json=?, updated_at=?
 			WHERE id=?
-		`, cableLen, usage, group, partCat, srcOpt, dstOpt, fiber, remark, now, l.ID)
+		`, cableLen, usage, group, partCat, srcOpt, dstOpt, fiber, remark, string(tagsJSON), now, l.ID)
 		if err != nil {
 			return 0, nil, err
 		}
@@ -1210,8 +1266,8 @@ func (s *LinkService) ApplyBatchLinkUpdate(projectID string, req model.BatchLink
 	if warnings == nil {
 		warnings = []string{}
 	}
-	logger.Info("link_svc", "Batch updated links proj=%s count=%d media=%v usage=%v group=%v",
-		projectID, len(matched), req.UpdateMedia, req.UpdateUsage, req.UpdateGroup)
+	logger.Info("link_svc", "Batch updated links proj=%s count=%d media=%v usage=%v group=%v tags=%v",
+		projectID, len(matched), req.UpdateMedia, req.UpdateUsage, req.UpdateGroup, req.UpdateTags)
 	return len(matched), warnings, nil
 }
 

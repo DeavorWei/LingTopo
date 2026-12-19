@@ -49,6 +49,10 @@
           <template #icon><Network :size="14" /></template>
           连线表还原
         </n-button>
+        <n-button size="small" secondary @click="linkColorRulesVisible = true">
+          <template #icon><Palette :size="13" /></template>
+          链路染色
+        </n-button>
         <n-button
           size="small"
           secondary
@@ -135,8 +139,10 @@
           placeholder="空间场景"
           style="width: 118px"
         />
-        <DeviceTagFilter v-model="linkFilters.tags" v-model:mode="linkFilters.tagMode" :options="tagOptions" style="width: 200px" />
+        <DeviceTagFilter v-model="linkFilters.tags" v-model:mode="linkFilters.tagMode" :options="tagOptions" placeholder="端点设备标签" style="width: 200px" />
         <n-select v-model:value="linkFilters.tagScope" :options="linkTagScopeOptions" size="small" style="width: 126px" />
+        <n-select v-model:value="linkFilters.linkTags" :options="linkOwnTagOptions" multiple filterable clearable size="small" placeholder="链路标签" style="width: 150px" />
+        <n-select v-model:value="linkFilters.linkTagMode" :options="linkOwnTagModeOptions" size="small" style="width: 80px" />
         <n-checkbox v-model:checked="linkFilters.onlyMissingLength" size="small">仅缺线长</n-checkbox>
         <n-checkbox v-model:checked="linkFilters.onlyMediaWarning" size="small">仅媒体告警</n-checkbox>
         <n-button v-if="hasLinkFilters" size="small" quaternary @click="resetLinkFilters">重置</n-button>
@@ -361,11 +367,12 @@
         />
       </template>
     </div>
+    <LinkColorRulesModal v-model:show="linkColorRulesVisible" />
   </div>
 </template>
 
 <script setup lang="ts">
-import { ref, reactive, computed, watch, onMounted, onBeforeUnmount, h } from 'vue'
+import { ref, reactive, computed, watch, onMounted, onBeforeUnmount, h, defineAsyncComponent } from 'vue'
 import {
   NButton,
   NInput,
@@ -380,15 +387,18 @@ import {
   useNotification,
   type DataTableColumns
 } from 'naive-ui'
-import { Cable, Cpu, ShieldAlert, Search, Plus, Network, Download } from 'lucide-vue-next'
+import { Cable, Cpu, ShieldAlert, Search, Plus, Network, Download, Palette } from 'lucide-vue-next'
 import { storeToRefs } from 'pinia'
 import { useWorkspaceStore } from '@/stores/workspace'
 import { useNavigationStore } from '@/stores/navigation'
 import { api } from '@/api/client'
 import { matchesDeviceTags, projectTagOptions } from '@/utils/device_tags'
 import DeviceTagFilter from '@/components/common/DeviceTagFilter.vue'
+import DeviceTagBadges from '@/components/common/DeviceTagBadges.vue'
 import RegexFilterButton from '@/components/common/RegexFilterButton.vue'
 import KeywordFieldSelect from '@/components/common/KeywordFieldSelect.vue'
+const LinkColorRulesModal = defineAsyncComponent(() => import('@/components/LinkColorRulesModal.vue'))
+const linkColorRulesVisible = ref(false)
 import { keywordPlaceholder, matchesKeywordText, type LinkKeywordField, type PortKeywordField, type OOBKeywordField } from '@/utils/keyword_fields'
 import { keywordQueryError, useRegexMatches, type AppliedKeywordQuery, type KeywordQueryStatus } from '@/composables/useRegexMatches'
 import type {
@@ -418,6 +428,27 @@ const notification = useNotification()
 const { linkTab: activeSubTab } = storeToRefs(useNavigationStore())
 const exportingTab = ref(false)
 const tagOptions = computed(() => projectTagOptions(store.devices))
+const linkOwnTagOptions = computed(() => {
+  const counts = new Map<string, { label: string; count: number }>()
+  for (const link of store.links) {
+    const seen = new Set<string>()
+    for (const raw of link.tags || []) {
+      const tag = raw.trim()
+      const key = tag.toLowerCase()
+      if (!key || seen.has(key)) continue
+      seen.add(key)
+      const entry = counts.get(key)
+      if (entry) entry.count++
+      else counts.set(key, { label: tag, count: 1 })
+    }
+  }
+  return [...counts.values()].sort((a, b) => a.label.localeCompare(b.label, 'zh-CN')).map((entry) => ({ label: entry.label + ' (' + entry.count + ')', value: entry.label }))
+})
+const linkOwnTagModeOptions = [
+  { label: '任一', value: 'any' },
+  { label: '同时', value: 'all' },
+  { label: '排除', value: 'exclude' }
+]
 const devicesById = computed(() => new Map(store.devices.map((device) => [device.id, device])))
 const linkTagScopeOptions = [
   { label: '任一端匹配', value: 'either' },
@@ -436,6 +467,8 @@ const linkFilters = reactive<{
   tags: string[]
   tagMode: TagFilterMode
   tagScope: 'either' | 'both'
+  linkTags: string[]
+  linkTagMode: TagFilterMode
 }>({
   keyword: '',
   usage: null,
@@ -444,7 +477,9 @@ const linkFilters = reactive<{
   onlyMediaWarning: false,
   tags: [],
   tagMode: 'any',
-  tagScope: 'either'
+  tagScope: 'either',
+  linkTags: [],
+  linkTagMode: 'any'
 })
 const linkPagination = reactive({ page: 1, pageSize: 50 })
 const linkRegexEnabled = ref(false)
@@ -503,7 +538,9 @@ const hasLinkFilters = computed(
         linkFilters.onlyMissingLength ||
         linkFilters.onlyMediaWarning ||
         linkFilters.tags.length ||
-        linkFilters.tagScope !== 'either'
+        linkFilters.tagScope !== 'either' ||
+        linkFilters.linkTags.length ||
+        linkFilters.linkTagMode !== 'any'
     )
 )
 
@@ -517,6 +554,8 @@ function resetLinkFilters() {
   linkFilters.tags = []
   linkFilters.tagMode = 'any'
   linkFilters.tagScope = 'either'
+  linkFilters.linkTags = []
+  linkFilters.linkTagMode = 'any'
 }
 
 const filteredLinks = computed(() => {
@@ -531,6 +570,7 @@ const filteredLinks = computed(() => {
       const dstMatches = matchesDeviceTags(devicesById.value.get(l.dst_device_id)?.tags, linkFilters.tags, linkFilters.tagMode)
       if (linkFilters.tagScope === 'both' ? !(srcMatches && dstMatches) : !(srcMatches || dstMatches)) return false
     }
+    if (linkFilters.linkTags.length && !matchesDeviceTags(l.tags, linkFilters.linkTags, linkFilters.linkTagMode)) return false
     if (query.keywordMode === 'regex' && query.keyword !== '') return linkMatchedIds.value?.has(l.id) ?? false
     return matchesKeywordText('links', l, query.keyword, query.keywordField)
   })
@@ -646,6 +686,12 @@ const linkColumns = computed<DataTableColumns<ProjectLink>>(() => [
       h(NTag, { type: usageTagType(row.link_usage), size: 'small', bordered: false }, { default: () => row.link_usage })
   },
   { title: '光纤/线缆类型', key: 'fiber_type', minWidth: 148, sorter: 'default', ellipsis: { tooltip: true } },
+  {
+    title: '链路标签',
+    key: 'link_tags',
+    width: 156,
+    render: (row) => h(DeviceTagBadges, { tags: row.tags || [], max: 2, useProjectColors: false })
+  },
   {
     title: '长度(m)',
     key: 'cable_length',
@@ -1717,7 +1763,7 @@ onMounted(() => {
   display: inline-flex;
   align-items: center;
   gap: 4px;
-  flex: 1 1 420px;
+  flex: 1 1 280px;
   max-width: 520px;
   min-width: 0;
 }

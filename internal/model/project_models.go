@@ -166,6 +166,7 @@ type LinkMediaConfirmation struct {
 // ProjectLink represents a point-to-point physical connection in project_links.
 type ProjectLink struct {
 	ID             string   `json:"id"`
+	Tags           []string `json:"tags"`
 	SrcDeviceID    string   `json:"src_device_id"`
 	SrcInterfaceID string   `json:"src_interface_id"`
 	DstDeviceID    string   `json:"dst_device_id"`
@@ -369,9 +370,10 @@ type ProjectRoomItem struct {
 
 // ProjectSettings stores project-level spatial planning (regions, rooms, default rack U) and initialization state in project_meta.
 type ProjectSettings struct {
-	TagColors map[string]string `json:"tag_colors,omitempty"`
-	Regions   []string          `json:"regions"`
-	Rooms     []ProjectRoomItem `json:"rooms"`
+	TagColors      map[string]string    `json:"tag_colors,omitempty"`
+	LinkColorRules LinkColorRulesConfig `json:"link_color_rules"`
+	Regions        []string             `json:"regions"`
+	Rooms          []ProjectRoomItem    `json:"rooms"`
 	// Suggestions include observed locations for UI choices; they are not registration.
 	SuggestedRegions        []string             `json:"suggested_regions"`
 	SuggestedRooms          []ProjectRoomItem    `json:"suggested_rooms"`
@@ -396,25 +398,26 @@ type ProjectSettings struct {
 type UpdateProjectSettingsRequest struct {
 	TagColors            map[string]string `json:"tag_colors,omitempty"`
 	present              map[string]json.RawMessage
-	Regions              []string             `json:"regions"`
-	Rooms                []ProjectRoomItem    `json:"rooms"`
-	DefaultRegion        string               `json:"default_region"`
-	DefaultRoom          string               `json:"default_room"`
-	DefaultRackU         int                  `json:"default_rack_u"`
-	ApplyRackUToAll      bool                 `json:"apply_rack_u_to_all,omitempty"`
-	SetupCompleted       bool                 `json:"setup_completed"`
-	RegionRenames        map[string]string    `json:"region_renames,omitempty"`
-	RoomRenames          map[string]string    `json:"room_renames,omitempty"`
-	HealthDisabledRules  []string             `json:"health_disabled_rules,omitempty"`
-	HostnameRegex        string               `json:"hostname_regex,omitempty"`
-	MgmtSubnetCIDR       string               `json:"mgmt_subnet_cidr,omitempty"`
-	AutoRoundCableLength bool                 `json:"auto_round_cable_length"`
-	StandardCableLengths map[string][]float64 `json:"standard_cable_lengths,omitempty"`
-	TitleBlock           *TitleBlockConfig    `json:"title_block,omitempty"`
-	AllowedTemplateIDs   *[]string            `json:"allowed_template_ids,omitempty"`
-	AllowedOpticModels   *[]string            `json:"allowed_optic_models,omitempty"`
-	ResetTemplateScope   bool                 `json:"reset_template_scope,omitempty"`
-	ResetOpticScope      bool                 `json:"reset_optic_scope,omitempty"`
+	Regions              []string              `json:"regions"`
+	Rooms                []ProjectRoomItem     `json:"rooms"`
+	DefaultRegion        string                `json:"default_region"`
+	DefaultRoom          string                `json:"default_room"`
+	DefaultRackU         int                   `json:"default_rack_u"`
+	ApplyRackUToAll      bool                  `json:"apply_rack_u_to_all,omitempty"`
+	SetupCompleted       bool                  `json:"setup_completed"`
+	RegionRenames        map[string]string     `json:"region_renames,omitempty"`
+	RoomRenames          map[string]string     `json:"room_renames,omitempty"`
+	HealthDisabledRules  []string              `json:"health_disabled_rules,omitempty"`
+	HostnameRegex        string                `json:"hostname_regex,omitempty"`
+	MgmtSubnetCIDR       string                `json:"mgmt_subnet_cidr,omitempty"`
+	AutoRoundCableLength bool                  `json:"auto_round_cable_length"`
+	StandardCableLengths map[string][]float64  `json:"standard_cable_lengths,omitempty"`
+	TitleBlock           *TitleBlockConfig     `json:"title_block,omitempty"`
+	AllowedTemplateIDs   *[]string             `json:"allowed_template_ids,omitempty"`
+	AllowedOpticModels   *[]string             `json:"allowed_optic_models,omitempty"`
+	ResetTemplateScope   bool                  `json:"reset_template_scope,omitempty"`
+	ResetOpticScope      bool                  `json:"reset_optic_scope,omitempty"`
+	LinkColorRules       *LinkColorRulesConfig `json:"link_color_rules,omitempty"`
 }
 
 // TopologyRestoreOptions configures how a link-matrix Excel restores links and canvas layout.
@@ -867,17 +870,20 @@ type BatchUpdateDevicesResult struct {
 // BatchLinkUpdateRequest filters links via BatchLengthFilter and applies multi-attribute updates (C3).
 type BatchLinkUpdateRequest struct {
 	BatchLengthFilter
-	UpdateLength       bool   `json:"update_length"`
-	UpdateUsage        bool   `json:"update_usage"`
-	TargetUsage        string `json:"target_usage"`
-	UpdateGroup        bool   `json:"update_group"`
-	TargetGroup        string `json:"target_group"`
-	UpdateMedia        bool   `json:"update_media"`
-	TargetPartCategory string `json:"target_part_category"`
-	TargetSrcOptic     string `json:"target_src_optic"`
-	TargetDstOptic     string `json:"target_dst_optic"`
-	TargetFiberType    string `json:"target_fiber_type"`
-	ForceOverride      bool   `json:"force_override"`
+	UpdateLength       bool     `json:"update_length"`
+	UpdateUsage        bool     `json:"update_usage"`
+	TargetUsage        string   `json:"target_usage"`
+	UpdateGroup        bool     `json:"update_group"`
+	TargetGroup        string   `json:"target_group"`
+	UpdateMedia        bool     `json:"update_media"`
+	TargetPartCategory string   `json:"target_part_category"`
+	TargetSrcOptic     string   `json:"target_src_optic"`
+	TargetDstOptic     string   `json:"target_dst_optic"`
+	TargetFiberType    string   `json:"target_fiber_type"`
+	ForceOverride      bool     `json:"force_override"`
+	UpdateTags         bool     `json:"update_tags"`
+	TagOp              string   `json:"tag_op"`
+	Tags               []string `json:"tags"`
 }
 
 // ExcelImportPreviewRow describes preflight analysis of one row in device Excel import (C10).

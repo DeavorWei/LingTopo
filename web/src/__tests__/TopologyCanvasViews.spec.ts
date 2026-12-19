@@ -879,6 +879,17 @@ describe('TopologyCanvas view and filter regressions', () => {
   it('collapses the view bar to the first 3 saved views and expands back with persisted state', async () => {
     const { store, wrapper } = await setup()
     store.canvasLayouts = [layout('v1'), layout('v2'), layout('v3')]
+
+    const leftColumn = wrapper.find('.canvas-hud-top > .canvas-hud-left')
+    expect(leftColumn.exists()).toBe(true)
+    expect(leftColumn.find('.hud-pill').exists()).toBe(true)
+    expect(leftColumn.find('.canvas-view-bar-row .canvas-view-bar').exists()).toBe(true)
+    // The link legend lives in the right-hand HUD column and is taller than the
+    // left toolbar; keeping both left bars in their own column stops that height
+    // from stretching the toolbar row and pushing the view bar down.
+    expect(leftColumn.find('.canvas-hud-right').exists()).toBe(false)
+    expect(wrapper.find('.canvas-hud-top > .canvas-hud-right').exists()).toBe(true)
+
     await flushPromises()
     expect(wrapper.find('.canvas-view-toggle-btn').exists()).toBe(false)
     expect(wrapper.findAll('.canvas-view-chip')).toHaveLength(4) // 全部/实时 + 3
@@ -1096,6 +1107,7 @@ describe('TopologyCanvas view and filter regressions', () => {
       '用途',
       '逻辑组',
       '线缆类型',
+      '标签',
       '长度(m)',
       '备注'
     ])
@@ -1110,6 +1122,7 @@ describe('TopologyCanvas view and filter regressions', () => {
       'normal',
       '-',
       'Cat6',
+      '-',
       '10m',
       '-'
     ])
@@ -1279,6 +1292,7 @@ describe('TopologyCanvas view and filter regressions', () => {
       '用途',
       '逻辑组',
       '线缆类型',
+      '标签',
       '长度(m)',
       '备注'
     ])
@@ -1293,6 +1307,7 @@ describe('TopologyCanvas view and filter regressions', () => {
       'normal',
       'Eth-Trunk1',
       'Cat6非屏蔽网线',
+      '-',
       '3m',
       '核心上联链路'
     ])
@@ -1306,7 +1321,7 @@ describe('TopologyCanvas view and filter regressions', () => {
     const rjCells = wrapper.findAll('[data-testid="hover-link-detail-card"] tbody tr td').map((td) => td.text())
     expect(rjCells[2]).toBe('RJ45内置电口')
     expect(rjCells[5]).toBe('RJ45内置电口')
-    expect(rjCells[10]).toBe('-')
+    expect(rjCells[11]).toBe('-')
 
     // 3. Preview mode ignores Delete while hovering
     mockDialogWarning.mockClear()

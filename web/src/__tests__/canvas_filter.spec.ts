@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import type { ProjectDevice, ProjectLink } from '@/types/models'
-import { DEFAULT_CANVAS_FILTER, getCanvasVisibility, matchesCanvasFilter, normalizeCanvasFilterState, offsetLayoutAroundHidden, visibleConnectedComponent } from '@/utils/canvas_filter'
+import { DEFAULT_CANVAS_FILTER, getCanvasVisibility, matchesCanvasFilter, matchesCanvasLinkFilter, normalizeCanvasFilterState, offsetLayoutAroundHidden, visibleConnectedComponent } from '@/utils/canvas_filter'
 
 function device(id: string, patch: Partial<ProjectDevice> = {}): ProjectDevice {
   return { id, hostname: id, template_id: '', vendor: '', category: 'Switch', form_factor: 'fixed', model: 'model', role: 'core', tier: 'core', status: 'new', serial_no: '', region: 'north', room: 'r1', cabinet: '', u_start: null, u_height: 1, u_range_text: '', mgmt_ip: '', chassis_ready: false, on_canvas: true, canvas_x: 0, canvas_y: 0, remark: '', total_ports: 0, used_ports: 0, cards_summary: '', chassis_cards: [], lpu_slots: null, u_conflict: false, u_conflict_detail: '', created_at: '', updated_at: '', tags: [], ...patch }
@@ -60,5 +60,51 @@ describe('canvas filter engine', () => {
     expect(offsetLayoutAroundHidden(patches, hidden, 50, 40, 20)[0]?.canvas_x).toBe(170)
     expect(offsetLayoutAroundHidden(patches, [], 50, 40)).toEqual(patches)
     expect(patches[0]?.canvas_x).toBe(110)
+  })
+
+  it('normalizes link tag filters and keeps old filters backward compatible', () => {
+    const normalized = normalizeCanvasFilterState({ linkTags: [' 核心 ', '核心', null, 'WAN'], linkTagMode: 'exclude' })
+    expect(normalized.linkTags).toEqual(['核心', 'WAN'])
+    expect(normalized.linkTagMode).toBe('exclude')
+    expect(normalizeCanvasFilterState({}).linkTags).toEqual([])
+    expect(normalizeCanvasFilterState({}).linkTagMode).toBe('any')
+    expect(normalizeCanvasFilterState({ linkTagMode: 'bogus' }).linkTagMode).toBe('any')
+  })
+
+  it('filters links by link tags with any / all / exclude and untagged semantics', () => {
+    const state = (patch: Partial<typeof DEFAULT_CANVAS_FILTER> = {}) => ({ ...DEFAULT_CANVAS_FILTER, enabled: true, ...patch })
+    const packed = (tags?: string[]) => ({ tags } as Pick<ProjectLink, 'tags'>)
+    expect(matchesCanvasLinkFilter(packed(['核心']), { ...state(), enabled: false, linkTags: ['不存在'] })).toBe(true)
+    expect(matchesCanvasLinkFilter(packed(['核心']), state())).toBe(true)
+
+    expect(matchesCanvasLinkFilter(packed(['核心']), state({ linkTags: ['核心'] }))).toBe(true)
+    expect(matchesCanvasLinkFilter(packed([' CORE ']), state({ linkTags: ['core'] }))).toBe(true)
+    expect(matchesCanvasLinkFilter(packed(['核心', '备份']), state({ linkTags: ['存储'] }))).toBe(false)
+    expect(matchesCanvasLinkFilter(packed(), state({ linkTags: ['核心'] }))).toBe(false)
+
+    expect(matchesCanvasLinkFilter(packed(['核心', '骨干', 'x']), state({ linkTags: ['核心', '骨干'], linkTagMode: 'all' }))).toBe(true)
+    expect(matchesCanvasLinkFilter(packed(['核心']), state({ linkTags: ['核心', '骨干'], linkTagMode: 'all' }))).toBe(false)
+    expect(matchesCanvasLinkFilter(packed(['核心']), state({ linkTags: ['核心'], linkTagMode: 'exclude' }))).toBe(false)
+    expect(matchesCanvasLinkFilter(packed(['其他']), state({ linkTags: ['核心'], linkTagMode: 'exclude' }))).toBe(true)
+    expect(matchesCanvasLinkFilter(packed(), state({ linkTags: ['核心'], linkTagMode: 'exclude' }))).toBe(true)
+
+    expect(matchesCanvasLinkFilter(packed(), state({ linkTags: ['__untagged__'] }))).toBe(true)
+    expect(matchesCanvasLinkFilter(packed(['核心']), state({ linkTags: ['__untagged__'] }))).toBe(false)
+    expect(matchesCanvasLinkFilter(packed(['核心']), state({ linkTags: ['核心', '__untagged__'] }))).toBe(true)
+    expect(matchesCanvasLinkFilter(packed(), state({ linkTags: ['核心', '__untagged__'] }))).toBe(true)
+    expect(matchesCanvasLinkFilter(packed(), state({ linkTags: ['__untagged__'], linkTagMode: 'all' }))).toBe(true)
+    expect(matchesCanvasLinkFilter(packed(['核心']), state({ linkTags: ['__untagged__'], linkTagMode: 'all' }))).toBe(false)
+    expect(matchesCanvasLinkFilter(packed(['核心']), state({ linkTags: ['核心', '__untagged__'], linkTagMode: 'all' }))).toBe(false)
+    expect(matchesCanvasLinkFilter(packed(), state({ linkTags: ['__untagged__'], linkTagMode: 'exclude' }))).toBe(false)
+    expect(matchesCanvasLinkFilter(packed(['核心']), state({ linkTags: ['__untagged__'], linkTagMode: 'exclude' }))).toBe(true)
+    expect(matchesCanvasLinkFilter(packed(['核心']), state({ linkTags: ['核心', '__untagged__'], linkTagMode: 'exclude' }))).toBe(false)
+  })
+
+  it('applies link tag filters only to links without hiding matching devices', () => {
+    const rows = [device('a'), device('b')]
+    const filter = { ...DEFAULT_CANVAS_FILTER, enabled: true, linkTags: ['核心'] }
+    expect(getCanvasVisibility(rows, filter).visibleIds.size).toBe(2)
+    expect(matchesCanvasLinkFilter({ tags: ['核心'] }, filter)).toBe(true)
+    expect(matchesCanvasLinkFilter({ tags: ['其他'] }, filter)).toBe(false)
   })
 })

@@ -671,6 +671,18 @@ func (s *ProjectService) readProjectSettingsDB(pdb projectSettingsReader) (*mode
 		MgmtSubnetCIDR:       strings.TrimSpace(meta["settings_mgmt_subnet_cidr"]),
 		StandardCableLengths: DefaultStandardCableLengths(),
 	}
+	settings.LinkColorRules = model.DefaultLinkColorRulesConfig()
+	if raw, exists := meta["settings_link_color_rules_json"]; exists {
+		var parsed model.LinkColorRulesConfig
+		if err := decodeProjectSettingsJSON("settings_link_color_rules_json", raw, &parsed, '{'); err != nil {
+			return nil, err
+		}
+		normalized, err := model.NormalizeLinkColorRulesConfig(parsed)
+		if err != nil {
+			return nil, fmt.Errorf("settings_link_color_rules_json 无效: %w", err)
+		}
+		settings.LinkColorRules = normalized
+	}
 	if raw, exists := meta["settings_tag_colors_json"]; exists {
 		settings.TagColors, err = decodeDeviceTagColors(raw)
 		if err != nil {
@@ -1073,6 +1085,17 @@ func (s *ProjectService) UpdateProjectSettings(projectID string, req model.Updat
 			return nil, err
 		}
 		pairs["settings_tag_colors_json"] = string(encoded)
+	}
+	if req.LinkColorRules != nil {
+		normalized, err := model.NormalizeLinkColorRulesConfig(*req.LinkColorRules)
+		if err != nil {
+			return nil, fmt.Errorf("染色规则无效: %w", err)
+		}
+		encoded, err := json.Marshal(normalized)
+		if err != nil {
+			return nil, fmt.Errorf("编码染色规则失败: %w", err)
+		}
+		pairs["settings_link_color_rules_json"] = string(encoded)
 	}
 	if req.TitleBlock != nil {
 		cleanTB := sanitizeTitleBlockConfig(*req.TitleBlock)

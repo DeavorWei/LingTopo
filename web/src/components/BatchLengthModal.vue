@@ -110,6 +110,15 @@
         </n-grid>
 
         <div class="media-patch-row">
+          <div class="tag-patch-row">
+            <n-checkbox v-model:checked="patch.update_tags">批量修改链路标签</n-checkbox>
+            <n-select v-model:value="patch.tag_op" :disabled="!patch.update_tags" :options="tagOpOptions" size="small" style="width: 142px" />
+            <n-select v-model:value="patch.tags" :disabled="!patch.update_tags" multiple filterable tag clearable :options="linkTagOptions" placeholder="选择或输入链路标签" size="small" style="flex: 1; min-width: 220px" />
+            <span class="tag-patch-hint">替换时留空会清空所选链路的标签</span>
+          </div>
+        </div>
+
+        <div class="media-patch-row">
           <n-checkbox v-model:checked="patch.update_media">
             <strong>批量替换部件与光模块 / 光纤介质</strong>（如将跨机房多模批量换成单模，保存时自动执行介质一致性校验）
           </n-checkbox>
@@ -270,11 +279,32 @@ const patch = reactive({
   target_part_category: 'optic_fiber',
   target_src_optic: '10G-SFP+-LR (单模10km)',
   target_dst_optic: '10G-SFP+-LR (单模10km)',
-  target_fiber_type: 'LC-LC OS2单模双芯光纤'
+  target_fiber_type: 'LC-LC OS2单模双芯光纤',
+  update_tags: false,
+  tag_op: 'append' as 'append' | 'remove' | 'replace',
+  tags: [] as string[]
+})
+
+const tagOpOptions = [
+  { label: '追加标签', value: 'append' },
+  { label: '移除标签', value: 'remove' },
+  { label: '替换为所选标签', value: 'replace' }
+]
+const linkTagOptions = computed(() => {
+  const seen = new Map<string, string>()
+  for (const link of store.links) {
+    for (const raw of link.tags || []) {
+      const tag = raw.trim()
+      if (!tag) continue
+      const key = tag.toLowerCase()
+      if (!seen.has(key)) seen.set(key, tag)
+    }
+  }
+  return [...seen.values()].sort((a, b) => a.localeCompare(b, 'zh-CN')).map((tag) => ({ label: tag, value: tag }))
 })
 
 const hasAnyPatch = computed(
-  () => patch.update_length || patch.update_usage || patch.update_group || patch.update_media
+  () => patch.update_length || patch.update_usage || patch.update_group || patch.update_media || patch.update_tags
 )
 const needsOptic = computed(
   () => patch.target_part_category === 'optic_fiber' || patch.target_part_category === 'copper_module'
@@ -402,6 +432,9 @@ watch(
     patch.update_usage = false
     patch.update_group = false
     patch.update_media = false
+    patch.update_tags = false
+    patch.tag_op = 'append'
+    patch.tags = []
     syncRestrictedBatchMediaDefaults()
     if (props.preselectedIds && props.preselectedIds.length > 0) {
       filter.dimension = 'link_ids'
@@ -468,6 +501,11 @@ async function applyBatchChanges(forceOverride: boolean) {
     targetLen = n
   }
 
+  if (patch.update_tags && patch.tag_op !== 'replace' && patch.tags.length === 0) {
+    message.warning(patch.tag_op === 'append' ? '请选择要追加的链路标签' : '请选择要移除的链路标签')
+    return
+  }
+
   applying.value = true
   try {
     const res = await api.applyBatchLinkUpdate(session.projectId, {
@@ -484,6 +522,9 @@ async function applyBatchChanges(forceOverride: boolean) {
       target_src_optic: patch.target_src_optic || '',
       target_dst_optic: patch.target_dst_optic || '',
       target_fiber_type: patch.target_fiber_type || '',
+      update_tags: patch.update_tags,
+      tag_op: patch.tag_op,
+      tags: [...patch.tags],
       force_override: forceOverride
     })
     if (!ownsSession(session)) return
@@ -546,6 +587,16 @@ async function applyBatchChanges(forceOverride: boolean) {
 .media-patch-row {
   padding-top: 4px;
   border-top: 1px dashed #cbd5e1;
+}
+.tag-patch-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.tag-patch-hint {
+  color: #64748b;
+  font-size: 11px;
 }
 .preview-title {
   font-size: 13px;
