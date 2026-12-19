@@ -1016,6 +1016,52 @@ describe('TopologyCanvas view and filter regressions', () => {
     await flushPromises()
     expect(state.bundleDialogVisible).toBe(true)
     expect(state.bundleColumns.some((c: any) => c.key === 'actions')).toBe(false)
+    // Preview popup uses a dedicated content-adaptive, restyled table instead of the fixed-width data table
+    const previewModal = document.querySelector('.bundle-detail-modal--preview') as HTMLElement | null
+    expect(previewModal).not.toBeNull()
+    expect(previewModal!.style.width).toBe('fit-content')
+    expect(previewModal!.style.maxWidth).toContain('100vw')
+    expect(previewModal!.querySelector('.lp-table')).not.toBeNull()
+    expect(previewModal!.querySelector('.n-data-table')).toBeNull()
+    expect(previewModal!.querySelector('.lp-header-title')?.textContent).toContain('链路明细')
+    expect(previewModal!.querySelector('.lp-readonly-badge')?.textContent).toContain('只读预览')
+    expect(previewModal!.querySelector('.lp-header-sub')?.textContent).toContain('1')
+    expect(Array.from(previewModal!.querySelectorAll('.lp-th')).map((th) => th.textContent?.trim())).toEqual([
+      '源设备',
+      '源端口',
+      '源端模块',
+      '目的设备',
+      '目的端口',
+      '目的端模块',
+      '用途',
+      '逻辑组',
+      '线缆类型',
+      '长度(m)',
+      '备注'
+    ])
+    const previewCells = Array.from(previewModal!.querySelectorAll('.lp-row .lp-td')).map((td) => td.textContent?.trim())
+    expect(previewCells).toEqual([
+      'A',
+      'GE0/0/1',
+      '-',
+      'PEER-01',
+      'GE0/0/2',
+      '-',
+      'normal',
+      '-',
+      'Cat6',
+      '10m',
+      '-'
+    ])
+    state.bundleDialogVisible = false
+    await flushPromises()
+    expect(state.bundleDialogVisible).toBe(false)
+    expect((document.querySelector('.bundle-detail-modal--preview') as HTMLElement | null)?.style.display).toBe('none')
+    // Non-preview bundle modal keeps the editable data table and fixed workspace width
+    state.setInteractionMode('select')
+    expect(state.bundleDialogStyle).toEqual({ width: 'min(1040px, 92vw)' })
+    state.setInteractionMode('preview')
+    await flushPromises()
     state.bundleDialogVisible = false
 
     // Drag/position mutations & edit shortcuts are ignored in preview mode

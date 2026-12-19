@@ -879,37 +879,122 @@
       </template>
     </n-modal>
 
-    <!-- Centered Link Bundle Details Modal -->
+    <!-- Centered Link Bundle Details Modal (preview: read-only, content-adaptive width) -->
     <n-modal
       v-model:show="bundleDialogVisible"
       preset="card"
-      title="链路明细"
-      :style="{ width: isPreviewMode ? 'min(940px, 90vw)' : 'min(1040px, 92vw)' }"
+      :class="['bundle-detail-modal', isPreviewMode ? 'bundle-detail-modal--preview' : '']"
+      :style="bundleDialogStyle"
+      data-testid="bundle-detail-modal"
     >
-      <div class="bundle-bar">
-        <span>共包含 <strong>{{ activeBundleLinks.length }}</strong> 条物理端口连线</span>
-        <n-button
-          v-if="activeBundlePair && !isPreviewMode"
-          type="primary"
-          size="small"
-          @click="addMoreLinksBetweenPair"
-        >
-          <template #icon><Plus :size="14" /></template>
-          在这两台设备间继续添加连线
-        </n-button>
+      <template #header>
+        <div v-if="isPreviewMode" class="lp-header">
+          <span class="lp-header-icon" aria-hidden="true"><Cable :size="17" /></span>
+          <div class="lp-header-copy">
+            <div class="lp-header-title">
+              <span>链路明细</span>
+              <span class="lp-readonly-badge"><Eye :size="11" />只读预览</span>
+            </div>
+            <div class="lp-header-sub">
+              共 <strong>{{ activeBundleLinks.length }}</strong> 条物理端口连线
+            </div>
+          </div>
+        </div>
+        <span v-else>链路明细</span>
+      </template>
+      <span v-if="isPreviewMode" class="lp-top-accent" aria-hidden="true"></span>
+      <div v-if="isPreviewMode" class="lp-dialog-body">
+        <div class="lp-table-wrap" data-testid="bundle-preview-table-wrap">
+          <table class="lp-table" data-testid="bundle-preview-table">
+            <thead>
+              <tr>
+                <th class="lp-th lp-th-src">源设备</th>
+                <th class="lp-th lp-th-src">源端口</th>
+                <th class="lp-th lp-th-src lp-col-end">源端模块</th>
+                <th class="lp-th lp-th-dst">目的设备</th>
+                <th class="lp-th lp-th-dst">目的端口</th>
+                <th class="lp-th lp-th-dst lp-col-end">目的端模块</th>
+                <th class="lp-th">用途</th>
+                <th class="lp-th">逻辑组</th>
+                <th class="lp-th">线缆类型</th>
+                <th class="lp-th lp-th-center">长度(m)</th>
+                <th class="lp-th">备注</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr v-for="lnk in activeBundleLinks" :key="lnk.id" class="lp-row">
+                <td class="lp-td lp-strong">
+                  <span class="lp-ellipsis lp-host" :title="lnk.src_hostname">{{ lnk.src_hostname }}</span>
+                </td>
+                <td class="lp-td">
+                  <code class="lp-port">{{ lnk.src_port_name }}</code>
+                </td>
+                <td class="lp-td lp-col-end">
+                  <span
+                    class="lp-ellipsis lp-module"
+                    :title="formatLinkEndpointModule(lnk, 'src')"
+                  >{{ formatLinkEndpointModule(lnk, 'src') }}</span>
+                </td>
+                <td class="lp-td lp-strong">
+                  <span class="lp-ellipsis lp-host" :title="lnk.dst_hostname">{{ lnk.dst_hostname }}</span>
+                </td>
+                <td class="lp-td">
+                  <code class="lp-port">{{ lnk.dst_port_name }}</code>
+                </td>
+                <td class="lp-td lp-col-end">
+                  <span
+                    class="lp-ellipsis lp-module"
+                    :title="formatLinkEndpointModule(lnk, 'dst')"
+                  >{{ formatLinkEndpointModule(lnk, 'dst') }}</span>
+                </td>
+                <td class="lp-td">
+                  <span class="lp-usage" :class="`lp-usage--${linkUsageTone(lnk.link_usage)}`">{{ lnk.link_usage }}</span>
+                </td>
+                <td class="lp-td">
+                  <span class="lp-ellipsis lp-group" :title="lnk.link_group || ''">{{ lnk.link_group || '-' }}</span>
+                </td>
+                <td class="lp-td">
+                  <span class="lp-ellipsis lp-fiber" :title="lnk.fiber_type || ''">{{ lnk.fiber_type || '-' }}</span>
+                </td>
+                <td class="lp-td lp-td-center">
+                  <span class="lp-length" :class="{ 'lp-length--empty': lnk.cable_length === null }">{{
+                    lnk.cable_length !== null ? `${lnk.cable_length}m` : '未填'
+                  }}</span>
+                </td>
+                <td class="lp-td">
+                  <span class="lp-ellipsis lp-remark" :title="lnk.remark?.trim() || ''">{{ lnk.remark?.trim() || '-' }}</span>
+                </td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
       </div>
-      <n-data-table
-        class="bundle-detail-table"
-        :columns="bundleColumns"
-        :data="activeBundleLinks"
-        :row-key="(r: ProjectLink) => r.id"
-        size="small"
-        :bordered="true"
-        :single-line="false"
-        :scroll-x="isPreviewMode ? 900 : 1000"
-        max-height="420"
-        style="margin-top: 12px"
-      />
+      <template v-else>
+        <div class="bundle-bar">
+          <span>共包含 <strong>{{ activeBundleLinks.length }}</strong> 条物理端口连线</span>
+          <n-button
+            v-if="activeBundlePair"
+            type="primary"
+            size="small"
+            @click="addMoreLinksBetweenPair"
+          >
+            <template #icon><Plus :size="14" /></template>
+            在这两台设备间继续添加连线
+          </n-button>
+        </div>
+        <n-data-table
+          class="bundle-detail-table"
+          :columns="bundleColumns"
+          :data="activeBundleLinks"
+          :row-key="(r: ProjectLink) => r.id"
+          size="small"
+          :bordered="true"
+          :single-line="false"
+          :scroll-x="1000"
+          max-height="420"
+          style="margin-top: 12px"
+        />
+      </template>
     </n-modal>
 
     <n-modal v-model:show="batchTagModalVisible" preset="card" :title="batchTagMode === 'append' ? '给所选设备追加标签' : '从所选设备移除标签'" style="width: 440px; max-width: 90vw">
@@ -1089,6 +1174,22 @@ function formatLinkEndpointModule(link: ProjectLink, side: 'src' | 'dst'): strin
   if (cat === 'aoc') return 'AOC一体化'
   if (cat === 'stack_cable') return '堆叠线(无模块)'
   return '-'
+}
+
+function linkUsageTone(usage: string): 'normal' | 'peer' | 'dad' | 'stack' | 'mgmt' {
+  switch ((usage || '').trim().toLowerCase()) {
+    case 'peer-link':
+      return 'peer'
+    case 'dad':
+      return 'dad'
+    case 'stack-link':
+      return 'stack'
+    case 'mgmt':
+    case 'console':
+      return 'mgmt'
+    default:
+      return 'normal'
+  }
 }
 
 const bundleColumns = computed<DataTableColumns<ProjectLink>>(() => {
@@ -1412,6 +1513,16 @@ const themeOptions = computed(() => Object.values(CANVAS_THEMES))
 
 const interactionMode = ref<'preview' | 'select' | 'box_select' | 'connect'>('preview')
 const isPreviewMode = computed(() => interactionMode.value === 'preview')
+const bundleDialogStyle = computed(() => {
+  if (isPreviewMode.value) {
+    return {
+      width: 'fit-content',
+      minWidth: 'min(420px, calc(100vw - 40px))',
+      maxWidth: 'min(1460px, calc(100vw - 40px))'
+    }
+  }
+  return { width: 'min(1040px, 92vw)' }
+})
 const spacePanActive = ref(false)
 const hoveredConnectDeviceId = ref<string | null>(null)
 const hoveredDeviceId = ref<string | null>(null)
@@ -10112,6 +10223,305 @@ onBeforeUnmount(() => {
 .canvas-empty-hint p.sub {
   font-size: 12px;
   color: #94a3b8;
+}
+/* ===== Preview-mode link detail modal: content-adaptive width & refined table ===== */
+:global(.bundle-detail-modal--preview.n-card) {
+  position: relative;
+  border: 1px solid #dbe4ef;
+  border-radius: 16px !important;
+  background: #ffffff;
+  box-shadow: 0 28px 68px rgba(15, 23, 42, 0.24), 0 6px 18px rgba(15, 23, 42, 0.08) !important;
+  overflow: hidden !important;
+}
+.lp-top-accent {
+  position: absolute;
+  top: 0;
+  left: 0;
+  right: 0;
+  height: 3px;
+  background: linear-gradient(90deg, #2563eb 0%, #0ea5e9 52%, #34d399 100%);
+  z-index: 2;
+  pointer-events: none;
+}
+:global(.n-modal.n-card.bundle-detail-modal--preview > .n-card-header) {
+  align-items: center;
+  padding: 15px 16px 13px 18px !important;
+  border-bottom: 1px solid #e6edf6 !important;
+  background:
+    radial-gradient(120% 150% at 0% 0%, rgba(56, 189, 248, 0.14), transparent 56%),
+    linear-gradient(135deg, #f8fbff 0%, #ffffff 70%) !important;
+}
+:global(.n-modal.n-card.bundle-detail-modal--preview > .n-card-header .n-card-header__main) {
+  min-width: 0;
+  font-weight: 400;
+}
+:global(.n-modal.n-card.bundle-detail-modal--preview > .n-card-header .n-card-header__close) {
+  flex-shrink: 0;
+  margin-left: 12px;
+  color: #64748b;
+  border-radius: 8px;
+}
+:global(.n-modal.n-card.bundle-detail-modal--preview > .n-card-header .n-card-header__close:hover) {
+  color: #0f172a;
+  background-color: rgba(148, 163, 184, 0.16);
+}
+:global(.n-modal.n-card.bundle-detail-modal--preview > .n-card-content) {
+  padding: 14px 16px 16px !important;
+  overflow: hidden auto !important;
+}
+.lp-header {
+  display: flex;
+  align-items: center;
+  gap: 11px;
+  min-width: 0;
+}
+.lp-header-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 34px;
+  height: 34px;
+  flex-shrink: 0;
+  border-radius: 10px;
+  color: #ffffff;
+  background: linear-gradient(135deg, #2563eb 0%, #0ea5e9 100%);
+  box-shadow: 0 5px 12px rgba(37, 99, 235, 0.28);
+}
+.lp-header-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+.lp-header-title {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 15.5px;
+  font-weight: 700;
+  line-height: 1.35;
+  color: #0f172a;
+  white-space: nowrap;
+}
+.lp-readonly-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 1px 7px;
+  border: 1px solid #bfdbfe;
+  border-radius: 999px;
+  background: #eff6ff;
+  color: #1d4ed8;
+  font-size: 10.5px;
+  font-weight: 600;
+  line-height: 1.5;
+  white-space: nowrap;
+}
+.lp-header-sub {
+  font-size: 11.5px;
+  line-height: 1.45;
+  color: #64748b;
+  white-space: nowrap;
+}
+.lp-header-sub strong {
+  color: #2563eb;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+}
+.lp-dialog-body {
+  width: 100%;
+  min-width: 0;
+}
+.lp-table-wrap {
+  position: relative;
+  max-width: 100%;
+  max-height: min(460px, calc(100vh - 230px));
+  overflow: auto;
+  border: 1px solid #e2e8f0;
+  border-radius: 12px;
+  background: #ffffff;
+  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.04);
+}
+.lp-table-wrap::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
+}
+.lp-table-wrap::-webkit-scrollbar-thumb {
+  background: #cbd5e1;
+  border: 2px solid transparent;
+  background-clip: content-box;
+  border-radius: 999px;
+}
+.lp-table-wrap::-webkit-scrollbar-thumb:hover {
+  background: #94a3b8;
+  background-clip: content-box;
+}
+.lp-table {
+  width: max-content;
+  min-width: 100%;
+  border-collapse: separate;
+  border-spacing: 0;
+  font-size: 12.5px;
+  line-height: 1.5;
+  color: #334155;
+  font-variant-numeric: tabular-nums;
+}
+.lp-th,
+.lp-td {
+  padding: 8px 11px;
+  text-align: left;
+  white-space: nowrap;
+  vertical-align: middle;
+}
+.lp-th {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  padding-top: 9px;
+  padding-bottom: 9px;
+  border-right: 1px solid #eef2f7;
+  border-bottom: 1px solid #e2e8f0;
+  background: linear-gradient(180deg, #f8fafc 0%, #f1f5f9 100%);
+  color: #475569;
+  font-size: 11.5px;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+}
+.lp-th:last-child {
+  border-right: none;
+}
+.lp-th-src::before,
+.lp-th-dst::before {
+  content: '';
+  display: inline-block;
+  width: 6px;
+  height: 6px;
+  margin-right: 6px;
+  border-radius: 999px;
+  vertical-align: 1px;
+}
+.lp-th-src::before {
+  background: #3b82f6;
+  box-shadow: 0 0 0 2px rgba(59, 130, 246, 0.14);
+}
+.lp-th-dst::before {
+  background: #10b981;
+  box-shadow: 0 0 0 2px rgba(16, 185, 129, 0.14);
+}
+.lp-th-center {
+  text-align: center;
+}
+.lp-td {
+  border-right: 1px solid #f1f5f9;
+  border-bottom: 1px solid #f1f5f9;
+  background: #ffffff;
+  transition: background-color 0.12s ease;
+}
+.lp-td:last-child {
+  border-right: none;
+}
+.lp-row:nth-child(even) .lp-td {
+  background: #fbfdff;
+}
+.lp-row:hover .lp-td {
+  background: #f2f8ff;
+}
+.lp-row:last-child .lp-td {
+  border-bottom: none;
+}
+.lp-col-end {
+  border-right-color: #e2e8f0;
+}
+.lp-strong {
+  color: #0f172a;
+  font-weight: 600;
+}
+.lp-ellipsis {
+  display: inline-block;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  vertical-align: middle;
+}
+.lp-host {
+  max-width: 280px;
+}
+.lp-module {
+  max-width: 240px;
+  color: #475569;
+}
+.lp-group {
+  max-width: 150px;
+}
+.lp-fiber {
+  max-width: 185px;
+}
+.lp-remark {
+  max-width: 240px;
+  color: #475569;
+}
+.lp-port {
+  display: inline-block;
+  padding: 1px 6px;
+  border: 1px solid #dbeafe;
+  border-radius: 5px;
+  background: #eff6ff;
+  color: #1d4ed8;
+  font-family: var(--lt-mono);
+  font-size: 11.5px;
+  font-weight: 500;
+  line-height: 1.5;
+  white-space: nowrap;
+}
+.lp-usage {
+  display: inline-block;
+  padding: 1px 7px;
+  border: 1px solid transparent;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1.55;
+  white-space: nowrap;
+}
+.lp-usage--normal {
+  border-color: #bfdbfe;
+  background: #eff6ff;
+  color: #1d4ed8;
+}
+.lp-usage--peer {
+  border-color: #ddd6fe;
+  background: #f5f3ff;
+  color: #6d28d9;
+}
+.lp-usage--dad {
+  border-color: #fde68a;
+  background: #fffbeb;
+  color: #b45309;
+}
+.lp-usage--stack {
+  border-color: #a7f3d0;
+  background: #ecfdf5;
+  color: #047857;
+}
+.lp-usage--mgmt {
+  border-color: #e2e8f0;
+  background: #f1f5f9;
+  color: #475569;
+}
+.lp-td-center {
+  text-align: center;
+}
+.lp-length {
+  display: inline-block;
+  min-width: 38px;
+  color: #0f172a;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+.lp-length--empty {
+  color: #94a3b8;
+  font-weight: 400;
 }
 .bundle-bar {
   display: flex;
