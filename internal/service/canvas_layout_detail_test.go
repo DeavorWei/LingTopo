@@ -112,8 +112,21 @@ func TestCanvasLayoutDetailReadsSnapshotWithoutMutatingLiveCanvas(t *testing.T) 
 		if detail.Summary.ID != saved.ID || detail.Summary.DeviceCount != 2 || detail.Summary.VisibleDeviceCount != 1 || !strings.Contains(detail.Summary.FilterSummary, "A网") {
 			t.Fatalf("unexpected saved summary: %+v", detail.Summary)
 		}
-		if !reflect.DeepEqual(detail.Viewport, viewport) || string(detail.Prefs) != string(prefs) || len(detail.Annotations) != 1 || detail.Annotations[0].ID != ann.ID {
-			t.Fatalf("detail returned live state instead of saved state: %+v", detail)
+		if detail.Viewport != nil || len(detail.Annotations) != 1 || detail.Annotations[0].ID != ann.ID {
+			t.Fatalf("detail returned unexpected viewport or annotations: %+v", detail)
+		}
+		var gotPrefs map[string]json.RawMessage
+		if err := json.Unmarshal(detail.Prefs, &gotPrefs); err != nil {
+			t.Fatalf("unmarshal detail prefs: %v", err)
+		}
+		if _, has := gotPrefs["nodeStyle"]; has {
+			t.Fatalf("detail prefs should strip nodeStyle: %s", detail.Prefs)
+		}
+		if _, has := gotPrefs["edgeRouting"]; has {
+			t.Fatalf("detail prefs should strip edgeRouting: %s", detail.Prefs)
+		}
+		if string(gotPrefs["filter"]) != `{"enabled":true,"tags":["A网"]}` || string(gotPrefs["collapsedFrameKeys"]) != `["room::A"]` {
+			t.Fatalf("detail prefs missing view-scoped keys: %s", detail.Prefs)
 		}
 		positions := make(map[string]model.CanvasLayoutPosition)
 		for _, position := range detail.Positions {

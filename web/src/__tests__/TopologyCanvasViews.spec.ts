@@ -66,6 +66,12 @@ vi.mock('@antv/x6', async (original) => {
         isVisible: () => cfg.visible !== false,
         show: vi.fn(() => { cfg.visible = true }),
         hide: vi.fn(() => { cfg.visible = false }),
+        getPropByPath: vi.fn((path: string | string[]) => {
+          const keys = Array.isArray(path) ? path : path.split('/')
+          let cur: any = cfg
+          for (const key of keys) cur = cur?.[key]
+          return cur
+        }),
         setPropByPath: vi.fn((path: string | string[], value: unknown) => {
           writePath(cfg, path, value)
           ports = cfg.ports.items
@@ -75,6 +81,7 @@ vi.mock('@antv/x6', async (original) => {
           if (port) writePath(port, path, value)
         }),
         getData: () => cfg?.data || {},
+        getZIndex: () => cfg?.zIndex ?? 0,
         getPosition: () => ({ x: curX, y: curY }),
         getSize: () => ({ width: curW, height: curH }),
         getBBox: () => ({
@@ -180,6 +187,8 @@ vi.mock('@antv/x6', async (original) => {
     disableRubberband = vi.fn()
     enableSelection = vi.fn()
     disableSelection = vi.fn()
+    enableSelectionMovable = vi.fn()
+    disableSelectionMovable = vi.fn()
     cleanSelection = vi.fn()
     select = vi.fn()
     resetSelection = vi.fn()
@@ -749,5 +758,282 @@ describe('TopologyCanvas view and filter regressions', () => {
     expect(state.prefs.filter.tags).toEqual([])
     expect(state.prefs.filter.includeUntagged).toBe(false)
     expect(state.canvasUntaggedSelected).toBe(false)
+  })
+
+  it('excludes global style, display settings, and viewport from saved views and always fits panorama on view switch', async () => {
+    const { store, state, graph } = await setup({
+      canvasTheme: 'dark_tech',
+      gridMode: 'mesh',
+      nodeStyle: 'card',
+      labelFields: { hostname: true, mgmt_ip: true, model: true, location: false, ports: false, role: false, tier: false, status: false, tags: false },
+      showRoomFrames: false,
+      showDomainFrames: false,
+      showMiniMap: false,
+      neighborHighlight: true,
+      portLabelMode: 'focus',
+      aggregateLinksMode: true,
+      edgeRouting: { routerMode: 'direct', connectorMode: 'normal', avoidThirdPartyRooms: false, corridorTrackSeparation: false, crossRoomTrunkBundling: true, trunkMinLinkCount: 5 },
+      arrangePrefs: { spacingMode: 'gap', horizontalValue: 88, verticalValue: 64 },
+      frameGroupMode: 'tier',
+      collapsedFrameKeys: ['tier::0'],
+      filter: { enabled: true, tags: ['Core'] }
+    })
+    store.savedViewport = { tx: 100, ty: 200, zoom: 1.8 }
+
+    // Global style / display tweaks must NOT mark the active saved view dirty
+    state.setCanvasViewBaseline()
+    expect(state.canvasViewDirty).toBe(false)
+    state.prefs.canvasTheme = 'eye_care'
+    state.prefs.gridMode = 'none'
+    state.prefs.nodeStyle = 'compact'
+    state.prefs.labelFields.mgmt_ip = false
+    state.prefs.showMiniMap = true
+    state.prefs.portLabelMode = 'hidden'
+    store.aggregateLinksMode = false
+    expect(state.canvasViewDirty).toBe(false)
+
+    // Saving and overwriting send only view-scoped prefs and omit viewport
+    vi.mocked(api.saveCanvasLayout).mockResolvedValueOnce(layout('created-view'))
+    state.layoutModalMode = 'create'
+    state.layoutForm.name = '核心视图'
+    state.layoutForm.description = '仅保存视图范围'
+    await state.submitLayoutModal()
+    const createPayload = vi.mocked(api.saveCanvasLayout).mock.calls[0][1]
+    expect(createPayload.viewport).toBeUndefined()
+    expect(createPayload.prefs).toEqual({
+      frameGroupMode: 'tier',
+      filter: state.prefs.filter,
+      collapsedFrameKeys: ['tier::0']
+    })
+
+    vi.mocked(api.updateCanvasLayout).mockResolvedValueOnce(layout('created-view'))
+    await state.overwriteCanvasLayout(layout('created-view'))
+    const updatePayload = vi.mocked(api.updateCanvasLayout).mock.calls[0][2]
+    expect(updatePayload.viewport).toBeUndefined()
+    expect(updatePayload.prefs).toEqual({
+      frameGroupMode: 'tier',
+      filter: state.prefs.filter,
+      collapsedFrameKeys: ['tier::0']
+    })
+
+    // Switching to a legacy view with conflicting global style/display prefs and saved viewport
+    // preserves current global settings and always calls fitView (zoomToRect)
+    store.devices[0].tags = ['LAN']
+    graph.zoomTo.mockClear()
+    graph.translate.mockClear()
+    graph.zoomToRect.mockClear()
+    vi.mocked(api.applyCanvasLayout).mockResolvedValueOnce({
+      layout: layout('legacy-view'),
+      applied_devices: 1,
+      skipped_devices: 0,
+      viewport: { tx: -300, ty: -400, zoom: 0.45 },
+      prefs: {
+        canvasTheme: 'pure_white',
+        gridMode: 'dot',
+        nodeStyle: 'card',
+        labelFields: { hostname: false, mgmt_ip: true },
+        showMiniMap: false,
+        portLabelMode: 'all',
+        aggregateLinksMode: true,
+        frameGroupMode: 'room_only',
+        collapsedFrameKeys: ['room::A'],
+        filter: { enabled: true, tags: ['LAN'] }
+      }
+    })
+    vi.mocked(api.listDevices).mockResolvedValueOnce([{ ...makeDevice('shared', 'A', 220, 330), tags: ['LAN'] }])
+    vi.mocked(api.getCanvasState).mockResolvedValueOnce({
+      viewport: { tx: -300, ty: -400, zoom: 0.45 },
+      annotations: [],
+      layouts: [layout('legacy-view')],
+      active_layout_id: 'legacy-view'
+    })
+    await state.switchToCanvasLayout(layout('legacy-view'), true)
+    expect(state.prefs.canvasTheme).toBe('eye_care')
+    expect(state.prefs.gridMode).toBe('none')
+    expect(state.prefs.nodeStyle).toBe('compact')
+    expect(state.prefs.labelFields.mgmt_ip).toBe(false)
+    expect(state.prefs.showMiniMap).toBe(true)
+    expect(state.prefs.portLabelMode).toBe('hidden')
+    expect(store.aggregateLinksMode).toBe(false)
+    expect(state.prefs.frameGroupMode).toBe('room_only')
+    expect(state.prefs.collapsedFrameKeys).toEqual(['room::A'])
+    expect(state.prefs.filter.tags).toEqual(['LAN'])
+    expect(store.savedViewport).toEqual({ tx: 100, ty: 200, zoom: 1.8 })
+    expect(graph.zoomToRect).toHaveBeenCalled()
+    expect(graph.zoomTo).not.toHaveBeenCalledWith(0.45)
+    expect(graph.translate).not.toHaveBeenCalledWith(-300, -400)
+  })
+
+  it('collapses the view bar to the first 3 saved views and expands back with persisted state', async () => {
+    const { store, wrapper } = await setup()
+    store.canvasLayouts = [layout('v1'), layout('v2'), layout('v3')]
+    await flushPromises()
+    expect(wrapper.find('.canvas-view-toggle-btn').exists()).toBe(false)
+    expect(wrapper.findAll('.canvas-view-chip')).toHaveLength(4) // 全部/实时 + 3
+
+    store.canvasLayouts = [layout('v1'), layout('v2'), layout('v3'), layout('v4'), layout('v5'), layout('v6')]
+    await flushPromises()
+    const toggle = wrapper.find('.canvas-view-toggle-btn')
+    expect(toggle.exists()).toBe(true)
+    expect(toggle.attributes('aria-expanded')).toBe('true')
+    expect(toggle.text()).toContain('收起')
+    expect(wrapper.findAll('.canvas-view-chip')).toHaveLength(7) // 全部/实时 + 6
+
+    await toggle.trigger('click')
+    await flushPromises()
+    expect(localStorage.getItem('lingtopo.topology.view-bar-expanded')).toBe('false')
+    expect(wrapper.find('.canvas-view-toggle-btn').attributes('aria-expanded')).toBe('false')
+    expect(wrapper.find('.canvas-view-toggle-btn').text()).toContain('展开 +3')
+    expect(wrapper.findAll('.canvas-view-chip').map((c) => c.text().trim())).toEqual([
+      '全部 / 实时',
+      'v1 1',
+      'v2 1',
+      'v3 1'
+    ])
+
+    await wrapper.find('.canvas-view-toggle-btn').trigger('click')
+    await flushPromises()
+    expect(localStorage.getItem('lingtopo.topology.view-bar-expanded')).toBe('true')
+    expect(wrapper.findAll('.canvas-view-chip')).toHaveLength(7)
+  })
+
+  it('supports read-only preview mode with hover highlight and side-panel inspection while blocking canvas edits', async () => {
+    const { store, state, wrapper, graph } = await setup({ portLabelMode: 'focus' })
+    store.devices.push(makeDevice('peer', 'PEER-01', 360, 120))
+    store.links = [{
+      id: 'lnk-1',
+      src_device_id: 'shared',
+      src_hostname: 'A',
+      src_interface_id: 'if-1',
+      src_port_name: 'GE0/0/1',
+      src_port_rate: '1G',
+      src_optic_type: '',
+      dst_device_id: 'peer',
+      dst_hostname: 'PEER-01',
+      dst_interface_id: 'if-2',
+      dst_port_name: 'GE0/0/2',
+      dst_port_rate: '1G',
+      dst_optic_type: '',
+      fiber_type: 'Cat6',
+      cable_length: 10,
+      link_usage: 'normal',
+      link_group: '',
+      space_type: 'same_room',
+      media_warning: false,
+      media_warning_detail: '',
+      created_at: '',
+      updated_at: ''
+    } as any]
+    await flushPromises()
+
+    // Preview button is first above 选择/框选/连线/标注/外部
+    const stripBtns = wrapper.findAll('.canvas-tool-strip .tool-btn')
+    expect(stripBtns.map((b) => b.text().trim())).toEqual(['预览', '选择', '框选', '连线', '标注', '外部'])
+
+    // Multi-select before entering preview mode -> cleared on entry
+    store.selectedDeviceIds = ['shared', 'peer']
+    store.selectedDeviceId = 'shared'
+    await flushPromises()
+    expect(wrapper.find('.multi-select-bar').exists()).toBe(true)
+
+    graph.disableSelection.mockClear()
+    graph.disableSelectionMovable.mockClear()
+    graph.cleanSelection.mockClear()
+    graph.enablePanning.mockClear()
+    await stripBtns[0].trigger('click')
+    await flushPromises()
+
+    expect(state.interactionMode).toBe('preview')
+    expect(wrapper.find('.canvas-wrapper').classes()).toContain('preview-mode')
+    expect(wrapper.find('.multi-select-bar').exists()).toBe(false)
+    expect(wrapper.find('.box-select-hint').text()).toContain('预览模式')
+    expect(graph.disableSelection).toHaveBeenCalled()
+    expect(graph.disableSelectionMovable).toHaveBeenCalled()
+    expect(graph.cleanSelection).toHaveBeenCalled()
+    expect(graph.enablePanning).toHaveBeenCalled()
+    expect(graph.opts.interacting.nodeMovable({ cell: graph.getCellById('shared') })).toBe(false)
+    expect(graph.opts.interacting.magnetConnectable()).toBe(false)
+    expect(graph.opts.connecting.validateMagnet()).toBe(false)
+    expect(stripBtns[4].attributes('disabled')).toBeDefined()
+    expect(stripBtns[5].attributes('disabled')).toBeDefined()
+
+    // Hovering a device highlights it without mounting magnets and updates focus port labels
+    const peerNode = graph.getCellById('peer')
+    const edge = graph.getEdges()[0]
+    peerNode.setAttrs.mockClear()
+    peerNode.setPropByPath.mockClear()
+    graph.emitMock('node:mouseenter', { node: peerNode })
+    await flushPromises()
+    expect(peerNode.setAttrs).toHaveBeenCalledWith(expect.objectContaining({
+      card: expect.objectContaining({ stroke: '#3b82f6' }),
+      connectHalo: { opacity: 0 }
+    }))
+    expect(peerNode.setPropByPath).not.toHaveBeenCalled()
+    expect(peerNode.getPorts().some((p: any) => ['p_top', 'p_right', 'p_bottom', 'p_left'].includes(p.id))).toBe(false)
+
+    // Hovering an edge highlights it
+    edge.setAttrs.mockClear()
+    graph.emitMock('edge:mouseenter', { edge })
+    await flushPromises()
+    expect(edge.setAttrs).toHaveBeenCalledWith(expect.objectContaining({
+      line: expect.objectContaining({ opacity: 1 })
+    }))
+
+    // Clicking a device still opens the side inspector
+    graph.emitMock('node:click', { node: peerNode })
+    await flushPromises()
+    expect(store.inspectorVisible).toBe(true)
+    expect(store.inspectorDeviceId).toBe('peer')
+
+    // Double-clicking a device still emits open-port-panel
+    const canvasComp = wrapper.findComponent(TopologyCanvas)
+    graph.emitMock('node:dblclick', { node: peerNode })
+    expect(canvasComp.emitted('open-port-panel')?.[0]?.[0]).toMatchObject({ id: 'peer' })
+
+    // Double-clicking annotations and edges are blocked in preview mode
+    const annNode = graph.getCellById('ann_node_shared')
+    graph.emitMock('node:dblclick', { node: annNode })
+    expect(state.annModalVisible).toBe(false)
+    graph.emitMock('edge:dblclick', { edge })
+    expect(canvasComp.emitted('edit-link')).toBeUndefined()
+
+    // Clicking a link opens read-only bundle modal (no add button, no action column)
+    graph.emitMock('edge:click', { edge })
+    await flushPromises()
+    expect(state.bundleDialogVisible).toBe(true)
+    expect(state.bundleColumns.some((c: any) => c.key === 'actions')).toBe(false)
+    state.bundleDialogVisible = false
+
+    // Drag/position mutations & edit shortcuts are ignored in preview mode
+    vi.mocked(api.patchPositions).mockClear()
+    peerNode.position(999, 999)
+    graph.emitMock('node:change:position', { node: peerNode })
+    graph.emitMock('node:moved', { node: peerNode })
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowRight' }))
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Delete' }))
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: 'd', ctrlKey: true }))
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: 'z', ctrlKey: true }))
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: 'a', ctrlKey: true }))
+    await flushPromises()
+    expect(api.patchPositions).not.toHaveBeenCalled()
+    expect(api.cloneDevice).not.toHaveBeenCalled()
+    expect(graph.undo).not.toHaveBeenCalled()
+    expect(graph.resetSelection).not.toHaveBeenCalled()
+
+    // Dropping a device template onto canvas is blocked with info toast
+    const dropEvent = {
+      clientX: 100,
+      clientY: 100,
+      dataTransfer: { getData: (type: string) => type === 'application/lingtopo-template' ? 'tpl_1' : '' }
+    } as any
+    state.onDropToCanvas(dropEvent)
+    expect(canvasComp.emitted('request-drop-template')).toBeUndefined()
+    expect(mockMessage.info).toHaveBeenCalledWith(expect.stringContaining('预览模式'))
+
+    // Pressing Escape closes inspector while staying in preview mode
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' }))
+    await flushPromises()
+    expect(store.inspectorVisible).toBe(false)
+    expect(state.interactionMode).toBe('preview')
   })
 })

@@ -363,9 +363,100 @@ func (s *CanvasService) GetCanvasLayoutDetail(projectID, layoutID string) (*mode
 	}, nil
 }
 
+var globalCanvasStyleAndDisplayKeys = map[string]bool{
+	"nodeStyle":          true,
+	"labelFields":        true,
+	"canvasTheme":        true,
+	"customBgColor":      true,
+	"gridMode":           true,
+	"showRoomFrames":     true,
+	"showDomainFrames":   true,
+	"showMiniMap":        true,
+	"neighborHighlight":  true,
+	"portLabelMode":      true,
+	"aggregateLinksMode": true,
+	"edgeRouting":        true,
+	"arrangePrefs":       true,
+}
+
+var canvasViewScopedPrefKeys = map[string]bool{
+	"filter":             true,
+	"frameGroupMode":     true,
+	"collapsedFrameKeys": true,
+}
+
+// stripGlobalCanvasPrefs drops global canvas style/display preferences so saved
+// topology views only persist view-scoped settings (e.g. filter, frame grouping,
+// collapsed frames) and any legacy unknown keys.
+func stripGlobalCanvasPrefs(raw json.RawMessage) (json.RawMessage, error) {
+	if len(raw) == 0 {
+		return nil, nil
+	}
+	fields, err := canvasFilterObject(raw)
+	if err != nil {
+		return nil, err
+	}
+	for key := range globalCanvasStyleAndDisplayKeys {
+		delete(fields, key)
+	}
+	if len(fields) == 0 {
+		return nil, nil
+	}
+	out, err := json.Marshal(fields)
+	if err != nil {
+		return nil, err
+	}
+	return json.RawMessage(out), nil
+}
+
+// mergeAppliedLayoutPrefs preserves live global canvas style/display settings
+// while replacing only view-scoped preferences from the target saved view.
+func mergeAppliedLayoutPrefs(currentMeta, layoutPrefs json.RawMessage) (json.RawMessage, bool, error) {
+	var currentFields map[string]json.RawMessage
+	if len(currentMeta) > 0 {
+		var err error
+		currentFields, err = canvasFilterObject(currentMeta)
+		if err != nil {
+			return nil, false, err
+		}
+	}
+	var layoutFields map[string]json.RawMessage
+	if len(layoutPrefs) > 0 {
+		var err error
+		layoutFields, err = canvasFilterObject(layoutPrefs)
+		if err != nil {
+			return nil, false, err
+		}
+	}
+	_, layoutHasFrameGroup := layoutFields["frameGroupMode"]
+	result := make(map[string]json.RawMessage, len(currentFields)+len(canvasViewScopedPrefKeys))
+	for key, val := range currentFields {
+		if key == "filter" || key == "collapsedFrameKeys" {
+			continue
+		}
+		if key == "frameGroupMode" && layoutHasFrameGroup {
+			continue
+		}
+		result[key] = val
+	}
+	for key := range canvasViewScopedPrefKeys {
+		if val, ok := layoutFields[key]; ok {
+			result[key] = val
+		}
+	}
+	if len(result) == 0 {
+		return nil, len(currentMeta) > 0, nil
+	}
+	out, err := json.Marshal(result)
+	if err != nil {
+		return nil, false, err
+	}
+	return json.RawMessage(out), true, nil
+}
+
 func (s *CanvasService) captureCanvasLayoutPayloadDB(
 	pdb canvasReader,
-	reqViewport *model.CanvasViewport,
+	_ *model.CanvasViewport,
 	reqPrefs json.RawMessage,
 ) (model.CanvasLayoutPayload, int, error) {
 	rows, err := pdb.Query(`
@@ -404,20 +495,6 @@ func (s *CanvasService) captureCanvasLayoutPayloadDB(
 		return model.CanvasLayoutPayload{}, 0, err
 	}
 
-	var vp *model.CanvasViewport
-	if reqViewport != nil {
-		if err := validateCanvasViewport(*reqViewport); err != nil {
-			return model.CanvasLayoutPayload{}, 0, err
-		}
-		vpCopy := *reqViewport
-		vp = &vpCopy
-	} else {
-		vp, err = s.readViewportMetaDB(pdb)
-		if err != nil {
-			return model.CanvasLayoutPayload{}, 0, fmt.Errorf("读取画布视口失败: %w", err)
-		}
-	}
-
 	var prefs json.RawMessage
 	if len(reqPrefs) > 0 {
 		trimmedPrefs := strings.TrimSpace(string(reqPrefs))
@@ -434,10 +511,14 @@ func (s *CanvasService) captureCanvasLayoutPayloadDB(
 			return model.CanvasLayoutPayload{}, 0, fmt.Errorf("读取画布配置失败: %w", err)
 		}
 	}
+	prefs, err = stripGlobalCanvasPrefs(prefs)
+	if err != nil {
+		return model.CanvasLayoutPayload{}, 0, err
+	}
 
 	return model.CanvasLayoutPayload{
 		Positions:   positions,
-		Viewport:    vp,
+		Viewport:    nil,
 		Annotations: anns,
 		Prefs:       prefs,
 	}, onCanvasCount, nil
@@ -898,26 +979,26 @@ func (s *CanvasService) ApplyCanvasLayout(projectID, layoutID string) (*model.Ap
 		}
 	}
 
-	if payload.Viewport != nil && payload.Viewport.Zoom >= 0.1 && payload.Viewport.Zoom <= 5.0 {
-		vpBytes, err := json.Marshal(payload.Viewport)
-		if err != nil {
-			return nil, err
-		}
-		if _, err := tx.Exec(`
-			INSERT INTO project_meta (key, value) VALUES ('canvas_viewport', ?)
-			ON CONFLICT(key) DO UPDATE SET value = excluded.value
-		`, string(vpBytes)); err != nil {
-			return nil, err
-		}
+	currentPrefs, err := s.readPrefsMetaDB(tx)
+	if err != nil {
+		return nil, fmt.Errorf("读取画布配置失败: %w", err)
 	}
-
-	trimmedPrefs := strings.TrimSpace(string(payload.Prefs))
-	if strings.HasPrefix(trimmedPrefs, "{") && json.Valid([]byte(trimmedPrefs)) {
-		if _, err := tx.Exec(`
-			INSERT INTO project_meta (key, value) VALUES ('canvas_prefs', ?)
-			ON CONFLICT(key) DO UPDATE SET value = excluded.value
-		`, trimmedPrefs); err != nil {
-			return nil, err
+	mergedPrefs, shouldWritePrefs, err := mergeAppliedLayoutPrefs(currentPrefs, payload.Prefs)
+	if err != nil {
+		return nil, fmt.Errorf("合并画布配置失败: %w", err)
+	}
+	if shouldWritePrefs {
+		if len(mergedPrefs) > 0 {
+			if _, err := tx.Exec(`
+				INSERT INTO project_meta (key, value) VALUES ('canvas_prefs', ?)
+				ON CONFLICT(key) DO UPDATE SET value = excluded.value
+			`, string(mergedPrefs)); err != nil {
+				return nil, err
+			}
+		} else {
+			if _, err := tx.Exec(`DELETE FROM project_meta WHERE key = 'canvas_prefs'`); err != nil {
+				return nil, err
+			}
 		}
 	}
 
@@ -940,8 +1021,8 @@ func (s *CanvasService) ApplyCanvasLayout(projectID, layoutID string) (*model.Ap
 		Layout:         summary,
 		AppliedDevices: appliedCount,
 		SkippedDevices: skippedCount,
-		Viewport:       payload.Viewport,
-		Prefs:          payload.Prefs,
+		Viewport:       nil,
+		Prefs:          mergedPrefs,
 	}, nil
 }
 

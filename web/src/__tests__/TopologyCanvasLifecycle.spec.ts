@@ -171,6 +171,8 @@ vi.mock('@antv/x6', async (original) => {
     disableRubberband = vi.fn()
     enableSelection = vi.fn()
     disableSelection = vi.fn()
+    enableSelectionMovable = vi.fn()
+    disableSelectionMovable = vi.fn()
     cleanSelection = vi.fn()
     select = vi.fn()
     resetSelection = vi.fn()
@@ -752,10 +754,9 @@ describe('TopologyCanvas.vue keep-alive & lifecycle guards', () => {
     const graph = mockGraphInstances[0]
     const canvasRoot = wrapper.find('.canvas-wrapper')
 
-    const toolBtns = wrapper.findAll('.canvas-tool-strip .tool-btn')
-    const selectBtn = toolBtns[0]
-    const boxSelectBtn = toolBtns[1]
-    const connectBtn = toolBtns[2]
+    const selectBtn = wrapper.find('.canvas-tool-strip .tool-btn[data-tool-mode="select"]')
+    const boxSelectBtn = wrapper.find('.canvas-tool-strip .tool-btn[data-tool-mode="box_select"]')
+    const connectBtn = wrapper.find('.canvas-tool-strip .tool-btn[data-tool-mode="connect"]')
 
     // In select mode, pressing Space activates temporary hand panning & disables selection/nodeMovable
     graph.enablePanning.mockClear()
@@ -890,7 +891,7 @@ describe('TopologyCanvas.vue keep-alive & lifecycle guards', () => {
     expect(node1).toBeTruthy()
     expect(node2).toBeTruthy()
 
-    const connectBtn = wrapper.findAll('.canvas-tool-strip .tool-btn')[2]
+    const connectBtn = wrapper.find('.canvas-tool-strip .tool-btn[data-tool-mode="connect"]')
     await connectBtn.trigger('click')
     await flushPromises()
     expect(connectBtn.classes()).toContain('active')
@@ -1094,9 +1095,13 @@ describe('TopologyCanvas.vue keep-alive & lifecycle guards', () => {
     layItem!.click()
     await flushPromises()
 
+    const state = (wrapper.findComponent(TopologyCanvas).vm as any).$.setupState
     expect(api.applyCanvasLayout).toHaveBeenCalledWith('proj_perf', 'tlay_demo')
-    expect(graph.zoomTo).toHaveBeenCalledWith(1.2)
-    expect(graph.translate).toHaveBeenCalledWith(25, 35)
+    expect(graph.zoomToRect).toHaveBeenCalled()
+    expect(graph.zoomTo).not.toHaveBeenCalledWith(1.2)
+    expect(graph.translate).not.toHaveBeenCalledWith(25, 35)
+    expect(state.prefs.labelFields.mgmt_ip).toBe(true)
+    expect(state.prefs.labelFields.model).toBe(true)
     expect(store.activeCanvasLayoutId).toBe('tlay_demo')
 
     wrapper.unmount()
@@ -1147,7 +1152,7 @@ describe('TopologyCanvas.vue keep-alive & lifecycle guards', () => {
     expect(frameA.cfg.attrs.box.style.cursor).toBe('move')
     expect(wrapper.find('.canvas-wrapper').classes()).toContain('select-frame-drag')
 
-    const boxSelectBtn = wrapper.findAll('.canvas-tool-strip .tool-btn')[1]
+    const boxSelectBtn = wrapper.find('.canvas-tool-strip .tool-btn[data-tool-mode="box_select"]')
     await boxSelectBtn.trigger('click')
     await flushPromises()
     expect(graph.opts.interacting.nodeMovable({ cell: frameA })).toBe(false)
@@ -1157,7 +1162,7 @@ describe('TopologyCanvas.vue keep-alive & lifecycle guards', () => {
       })
     )
 
-    const selectBtn = wrapper.findAll('.canvas-tool-strip .tool-btn')[0]
+    const selectBtn = wrapper.find('.canvas-tool-strip .tool-btn[data-tool-mode="select"]')
     await selectBtn.trigger('click')
     await flushPromises()
     expect(graph.opts.interacting.nodeMovable({ cell: frameA })).toBe(true)
@@ -1707,14 +1712,16 @@ describe('TopologyCanvas.vue keep-alive & lifecycle guards', () => {
     expect(api.saveCanvasPrefs).not.toHaveBeenCalled()
   })
 
-  it('treats null layout preferences as authoritative defaults instead of falling back to another canvas state', async () => {
-    const { store, state } = await persistenceCanvas()
-    vi.mocked(api.applyCanvasLayout).mockResolvedValueOnce({ layout: layout('A-layout'), prefs: null, applied_devices: 1, skipped_devices: 0 })
+  it('preserves global style settings and fits panorama when switching to a layout with null preferences', async () => {
+    const { store, state, graph } = await persistenceCanvas()
+    vi.mocked(api.applyCanvasLayout).mockResolvedValueOnce({ layout: layout('A-layout'), prefs: null, viewport: { tx: 40, ty: 50, zoom: 2.1 }, applied_devices: 1, skipped_devices: 0 })
     vi.mocked(api.listDevices).mockResolvedValueOnce([makeDevice('shared', 'A', 90, 90)])
-    vi.mocked(api.getCanvasState).mockResolvedValueOnce({ annotations: [], viewport: null, prefs: { canvasTheme: 'dark_tech' }, layouts: [layout('A-layout')] })
+    vi.mocked(api.getCanvasState).mockResolvedValueOnce({ annotations: [], viewport: { tx: 40, ty: 50, zoom: 2.1 }, prefs: { canvasTheme: 'dark_tech' }, layouts: [layout('A-layout')] })
     await invokeLayout(state, 'switch')
-    expect(store.savedCanvasPrefs).toBeNull()
-    expect(state.prefs.canvasTheme).toBe(DEFAULT_CANVAS_PREFS.canvasTheme)
+    expect(state.prefs.canvasTheme).toBe('pure_white')
+    expect(store.savedCanvasPrefs?.canvasTheme).toBe('pure_white')
+    expect(graph.zoomToRect).toHaveBeenCalled()
+    expect(graph.zoomTo).not.toHaveBeenCalledWith(2.1)
     expect(api.saveCanvasPrefs).not.toHaveBeenCalled()
   })
 

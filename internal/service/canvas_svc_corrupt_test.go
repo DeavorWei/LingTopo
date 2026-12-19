@@ -57,7 +57,6 @@ func TestCanvasCorruptMetadataRefusesLayoutCapture(t *testing.T) {
 		key   string
 		value string
 	}{
-		{key: "canvas_viewport", value: "{\"tx\":1,\"ty\":2,\"zoom\":"},
 		{key: "canvas_prefs", value: "{\"grid\":"},
 	} {
 		if _, err := pdb.Exec(`INSERT INTO project_meta (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value`, tc.key, tc.value); err != nil {

@@ -110,8 +110,17 @@ func TestCanvasFilterLayoutSummariesAndIndependentRestore(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	prefsLAN := json.RawMessage(`{"showGrid":true,"filter":{"enabled":true,"tags":["LAN"],"regions":["east"]}}`)
-	prefsWAN := json.RawMessage(`{"showGrid":false,"filter":{"enabled":true,"tags":["WAN"]}}`)
+	globalPrefs := json.RawMessage(`{"canvasTheme":"dark_tech","gridMode":"mesh","nodeStyle":"card","labelFields":{"hostname":true,"mgmt_ip":true},"showGrid":true}`)
+	if err := s.SaveCanvasPrefs(pid, globalPrefs); err != nil {
+		t.Fatal(err)
+	}
+	liveVP := model.CanvasViewport{TX: 77, TY: 88, Zoom: 1.75}
+	if err := s.SaveCanvasViewport(pid, liveVP); err != nil {
+		t.Fatal(err)
+	}
+
+	prefsLAN := json.RawMessage(`{"showGrid":true,"nodeStyle":"compact","filter":{"enabled":true,"tags":["LAN"],"regions":["east"]}}`)
+	prefsWAN := json.RawMessage(`{"showGrid":false,"canvasTheme":"eye_care","filter":{"enabled":true,"tags":["WAN"]}}`)
 	vpLAN := model.CanvasViewport{TX: 11, TY: 12, Zoom: 1.2}
 	vpWAN := model.CanvasViewport{TX: 21, TY: 22, Zoom: 2.2}
 	lan, err := s.SaveCanvasLayout(pid, &model.SaveCanvasLayoutRequest{Name: "LAN view", Prefs: prefsLAN, Viewport: &vpLAN})
@@ -153,35 +162,38 @@ func TestCanvasFilterLayoutSummariesAndIndependentRestore(t *testing.T) {
 
 	for _, tc := range []struct {
 		layout       *model.CanvasLayoutSummary
-		prefs        json.RawMessage
-		viewport     model.CanvasViewport
+		filter       map[string]any
 		title, color string
 		x, y         float64
 	}{
-		{lan, prefsLAN, vpLAN, "LAN note", "#112233", 10, 20},
-		{wan, prefsWAN, vpWAN, "WAN note", "#abcdef", 110, 220},
+		{lan, map[string]any{"enabled": true, "tags": []any{"LAN"}, "regions": []any{"east"}}, "LAN note", "#112233", 10, 20},
+		{wan, map[string]any{"enabled": true, "tags": []any{"WAN"}}, "WAN note", "#abcdef", 110, 220},
 	} {
 		result, err := s.ApplyCanvasLayout(pid, tc.layout.ID)
 		if err != nil {
 			t.Fatal(err)
+		}
+		if result.Viewport != nil {
+			t.Fatalf("expected apply result viewport nil, got %+v", result.Viewport)
 		}
 		requireCanvasFilterSummary(t, result.Layout, 3, 2, tc.layout.Name[:3])
 		state, err := s.GetCanvasState(pid)
 		if err != nil {
 			t.Fatal(err)
 		}
-		if state.ActiveLayoutID != tc.layout.ID || !reflect.DeepEqual(state.Viewport, &tc.viewport) || len(state.Annotations) != 1 || state.Annotations[0].Title != tc.title {
-			t.Fatalf("view did not restore independently: %+v", state)
+		if state.ActiveLayoutID != tc.layout.ID || !reflect.DeepEqual(state.Viewport, &liveVP) || len(state.Annotations) != 1 || state.Annotations[0].Title != tc.title {
+			t.Fatalf("view did not restore independently while keeping live viewport: %+v", state)
 		}
-		var gotPrefs, wantPrefs any
+		var gotPrefs, wantPrefs map[string]any
 		if err := json.Unmarshal(state.Prefs, &gotPrefs); err != nil {
 			t.Fatal(err)
 		}
-		if err := json.Unmarshal(tc.prefs, &wantPrefs); err != nil {
+		if err := json.Unmarshal(globalPrefs, &wantPrefs); err != nil {
 			t.Fatal(err)
 		}
+		wantPrefs["filter"] = tc.filter
 		if !reflect.DeepEqual(gotPrefs, wantPrefs) {
-			t.Fatalf("prefs=%s, want %s", state.Prefs, tc.prefs)
+			t.Fatalf("prefs=%s, want %+v", state.Prefs, wantPrefs)
 		}
 		var onCanvas int
 		var x, y float64
@@ -228,6 +240,37 @@ func TestCanvasFilterLayoutSummariesAndIndependentRestore(t *testing.T) {
 		t.Fatal(err)
 	}
 	requireCanvasFilterSummary(t, *overwritten, 4, 2, "LAN")
+
+	// Legacy saved view containing old viewport and global style/display settings:
+	// applying it must keep current live global settings and viewport intact.
+	legacyPayload := `{"positions":[{"device_id":"lan-a","on_canvas":true,"canvas_x":55,"canvas_y":66,"canvas_color":"#eeeeee"}],"annotations":[],"viewport":{"tx":-300,"ty":-400,"zoom":0.4},"prefs":{"canvasTheme":"pure_white","gridMode":"none","nodeStyle":"compact","labelFields":{"hostname":false},"edgeRouting":{"routerMode":"direct"},"filter":{"enabled":true,"tags":["LAN"]},"collapsedFrameKeys":["room::east"]}}`
+	canvasFilterExec(t, db, `INSERT INTO canvas_layouts (id,name,description,device_count,payload_json,created_at,updated_at) VALUES ('legacy-global','Legacy global','',1,?,'old','old')`, legacyPayload)
+	legacyRes, err := s.ApplyCanvasLayout(pid, "legacy-global")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if legacyRes.Viewport != nil {
+		t.Fatalf("expected legacy apply viewport nil, got %+v", legacyRes.Viewport)
+	}
+	afterLegacy, err := s.GetCanvasState(pid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(afterLegacy.Viewport, &liveVP) {
+		t.Fatalf("legacy apply overwrote live viewport: got %+v want %+v", afterLegacy.Viewport, liveVP)
+	}
+	var gotLegacyPrefs, wantLegacyPrefs map[string]any
+	if err := json.Unmarshal(afterLegacy.Prefs, &gotLegacyPrefs); err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal(globalPrefs, &wantLegacyPrefs); err != nil {
+		t.Fatal(err)
+	}
+	wantLegacyPrefs["filter"] = map[string]any{"enabled": true, "tags": []any{"LAN"}}
+	wantLegacyPrefs["collapsedFrameKeys"] = []any{"room::east"}
+	if !reflect.DeepEqual(gotLegacyPrefs, wantLegacyPrefs) {
+		t.Fatalf("legacy apply overwrote global prefs: got %s want %+v", afterLegacy.Prefs, wantLegacyPrefs)
+	}
 }
 
 func TestCanvasFilterDisabledSummaryStillHonorsManualHidden(t *testing.T) {

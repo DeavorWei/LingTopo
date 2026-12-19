@@ -73,12 +73,18 @@ func TestCanvasLayoutDetailHTTPReadOnlyOwnershipAndCorruptSiblingIsolation(t *te
 		if status := env.doJSON(http.MethodGet, base+"/canvas/layouts/"+saved.ID, nil, &detail); status != http.StatusOK {
 			t.Fatalf("read valid snapshot with corrupt sibling: %d", status)
 		}
-		if detail.Summary.ID != saved.ID || detail.Summary.VisibleDeviceCount != 1 || !strings.Contains(detail.Summary.FilterSummary, "A网") || len(detail.Positions) != 1 || detail.Positions[0].DeviceID != device.ID || !detail.Positions[0].OnCanvas || detail.Positions[0].CanvasX != 123 || detail.Positions[0].CanvasY != 456 || len(detail.Annotations) != 1 || detail.Annotations[0].ID != annotation.ID || detail.Viewport == nil || detail.Viewport.Zoom != 1.25 {
+		if detail.Summary.ID != saved.ID || detail.Summary.VisibleDeviceCount != 1 || !strings.Contains(detail.Summary.FilterSummary, "A网") || len(detail.Positions) != 1 || detail.Positions[0].DeviceID != device.ID || !detail.Positions[0].OnCanvas || detail.Positions[0].CanvasX != 123 || detail.Positions[0].CanvasY != 456 || len(detail.Annotations) != 1 || detail.Annotations[0].ID != annotation.ID || detail.Viewport != nil {
 			t.Fatalf("detail returned wrong snapshot: %+v", detail)
 		}
 		var prefs map[string]any
 		if err := json.Unmarshal(detail.Prefs, &prefs); err != nil || !reflect.DeepEqual(prefs["collapsedFrameKeys"], []any{"room::A"}) {
 			t.Fatalf("detail omitted preferences: %s, %v", detail.Prefs, err)
+		}
+		if _, has := prefs["edgeRouting"]; has {
+			t.Fatalf("detail should strip global edgeRouting: %s", detail.Prefs)
+		}
+		if _, has := prefs["filter"]; !has {
+			t.Fatalf("detail omitted filter preferences: %s", detail.Prefs)
 		}
 	}
 	var legacy map[string]json.RawMessage
@@ -160,7 +166,8 @@ func TestCanvasExtendedPrefsHTTPValidationAndLegacyRoundTrip(t *testing.T) {
 		t.Fatalf("read legacy preferences: %d", status)
 	}
 	var got map[string]any
-	if err := json.Unmarshal(detail.Prefs, &got); err != nil || !reflect.DeepEqual(legacy, got) {
+	wantLegacy := map[string]any{"unknownLegacy": map[string]any{"keep": true}}
+	if err := json.Unmarshal(detail.Prefs, &got); err != nil || !reflect.DeepEqual(wantLegacy, got) {
 		t.Fatalf("legacy preferences changed: %s, %v", detail.Prefs, err)
 	}
 	for _, prefs := range []any{

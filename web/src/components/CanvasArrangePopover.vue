@@ -1,6 +1,7 @@
 <template>
   <n-popover
-    :show="show"
+    :show="show && !disabled"
+    :disabled="disabled"
     trigger="click"
     placement="bottom-start"
     :width="420"
@@ -9,7 +10,7 @@
   >
     <template #trigger>
       <slot name="trigger">
-        <n-button size="tiny" secondary>
+        <n-button size="tiny" secondary :disabled="disabled">
           <template #icon><LayoutGrid :size="13" /></template>
           排版与间距
         </n-button>
@@ -109,6 +110,7 @@ const props = defineProps<{
   selectedCount: number
   frameCount: number
   canAlignBaselines: boolean
+  disabled?: boolean
 }>()
 const emit = defineEmits<{
   'update:modelValue': [prefs: CanvasArrangePrefs]
@@ -202,6 +204,7 @@ function onSliderFocusout(event: FocusEvent) {
   if (!(event.currentTarget as HTMLElement).contains(event.relatedTarget as Node | null) && session?.source === 'keyboard') finishPreview(true)
 }
 function setShow(show: boolean) {
+  if (show && props.disabled) return
   if (!show) finishPreview(false)
   emit('update:show', show)
 }

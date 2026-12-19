@@ -280,8 +280,21 @@ func TestCanvasService_PrefsAndSavedLayouts(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if st.ActiveLayoutID != layoutA.ID || len(st.Layouts) != 2 || len(st.Annotations) != 1 || st.Viewport == nil || st.Viewport.Zoom != 1.1 {
+	if st.ActiveLayoutID != layoutA.ID || len(st.Layouts) != 2 || len(st.Annotations) != 1 || st.Viewport == nil || st.Viewport.TX != 10 || st.Viewport.TY != 20 || st.Viewport.Zoom != 1.1 {
 		t.Fatalf("unexpected canvas state after apply A: %+v", st)
+	}
+	if resA.Viewport != nil {
+		t.Fatalf("expected ApplyCanvasLayout to omit viewport, got %+v", resA.Viewport)
+	}
+	if string(st.Prefs) != `{"gridMode":"dot","nodeStyle":"compact"}` {
+		t.Fatalf("expected live global prefs preserved after apply A, got %s", st.Prefs)
+	}
+	detailA, err := canvasSvc.GetCanvasLayoutDetail(proj.ID, layoutA.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if detailA.Viewport != nil || len(detailA.Prefs) != 0 {
+		t.Fatalf("expected saved layout A to omit viewport and global prefs, got viewport=%+v prefs=%s", detailA.Viewport, detailA.Prefs)
 	}
 
 	// Rename layout B and verify BOM/HealthCheck stay unaffected

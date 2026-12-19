@@ -3,6 +3,7 @@
     ref="wrapperRef"
     class="canvas-wrapper"
     :class="{
+      'preview-mode': isPreviewMode,
       'connect-cursor': interactionMode === 'connect',
       'box-select-cursor': interactionMode === 'box_select' && !spacePanActive,
       'select-frame-drag': interactionMode === 'select' && !spacePanActive,
@@ -14,7 +15,7 @@
     @mousemove="onWrapperMouseMove"
   >
     <!-- Normal flow keeps the tools below the HUD, including when its controls wrap. -->
-    <div class="canvas-controls" :class="{ 'has-multi-selection': store.selectedDeviceIds.length >= 2 }">
+    <div class="canvas-controls" :class="{ 'has-multi-selection': store.selectedDeviceIds.length >= 2 && !isPreviewMode }">
       <div class="canvas-hud-top">
         <div class="hud-pill">
           <!-- Node Style Quick Toggle (#6 + D7) -->
@@ -153,8 +154,8 @@
           <div class="hud-sep"></div>
 
           <!-- Auto Layout Menu -->
-          <n-dropdown trigger="click" :options="layoutMenuOptions" @select="handleLayoutCommand">
-            <n-button size="tiny" secondary type="primary">
+          <n-dropdown trigger="click" :disabled="isPreviewMode" :options="layoutMenuOptions" @select="handleLayoutCommand">
+            <n-button size="tiny" secondary type="primary" :disabled="isPreviewMode">
               <template #icon><Layers :size="13" /></template>
               自动排版
               <ChevronDown :size="12" style="margin-left: 3px" />
@@ -164,6 +165,7 @@
           <CanvasArrangePopover
             v-model="prefs.arrangePrefs"
             v-model:show="arrangePopoverVisible"
+            :disabled="isPreviewMode"
             :selected-count="selectedArrangeCount"
             :frame-count="arrangeFrameCount"
             :can-align-baselines="canAlignRoomBaselines"
@@ -177,7 +179,7 @@
             @preview-end="finishSpacingPreview"
           />
 
-          <n-button size="tiny" secondary :disabled="canvasDevicesCount === 0" @click="openLayoutTransfer">套用布局</n-button>
+          <n-button size="tiny" secondary :disabled="canvasDevicesCount === 0 || isPreviewMode" @click="openLayoutTransfer">套用布局</n-button>
 
           <!-- Saved Topology Views & Quick Switcher -->
           <n-popover
@@ -211,7 +213,7 @@
                 </span>
               </div>
               <div class="layout-pop-hint">
-                保存当前画布位置、标注、视角、筛选条件与显示风格，不影响设备台账与连线。
+                保存当前画布位置、标注与筛选条件，不影响全局画布样式、显示设置、设备台账与连线。
               </div>
               <div class="layout-pop-actions">
                 <n-button size="tiny" type="primary" style="flex: 1" @click="openSaveLayoutModal()">
@@ -377,7 +379,7 @@
           <n-button-group size="tiny">
             <n-tooltip trigger="hover">
               <template #trigger>
-                <n-button :disabled="!canUndo" @click="doUndo">
+                <n-button :disabled="!canUndo || isPreviewMode" @click="doUndo">
                   <template #icon><Undo2 :size="13" /></template>
                 </n-button>
               </template>
@@ -385,7 +387,7 @@
             </n-tooltip>
             <n-tooltip trigger="hover">
               <template #trigger>
-                <n-button :disabled="!canRedo" @click="doRedo">
+                <n-button :disabled="!canRedo || isPreviewMode" @click="doRedo">
                   <template #icon><Redo2 :size="13" /></template>
                 </n-button>
               </template>
@@ -417,14 +419,28 @@
           </n-button-group>
         </div>
 
-        <div class="canvas-view-bar" @mousedown.stop @click.stop>
-          <button type="button" class="canvas-view-chip" :class="{ active: !activeCanvasLayout }" :disabled="!!switchingLayoutId || savingLayout" @click="switchToRealtimeView()">全部 / 实时</button>
-          <button v-for="lay in store.canvasLayouts" :key="lay.id" type="button" class="canvas-view-chip" :class="{ active: lay.id === store.activeCanvasLayoutId }" :disabled="!!switchingLayoutId" @click="switchToCanvasLayout(lay)">
-            {{ lay.name }} <span>{{ lay.visible_device_count ?? lay.device_count }}</span>
-          </button>
-          <span v-if="canvasViewDirty" class="canvas-view-dirty">未保存更改</span>
-          <n-button size="tiny" @click="openSaveLayoutModal">保存为视图</n-button>
-          <n-button v-if="activeCanvasLayout" size="tiny" :loading="savingLayout" @click="overwriteCanvasLayout(activeCanvasLayout)">更新当前视图</n-button>
+        <div class="canvas-view-bar-row">
+          <div class="canvas-view-bar" @mousedown.stop @click.stop>
+            <button type="button" class="canvas-view-chip" :class="{ active: !activeCanvasLayout }" :disabled="!!switchingLayoutId || savingLayout" @click="switchToRealtimeView()">全部 / 实时</button>
+            <button v-for="lay in displayedCanvasLayouts" :key="lay.id" type="button" class="canvas-view-chip" :class="{ active: lay.id === store.activeCanvasLayoutId }" :disabled="!!switchingLayoutId" @click="switchToCanvasLayout(lay)">
+              {{ lay.name }} <span>{{ lay.visible_device_count ?? lay.device_count }}</span>
+            </button>
+            <span v-if="canvasViewDirty" class="canvas-view-dirty">未保存更改</span>
+            <n-button size="tiny" @click="openSaveLayoutModal">保存为视图</n-button>
+            <n-button v-if="activeCanvasLayout" size="tiny" :loading="savingLayout" @click="overwriteCanvasLayout(activeCanvasLayout)">更新当前视图</n-button>
+            <button
+              v-if="hasOverflowCanvasLayouts"
+              type="button"
+              class="canvas-view-toggle-btn"
+              :aria-expanded="viewBarExpanded"
+              :title="viewBarExpanded ? '收起视图标签（仅显示前 3 个）' : `展开全部 ${store.canvasLayouts.length} 个已保存视图`"
+              @click="toggleViewBarExpanded"
+            >
+              <ChevronUp v-if="viewBarExpanded" :size="12" />
+              <ChevronDown v-else :size="12" />
+              <span>{{ viewBarExpanded ? '收起' : `展开 +${store.canvasLayouts.length - VIEW_BAR_COLLAPSED_COUNT}` }}</span>
+            </button>
+          </div>
         </div>
       </div>
 
@@ -434,6 +450,21 @@
           <n-tooltip placement="right" trigger="hover">
             <template #trigger>
               <button
+                data-tool-mode="preview"
+                class="tool-btn"
+                :class="{ active: interactionMode === 'preview' }"
+                @click="setInteractionMode('preview')"
+              >
+                <Eye :size="16" />
+                <span>预览</span>
+              </button>
+            </template>
+            预览模式：禁止拖拽与修改画布，保留悬停高亮、平移缩放及点击查看/右侧面板编辑
+          </n-tooltip>
+          <n-tooltip placement="right" trigger="hover">
+            <template #trigger>
+              <button
+                data-tool-mode="select"
                 class="tool-btn"
                 :class="{ active: interactionMode === 'select', 'temp-hand': interactionMode === 'select' && spacePanActive }"
                 @click="setInteractionMode('select')"
@@ -448,6 +479,7 @@
           <n-tooltip placement="right" trigger="hover">
             <template #trigger>
               <button
+                data-tool-mode="box_select"
                 class="tool-btn"
                 :class="{ active: interactionMode === 'box_select', 'temp-hand': interactionMode === 'box_select' && spacePanActive }"
                 @click="setInteractionMode(interactionMode === 'box_select' ? 'select' : 'box_select')"
@@ -462,6 +494,7 @@
           <n-tooltip placement="right" trigger="hover">
             <template #trigger>
               <button
+                data-tool-mode="connect"
                 class="tool-btn"
                 :class="{ active: interactionMode === 'connect' }"
                 @click="setInteractionMode(interactionMode === 'connect' ? 'select' : 'connect')"
@@ -475,21 +508,21 @@
           <div class="strip-sep"></div>
           <n-tooltip placement="right" trigger="hover">
             <template #trigger>
-              <button class="tool-btn" @click="openNewAnnotationModal('text')">
+              <button class="tool-btn" :disabled="isPreviewMode" @click="openNewAnnotationModal('text')">
                 <StickyNote :size="16" />
                 <span>标注</span>
               </button>
             </template>
-            添加文字标注或说明框（不计入 BOM）
+            {{ isPreviewMode ? '预览模式下不可添加标注' : '添加文字标注或说明框（不计入 BOM）' }}
           </n-tooltip>
           <n-tooltip placement="right" trigger="hover">
             <template #trigger>
-              <button class="tool-btn" @click="openNewAnnotationModal('cloud')">
+              <button class="tool-btn" :disabled="isPreviewMode" @click="openNewAnnotationModal('cloud')">
                 <Cloud :size="16" />
                 <span>外部</span>
               </button>
             </template>
-            添加云端 / 互联网 / 客户现网外部示意节点
+            {{ isPreviewMode ? '预览模式下不可添加外部节点' : '添加云端 / 互联网 / 客户现网外部示意节点' }}
           </n-tooltip>
         </div>
 
@@ -518,7 +551,7 @@
     </div>
 
     <!-- Multi-Select Floating Action Bar (D2 + #6 Node Color) -->
-    <div v-if="store.selectedDeviceIds.length >= 2" class="multi-select-bar" @mousedown.stop @click.stop>
+    <div v-if="store.selectedDeviceIds.length >= 2 && !isPreviewMode" class="multi-select-bar" @mousedown.stop @click.stop>
       <span class="ms-count">已选中 <strong>{{ store.selectedDeviceIds.length }}</strong> 台设备</span>
       <n-button size="tiny" @click="openBatchTagModal('append')">追加标签</n-button>
       <n-button size="tiny" @click="openBatchTagModal('remove')">移除标签</n-button>
@@ -588,11 +621,13 @@
       <span class="minimap-badge">小地图</span>
     </div>
 
-    <!-- Box-Select & Temporary Space-Pan Mode Status Hint -->
-    <div v-if="interactionMode === 'box_select' || (interactionMode === 'select' && spacePanActive)" class="box-select-hint" :class="{ panning: spacePanActive }">
-      <Hand v-if="spacePanActive" :size="13" />
+    <!-- Preview / Box-Select & Temporary Space-Pan Mode Status Hint -->
+    <div v-if="interactionMode === 'preview' || interactionMode === 'box_select' || (interactionMode === 'select' && spacePanActive)" class="box-select-hint" :class="{ panning: spacePanActive }">
+      <Eye v-if="interactionMode === 'preview'" :size="13" />
+      <Hand v-else-if="spacePanActive" :size="13" />
       <BoxSelect v-else :size="13" />
-      <span v-if="spacePanActive">
+      <span v-if="interactionMode === 'preview'">预览模式：可平移、缩放、悬停高亮与点击查看设备，已禁止拖拽修改画布</span>
+      <span v-else-if="spacePanActive">
         临时抓手模式：拖动画布调整视图，松开 <kbd>Space</kbd> 恢复{{ interactionMode === 'box_select' ? '框选' : '选择' }}
       </span>
       <span v-else>框选模式：拖动画框多选，按住 <kbd>Space</kbd> 临时抓手拖动画布</span>
@@ -694,28 +729,35 @@
     >
       <template v-if="ctxMenu.kind === 'device' && ctxDevice">
         <div class="ctx-header">{{ ctxDevice.hostname }}</div>
-        <button class="ctx-item" @click="ctxAction('connect')">发起连线</button>
-        <button class="ctx-item" @click="ctxAction('port_panel')">端口面板视图</button>
-        <button class="ctx-item" @click="ctxAction('edit')">编辑设备属性</button>
-        <button v-if="ctxDevice.form_factor === 'chassis'" class="ctx-item" @click="ctxAction('chassis')">配置槽位板卡</button>
-        <button class="ctx-item" @click="ctxAction('change_template')">更换设备型号</button>
-        <button class="ctx-item" @click="ctxAction('clone')">复制设备 (Ctrl+D)</button>
-        <div class="ctx-sub-label">节点底色：</div>
-        <div class="ctx-color-strip">
-          <button
-            v-for="p in NODE_COLOR_PRESETS.slice(0, 7)"
-            :key="p.label"
-            class="ctx-color-dot"
-            :style="{ background: p.preview }"
-            :title="p.label"
-            @click="ctxSetColor(p.value)"
-          />
-        </div>
-        <div class="ctx-sep"></div>
-        <button class="ctx-item" @click="selectCanvasConnected(ctxDevice.id)">选中当前可见连通域</button>
-        <button class="ctx-item" @click="hideCanvasDevices([ctxDevice.id])">在当前视图隐藏</button>
-        <button class="ctx-item" @click="ctxAction('remove_canvas')">从画布移除（保留台账）</button>
-        <button class="ctx-item danger" @click="ctxAction('delete_device')">删除设备（移入回收站）</button>
+        <template v-if="isPreviewMode">
+          <button class="ctx-item" @click="ctxAction('edit')">查看设备属性</button>
+          <button class="ctx-item" @click="ctxAction('port_panel')">端口面板视图</button>
+          <button v-if="ctxDevice.form_factor === 'chassis'" class="ctx-item" @click="ctxAction('chassis')">配置槽位板卡</button>
+        </template>
+        <template v-else>
+          <button class="ctx-item" @click="ctxAction('connect')">发起连线</button>
+          <button class="ctx-item" @click="ctxAction('port_panel')">端口面板视图</button>
+          <button class="ctx-item" @click="ctxAction('edit')">编辑设备属性</button>
+          <button v-if="ctxDevice.form_factor === 'chassis'" class="ctx-item" @click="ctxAction('chassis')">配置槽位板卡</button>
+          <button class="ctx-item" @click="ctxAction('change_template')">更换设备型号</button>
+          <button class="ctx-item" @click="ctxAction('clone')">复制设备 (Ctrl+D)</button>
+          <div class="ctx-sub-label">节点底色：</div>
+          <div class="ctx-color-strip">
+            <button
+              v-for="p in NODE_COLOR_PRESETS.slice(0, 7)"
+              :key="p.label"
+              class="ctx-color-dot"
+              :style="{ background: p.preview }"
+              :title="p.label"
+              @click="ctxSetColor(p.value)"
+            />
+          </div>
+          <div class="ctx-sep"></div>
+          <button class="ctx-item" @click="selectCanvasConnected(ctxDevice.id)">选中当前可见连通域</button>
+          <button class="ctx-item" @click="hideCanvasDevices([ctxDevice.id])">在当前视图隐藏</button>
+          <button class="ctx-item" @click="ctxAction('remove_canvas')">从画布移除（保留台账）</button>
+          <button class="ctx-item danger" @click="ctxAction('delete_device')">删除设备（移入回收站）</button>
+        </template>
       </template>
 
       <template v-else-if="ctxMenu.kind === 'frame'">
@@ -732,10 +774,12 @@
       </template>
 
       <template v-else>
-        <button class="ctx-item" @click="ctxAddAnnotationAt('text')">在此添加文字标注</button>
-        <button class="ctx-item" @click="ctxAddAnnotationAt('box')">在此添加区域说明框</button>
-        <button class="ctx-item" @click="ctxAddAnnotationAt('cloud')">在此添加外部云/现网节点</button>
-        <div class="ctx-sep"></div>
+        <template v-if="!isPreviewMode">
+          <button class="ctx-item" @click="ctxAddAnnotationAt('text')">在此添加文字标注</button>
+          <button class="ctx-item" @click="ctxAddAnnotationAt('box')">在此添加区域说明框</button>
+          <button class="ctx-item" @click="ctxAddAnnotationAt('cloud')">在此添加外部云/现网节点</button>
+          <div class="ctx-sep"></div>
+        </template>
         <button class="ctx-item" @click="fitView(); closeContextMenu()">自适应全图视角</button>
       </template>
     </div>
@@ -796,7 +840,7 @@
       <div class="bundle-bar">
         <span>共包含 <strong>{{ activeBundleLinks.length }}</strong> 条物理端口连线</span>
         <n-button
-          v-if="activeBundlePair"
+          v-if="activeBundlePair && !isPreviewMode"
           type="primary"
           size="small"
           @click="addMoreLinksBetweenPair"
@@ -899,6 +943,8 @@ import {
   Trash2,
   Monitor,
   ChevronDown,
+  ChevronUp,
+  Eye,
   Bookmark,
   Save,
   Pencil,
@@ -976,47 +1022,52 @@ const message = useMessage()
 const dialog = useDialog()
 const notification = useNotification()
 
-const bundleColumns: DataTableColumns<ProjectLink> = [
-  {
-    title: '源设备 : 源端口',
-    key: 'src',
-    minWidth: 180,
-    render: (row) => h('span', [h('strong', row.src_hostname), ' : ', h('code', row.src_port_name)])
-  },
-  {
-    title: '目的设备 : 目的端口',
-    key: 'dst',
-    minWidth: 180,
-    render: (row) => h('span', [h('strong', row.dst_hostname), ' : ', h('code', row.dst_port_name)])
-  },
-  {
-    title: '用途',
-    key: 'link_usage',
-    width: 100,
-    align: 'center',
-    render: (row) => h(NTag, { size: 'small', bordered: false }, { default: () => row.link_usage })
-  },
-  { title: '逻辑组', key: 'link_group', width: 110, ellipsis: { tooltip: true } },
-  { title: '线缆类型', key: 'fiber_type', minWidth: 150, ellipsis: { tooltip: true } },
-  {
-    title: '长度(m)',
-    key: 'cable_length',
-    width: 85,
-    align: 'center',
-    render: (row) => (row.cable_length !== null ? `${row.cable_length}m` : '未填')
-  },
-  {
-    title: '操作',
-    key: 'actions',
-    width: 115,
-    align: 'center',
-    render: (row) =>
-      h('div', { style: 'display: flex; gap: 10px; justify-content: center;' }, [
-        h(NButton, { text: true, type: 'primary', size: 'small', onClick: () => editSingleFromBundle(row) }, { default: () => '编辑' }),
-        h(NButton, { text: true, type: 'error', size: 'small', onClick: () => deleteSingleFromBundle(row) }, { default: () => '删除' })
-      ])
+const bundleColumns = computed<DataTableColumns<ProjectLink>>(() => {
+  const cols: DataTableColumns<ProjectLink> = [
+    {
+      title: '源设备 : 源端口',
+      key: 'src',
+      minWidth: 180,
+      render: (row) => h('span', [h('strong', row.src_hostname), ' : ', h('code', row.src_port_name)])
+    },
+    {
+      title: '目的设备 : 目的端口',
+      key: 'dst',
+      minWidth: 180,
+      render: (row) => h('span', [h('strong', row.dst_hostname), ' : ', h('code', row.dst_port_name)])
+    },
+    {
+      title: '用途',
+      key: 'link_usage',
+      width: 100,
+      align: 'center',
+      render: (row) => h(NTag, { size: 'small', bordered: false }, { default: () => row.link_usage })
+    },
+    { title: '逻辑组', key: 'link_group', width: 110, ellipsis: { tooltip: true } },
+    { title: '线缆类型', key: 'fiber_type', minWidth: 150, ellipsis: { tooltip: true } },
+    {
+      title: '长度(m)',
+      key: 'cable_length',
+      width: 85,
+      align: 'center',
+      render: (row) => (row.cable_length !== null ? `${row.cable_length}m` : '未填')
+    }
+  ]
+  if (!isPreviewMode.value) {
+    cols.push({
+      title: '操作',
+      key: 'actions',
+      width: 115,
+      align: 'center',
+      render: (row) =>
+        h('div', { style: 'display: flex; gap: 10px; justify-content: center;' }, [
+          h(NButton, { text: true, type: 'primary', size: 'small', onClick: () => editSingleFromBundle(row) }, { default: () => '编辑' }),
+          h(NButton, { text: true, type: 'error', size: 'small', onClick: () => deleteSingleFromBundle(row) }, { default: () => '删除' })
+        ])
+    })
   }
-]
+  return cols
+})
 
 const props = withDefaults(
   defineProps<{
@@ -1078,6 +1129,25 @@ function serializeCanvasPrefsPayload(): Record<string, any> {
     collapsedFrameKeys: [...prefs.collapsedFrameKeys],
     aggregateLinksMode: store.aggregateLinksMode
   }
+}
+
+function serializeCanvasViewPrefsPayload(): Record<string, any> {
+  return {
+    frameGroupMode: prefs.frameGroupMode,
+    filter: normalizeCanvasFilterState(prefs.filter),
+    collapsedFrameKeys: [...prefs.collapsedFrameKeys]
+  }
+}
+
+function mergeCanvasViewPrefsWithGlobal(raw: Record<string, any> | null | undefined): Record<string, any> {
+  const merged = serializeCanvasPrefsPayload()
+  const source = raw && typeof raw === 'object' ? raw : {}
+  merged.filter = normalizeCanvasFilterState(source.filter)
+  merged.collapsedFrameKeys = normalizeCollapsedFrameKeys(source.collapsedFrameKeys)
+  if (['room', 'region', 'region_room', 'room_only', 'tier'].includes(source.frameGroupMode)) {
+    merged.frameGroupMode = source.frameGroupMode
+  }
+  return merged
 }
 
 type NormalizedCanvasPrefs = CanvasPreferences & { aggregateLinksMode: boolean }
@@ -1228,7 +1298,8 @@ watch(
 const themeColors = computed(() => resolveCanvasTheme(prefs.canvasTheme, prefs.customBgColor))
 const themeOptions = computed(() => Object.values(CANVAS_THEMES))
 
-const interactionMode = ref<'select' | 'box_select' | 'connect'>('select')
+const interactionMode = ref<'preview' | 'select' | 'box_select' | 'connect'>('select')
+const isPreviewMode = computed(() => interactionMode.value === 'preview')
 const spacePanActive = ref(false)
 const hoveredConnectDeviceId = ref<string | null>(null)
 const hoveredDeviceId = ref<string | null>(null)
@@ -1631,6 +1702,7 @@ function toggleUsageFilter(key: string) {
 }
 
 function handleLayoutCommand(key: string) {
+  if (isPreviewMode.value) return
   if (key === 'transfer') openLayoutTransfer()
   else if (key === 'region') void autoLayoutByRegion()
   else if (key === 'region_room') void autoLayoutByRegionThenRoom()
@@ -1664,7 +1736,9 @@ function focusDevice(deviceId: string) {
   const cell = graph.getCellById(deviceId)
   if (cell && cell.isNode()) {
     graph.cleanSelection?.()
-    graph.select?.(cell)
+    if (interactionMode.value !== 'preview') {
+      graph.select?.(cell)
+    }
     graph.centerCell(cell)
     refreshNodeHighlights()
   }
@@ -1975,12 +2049,37 @@ const transferTargetIds = computed(() => {
 const canvasContextKey = computed(() => JSON.stringify([store.currentProject?.id, store.projectEpoch, store.activeCanvasLayoutId, prefs.filter, prefs.nodeStyle, prefs.labelFields, props.active, store.loadingProject]))
 let transferOpenContext = ''
 function openLayoutTransfer() {
+  if (isPreviewMode.value) return
   finishSpacingPreview(false)
   if (!props.active || store.loadingProject || !graph || canvasProjectId !== store.currentProject?.id) return
   commitDirtyMovedNodes(true)
   layoutPopoverVisible.value = false
   transferOpenContext = canvasContextKey.value
   layoutTransferVisible.value = true
+}
+const VIEW_BAR_COLLAPSED_COUNT = 3
+const VIEW_BAR_EXPANDED_KEY = 'lingtopo.topology.view-bar-expanded'
+function readViewBarExpanded(): boolean {
+  try {
+    return localStorage.getItem(VIEW_BAR_EXPANDED_KEY) !== 'false'
+  } catch {
+    return true
+  }
+}
+const viewBarExpanded = ref(readViewBarExpanded())
+const hasOverflowCanvasLayouts = computed(() => store.canvasLayouts.length > VIEW_BAR_COLLAPSED_COUNT)
+const displayedCanvasLayouts = computed(() =>
+  viewBarExpanded.value || !hasOverflowCanvasLayouts.value
+    ? store.canvasLayouts
+    : store.canvasLayouts.slice(0, VIEW_BAR_COLLAPSED_COUNT)
+)
+function toggleViewBarExpanded() {
+  viewBarExpanded.value = !viewBarExpanded.value
+  try {
+    localStorage.setItem(VIEW_BAR_EXPANDED_KEY, String(viewBarExpanded.value))
+  } catch {
+    // ignore storage quota errors
+  }
 }
 const layoutPopoverVisible = ref(false)
 const layoutModalVisible = ref(false)
@@ -1999,11 +2098,11 @@ const activeCanvasLayout = computed(
 const layoutBaseline = ref('')
 const layoutBaselineId = ref('')
 function canvasViewFingerprint(): string {
-  // Navigation is persisted separately and does not change the saved layout.
+  // Global canvas style/display settings and viewport are excluded from saved views.
   return JSON.stringify({
     devices: store.devices.map((device) => [device.id, device.on_canvas, device.canvas_x, device.canvas_y, device.canvas_color]).sort((a, b) => String(a[0]).localeCompare(String(b[0]))),
     annotations: store.annotations.map(({ created_at, updated_at, ...annotation }) => annotation),
-    prefs: serializeCanvasPrefsPayload()
+    prefs: serializeCanvasViewPrefsPayload()
   })
 }
 const canvasViewDirty = computed(() => Boolean(activeCanvasLayout.value && layoutBaselineId.value === activeCanvasLayout.value.id && layoutBaseline.value && canvasViewFingerprint() !== layoutBaseline.value))
@@ -2129,7 +2228,7 @@ async function submitLayoutModal() {
       operation.reserve()
       const snapshot = canvasViewFingerprint()
       const saved = await api.saveCanvasLayout(pid, {
-        name, description, viewport: getCurrentViewportSnapshot(), prefs: serializeCanvasPrefsPayload()
+        name, description, prefs: serializeCanvasViewPrefsPayload()
       })
       if (!operation.current()) return
       store.canvasLayouts = [saved, ...store.canvasLayouts.filter((x) => x.id !== saved.id)]
@@ -2156,7 +2255,7 @@ async function overwriteCanvasLayout(lay: CanvasLayoutSummary): Promise<boolean>
     operation.reserve()
     const snapshot = canvasViewFingerprint()
     const updated = await api.updateCanvasLayout(pid, lay.id, {
-      update_snapshot: true, viewport: getCurrentViewportSnapshot(), prefs: serializeCanvasPrefsPayload()
+      update_snapshot: true, prefs: serializeCanvasViewPrefsPayload()
     })
     if (!operation.current()) return false
     store.canvasLayouts = [updated, ...store.canvasLayouts.filter((x) => x.id !== updated.id)]
@@ -2194,9 +2293,9 @@ async function switchToCanvasLayout(lay: CanvasLayoutSummary, confirmed = false)
     try {
       store.devices = mergeQueuedDevices(pid, devs || [])
       store.annotations = mergeQueuedAnnotations(pid, canvasState.annotations || [])
-      store.savedViewport = res.viewport !== undefined ? res.viewport : canvasState.viewport ?? null
-      store.savedCanvasPrefs = res.prefs !== undefined ? res.prefs : canvasState.prefs ?? null
-      applySavedCanvasPrefs(pid, store.savedCanvasPrefs)
+      const mergedPrefs = mergeCanvasViewPrefsWithGlobal(res.prefs !== undefined ? res.prefs : canvasState.prefs)
+      store.savedCanvasPrefs = mergedPrefs
+      applySavedCanvasPrefs(pid, mergedPrefs)
       store.canvasLayouts = canvasState.layouts || []
       store.activeCanvasLayoutId = lay.id
       store.selectedDeviceId = null
@@ -2209,18 +2308,7 @@ async function switchToCanvasLayout(lay: CanvasLayoutSummary, confirmed = false)
     restoredProjectId = pid
     syncGraphFromStore({ immediate: true })
     if (graph) {
-      const vp = store.savedViewport
-      if (vp && vp.zoom >= 0.1) {
-        isSyncingGraph = true
-        try {
-          graph.zoomTo(vp.zoom)
-          graph.translate(vp.tx, vp.ty)
-        } finally {
-          isSyncingGraph = false
-        }
-      } else {
-        fitView()
-      }
+      fitView()
       notifyViewportObservers(true)
     }
     setCanvasViewBaseline()
@@ -2277,6 +2365,7 @@ const annModalY = ref(120)
 const editingAnnotation = ref<CanvasAnnotation | null>(null)
 
 function openNewAnnotationModal(kind: CanvasAnnotationKind, x?: number, y?: number) {
+  if (isPreviewMode.value) return
   if (!store.captureProjectContext() || store.currentProject?.id !== canvasProjectId) return
   editingAnnotation.value = null
   annModalKind.value = kind
@@ -2344,6 +2433,7 @@ async function ctxAction(
   const dev = ctxDevice.value
   closeContextMenu()
   if (!dev || !store.currentProject) return
+  if (isPreviewMode.value && act !== 'edit' && act !== 'port_panel' && act !== 'chassis') return
   if (act === 'connect') {
     setInteractionMode('connect')
     void openPortPickerForNode(dev.id, 'src')
@@ -2365,6 +2455,7 @@ async function ctxAction(
 }
 
 async function ctxSetColor(color: string) {
+  if (isPreviewMode.value) return
   const dev = ctxDevice.value
   closeContextMenu()
   if (!dev || !store.currentProject) return
@@ -2373,12 +2464,14 @@ async function ctxSetColor(color: string) {
 }
 
 function openEditAnnotationModal(ann: CanvasAnnotation) {
+  if (isPreviewMode.value) return
   if (!store.captureProjectContext() || store.currentProject?.id !== canvasProjectId) return
   editingAnnotation.value = { ...ann }
   annModalVisible.value = true
 }
 
 function ctxEditAnnotation() {
+  if (isPreviewMode.value) return
   const ann = ctxAnnotation.value
   closeContextMenu()
   if (!ann) return
@@ -2386,6 +2479,7 @@ function ctxEditAnnotation() {
 }
 
 async function ctxDeleteAnnotation() {
+  if (isPreviewMode.value) return
   const ann = ctxAnnotation.value
   closeContextMenu()
   if (!ann || !store.currentProject) return
@@ -2395,6 +2489,7 @@ async function ctxDeleteAnnotation() {
 }
 
 function ctxAddAnnotationAt(kind: CanvasAnnotationKind) {
+  if (isPreviewMode.value) return
   const { localX, localY } = ctxMenu
   closeContextMenu()
   openNewAnnotationModal(kind, localX, localY)
@@ -2609,6 +2704,7 @@ watch(batchTagModalVisible, (visible) => {
   }
 }, { flush: 'sync' })
 function hideCanvasDevices(ids: readonly string[]) {
+  if (isPreviewMode.value) return
   if (canvasProjectId !== store.currentProject?.id) return
   commitDirtyMovedNodes(true)
   const hidden = new Set(prefs.filter.pinnedHiddenIds)
@@ -2730,18 +2826,33 @@ function syncFrameInteractivity() {
 
 function applyGraphInteractionState() {
   if (!graph) return
-  if (spacePanActive.value && (interactionMode.value === 'select' || interactionMode.value === 'box_select')) {
+  if (interactionMode.value === 'preview') {
     graph.disableRubberband?.()
+    graph.disableSelectionMovable?.()
+    graph.disableSelection?.()
+    graph.cleanSelection?.()
+    graph.enablePanning()
+    setAllPortMagnetsOpacity(0)
+  } else if (spacePanActive.value && (interactionMode.value === 'select' || interactionMode.value === 'box_select')) {
+    graph.disableRubberband?.()
+    graph.disableSelectionMovable?.()
     graph.disableSelection?.()
     graph.enablePanning()
     setAllPortMagnetsOpacity(0)
   } else if (interactionMode.value === 'box_select') {
     graph.disablePanning()
     graph.enableSelection?.()
+    graph.enableSelectionMovable?.()
     graph.enableRubberband?.()
+  } else if (interactionMode.value === 'connect') {
+    graph.disableRubberband?.()
+    graph.disableSelectionMovable?.()
+    graph.enableSelection?.()
+    graph.enablePanning()
   } else {
     graph.disableRubberband?.()
     graph.enableSelection?.()
+    graph.enableSelectionMovable?.()
     graph.enablePanning()
   }
   syncFrameInteractivity()
@@ -2758,11 +2869,13 @@ function setSpacePanActive(active: boolean) {
   applyGraphInteractionState()
 }
 
-function setInteractionMode(mode: 'select' | 'box_select' | 'connect') {
+function setInteractionMode(mode: 'preview' | 'select' | 'box_select' | 'connect') {
   if (activeFrameDrag) {
     if (activeFrameDrag.moved) finalizeFrameDrag()
     else activeFrameDrag = null
   }
+  finishSpacingPreview(false)
+  closeContextMenu()
   interactionMode.value = mode
   spacePanActive.value = false
   hoveredConnectDeviceId.value = null
@@ -2771,6 +2884,13 @@ function setInteractionMode(mode: 'select' | 'box_select' | 'connect') {
   } else {
     closePortPicker()
     setAllPortMagnetsOpacity(0)
+  }
+  if (mode === 'preview') {
+    arrangePopoverVisible.value = false
+    setAllPortMagnetsOpacity(0)
+    if (store.selectedDeviceIds.length > 1) {
+      store.selectedDeviceIds = store.selectedDeviceId ? [store.selectedDeviceId] : []
+    }
   }
   applyGraphInteractionState()
   refreshNodeHighlights()
@@ -2878,7 +2998,8 @@ function refreshNodeHighlights(force = false, onlyEdgeIds?: Iterable<string>) {
         const isHoveredConnect = hoveredId === dev.id
         const isActiveConnect = activeDevId === dev.id
         const isSelected = selectedSet.has(dev.id)
-        const dimmed = neighborSet !== null && !neighborSet.has(dev.id) && !isHoveredConnect
+        const isPreviewHovered = interactionMode.value === 'preview' && hoveredDeviceId.value === dev.id && !isSelected
+        const dimmed = neighborSet !== null && !neighborSet.has(dev.id) && !isHoveredConnect && !isPreviewHovered
 
         let modeKey = 'normal'
         if (isHoveredConnect) {
@@ -2889,6 +3010,8 @@ function refreshNodeHighlights(force = false, onlyEdgeIds?: Iterable<string>) {
           modeKey = 'active-connect'
         } else if (isSelected) {
           modeKey = 'selected'
+        } else if (isPreviewHovered) {
+          modeKey = 'preview-hover'
         }
         const sig = `${modeKey}|${dimmed ? 1 : 0}|${theme.border}|${defaultStrokeWidth}`
         if (!force && lastNodeHighlightSig.get(dev.id) === sig) {
@@ -2936,6 +3059,12 @@ function refreshNodeHighlights(force = false, onlyEdgeIds?: Iterable<string>) {
             card: { stroke: '#f59e0b', strokeWidth: 3.2, filter: 'none' },
             connectHalo: { opacity: 0 },
             '.': { opacity: dimmed ? 0.22 : 1 }
+          }
+        } else if (isPreviewHovered) {
+          patch = {
+            card: { stroke: '#3b82f6', strokeWidth: 2.8, filter: 'drop-shadow(0 0 8px rgba(59, 130, 246, 0.42))' },
+            connectHalo: { opacity: 0 },
+            '.': { opacity: 1 }
           }
         } else {
           patch = {
@@ -3159,6 +3288,7 @@ function updateUndoRedoFlags() {
 }
 
 function performCanvasHistory(direction: "undo" | "redo", recovering = false) {
+  if (isPreviewMode.value && !recovering) return
   if (viewHistoryBusy && !recovering) {
     queuedViewHistory.push({ direction, context: viewHistoryContextKey(), generation: viewHistoryGeneration })
     return
@@ -3258,7 +3388,7 @@ function onGlobalKeyDown(ev: KeyboardEvent) {
       cancelConnectFlow(false)
       return
     }
-    if (interactionMode.value !== 'select') {
+    if (interactionMode.value === 'box_select' || interactionMode.value === 'connect') {
       setInteractionMode('select')
       return
     }
@@ -3270,7 +3400,7 @@ function onGlobalKeyDown(ev: KeyboardEvent) {
 
   const ctrlOrMeta = ev.ctrlKey || ev.metaKey
   if (['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown'].includes(ev.key) &&
-      !ctrlOrMeta && !ev.altKey && !spacePanActive.value && interactionMode.value !== 'connect' &&
+      !ctrlOrMeta && !ev.altKey && !spacePanActive.value && interactionMode.value !== 'connect' && interactionMode.value !== 'preview' &&
       !annModalVisible.value && !bundleDialogVisible.value && !layoutModalVisible.value &&
       !batchTagModalVisible.value && !tagManagerVisible.value &&
       !target?.closest('[role="slider"], [role="combobox"], [role="listbox"], [role="menu"], [role="dialog"], .n-popover, .n-base-select-menu') &&
@@ -3287,12 +3417,14 @@ function onGlobalKeyDown(ev: KeyboardEvent) {
     return
   }
   if (ctrlOrMeta && ev.key.toLowerCase() === 'z') {
+    if (isPreviewMode.value) return
     ev.preventDefault()
     if (ev.shiftKey) doRedo()
     else doUndo()
     return
   }
   if (ctrlOrMeta && ev.key.toLowerCase() === 'y') {
+    if (isPreviewMode.value) return
     ev.preventDefault()
     doRedo()
     return
@@ -3303,6 +3435,7 @@ function onGlobalKeyDown(ev: KeyboardEvent) {
     return
   }
   if (ctrlOrMeta && ev.key.toLowerCase() === 'a') {
+    if (isPreviewMode.value) return
     ev.preventDefault()
     if (!graph) return
     const devNodes = graph.getNodes().filter((n) => Boolean(n.getData()?.deviceId))
@@ -3310,6 +3443,7 @@ function onGlobalKeyDown(ev: KeyboardEvent) {
     return
   }
   if (ctrlOrMeta && ev.key.toLowerCase() === 'd') {
+    if (isPreviewMode.value) return
     if (store.selectedDeviceIds.length > 0) {
       ev.preventDefault()
       void cloneSelectedDevices()
@@ -3317,6 +3451,7 @@ function onGlobalKeyDown(ev: KeyboardEvent) {
     return
   }
   if (ev.key === 'Delete' && store.selectedDeviceIds.length > 0 && !annModalVisible.value && !bundleDialogVisible.value) {
+    if (isPreviewMode.value) return
     ev.preventDefault()
     if (ev.shiftKey) {
       const devs = store.selectedDeviceIds
@@ -3487,14 +3622,15 @@ function initGraph() {
     },
     interacting: {
       nodeMovable: (cellView?: any) => {
-        if (interactionMode.value === 'connect' || spacePanActive.value) return false
+        if (interactionMode.value === 'preview' || interactionMode.value === 'connect' || spacePanActive.value) return false
         const data = cellView?.cell?.getData?.()
         if (data?.isVisualNode || data?.isTransferGhost || cellView?.cell?.id === VIEW_HISTORY_ID) return false
         if (data?.isRoomFrame) {
           return Boolean(data.isDraggableFrame) && interactionMode.value === 'select'
         }
         return true
-      }
+      },
+      magnetConnectable: () => interactionMode.value !== 'preview'
     },
     connecting: {
       allowBlank: false,
@@ -3503,6 +3639,7 @@ function initGraph() {
       allowPort: true,
       allowEdge: false,
       highlight: true,
+      validateMagnet: () => interactionMode.value !== 'preview',
       snap: { radius: 28 },
       createEdge() {
         return graph!.createEdge({
@@ -3565,6 +3702,7 @@ function initGraph() {
   })
 
   graph.on('selection:changed', ({ selected }) => {
+    if (interactionMode.value === 'preview') return
     const devIds = selected.map((c) => c.getData()?.deviceId).filter((id): id is string => Boolean(id))
     store.selectedDeviceIds = devIds
     if (devIds.length === 1 && !store.inspectorVisible) {
@@ -3580,6 +3718,10 @@ function initGraph() {
     const devId = node.getData()?.deviceId
     if (!devId) return
     hoveredDeviceId.value = devId
+    if (interactionMode.value === 'preview') {
+      refreshNodeHighlights()
+      return
+    }
     if (interactionMode.value === 'connect') {
       hoveredConnectDeviceId.value = devId
       refreshNodeHighlights()
@@ -3596,6 +3738,10 @@ function initGraph() {
     if (!devId) return
     const clearedDeviceHover = hoveredDeviceId.value === devId
     if (clearedDeviceHover) hoveredDeviceId.value = null
+    if (interactionMode.value === 'preview') {
+      if (clearedDeviceHover) refreshNodeHighlights()
+      return
+    }
     if (hoveredConnectDeviceId.value === devId) {
       hoveredConnectDeviceId.value = null
       refreshNodeHighlights()
@@ -3663,13 +3809,19 @@ function initGraph() {
 
   graph.on('node:toggle-collapse' as any, ({ node, e }: any) => {
     e?.stopPropagation()
+    if (isPreviewMode.value) return
     toggleFrameCollapse(node.getData()?.frameKey)
   })
   graph.on('node:dblclick', ({ node }) => {
     if (spacePanActive.value) return
     const data = node.getData()
-    if (data?.isCollapsedFrame) { toggleFrameCollapse(data.frameKey); return }
+    if (data?.isCollapsedFrame) {
+      if (isPreviewMode.value) return
+      toggleFrameCollapse(data.frameKey)
+      return
+    }
     if (data?.annotationId) {
+      if (isPreviewMode.value) return
       const ann = store.annotations.find((a) => a.id === data.annotationId)
       if (ann) {
         openEditAnnotationModal(ann)
@@ -3688,6 +3840,8 @@ function initGraph() {
     if (data?.deviceId) {
       store.selectedDeviceId = data.deviceId
       openContextMenuAt(e.clientX, e.clientY, 'device', data.deviceId)
+    } else if (isPreviewMode.value) {
+      return
     } else if (data?.annotationId) {
       openContextMenuAt(e.clientX, e.clientY, 'annotation', data.annotationId)
     } else if (data?.isDraggableFrame) {
@@ -3739,7 +3893,7 @@ function initGraph() {
   })
 
   graph.on('node:change:position', ({ node, previous }: any) => {
-    if (isSyncingGraph || suppressPosHandler) return
+    if (isSyncingGraph || suppressPosHandler || interactionMode.value === 'preview') return
     const data = node.getData()
     if (data?.isDraggableFrame && interactionMode.value === 'select' && !spacePanActive.value) {
       if (!activeFrameDrag || activeFrameDrag.frameId !== node.id) {
@@ -3803,7 +3957,7 @@ function initGraph() {
   })
 
   graph.on('node:moved', ({ node }) => {
-    if (isSyncingGraph) return
+    if (isSyncingGraph || interactionMode.value === 'preview') return
     const data = node.getData()
     if (data?.isDraggableFrame) {
       completeMoveAndRouteRelease()
@@ -3829,9 +3983,13 @@ function initGraph() {
 
   // Selection plugin drags (already-selected node or multi-selected group) emit box:mouseup
   // instead of node:moved, so commit all moved nodes on box:mouseup as well.
-  graph.on('box:mousedown', () => { finishSpacingPreview(false); beginSmartRouteDrag(store.selectedDeviceIds) })
+  graph.on('box:mousedown', () => {
+    if (interactionMode.value === 'preview') return
+    finishSpacingPreview(false)
+    beginSmartRouteDrag(store.selectedDeviceIds)
+  })
   graph.on('box:mouseup', () => {
-    if (!isSyncingGraph) completeMoveAndRouteRelease()
+    if (!isSyncingGraph && interactionMode.value !== 'preview') completeMoveAndRouteRelease()
   })
 
   graph.on('edge:connected', ({ edge }) => {
@@ -3840,6 +3998,7 @@ function initGraph() {
     setTimeout(() => {
       graph?.removeEdge(edge)
     }, 0)
+    if (interactionMode.value === 'preview') return
     const srcCell = srcNodeId ? graph?.getCellById(srcNodeId) : null
     const dstCell = dstNodeId ? graph?.getCellById(dstNodeId) : null
     if (srcCell?.getData()?.deviceId && dstCell?.getData()?.deviceId && srcNodeId !== dstNodeId) {
@@ -3854,6 +4013,7 @@ function initGraph() {
     closeContextMenu()
     const data = edge.getData()
     if (data?.isSchematic) {
+      if (isPreviewMode.value) return
       const ann = store.annotations.find((a) => a.id === data.annotationId)
       if (ann) {
         openEditAnnotationModal(ann)
@@ -3869,6 +4029,7 @@ function initGraph() {
   })
 
   graph.on('edge:dblclick', ({ edge }) => {
+    if (isPreviewMode.value) return
     const data = edge.getData()
     if (data?.isSchematic) return
     if (!data?.linkIds?.length || data.linkIds.length !== 1) return
@@ -4253,6 +4414,7 @@ async function flushPendingSaves(useKeepalive = false, explicitPid?: string) {
 }
 
 async function alignSelectedNodes(mode: 'left' | 'centerH' | 'right' | 'top' | 'centerV' | 'bottom') {
+  if (isPreviewMode.value) return
   const pid = canvasProjectId
   if (!graph || !pid || store.currentProject?.id !== pid) return
   const nodes = store.selectedDeviceIds
@@ -4405,6 +4567,7 @@ function warnIfSpacingExpanded(nodes: ArrangeNode[], positions: ArrangePosition[
   if (centers.some((c, i) => i > 0 && c - centers[i - 1] > requested + 0.01)) message.info('为避免设备或文字重叠，部分间距已自动撑开')
 }
 function applySelectedSpacing(axis: ArrangeAxis) {
+  if (isPreviewMode.value) return
   finishSpacingPreview(false)
   const nodes = collectArrangeNodes(store.selectedDeviceIds)
   if (nodes.length < 2) return
@@ -4413,6 +4576,7 @@ function applySelectedSpacing(axis: ArrangeAxis) {
   warnIfSpacingExpanded(nodes, positions, axis)
 }
 function applySelectedGrid() {
+  if (isPreviewMode.value) return
   finishSpacingPreview(false)
   const nodes = collectArrangeNodes(store.selectedDeviceIds)
   if (nodes.length >= 3) commitArrangePositions(arrangeNodesInGrid(nodes, prefs.arrangePrefs))
@@ -4428,16 +4592,19 @@ function sampleSelectedSpacing(axis: ArrangeAxis) {
   message.success('已吸取' + (axis === 'h' ? '水平' : '垂直') + '间距 ' + value.toFixed(1).replace(/\.0$/, '') + 'px')
 }
 function applyFrameSpacing(axis: ArrangeAxis, kind?: 'room' | 'region') {
+  if (isPreviewMode.value) return
   finishSpacingPreview(false)
   const frames = collectArrangeFrames(kind)
   if (frames.length >= 2) commitArrangePositions(arrangeGroupFrames(frames, collectArrangeNodes(), axis, prefs.arrangePrefs))
 }
 function applyRoomBaselines() {
+  if (isPreviewMode.value) return
   finishSpacingPreview(false)
   const nodes = collectArrangeNodes()
   commitArrangePositions(alignCrossRoomTierBaselines(nodes, prefs.arrangePrefs, collectArrangeFrames('room')))
 }
 function selectContextFrameMembers() {
+  if (isPreviewMode.value) return
   finishSpacingPreview(false)
   const ids: string[] = graph?.getCellById(ctxMenu.targetId)?.getData()?.memberDeviceIds || []
   const nodes = collectArrangeNodes(ids)
@@ -4446,6 +4613,7 @@ function selectContextFrameMembers() {
   closeContextMenu()
 }
 function arrangeContextFrameMembers() {
+  if (isPreviewMode.value) return
   finishSpacingPreview(false)
   const ids: string[] = graph?.getCellById(ctxMenu.targetId)?.getData()?.memberDeviceIds || []
   const nodes = collectArrangeNodes(ids)
@@ -4454,6 +4622,7 @@ function arrangeContextFrameMembers() {
 }
 
 function startSpacingPreview(axis: ArrangeAxis) {
+  if (isPreviewMode.value) return
   finishSpacingPreview(false)
   if (!graph || !props.active || store.loadingProject || store.currentProject?.id !== canvasProjectId) return
   commitDirtyMovedNodes(true)
@@ -4487,6 +4656,7 @@ function finishSpacingPreview(commit: boolean) {
 }
 
 async function applyBatchDeviceColor(color: string) {
+  if (isPreviewMode.value) return
   if (!store.currentProject || store.selectedDeviceIds.length === 0) return
   try {
     await api.batchUpdateDeviceColors(store.currentProject.id, store.selectedDeviceIds, color)
@@ -4498,6 +4668,7 @@ async function applyBatchDeviceColor(color: string) {
 }
 
 async function cloneSelectedDevices() {
+  if (isPreviewMode.value) return
   await cloneDeviceList(store.selectedDeviceIds.length > 0 ? store.selectedDeviceIds : store.selectedDeviceId ? [store.selectedDeviceId] : [])
 }
 
@@ -4727,6 +4898,7 @@ async function softDeleteDevicesToRecycleBin(devs: ProjectDevice[]) {
 }
 
 async function removeSelectedFromCanvas() {
+  if (isPreviewMode.value) return
   if (!store.currentProject || store.selectedDeviceIds.length === 0) return
   const devs = store.selectedDeviceIds
     .map((id) => store.devices.find((d) => d.id === id))
@@ -8098,6 +8270,10 @@ function onMiniMapMouseDown(ev: MouseEvent) {
 
 function onDropToCanvas(ev: DragEvent) {
   if (!graph || !ev.dataTransfer) return
+  if (isPreviewMode.value) {
+    message.info('当前为预览模式，切换至「选择」模式后可拖入设备')
+    return
+  }
   const pt = graph.clientToLocal({ x: ev.clientX, y: ev.clientY })
   const tplId = ev.dataTransfer.getData('application/lingtopo-template')
   const existingDevId = ev.dataTransfer.getData('application/lingtopo-device')
@@ -8510,7 +8686,7 @@ watch(
       closeContextMenu()
       setSpacePanActive(false)
       hoveredConnectDeviceId.value = null
-      if (interactionMode.value !== 'select' || portPicker.visible || pendingSrc.value) {
+      if (interactionMode.value === 'box_select' || interactionMode.value === 'connect' || portPicker.visible || pendingSrc.value) {
         cancelConnectFlow(true)
       }
       return
@@ -8723,14 +8899,22 @@ onBeforeUnmount(() => {
 </script>
 
 <style scoped>
-.canvas-view-bar {
+.canvas-view-bar-row {
   flex: 1 0 100%;
   min-width: 0;
-  max-width: 100%;
   display: flex;
+  align-items: flex-start;
+  pointer-events: none;
+}
+.canvas-view-bar {
+  flex: 0 1 auto;
+  width: fit-content;
+  min-width: 0;
+  max-width: 100%;
+  display: inline-flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 6px;
-  overflow-x: auto;
   padding: 5px 8px;
   border: 1px solid #e2e8f0;
   border-radius: 10px;
@@ -8739,16 +8923,34 @@ onBeforeUnmount(() => {
   pointer-events: auto;
 }
 .canvas-view-bar > * { flex-shrink: 0; }
-.canvas-view-chip { border: 1px solid transparent; border-radius: 6px; padding: 4px 9px; font: inherit; font-size: 12px; color: #475569; background: transparent; cursor: pointer; white-space: nowrap; }
+.canvas-view-chip { max-width: 100%; overflow: hidden; text-overflow: ellipsis; border: 1px solid transparent; border-radius: 6px; padding: 4px 9px; font: inherit; font-size: 12px; color: #475569; background: transparent; cursor: pointer; white-space: nowrap; }
 .canvas-view-chip span { margin-left: 4px; font-size: 11px; opacity: .7; }
 .canvas-view-chip:hover:not(:disabled) { color: #2563eb; background: #eff6ff; }
 .canvas-view-chip.active { color: #1d4ed8; background: #dbeafe; border-color: #93c5fd; }
 .canvas-view-chip:disabled { opacity: .55; cursor: wait; }
 .canvas-view-chip:focus-visible { outline: 2px solid #2563eb; outline-offset: 1px; }
+.canvas-view-toggle-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  border: 1px solid #cbd5e1;
+  border-radius: 6px;
+  padding: 3px 7px;
+  font: inherit;
+  font-size: 11px;
+  color: #475569;
+  background: #f8fafc;
+  cursor: pointer;
+  white-space: nowrap;
+}
+.canvas-view-toggle-btn:hover { color: #2563eb; border-color: #93c5fd; background: #eff6ff; }
+.canvas-view-toggle-btn:focus-visible { outline: 2px solid #2563eb; outline-offset: 1px; }
 .canvas-view-dirty { color: #b45309; font-size: 11px; white-space: nowrap; }
 .dark-stage .canvas-view-bar { color: #e2e8f0; background: rgba(15, 23, 42, .94); border-color: #334155; }
 .dark-stage .canvas-view-chip { color: #cbd5e1; }
 .dark-stage .canvas-view-chip:hover:not(:disabled), .dark-stage .canvas-view-chip.active { color: #bfdbfe; background: #1e3a5f; border-color: #3b82f6; }
+.dark-stage .canvas-view-toggle-btn { color: #cbd5e1; background: #1e293b; border-color: #475569; }
+.dark-stage .canvas-view-toggle-btn:hover { color: #bfdbfe; background: #1e3a5f; border-color: #3b82f6; }
 .dark-stage .canvas-view-dirty { color: #fbbf24; }
 .canvas-filter-panel { display: flex; flex-direction: column; gap: 10px; max-height: min(640px, 75vh); overflow-y: auto; }
 .canvas-filter-actions, .canvas-filter-tag-header { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
@@ -8766,6 +8968,22 @@ onBeforeUnmount(() => {
   overflow: hidden;
   display: flex;
   flex-direction: column;
+}
+.canvas-wrapper.preview-mode :deep(.x6-graph),
+.canvas-wrapper.preview-mode :deep(.x6-graph.x6-graph-pannable),
+.canvas-wrapper.preview-mode :deep(.x6-graph-svg) {
+  cursor: grab !important;
+}
+.canvas-wrapper.preview-mode :deep(.x6-graph.x6-graph-panning),
+.canvas-wrapper.preview-mode :deep(.x6-graph.x6-graph-panning .x6-graph-svg) {
+  cursor: grabbing !important;
+}
+.canvas-wrapper.preview-mode :deep(.x6-node:not([data-cell-id^="ann_node_"]):not([data-cell-id^="room_frame_"]):not([data-cell-id^="domain_frame_"])) {
+  cursor: pointer !important;
+}
+.canvas-wrapper.preview-mode :deep(.x6-widget-selection-box) {
+  pointer-events: none;
+  display: none;
 }
 .canvas-wrapper.connect-cursor :deep(.x6-graph),
 .canvas-wrapper.connect-cursor :deep(.x6-graph.x6-graph-pannable),
@@ -9102,7 +9320,15 @@ onBeforeUnmount(() => {
   font-size: 10.5px;
   transition: all 0.15s;
 }
-.tool-btn:hover {
+.tool-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+.tool-btn:disabled:hover {
+  background: transparent;
+  color: #334155;
+}
+.tool-btn:hover:not(:disabled) {
   background: #f1f5f9;
   color: #1d4ed8;
 }
