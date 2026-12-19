@@ -20,7 +20,7 @@ import (
 // ErrCanvasLayoutNotFound indicates that the requested project does not own the layout.
 var ErrCanvasLayoutNotFound = errors.New("拓扑视图不存在")
 
-// CanvasService manages canvas-only visual state (saved viewport + D5 annotations/external schematic nodes).
+// CanvasService manages canvas-only visual state (preferences, saved layouts + D5 annotations/external schematic nodes).
 // These objects are intentionally isolated from project_links, BOM, racks, and health checks.
 type CanvasService struct {
 	projMgr *database.ProjectDBManager
@@ -62,7 +62,7 @@ func defaultAnnotationSize(kind string) (float64, float64) {
 	}
 }
 
-// GetCanvasState returns saved canvas viewport, preferences, saved layout views, and all annotations/schematic nodes.
+// GetCanvasState returns canvas preferences, saved layout views, and all annotations/schematic nodes.
 func (s *CanvasService) GetCanvasState(projectID string) (*model.CanvasState, error) {
 	pdb, err := s.projMgr.GetProjectDB(projectID)
 	if err != nil {
@@ -75,10 +75,6 @@ func (s *CanvasService) GetCanvasState(projectID string) (*model.CanvasState, er
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	vp, err := s.readViewportMetaDB(tx)
-	if err != nil {
-		return nil, fmt.Errorf("读取画布视口失败: %w", err)
-	}
 	prefs, err := s.readPrefsMetaDB(tx)
 	if err != nil {
 		return nil, fmt.Errorf("读取画布配置失败: %w", err)
@@ -101,24 +97,11 @@ func (s *CanvasService) GetCanvasState(projectID string) (*model.CanvasState, er
 		return nil, err
 	}
 	return &model.CanvasState{
-		Viewport:       vp,
 		Prefs:          prefs,
 		ActiveLayoutID: activeLayoutID,
 		Layouts:        layouts,
 		Annotations:    anns,
 	}, nil
-}
-
-func (s *CanvasService) readViewportMetaDB(pdb canvasReader) (*model.CanvasViewport, error) {
-	var vpJSON string
-	err := pdb.QueryRow(`SELECT value FROM project_meta WHERE key = 'canvas_viewport'`).Scan(&vpJSON)
-	if err == sql.ErrNoRows {
-		return nil, nil
-	}
-	if err != nil {
-		return nil, err
-	}
-	return decodeCanvasViewport(vpJSON)
 }
 
 func (s *CanvasService) readPrefsMetaDB(pdb canvasReader) (json.RawMessage, error) {
@@ -323,7 +306,7 @@ func (s *CanvasService) ListCanvasLayouts(projectID string) ([]model.CanvasLayou
 }
 
 // GetCanvasLayoutDetail reads one project's saved snapshot without changing the
-// active layout, live device coordinates, annotations, viewport, or preferences.
+// active layout, live device coordinates, annotations, or preferences.
 func (s *CanvasService) GetCanvasLayoutDetail(projectID, layoutID string) (*model.CanvasLayoutDetail, error) {
 	pdb, err := s.projMgr.GetProjectDB(projectID)
 	if err != nil {
@@ -359,7 +342,7 @@ func (s *CanvasService) GetCanvasLayoutDetail(projectID, layoutID string) (*mode
 	}
 	return &model.CanvasLayoutDetail{
 		Summary: summary, Positions: payload.Positions, Annotations: payload.Annotations,
-		Viewport: payload.Viewport, Prefs: payload.Prefs,
+		Prefs: payload.Prefs,
 	}, nil
 }
 
@@ -456,7 +439,6 @@ func mergeAppliedLayoutPrefs(currentMeta, layoutPrefs json.RawMessage) (json.Raw
 
 func (s *CanvasService) captureCanvasLayoutPayloadDB(
 	pdb canvasReader,
-	_ *model.CanvasViewport,
 	reqPrefs json.RawMessage,
 ) (model.CanvasLayoutPayload, int, error) {
 	rows, err := pdb.Query(`
@@ -518,7 +500,6 @@ func (s *CanvasService) captureCanvasLayoutPayloadDB(
 
 	return model.CanvasLayoutPayload{
 		Positions:   positions,
-		Viewport:    nil,
 		Annotations: anns,
 		Prefs:       prefs,
 	}, onCanvasCount, nil
@@ -555,7 +536,7 @@ func (s *CanvasService) SaveCanvasLayout(projectID string, req *model.SaveCanvas
 		return nil, err
 	}
 	defer func() { _ = tx.Rollback() }()
-	payload, deviceCount, err := s.captureCanvasLayoutPayloadDB(tx, req.Viewport, req.Prefs)
+	payload, deviceCount, err := s.captureCanvasLayoutPayloadDB(tx, req.Prefs)
 	if err != nil {
 		return nil, err
 	}
@@ -724,7 +705,7 @@ func (s *CanvasService) UpdateCanvasLayout(projectID, layoutID string, req *mode
 		cur.Description = strings.TrimSpace(*req.Description)
 	}
 	if req.UpdateSnapshot {
-		payload, deviceCount, err := s.captureCanvasLayoutPayloadDB(tx, req.Viewport, req.Prefs)
+		payload, deviceCount, err := s.captureCanvasLayoutPayloadDB(tx, req.Prefs)
 		if err != nil {
 			return nil, err
 		}
@@ -852,32 +833,6 @@ func requireCanvasObject(raw json.RawMessage, keys ...string) error {
 	return nil
 }
 
-func validateCanvasViewport(vp model.CanvasViewport) error {
-	for _, value := range []float64{vp.TX, vp.TY, vp.Zoom} {
-		if math.IsNaN(value) || math.IsInf(value, 0) {
-			return fmt.Errorf("画布视口坐标和缩放必须为有限数值")
-		}
-	}
-	if vp.Zoom < 0.1 || vp.Zoom > 5.0 {
-		return fmt.Errorf("画布视口缩放值无效: %v", vp.Zoom)
-	}
-	return nil
-}
-
-func decodeCanvasViewport(raw string) (*model.CanvasViewport, error) {
-	if err := requireCanvasObject(json.RawMessage(raw), "tx", "ty", "zoom"); err != nil {
-		return nil, fmt.Errorf("画布视口 JSON 损坏: %w", err)
-	}
-	var vp model.CanvasViewport
-	if err := json.Unmarshal([]byte(raw), &vp); err != nil {
-		return nil, fmt.Errorf("画布视口 JSON 损坏: %w", err)
-	}
-	if err := validateCanvasViewport(vp); err != nil {
-		return nil, err
-	}
-	return &vp, nil
-}
-
 func decodeCanvasLayoutPayload(raw string) (model.CanvasLayoutPayload, error) {
 	trimmed := strings.TrimSpace(raw)
 	if !strings.HasPrefix(trimmed, "{") || !json.Valid([]byte(trimmed)) {
@@ -891,7 +846,7 @@ func decodeCanvasLayoutPayload(raw string) (model.CanvasLayoutPayload, error) {
 	// whereas the raw-object validation below is case-sensitive. Mixing the two
 	// would allow aliases to replace validated arrays and break their alignment.
 	for field := range fields {
-		for _, canonical := range []string{"positions", "annotations", "viewport", "prefs"} {
+		for _, canonical := range []string{"positions", "annotations", "prefs"} {
 			if field != canonical && strings.EqualFold(field, canonical) {
 				return model.CanvasLayoutPayload{}, fmt.Errorf("拓扑视图字段名无效: %s", field)
 			}
@@ -941,20 +896,13 @@ func decodeCanvasLayoutPayload(raw string) (model.CanvasLayoutPayload, error) {
 		}
 		seenAnnotations[ann.ID] = true
 	}
-	if rawViewport, exists := fields["viewport"]; exists {
-		viewport, err := decodeCanvasViewport(string(rawViewport))
-		if err != nil {
-			return model.CanvasLayoutPayload{}, err
-		}
-		payload.Viewport = viewport
-	}
 	if _, err := decodeCanvasPrefs(payload.Prefs); err != nil {
 		return model.CanvasLayoutPayload{}, fmt.Errorf("拓扑视图包含损坏的显示配置 JSON: %w", err)
 	}
 	return payload, nil
 }
 
-// ApplyCanvasLayout restores device canvas coordinates/colors, annotations, viewport, and display preferences from a saved layout view.
+// ApplyCanvasLayout restores device canvas coordinates/colors, annotations, and display preferences from a saved layout view.
 func (s *CanvasService) ApplyCanvasLayout(projectID, layoutID string) (*model.ApplyCanvasLayoutResult, error) {
 	pdb, err := s.projMgr.GetProjectDB(projectID)
 	if err != nil {
@@ -1104,7 +1052,6 @@ func (s *CanvasService) ApplyCanvasLayout(projectID, layoutID string) (*model.Ap
 		Layout:         summary,
 		AppliedDevices: appliedCount,
 		SkippedDevices: skippedCount,
-		Viewport:       nil,
 		Prefs:          mergedPrefs,
 	}, nil
 }
@@ -1135,26 +1082,6 @@ func (s *CanvasService) DeleteCanvasLayout(projectID, layoutID string) error {
 		return err
 	}
 	return tx.Commit()
-}
-
-// SaveCanvasViewport persists per-project canvas pan/zoom coordinates in project_meta.
-func (s *CanvasService) SaveCanvasViewport(projectID string, vp model.CanvasViewport) error {
-	if err := validateCanvasViewport(vp); err != nil {
-		return err
-	}
-	pdb, err := s.projMgr.GetProjectDB(projectID)
-	if err != nil {
-		return err
-	}
-	raw, err := json.Marshal(vp)
-	if err != nil {
-		return err
-	}
-	_, err = pdb.Exec(`
-		INSERT INTO project_meta (key, value) VALUES ('canvas_viewport', ?)
-		ON CONFLICT(key) DO UPDATE SET value = excluded.value
-	`, string(raw))
-	return err
 }
 
 // ListAnnotations returns all canvas annotations & external schematic nodes for a project.

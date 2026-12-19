@@ -496,10 +496,8 @@ export const api = {
     http.delete<any, { deleted: boolean }>(`/projects/${pid}/recycle-bin/batches/${encodeURIComponent(batchId)}`),
   emptyRecycleBin: (pid: string) => http.delete<any, { emptied: boolean }>(`/projects/${pid}/recycle-bin`),
 
-  // Canvas Viewport, Preferences, Saved Layouts & Annotations / External Schematic Nodes
+  // Canvas Preferences, Saved Layouts & Annotations / External Schematic Nodes
   getCanvasState: (pid: string) => http.get<any, import('@/types/models').CanvasState>(`/projects/${pid}/canvas/state`),
-  saveCanvasViewport: (pid: string, vp: { tx: number; ty: number; zoom: number }) =>
-    http.put<any, { saved: boolean }>(`/projects/${pid}/canvas/viewport`, vp),
   saveCanvasPrefs: (pid: string, prefs: Record<string, any>) =>
     http.put<any, { saved: boolean }>(`/projects/${pid}/canvas/prefs`, prefs),
   clearActiveCanvasLayout: (pid: string) =>

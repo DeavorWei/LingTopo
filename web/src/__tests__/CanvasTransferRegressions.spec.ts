@@ -31,9 +31,8 @@ vi.mock('@/api/client', async (original) => ({
     getSystemInfo: vi.fn(), getProject: vi.fn(), listProjects: vi.fn(),
     getProjectSnapshot: vi.fn().mockResolvedValue({ devices: [], links: [], racks: [] }),
     patchPositions: vi.fn().mockResolvedValue({ updated: 2 }),
-    saveCanvasViewport: vi.fn().mockResolvedValue({ saved: true }),
     saveCanvasPrefs: vi.fn().mockResolvedValue({ saved: true }),
-    getCanvasState: vi.fn().mockResolvedValue({ viewport: null, annotations: [], layouts: [], active_layout_id: '' }),
+  getCanvasState: vi.fn().mockResolvedValue({ annotations: [], layouts: [], active_layout_id: '' }),
     clearActiveCanvasLayout: vi.fn().mockResolvedValue({ cleared: true }),
     getCanvasLayout: vi.fn(), applyCanvasLayout: vi.fn(), saveCanvasLayout: vi.fn(),
     updateCanvasLayout: vi.fn(), deleteCanvasLayout: vi.fn(),
@@ -71,8 +70,7 @@ function sourceDetail(): CanvasLayoutDetail {
     ],
     annotations: [annotation('source-linked', 's1'), annotation('source-unlinked')],
     prefs: { nodeStyle: 'compact', gridMode: 'mesh', showMiniMap: true,
-      labelFields: { hostname: true, model: false }, filter: { pinnedHiddenIds: ['t1', 't2'] } },
-    viewport: { tx: 120, ty: 80, zoom: 1.5 }
+      labelFields: { hostname: true, model: false }, filter: { pinnedHiddenIds: ['t1', 't2'] } }
   }
 }
 const mounted: VueWrapper[] = []
@@ -86,7 +84,6 @@ async function setup() {
   store.canvasLayouts = []
   store.activeCanvasLayoutId = ''
   store.selectedDeviceIds = []
-  store.savedViewport = { tx: 8, ty: 9, zoom: 0.9 }
   const active = ref(true)
   const Wrapper = defineComponent({ setup: () => () => h(NMessageProvider, null, {
     default: () => h(NDialogProvider, null, { default: () => h(NNotificationProvider, null, {
@@ -117,9 +114,9 @@ function node(graph: Graph, id: string): Node {
 function positions(fixture: Fixture) {
   return fixture.store.devices.map(row => ({ id: row.id, x: row.canvas_x, y: row.canvas_y, onCanvas: row.on_canvas }))
 }
-function payload(options: Partial<TransferOptions & { copyDisplayPrefs: boolean; copyViewport: boolean; copyAnnotations: boolean }> = {}, detail = sourceDetail()) {
+function payload(options: Partial<TransferOptions & { copyDisplayPrefs: boolean; copyAnnotations: boolean }> = {}, detail = sourceDetail()) {
   const effective = { partition: 'global' as const, mode: 'offset_right' as const, copyColors: true,
-    copyDisplayPrefs: false, copyViewport: false, copyAnnotations: false, ...options }
+    copyDisplayPrefs: false, copyAnnotations: false, ...options }
   const source = makeTransferDevices(detail.positions.map(row => device(row.device_id, row.canvas_x, row.canvas_y, row.canvas_color)))
   const target = makeTransferDevices([device('t1', 10, 20), device('t2', 510, 80)])
   return { plan: buildLayoutTransfer(source, target, effective), sourceDetail: detail, options: effective }
@@ -169,13 +166,12 @@ function installServerLedger(fixture: Fixture) {
   const annotations = new Map(fixture.store.annotations.map(row => [row.id, { ...row }]))
   const colors = new Map(fixture.store.devices.map(row => [row.id, row.canvas_color]))
   const coordinates = new Map(fixture.store.devices.map(row => [row.id, { x: row.canvas_x, y: row.canvas_y }]))
-  const canvasState = { prefs: fixture.state.serializeCanvasPrefsPayload(), viewport: { ...fixture.graph.translate(), zoom: fixture.graph.zoom() } }
+  const canvasState = { prefs: fixture.state.serializeCanvasPrefsPayload() }
   vi.mocked(api.patchPositions).mockImplementation(async (_pid, patches) => {
     for (const patch of patches) coordinates.set(patch.id, { x: patch.canvas_x, y: patch.canvas_y })
     return { updated: patches.length }
   })
   vi.mocked(api.saveCanvasPrefs).mockImplementation(async (_pid, prefs) => { canvasState.prefs = prefs; return { saved: true } })
-  vi.mocked(api.saveCanvasViewport).mockImplementation(async (_pid, viewport) => { canvasState.viewport = viewport; return { saved: true } })
   vi.mocked(api.updateAnnotation).mockImplementation(async (_pid, id, patch) => {
     const updated = { ...annotations.get(id)!, ...patch }
     annotations.set(id, updated)
@@ -201,7 +197,7 @@ function annotationContent(rows: Iterable<CanvasAnnotation>) {
   return [...rows].map(({ id, created_at, updated_at, ...values }) => values).sort((a, b) => a.title.localeCompare(b.title))
 }
 function assertNoWrites() {
-  for (const method of ['patchPositions', 'saveCanvasPrefs', 'saveCanvasViewport', 'batchUpdateDeviceColors',
+  for (const method of ['patchPositions', 'saveCanvasPrefs', 'batchUpdateDeviceColors',
     'createAnnotation', 'deleteAnnotation', 'updateAnnotation', 'applyCanvasLayout', 'saveCanvasLayout',
     'updateCanvasLayout', 'deleteCanvasLayout', 'batchUpdateDevices', 'updateDevice', 'createLinks', 'updateLink', 'deleteLink'] as const) {
     expect(api[method], method).not.toHaveBeenCalled()
@@ -211,7 +207,6 @@ beforeEach(() => {
   setActivePinia(createPinia())
   vi.resetAllMocks()
   vi.mocked(api.patchPositions).mockResolvedValue({ updated: 2 })
-  vi.mocked(api.saveCanvasViewport).mockResolvedValue({ saved: true })
   vi.mocked(api.saveCanvasPrefs).mockResolvedValue({ saved: true })
   vi.mocked(api.batchUpdateDeviceColors).mockResolvedValue({ updated: 1 } as any)
   vi.mocked(api.deleteAnnotation).mockResolvedValue({ deleted: true } as any)
@@ -357,34 +352,30 @@ describe('TopologyCanvas transfer failure regressions with real X6 History', () 
       }
   })
 
-  it.each(['coordinates', 'preferences', 'viewport'] as const)('compensates the entire initial apply if %s persistence fails', async failing => {
+  it.each(['coordinates', 'preferences'] as const)('compensates the entire initial apply if %s persistence fails', async failing => {
     const fixture = await setup()
     const ledger = installServerLedger(fixture)
     const before = positions(fixture)
     const beforeColors = new Map(ledger.colors)
     const beforeAnnotations = [...ledger.annotations.values()]
     const beforePrefs = fixture.state.serializeCanvasPrefsPayload()
-    const beforeViewport = { ...fixture.graph.translate(), zoom: fixture.graph.zoom() }
-    const method = failing === 'coordinates' ? api.patchPositions : failing === 'preferences' ? api.saveCanvasPrefs : api.saveCanvasViewport
+    const method = failing === 'coordinates' ? api.patchPositions : api.saveCanvasPrefs
     vi.mocked(method).mockRejectedValueOnce(new Error('initial ' + failing + ' failure'))
     open(fixture)
-    await fixture.state.applyLayoutTransfer(payload({ copyAnnotations: true, copyDisplayPrefs: true, copyViewport: true }))
+    await fixture.state.applyLayoutTransfer(payload({ copyAnnotations: true, copyDisplayPrefs: true }))
     await settle(fixture)
     expect(positions(fixture)).toEqual(before)
     expect(ledger.colors).toEqual(beforeColors)
     expect([...ledger.annotations.values()]).toEqual(beforeAnnotations)
     expect(fixture.store.annotations).toEqual(beforeAnnotations)
     expect(fixture.state.serializeCanvasPrefsPayload()).toEqual(beforePrefs)
-    expect({ ...fixture.graph.translate(), zoom: fixture.graph.zoom() }).toEqual(beforeViewport)
     expect(fixture.graph.canUndo()).toBe(false)
     expect(fixture.graph.canRedo()).toBe(false)
     expect(fixture.state.canUndo).toBe(false)
     expect(fixture.state.canRedo).toBe(false)
     expect(fixture.state.transferApplying).toBe(false)
     expect(api.saveCanvasPrefs).toHaveBeenLastCalledWith('A', beforePrefs)
-    expect(api.saveCanvasViewport).toHaveBeenLastCalledWith('A', beforeViewport)
     expect(ledger.canvasState.prefs).toEqual(beforePrefs)
-    expect(ledger.canvasState.viewport).toEqual(beforeViewport)
     expect(ledger.coordinates).toEqual(new Map(before.map(row => [row.id, { x: row.x, y: row.y }])))
   })
 
@@ -402,7 +393,7 @@ describe('TopologyCanvas transfer failure regressions with real X6 History', () 
     expect(fixture.graph.canRedo()).toBe(false)
   })
 
-  it('retains a newer collapse effect, pending move, display preference and viewport when initial flush fails', async () => {
+  it('retains a newer collapse effect, pending move and display preference when initial flush fails', async () => {
     const fixture = await setup()
     const ledger = installServerLedger(fixture)
     const before = positions(fixture)
@@ -411,7 +402,7 @@ describe('TopologyCanvas transfer failure regressions with real X6 History', () 
     const pending = new Promise<any>((_resolve, fail) => { reject = fail })
     vi.mocked(api.patchPositions).mockImplementationOnce(() => pending)
     open(fixture)
-    const applying = fixture.state.applyLayoutTransfer(payload({ copyAnnotations: true, copyDisplayPrefs: true, copyViewport: true }))
+    const applying = fixture.state.applyLayoutTransfer(payload({ copyAnnotations: true, copyDisplayPrefs: true }))
     await vi.waitFor(() => expect(api.patchPositions).toHaveBeenCalledTimes(1))
     node(fixture.graph, 't1').position(70, 80)
     fixture.state.commitDirtyMovedNodes(true)
@@ -432,7 +423,6 @@ describe('TopologyCanvas transfer failure regressions with real X6 History', () 
     expect({ ...fixture.graph.translate(), zoom: fixture.graph.zoom() }).toEqual({ tx: 700, ty: 500, zoom: 2 })
     expect(ledger.coordinates.get('t1')).toEqual({ x: 70, y: 80 })
     expect(ledger.canvasState.prefs.collapsedFrameKeys).toEqual([frameKey])
-    expect(ledger.canvasState.viewport).toEqual({ tx: 700, ty: 500, zoom: 2 })
     expect(fixture.store.annotations.map(row => row.id)).toEqual(['existing'])
     expect(fixture.graph.canUndo()).toBe(true)
     historyKey()
@@ -453,4 +443,3 @@ describe('TopologyCanvas transfer failure regressions with real X6 History', () 
     expect(fixture.state.prefs.collapsedFrameKeys).toEqual([frameKey])
   })
 })
-

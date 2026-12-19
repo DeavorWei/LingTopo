@@ -1086,7 +1086,6 @@
       :context-key="canvasContextKey"
       :applying="transferApplying"
       :current-prefs="serializeCanvasPrefsPayload()"
-      :current-viewport="getCurrentViewportSnapshot()"
       @preview="renderTransferPreview"
       @apply="applyLayoutTransfer"
     />
@@ -1837,7 +1836,6 @@ let graph: Graph | null = null
 let resizeObserver: ResizeObserver | null = null
 let posDebounceTimer: ReturnType<typeof setTimeout> | null = null
 let dirtyMoveCommitTimer: ReturnType<typeof setTimeout> | null = null
-let viewportDebounceTimer: ReturnType<typeof setTimeout> | null = null
 let restoredProjectId = ''
 let lastCleanedProjectId = ''
 type CanvasPoint = { x: number; y: number }
@@ -1942,8 +1940,6 @@ function queueAnnotationPosition(pid: string, ann: CanvasAnnotation, x: number, 
 
 const dirtyMovedDeviceIds = new Map<string, any>()
 const dirtyMovedAnnotationIds = new Map<string, any>()
-const pendingViewportSaves = new Map<string, { tx: number; ty: number; zoom: number }>()
-const viewportWrites = new Map<string, Promise<void>>()
 let activeFrameDrag: {
   frameId: string
   lastX: number
@@ -2315,16 +2311,7 @@ function setTransferColors(colors: Map<string, string>) {
   suppressNextDeviceSyncOnce()
   for (const device of store.devices) if (colors.has(device.id)) device.canvas_color = colors.get(device.id)!
 }
-function applyTransferViewport(viewport: { tx: number; ty: number; zoom: number } | null | undefined) {
-  if (!graph || !viewport) return
-  panController?.flushIfActive()
-  graph.zoomTo(viewport.zoom)
-  graph.translate(viewport.tx, viewport.ty)
-  notifyViewportObservers(true)
-  graphLayoutTick.value++
-  scheduleSaveViewport()
-}
-async function applyLayoutTransfer(payload: { plan: TransferPlan; sourceDetail?: CanvasLayoutDetail; template?: LayoutTransferTemplate; options: TransferOptions & { copyDisplayPrefs: boolean; copyViewport: boolean; copyAnnotations: boolean } }) {
+async function applyLayoutTransfer(payload: { plan: TransferPlan; sourceDetail?: CanvasLayoutDetail; template?: LayoutTransferTemplate; options: TransferOptions & { copyDisplayPrefs: boolean; copyAnnotations: boolean } }) {
   const pid = canvasProjectId, contextKey = canvasContextKey.value, ownershipKey = viewHistoryContextKey()
   if (transferApplying.value || !graph || !pid || store.currentProject?.id !== pid || contextKey !== transferOpenContext || !layoutTransferVisible.value) return
   const current = () => canvasProjectId === pid && store.currentProject?.id === pid && (transaction !== null || canvasContextKey.value === contextKey) && viewHistoryContextKey() === ownershipKey
@@ -2341,9 +2328,7 @@ async function applyLayoutTransfer(payload: { plan: TransferPlan; sourceDetail?:
   }
   const beforePrefs = transferDisplayPrefs(serializeCanvasPrefsPayload())
   const afterPrefs = payload.options.copyDisplayPrefs ? transferDisplayPrefs(payload.sourceDetail?.prefs || payload.template?.prefs) : null
-  const beforeViewport = getCurrentViewportSnapshot()
-  let afterViewport = payload.options.copyViewport ? payload.sourceDetail?.viewport || payload.template?.viewport : null
-  const focusTargets = !payload.options.copyViewport && payload.options.mode !== 'in_place' && !!payload.options.mode
+  const focusTargets = payload.options.mode !== 'in_place' && !!payload.options.mode
   let cloned: CanvasAnnotation[] = []
   const clonePayloads: Partial<CanvasAnnotation>[] = []
   if (payload.options.copyAnnotations && payload.sourceDetail) {
@@ -2365,7 +2350,6 @@ async function applyLayoutTransfer(payload: { plan: TransferPlan; sourceDetail?:
   let transaction: ReturnType<NonNullable<typeof transferHistoryController>['capture']> | null = null
   let checkpoint: ReturnType<NonNullable<typeof transferHistoryController>['checkpoint']> | undefined
   let appliedPrefs: Record<string, any> | null = null
-  let appliedViewport: ReturnType<typeof getCurrentViewportSnapshot> = null
   try {
     await viewEffectTail
     const { createTransferHistoryController, createTransferHistoryEffect, transferPrefsRollback } = await import('@/utils/canvas_transfer_history')
@@ -2388,13 +2372,11 @@ async function applyLayoutTransfer(payload: { plan: TransferPlan; sourceDetail?:
     clearTransferPreview()
     const owner = store.captureProjectContext()
     const restoreEffect = createTransferHistoryEffect({
-      pid, initialClones: cloned, clonePayloads, beforeColors, afterColors, beforePrefs, afterPrefs, beforeViewport,
-      getAfterViewport: () => afterViewport,
+      pid, initialClones: cloned, clonePayloads, beforeColors, afterColors, beforePrefs, afterPrefs,
       getAnnotations: () => store.annotations,
       replaceAnnotations: (rows) => { store.annotations = rows },
       getDisplayPrefs: () => transferDisplayPrefs(serializeCanvasPrefsPayload()),
       applyDisplayPrefs: applyTransferDisplayPrefs,
-      getViewport: getCurrentViewportSnapshot, applyViewport: applyTransferViewport,
       ownsProject: () => !!owner && store.isProjectContextCurrent(owner) && canvasProjectId === pid,
       persistColors: (colors, current) => persistTransferColors(pid, colors, current),
       setColors: setTransferColors, suppressSync: suppressNextDeviceSyncOnce,
@@ -2418,7 +2400,6 @@ async function applyLayoutTransfer(payload: { plan: TransferPlan; sourceDetail?:
     transaction = transferHistoryController!.capture(true)
     setTransferColors(afterColors)
     if (afterPrefs) applyTransferDisplayPrefs(afterPrefs)
-    if (afterViewport) applyTransferViewport(afterViewport)
     suppressNextDeviceSyncOnce()
     store.annotations.push(...cloned)
     queueDevicePatches(pid, matches.map((match) => ({ id: match.targetId, canvas_x: match.x, canvas_y: match.y })))
@@ -2427,10 +2408,9 @@ async function applyLayoutTransfer(payload: { plan: TransferPlan; sourceDetail?:
     if (focusTargets && graph) {
       const cells = matches.map((match) => graph!.getCellById(match.targetId)).filter((cell): cell is Node => !!cell?.isNode())
       const bounds = graph.getCellsBBox(cells)
-      if (bounds) { graph.zoomToRect(bounds, { padding: 56, maxScale: 1.2 }); afterViewport = getCurrentViewportSnapshot(); scheduleSaveViewport() }
+      if (bounds) graph.zoomToRect(bounds, { padding: 56, maxScale: 1.2 })
     }
     appliedPrefs = transferDisplayPrefs(serializeCanvasPrefsPayload())
-    appliedViewport = getCurrentViewportSnapshot()
     updateUndoRedoFlags()
     await flushPendingSaves(false, pid)
     if (!current()) throw VIEW_EFFECT_CANCELLED
@@ -2446,7 +2426,6 @@ async function applyLayoutTransfer(payload: { plan: TransferPlan; sourceDetail?:
         store.annotations = store.annotations.filter((annotation) => !ids.has(annotation.id))
         setTransferColors(beforeColors)
         if (afterPrefs) rollbackPrefs()
-        if (afterViewport && JSON.stringify(getCurrentViewportSnapshot()) === JSON.stringify(appliedViewport)) applyTransferViewport(beforeViewport)
         viewEffects.delete(transferEffectToken)
         transaction.rollback(checkpoint)
         viewHistoryToken = graph?.getCellById(VIEW_HISTORY_ID)?.getData()?.viewHistoryToken || 0
@@ -2636,18 +2615,6 @@ async function switchToRealtimeView(confirmed = false) {
 function formatLayoutTime(t?: string) {
   if (!t) return '-'
   return t.replace('T', ' ').slice(0, 16)
-}
-
-function getCurrentViewportSnapshot() {
-  if (!graph) return store.savedViewport
-  const tr = graph.translate()
-  const zoom = graph.zoom()
-  if (zoom < 0.1 || zoom > 5.0) return store.savedViewport
-  return {
-    tx: Math.round(tr.tx * 10) / 10,
-    ty: Math.round(tr.ty * 10) / 10,
-    zoom: Math.round(zoom * 1000) / 1000
-  }
 }
 
 function openSaveLayoutModal() {
@@ -4792,7 +4759,6 @@ function initGraph() {
     syncCssGrid(false)
     scheduleMiniMapSync()
     notifyConnectOverlaysIfActive()
-    scheduleSaveViewport()
   })
 
   graph.on('scale', () => {
@@ -4801,7 +4767,6 @@ function initGraph() {
     syncCssGrid(true)
     scheduleMiniMapSync()
     notifyConnectOverlaysIfActive()
-    scheduleSaveViewport()
   })
 
   graph.on('node:change:position', ({ node, previous }: any) => {
@@ -5243,64 +5208,6 @@ function scheduleFlushPositions() {
   }, 180)
 }
 
-function scheduleSaveViewport() {
-  const pid = canvasProjectId
-  if (isSyncingGraph || !graph || !pid || store.currentProject?.id !== pid) return
-  const tr = graph.translate()
-  const zoom = graph.zoom()
-  if (zoom >= 0.1 && zoom <= 5.0) {
-    pendingViewportSaves.set(pid, {
-      tx: Math.round(tr.tx * 10) / 10, ty: Math.round(tr.ty * 10) / 10,
-      zoom: Math.round(zoom * 1000) / 1000
-    })
-    store.invalidateProjectResources(pid, ['canvas'])
-  }
-  if (viewportDebounceTimer) clearTimeout(viewportDebounceTimer)
-  viewportDebounceTimer = setTimeout(() => {
-    viewportDebounceTimer = null
-    void flushViewportNow(pid).catch(() => {})
-  }, 450)
-}
-
-async function flushViewportNow(explicitPid?: string, useKeepalive = false) {
-  const pid = explicitPid || canvasProjectId
-  if (!pid) return
-  if (pid === canvasProjectId) {
-    if (viewportDebounceTimer) clearTimeout(viewportDebounceTimer)
-    viewportDebounceTimer = null
-  }
-  const running = viewportWrites.get(pid)
-  if (running) return running
-  const write = async () => {
-    while (pendingViewportSaves.has(pid)) {
-      const vp = pendingViewportSaves.get(pid)!
-      try {
-        if (useKeepalive && typeof fetch === 'function') {
-          const response = await fetch('/api/v1/projects/' + encodeURIComponent(pid) + '/canvas/viewport', {
-            method: 'PUT', headers: getWriteHeaders(), credentials: 'same-origin',
-            body: JSON.stringify(vp), keepalive: true
-          })
-          checkSessionResponse(response)
-          if (!response.ok) throw new Error('HTTP ' + response.status)
-        } else {
-          await api.saveCanvasViewport(pid, vp)
-        }
-        store.invalidateProjectResources(pid, ['canvas'])
-        if (pendingViewportSaves.get(pid) === vp) {
-          pendingViewportSaves.delete(pid)
-          if (store.currentProject?.id === pid && canvasProjectId === pid) store.savedViewport = vp
-        }
-      } catch (error) {
-        reportCanvasSaveFailure('视角', error)
-        throw error
-      }
-    }
-  }
-  const promise = write().finally(() => { viewportWrites.delete(pid) })
-  viewportWrites.set(pid, promise)
-  return promise
-}
-
 async function flushPendingSaves(useKeepalive = false, explicitPid?: string) {
   const pid = explicitPid || canvasProjectId
   if (!pid) return
@@ -5310,7 +5217,6 @@ async function flushPendingSaves(useKeepalive = false, explicitPid?: string) {
   for (;;) {
     const results = await Promise.allSettled([
       flushPositionsNow(pid, useKeepalive),
-      flushViewportNow(pid, useKeepalive),
       flushPrefsNow(pid, useKeepalive)
     ])
     const annotationTail = queue.annotationTail
@@ -5326,7 +5232,7 @@ async function flushPendingSaves(useKeepalive = false, explicitPid?: string) {
     const dirtyVisibleNodes = pid === canvasProjectId && store.currentProject?.id === pid
       && (dirtyMovedDeviceIds.size > 0 || dirtyMovedAnnotationIds.size > 0)
     if (queue.annotationTail === annotationTail && queue.deviceTail === deviceTail
-      && queue.pending.size === 0 && !pendingPrefsSave.has(pid) && !pendingViewportSaves.has(pid)
+      && queue.pending.size === 0 && !pendingPrefsSave.has(pid)
       && !dirtyVisibleNodes) return
   }
 }
@@ -7263,13 +7169,7 @@ function syncGraphFromStore(opts?: { immediate?: boolean; progressiveEdges?: boo
     let needsFitView = false
     if (pid && pid !== restoredProjectId && onCanvasDevs.length > 0) {
       restoredProjectId = pid
-      const vp = store.savedViewport
-      if (vp && vp.zoom >= 0.1) {
-        graph.zoomTo(vp.zoom)
-        graph.translate(vp.tx, vp.ty)
-      } else {
-        needsFitView = true
-      }
+      needsFitView = true
     }
 
     const visibleLinks = visibleCanvasLinks.value
@@ -9866,7 +9766,6 @@ onBeforeUnmount(() => {
   }
   if (dirtyMoveCommitTimer) clearTimeout(dirtyMoveCommitTimer)
   if (posDebounceTimer) clearTimeout(posDebounceTimer)
-  if (viewportDebounceTimer) clearTimeout(viewportDebounceTimer)
   if (prefsRemoteSaveTimer) clearTimeout(prefsRemoteSaveTimer)
   if (saveStatusTimer) clearTimeout(saveStatusTimer)
   resizeObserver?.disconnect()

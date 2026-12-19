@@ -48,7 +48,7 @@ func TestCanvasLayoutDetailHTTPReadOnlyOwnershipAndCorruptSiblingIsolation(t *te
 		t.Fatalf("create annotation: %d", status)
 	}
 	var saved, active model.CanvasLayoutSummary
-	if status := env.doJSON(http.MethodPost, base+"/canvas/layouts", map[string]any{"name": "Saved A", "prefs": map[string]any{"filter": map[string]any{"enabled": true, "tags": []string{"A网"}}, "collapsedFrameKeys": []string{"room::A"}, "edgeRouting": map[string]any{"trunkMinLinkCount": 3}}, "viewport": map[string]any{"tx": 10, "ty": 20, "zoom": 1.25}}, &saved); status != http.StatusOK {
+	if status := env.doJSON(http.MethodPost, base+"/canvas/layouts", map[string]any{"name": "Saved A", "prefs": map[string]any{"filter": map[string]any{"enabled": true, "tags": []string{"A网"}}, "collapsedFrameKeys": []string{"room::A"}, "edgeRouting": map[string]any{"trunkMinLinkCount": 3}}}, &saved); status != http.StatusOK {
 		t.Fatalf("save detail source: %d", status)
 	}
 	db, err := env.projMgr.GetProjectDB(project.ID)
@@ -73,7 +73,7 @@ func TestCanvasLayoutDetailHTTPReadOnlyOwnershipAndCorruptSiblingIsolation(t *te
 		if status := env.doJSON(http.MethodGet, base+"/canvas/layouts/"+saved.ID, nil, &detail); status != http.StatusOK {
 			t.Fatalf("read valid snapshot with corrupt sibling: %d", status)
 		}
-		if detail.Summary.ID != saved.ID || detail.Summary.VisibleDeviceCount != 1 || !strings.Contains(detail.Summary.FilterSummary, "A网") || len(detail.Positions) != 1 || detail.Positions[0].DeviceID != device.ID || !detail.Positions[0].OnCanvas || detail.Positions[0].CanvasX != 123 || detail.Positions[0].CanvasY != 456 || len(detail.Annotations) != 1 || detail.Annotations[0].ID != annotation.ID || detail.Viewport != nil {
+		if detail.Summary.ID != saved.ID || detail.Summary.VisibleDeviceCount != 1 || !strings.Contains(detail.Summary.FilterSummary, "A网") || len(detail.Positions) != 1 || detail.Positions[0].DeviceID != device.ID || !detail.Positions[0].OnCanvas || detail.Positions[0].CanvasX != 123 || detail.Positions[0].CanvasY != 456 || len(detail.Annotations) != 1 || detail.Annotations[0].ID != annotation.ID {
 			t.Fatalf("detail returned wrong snapshot: %+v", detail)
 		}
 		var prefs map[string]any
@@ -88,7 +88,7 @@ func TestCanvasLayoutDetailHTTPReadOnlyOwnershipAndCorruptSiblingIsolation(t *te
 		}
 	}
 	var legacy map[string]json.RawMessage
-	if status := env.doJSON(http.MethodGet, base+"/canvas/layouts/legacy", nil, &legacy); status != http.StatusOK || len(legacy) != 5 || string(legacy["viewport"]) != "null" || string(legacy["prefs"]) != "null" || string(legacy["positions"]) != "[]" || string(legacy["annotations"]) != "[]" {
+	if status := env.doJSON(http.MethodGet, base+"/canvas/layouts/legacy", nil, &legacy); status != http.StatusOK || len(legacy) != 4 || string(legacy["prefs"]) != "null" || string(legacy["positions"]) != "[]" || string(legacy["annotations"]) != "[]" {
 		t.Fatalf("old snapshot response: %d, %v", status, legacy)
 	}
 	for _, tc := range []struct {

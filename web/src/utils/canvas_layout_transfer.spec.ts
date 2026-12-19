@@ -242,7 +242,6 @@ describe('UUID-free templates and strict import validation', () => {
     const result = createLayoutTransferTemplate([device], { name: '示例',
       prefs: { nodeStyle: 'compact', filter: 'PRIVATE-FILTER', selectedDeviceIds: [uuid], labelFields: { hostname: true, private: true },
         edgeRouting: { routerMode: 'manhattan', connectorMode: 'rounded', trunkMinLinkCount: 4, private: uuid } },
-      viewport: { tx: 20, ty: -10, zoom: 1.25 },
     })
     const json = serializeLayoutTransferTemplate(result)
     for (const secret of [uuid, 'private-host-17', '192.168.1.1', '10.0.0.1', '2001:db8::1', 'SECRET-SERIAL', 'PRIVATE-FILTER']) expect(json).not.toContain(secret)
@@ -295,11 +294,17 @@ describe('UUID-free templates and strict import validation', () => {
     ['IP in feature', (value: any) => { value.slots[0].room = '10.0.0.1' }],
     ['unknown version', (value: any) => { value.version = 2 }],
     ['wrong slots shape', (value: any) => { value.slots = {} }],
-    ['invalid viewport', (value: any) => { value.viewport = { tx: 0, ty: 0, zoom: 0 } }],
     ['unsafe prefs type', (value: any) => { value.prefs = { showRoomFrames: 'false' } }],
   ])('rejects malicious or invalid template: %s', (_, edit) => {
     expect(imported(edit)).toThrow()
     expect(({} as { polluted?: boolean }).polluted).toBeUndefined()
+  })
+
+  it('ignores and never re-exports the retired viewport field from legacy templates', () => {
+    const legacy = { ...template(), viewport: { tx: 12, ty: 34, zoom: 0.8 } }
+    const parsed = parseLayoutTransferTemplate(JSON.stringify(legacy))
+    expect('viewport' in parsed).toBe(false)
+    expect(serializeLayoutTransferTemplate(parsed)).not.toContain('viewport')
   })
 
   it('rejects malformed, nonfinite, oversized UTF-8 and excessive-slot imports', () => {

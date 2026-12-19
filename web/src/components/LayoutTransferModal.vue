@@ -136,7 +136,6 @@
           <n-checkbox :checked="true" disabled>设备槽位坐标（必选）</n-checkbox>
           <n-checkbox data-testid="copy-colors" v-model:checked="copyColors">节点自定义底色</n-checkbox>
           <n-checkbox data-testid="copy-display" v-model:checked="copyDisplayPrefs">节点与连线显示设置</n-checkbox>
-          <n-checkbox data-testid="copy-viewport" v-model:checked="copyViewport" :disabled="mode !== 'in_place' || !sourceViewport">镜头视口</n-checkbox>
           <n-checkbox data-testid="copy-annotations" v-model:checked="copyAnnotations" :disabled="sourceKind === 'template' || !linkedAnnotationCount">克隆关联标注（{{ linkedAnnotationCount }}）</n-checkbox>
         </div>
         <div class="muted">显示设置包含节点风格、文字字段、分组框及路由配置；不会覆盖当前筛选。并排模式由画布聚焦目标设备；模板不携带项目标注。</div>
@@ -169,7 +168,6 @@ import type { LayoutTransferTemplate, TransferOptions, TransferPlan } from '@/ut
 
 export interface LayoutTransferApplyOptions extends TransferOptions {
   copyDisplayPrefs: boolean
-  copyViewport: boolean
   copyAnnotations: boolean
 }
 
@@ -185,7 +183,7 @@ export interface LayoutTransferApplyPayload {
 import { computed, onBeforeUnmount, ref, shallowRef, watch } from 'vue'
 import { NAlert, NButton, NCheckbox, NInput, NInputNumber, NModal, NPagination, NRadioButton, NRadioGroup, NSelect, NSpin, NTag } from 'naive-ui'
 import { api } from '@/api/client'
-import type { CanvasLayoutSummary, CanvasViewport, ProjectDevice, ProjectLink } from '@/types/models'
+import type { CanvasLayoutSummary, ProjectDevice, ProjectLink } from '@/types/models'
 import { matchesCanvasFilter, normalizeCanvasFilterState } from '@/utils/canvas_filter'
 import {
   buildLayoutTransfer, createLayoutTransferTemplate, getTransferBuckets, makeTransferDevices,
@@ -203,8 +201,7 @@ const props = withDefaults(defineProps<{
   contextKey: string
   applying?: boolean
   currentPrefs?: Record<string, any> | null
-  currentViewport?: CanvasViewport | null
-}>(), { applying: false, currentPrefs: null, currentViewport: null })
+}>(), { applying: false, currentPrefs: null })
 const emit = defineEmits<{
   (event: 'update:show', value: boolean): void
   (event: 'preview', plan: TransferPlan | null): void
@@ -229,7 +226,6 @@ const mode = ref<TransferMode>('in_place')
 const gap = ref(220)
 const copyColors = ref(true)
 const copyDisplayPrefs = ref(true)
-const copyViewport = ref(true)
 const copyAnnotations = ref(false)
 const bucketMapping = ref<Record<string, string | null>>({})
 const nodeMapping = ref<Record<string, string | null>>({})
@@ -296,7 +292,6 @@ const planResult = computed(() => {
 const plan = computed(() => planResult.value.plan)
 const errorText = computed(() => localError.value || planResult.value.error)
 const canApply = computed(() => active.value && props.show && !submitted.value && !props.applying && !loading.value && !errorText.value && !!plan.value?.matches.length)
-const sourceViewport = computed(() => sourceKind.value === 'layout' ? sourceDetail.value?.viewport : importedTemplate.value?.viewport)
 const matchByTarget = computed(() => new Map(plan.value?.matches.map((match) => [match.targetId, match]) || []))
 const bucketPairByTarget = computed(() => new Map(plan.value?.buckets.map((bucket) => [bucket.targetKey, bucket]) || []))
 const sourceById = computed(() => new Map(sourceDevices.value.map((device) => [device.id, device])))
@@ -332,7 +327,7 @@ function ownsRequest(token: number, projectId: string, contextKey: string) {
 function setSourceKind(value: string) { if (value === 'layout' || value === 'template') sourceKind.value = value }
 function setSourceLayout(value: string | null) { sourceLayoutId.value = value }
 function setPartition(value: TransferPartition) { partition.value = value; resetMappings() }
-function setMode(value: TransferMode) { mode.value = value; copyViewport.value = value === 'in_place' }
+function setMode(value: TransferMode) { mode.value = value }
 function setGap(value: number | null) { if (value !== null && Number.isFinite(value)) gap.value = Math.min(10000, Math.max(0, value)) }
 
 async function loadSourceDetail() {
@@ -452,9 +447,8 @@ function exportTemplate(which: 'source' | 'target') {
     const devices = which === 'source' ? sourceDevices.value : targetDevices.value
     if (!devices.length) return
     const prefs = which === 'source' ? sourceKind.value === 'template' ? importedTemplate.value?.prefs : sourceDetail.value?.prefs : props.currentPrefs
-    const viewport = which === 'source' ? sourceViewport.value : props.currentViewport
     const name = templateName.value.trim() || (which === 'source' ? sourceDetail.value?.summary.name || importedTemplate.value?.name || '源布局模板' : '当前视图布局模板')
-    const template = createLayoutTransferTemplate(devices, { name, partition: partition.value, prefs: prefs || undefined, viewport: viewport || undefined })
+    const template = createLayoutTransferTemplate(devices, { name, partition: partition.value, prefs: prefs || undefined })
     const text = serializeLayoutTransferTemplate(template)
     const safeName = name.replace(/[<>:"\/\\|?*\u0000-\u001f]/g, '_').slice(0, 100) || '布局模板'
     url = URL.createObjectURL(new Blob([text], { type: 'application/json;charset=utf-8' }))
@@ -478,7 +472,6 @@ function applyTransfer() {
     plan: clone(plan.value),
     options: {
       ...clone(engineOptions.value), copyDisplayPrefs: copyDisplayPrefs.value,
-      copyViewport: copyViewport.value && mode.value === 'in_place' && !!sourceViewport.value,
       copyAnnotations: copyAnnotations.value && sourceKind.value === 'layout' && linkedAnnotationCount.value > 0
     },
     ...(sourceKind.value === 'layout' && sourceDetail.value ? { sourceDetail: clone(sourceDetail.value) } : {}),
@@ -516,7 +509,6 @@ watch(() => [props.show, props.projectId, props.contextKey] as const, ([show, pr
   gap.value = 220
   copyColors.value = true
   copyDisplayPrefs.value = true
-  copyViewport.value = true
   copyAnnotations.value = false
   localError.value = ''
   exportNotice.value = ''

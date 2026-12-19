@@ -78,8 +78,7 @@ func TestCanvasLayoutDetailReadsSnapshotWithoutMutatingLiveCanvas(t *testing.T) 
 		t.Fatal(err)
 	}
 	prefs := json.RawMessage(`{"nodeStyle":"compact","filter":{"enabled":true,"tags":["A网"]},"collapsedFrameKeys":["room::A"],"edgeRouting":{"trunkMinLinkCount":3}}`)
-	viewport := &model.CanvasViewport{TX: 10, TY: 20, Zoom: 1.1}
-	saved, err := s.SaveCanvasLayout(pid, &model.SaveCanvasLayoutRequest{Name: "Saved A", Prefs: prefs, Viewport: viewport})
+	saved, err := s.SaveCanvasLayout(pid, &model.SaveCanvasLayoutRequest{Name: "Saved A", Prefs: prefs})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -88,9 +87,6 @@ func TestCanvasLayoutDetailReadsSnapshotWithoutMutatingLiveCanvas(t *testing.T) 
 		t.Fatal(err)
 	}
 	if err := s.SaveCanvasPrefs(pid, json.RawMessage(`{"nodeStyle":"card","filter":{"enabled":true,"tags":["B网"]}}`)); err != nil {
-		t.Fatal(err)
-	}
-	if err := s.SaveCanvasViewport(pid, model.CanvasViewport{TX: -100, TY: -200, Zoom: 0.8}); err != nil {
 		t.Fatal(err)
 	}
 	active, err := s.SaveCanvasLayout(pid, &model.SaveCanvasLayoutRequest{Name: "Active B"})
@@ -112,8 +108,8 @@ func TestCanvasLayoutDetailReadsSnapshotWithoutMutatingLiveCanvas(t *testing.T) 
 		if detail.Summary.ID != saved.ID || detail.Summary.DeviceCount != 2 || detail.Summary.VisibleDeviceCount != 1 || !strings.Contains(detail.Summary.FilterSummary, "A网") {
 			t.Fatalf("unexpected saved summary: %+v", detail.Summary)
 		}
-		if detail.Viewport != nil || len(detail.Annotations) != 1 || detail.Annotations[0].ID != ann.ID {
-			t.Fatalf("detail returned unexpected viewport or annotations: %+v", detail)
+		if len(detail.Annotations) != 1 || detail.Annotations[0].ID != ann.ID {
+			t.Fatalf("detail returned unexpected annotations: %+v", detail)
 		}
 		var gotPrefs map[string]json.RawMessage
 		if err := json.Unmarshal(detail.Prefs, &gotPrefs); err != nil {
@@ -162,7 +158,7 @@ func TestCanvasLayoutDetailLegacySnapshotsAndMissingOwnership(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if detail.Viewport != nil || detail.Positions == nil || detail.Annotations == nil || detail.Summary.VisibleDeviceCount != 1 || detail.Summary.CreatedAt != "old-created" {
+			if detail.Positions == nil || detail.Annotations == nil || detail.Summary.VisibleDeviceCount != 1 || detail.Summary.CreatedAt != "old-created" {
 				t.Fatalf("legacy defaults or summary changed: %+v", detail)
 			}
 			raw, err := json.Marshal(detail)
@@ -173,7 +169,7 @@ func TestCanvasLayoutDetailLegacySnapshotsAndMissingOwnership(t *testing.T) {
 			if err := json.Unmarshal(raw, &fields); err != nil {
 				t.Fatal(err)
 			}
-			if len(fields) != 5 || string(fields["viewport"]) != "null" || string(fields["prefs"]) != tc.prefs {
+			if len(fields) != 4 || string(fields["prefs"]) != tc.prefs {
 				t.Fatalf("legacy detail response shape: %s", raw)
 			}
 			if tc.id == "legacy" && (len(detail.Positions) != 1 || detail.Positions[0].DeviceID != "old-device" || detail.Positions[0].CanvasColor != "") {

@@ -79,11 +79,6 @@ func TestCanvasServiceAndDeviceCloneAndBatchColor(t *testing.T) {
 		t.Fatalf("expected invalid hex color error")
 	}
 
-	// Viewport persistence
-	if err := canvasSvc.SaveCanvasViewport(proj.ID, model.CanvasViewport{TX: -40, TY: 85, Zoom: 1.25}); err != nil {
-		t.Fatalf("SaveCanvasViewport failed: %v", err)
-	}
-
 	// D5 Annotation + External Cloud schematic node CRUD
 	ann, err := canvasSvc.CreateAnnotation(proj.ID, &model.CanvasAnnotation{
 		Kind:           "cloud",
@@ -110,7 +105,7 @@ func TestCanvasServiceAndDeviceCloneAndBatchColor(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if state.Viewport == nil || state.Viewport.Zoom != 1.25 || len(state.Annotations) != 1 || state.Annotations[0].Title != "Internet 互联网" || state.Annotations[0].X != 360 {
+	if len(state.Annotations) != 1 || state.Annotations[0].Title != "Internet 互联网" || state.Annotations[0].X != 360 {
 		t.Fatalf("unexpected canvas state: %+v", state)
 	}
 
@@ -197,9 +192,6 @@ func TestCanvasService_PrefsAndSavedLayouts(t *testing.T) {
 	if err := canvasSvc.SaveCanvasPrefs(proj.ID, []byte(`{"nodeStyle":"compact","gridMode":"dot"}`)); err != nil {
 		t.Fatalf("SaveCanvasPrefs failed: %v", err)
 	}
-	if err := canvasSvc.SaveCanvasViewport(proj.ID, model.CanvasViewport{TX: 10, TY: 20, Zoom: 1.1}); err != nil {
-		t.Fatalf("SaveCanvasViewport failed: %v", err)
-	}
 	ann1, err := canvasSvc.CreateAnnotation(proj.ID, &model.CanvasAnnotation{
 		Kind: "text", Title: "Demo A Note", X: 50, Y: 60, LinkedDeviceID: d1.ID,
 	})
@@ -211,7 +203,6 @@ func TestCanvasService_PrefsAndSavedLayouts(t *testing.T) {
 	layoutA, err := canvasSvc.SaveCanvasLayout(proj.ID, &model.SaveCanvasLayoutRequest{
 		Name:        "演示视图A",
 		Description: "逻辑组网视图",
-		Viewport:    &model.CanvasViewport{TX: 10, TY: 20, Zoom: 1.1},
 		Prefs:       []byte(`{"nodeStyle":"compact","aggregateLinksMode":true}`),
 	})
 	if err != nil {
@@ -243,7 +234,6 @@ func TestCanvasService_PrefsAndSavedLayouts(t *testing.T) {
 	layoutB, err := canvasSvc.SaveCanvasLayout(proj.ID, &model.SaveCanvasLayoutRequest{
 		Name:        "演示视图B",
 		Description: "机房聚焦视图",
-		Viewport:    &model.CanvasViewport{TX: -120, TY: 45, Zoom: 0.85},
 		Prefs:       []byte(`{"nodeStyle":"card","aggregateLinksMode":false}`),
 	})
 	if err != nil {
@@ -258,7 +248,7 @@ func TestCanvasService_PrefsAndSavedLayouts(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Apply layout A -> d1 & annotation & viewport & prefs should revert to A
+	// Apply layout A -> d1 & annotation should revert to A
 	resA, err := canvasSvc.ApplyCanvasLayout(proj.ID, layoutA.ID)
 	if err != nil {
 		t.Fatalf("ApplyCanvasLayout A failed: %v", err)
@@ -280,11 +270,8 @@ func TestCanvasService_PrefsAndSavedLayouts(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if st.ActiveLayoutID != layoutA.ID || len(st.Layouts) != 2 || len(st.Annotations) != 1 || st.Viewport == nil || st.Viewport.TX != 10 || st.Viewport.TY != 20 || st.Viewport.Zoom != 1.1 {
+	if st.ActiveLayoutID != layoutA.ID || len(st.Layouts) != 2 || len(st.Annotations) != 1 {
 		t.Fatalf("unexpected canvas state after apply A: %+v", st)
-	}
-	if resA.Viewport != nil {
-		t.Fatalf("expected ApplyCanvasLayout to omit viewport, got %+v", resA.Viewport)
 	}
 	if string(st.Prefs) != `{"gridMode":"dot","nodeStyle":"compact"}` {
 		t.Fatalf("expected live global prefs preserved after apply A, got %s", st.Prefs)
@@ -293,8 +280,8 @@ func TestCanvasService_PrefsAndSavedLayouts(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if detailA.Viewport != nil || len(detailA.Prefs) != 0 {
-		t.Fatalf("expected saved layout A to omit viewport and global prefs, got viewport=%+v prefs=%s", detailA.Viewport, detailA.Prefs)
+	if len(detailA.Prefs) != 0 {
+		t.Fatalf("expected saved layout A to omit global prefs, got prefs=%s", detailA.Prefs)
 	}
 
 	// Rename layout B and verify BOM/HealthCheck stay unaffected

@@ -35,7 +35,6 @@ function detail(id = 'layout-1', x = -100): CanvasLayoutDetail {
       { device_id: 'removed-device', on_canvas: true, canvas_x: 600, canvas_y: 600, canvas_color: '' }
     ],
     annotations: [{ id: 'annotation-1', kind: 'text', title: '源关联标注', linked_device_id: 's1' } as CanvasAnnotation],
-    viewport: { tx: 20, ty: 30, zoom: 0.8 },
     prefs: { nodeStyle: 'card', filter: { enabled: true, tags: ['源'] }, edgeRouting: { routerMode: 'manhattan' } }
   }
 }
@@ -51,8 +50,7 @@ function fixtures() {
       device('t1', { hostname: 'B-SW01' }), device('t2', { hostname: 'B-SW02' }),
       device('target-hidden'), device('target-off-canvas', { on_canvas: false })
     ], links: [] as ProjectLink[], targetIds: ['t1', 't2', 'target-off-canvas'],
-    currentPrefs: { nodeStyle: 'compact', filter: { enabled: true, tags: ['目标'] } },
-    currentViewport: { tx: 1, ty: 2, zoom: 1 }
+    currentPrefs: { nodeStyle: 'compact', filter: { enabled: true, tags: ['目标'] } }
   }
 }
 const wrappers: VueWrapper[] = []
@@ -94,7 +92,7 @@ function templateText() {
   return serializeLayoutTransferTemplate(createLayoutTransferTemplate([
     { id: 'private-device-id', hostname: 'PRIVATE-HOST-01', x: 35, y: 75, region: 'A网', room: '机房1', category: 'switch', tier: 3, model: 'SW24', role: 'access' },
     { id: 'private-device-id-2', hostname: 'PRIVATE-HOST-02', x: 255, y: 75, region: 'A网', room: '机房1', category: 'switch', tier: 3, model: 'SW24', role: 'access' }
-  ], { name: '跨项目标准布局', partition: 'room_only', prefs: { nodeStyle: 'card' }, viewport: { tx: 5, ty: 6, zoom: 1.2 } }))
+  ], { name: '跨项目标准布局', partition: 'room_only', prefs: { nodeStyle: 'card' } }))
 }
 
 beforeEach(() => { getDetail.mockReset(); getDetail.mockResolvedValue(detail()) })
@@ -118,7 +116,7 @@ describe('LayoutTransferModal', () => {
     expect(control(wrapper, 'placement-mode').props('value')).toBe('in_place')
     expect(control(wrapper, 'offset-gap').props('value')).toBe(220)
     expect(control(wrapper, 'offset-gap').props('disabled')).toBe(true)
-    for (const id of ['copy-colors', 'copy-display', 'copy-viewport']) expect(control(wrapper, id).props('checked')).toBe(true)
+    for (const id of ['copy-colors', 'copy-display']) expect(control(wrapper, id).props('checked')).toBe(true)
     expect(control(wrapper, 'copy-annotations').props('checked')).toBe(false)
     const plan = lastPlan(wrapper)!
     expect(plan.sourceBuckets.flatMap((bucket) => bucket.deviceIds).sort()).toEqual(['s1', 's2'])
@@ -279,8 +277,6 @@ describe('LayoutTransferModal', () => {
     await flushPromises()
     await update(wrapper, 'placement-mode', 'update:value', 'offset_right')
     expect(lastPlan(wrapper)!.offset).toEqual({ x: 630, y: 0 })
-    expect(control(wrapper, 'copy-viewport').props('disabled')).toBe(true)
-    expect(control(wrapper, 'copy-viewport').props('checked')).toBe(false)
     await update(wrapper, 'copy-colors', 'update:checked', false)
     await update(wrapper, 'copy-annotations', 'update:checked', true)
     const preview = lastPlan(wrapper)!
@@ -289,7 +285,7 @@ describe('LayoutTransferModal', () => {
     const payload = applied(wrapper)!
     expect(payload.plan).toEqual(preview)
     expect(payload.plan).not.toBe(preview)
-    expect(payload.options).toMatchObject({ partition: 'region_room', mode: 'offset_right', gap: 220, copyColors: false, copyDisplayPrefs: true, copyViewport: false, copyAnnotations: true })
+    expect(payload.options).toMatchObject({ partition: 'region_room', mode: 'offset_right', gap: 220, copyColors: false, copyDisplayPrefs: true, copyAnnotations: true })
     expect(payload.sourceDetail?.summary.id).toBe('layout-1')
     expect(payload.template).toBeUndefined()
     expect(lastPlan(wrapper)).toBeNull()
@@ -324,7 +320,7 @@ describe('LayoutTransferModal', () => {
     await wrapper.get('[data-testid="apply-transfer"]').trigger('click')
     expect(applied(wrapper)!.template?.name).toBe('跨项目标准布局')
     expect(applied(wrapper)!.sourceDetail).toBeUndefined()
-    expect(applied(wrapper)!.options.copyViewport).toBe(true)
+    expect('copyViewport' in applied(wrapper)!.options).toBe(false)
     expect(applied(wrapper)!.options.copyAnnotations).toBe(false)
   })
 
@@ -364,7 +360,7 @@ describe('LayoutTransferModal', () => {
     expect(json.format).toBe('lingtopo-layout')
     expect(json.slots).toHaveLength(2)
     expect(json.prefs).toEqual({ nodeStyle: 'compact' })
-    expect(json.viewport).toEqual({ tx: 1, ty: 2, zoom: 1 })
+    expect(json.viewport).toBeUndefined()
     expect(JSON.stringify(json)).not.toContain('B-SW01')
     expect(JSON.stringify(json)).not.toContain('filter')
     expect(download).toBe('B网_标准布局.ltopo-layout.json')

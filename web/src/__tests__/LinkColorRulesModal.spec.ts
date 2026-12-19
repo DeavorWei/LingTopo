@@ -17,7 +17,7 @@ const config = {
 
 function makeLink(id: string, tags: string[]) {
   return {
-    id, src_device_id: 'd1', dst_device_id: 'd2', src_port_rate: '10G', fiber_type: '单模单芯光纤',
+    id, src_device_id: 'd1', dst_device_id: 'd2', src_port_rate: '10G', fiber_type: 'LC-LC OS2单模单芯光纤(BiDi)',
     link_usage: 'normal', tags, src_hostname: 'SW1', src_port_name: 'GE1', dst_hostname: 'SW2', dst_port_name: 'GE2',
   }
 }

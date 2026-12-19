@@ -259,9 +259,8 @@ vi.mock('@/api/client', async (original) => ({
     listProjects: vi.fn(),
     getProjectSnapshot: vi.fn().mockResolvedValue({ devices: [], links: [], racks: [] }),
     patchPositions: vi.fn().mockResolvedValue({ updated: 1 }),
-    saveCanvasViewport: vi.fn().mockResolvedValue({ saved: true }),
     saveCanvasPrefs: vi.fn().mockResolvedValue({ saved: true }),
-    getCanvasState: vi.fn().mockResolvedValue({ viewport: null, annotations: [], layouts: [], active_layout_id: '' }),
+  getCanvasState: vi.fn().mockResolvedValue({ annotations: [], layouts: [], active_layout_id: '' }),
     saveCanvasLayout: vi.fn(),
     updateCanvasLayout: vi.fn(),
     reorderCanvasLayouts: vi.fn(),
@@ -357,9 +356,8 @@ describe('TopologyCanvas view and filter regressions', () => {
     vi.mocked(api.clearActiveCanvasLayout).mockResolvedValue({ cleared: true })
     vi.mocked(api.batchUpdateDevices).mockResolvedValue({ updated_count: 1, media_warnings: [] })
     vi.mocked(api.patchPositions).mockResolvedValue({ updated: 1 })
-    vi.mocked(api.saveCanvasViewport).mockResolvedValue({ saved: true })
     vi.mocked(api.saveCanvasPrefs).mockResolvedValue({ saved: true })
-    vi.mocked(api.getCanvasState).mockResolvedValue({ viewport: null, annotations: [], layouts: [], active_layout_id: '' })
+  vi.mocked(api.getCanvasState).mockResolvedValue({ annotations: [], layouts: [], active_layout_id: '' })
     vi.mocked(api.listDevices).mockResolvedValue([])
     vi.mocked(api.listDeviceInterfaces).mockResolvedValue([])
     vi.mocked(api.getProjectSnapshot).mockResolvedValue({ devices: [], links: [], racks: [] } as any)
@@ -772,7 +770,7 @@ describe('TopologyCanvas view and filter regressions', () => {
     expect(state.canvasUntaggedSelected).toBe(false)
   })
 
-  it('excludes global style, display settings, and viewport from saved views and always fits panorama on view switch', async () => {
+  it('excludes global style and display settings from saved views and always fits panorama on view switch', async () => {
     const { store, state, graph } = await setup({
       canvasTheme: 'dark_tech',
       gridMode: 'mesh',
@@ -790,8 +788,6 @@ describe('TopologyCanvas view and filter regressions', () => {
       collapsedFrameKeys: ['tier::0'],
       filter: { enabled: true, tags: ['Core'] }
     })
-    store.savedViewport = { tx: 100, ty: 200, zoom: 1.8 }
-
     // Global style / display tweaks must NOT mark the active saved view dirty
     state.setCanvasViewBaseline()
     expect(state.canvasViewDirty).toBe(false)
@@ -811,7 +807,7 @@ describe('TopologyCanvas view and filter regressions', () => {
     state.layoutForm.description = '仅保存视图范围'
     await state.submitLayoutModal()
     const createPayload = vi.mocked(api.saveCanvasLayout).mock.calls[0][1]
-    expect(createPayload.viewport).toBeUndefined()
+    expect('viewport' in createPayload).toBe(false)
     expect(createPayload.prefs).toEqual({
       frameGroupMode: 'tier',
       filter: state.prefs.filter,
@@ -821,14 +817,14 @@ describe('TopologyCanvas view and filter regressions', () => {
     vi.mocked(api.updateCanvasLayout).mockResolvedValueOnce(layout('created-view'))
     await state.overwriteCanvasLayout(layout('created-view'))
     const updatePayload = vi.mocked(api.updateCanvasLayout).mock.calls[0][2]
-    expect(updatePayload.viewport).toBeUndefined()
+    expect('viewport' in updatePayload).toBe(false)
     expect(updatePayload.prefs).toEqual({
       frameGroupMode: 'tier',
       filter: state.prefs.filter,
       collapsedFrameKeys: ['tier::0']
     })
 
-    // Switching to a legacy view with conflicting global style/display prefs and saved viewport
+    // Switching to a legacy view with conflicting global style/display prefs
     // preserves current global settings and always calls fitView (zoomToRect)
     store.devices[0].tags = ['LAN']
     graph.zoomTo.mockClear()
@@ -838,7 +834,6 @@ describe('TopologyCanvas view and filter regressions', () => {
       layout: layout('legacy-view'),
       applied_devices: 1,
       skipped_devices: 0,
-      viewport: { tx: -300, ty: -400, zoom: 0.45 },
       prefs: {
         canvasTheme: 'pure_white',
         gridMode: 'dot',
@@ -854,7 +849,6 @@ describe('TopologyCanvas view and filter regressions', () => {
     })
     vi.mocked(api.listDevices).mockResolvedValueOnce([{ ...makeDevice('shared', 'A', 220, 330), tags: ['LAN'] }])
     vi.mocked(api.getCanvasState).mockResolvedValueOnce({
-      viewport: { tx: -300, ty: -400, zoom: 0.45 },
       annotations: [],
       layouts: [layout('legacy-view')],
       active_layout_id: 'legacy-view'
@@ -870,7 +864,6 @@ describe('TopologyCanvas view and filter regressions', () => {
     expect(state.prefs.frameGroupMode).toBe('room_only')
     expect(state.prefs.collapsedFrameKeys).toEqual(['room::A'])
     expect(state.prefs.filter.tags).toEqual(['LAN'])
-    expect(store.savedViewport).toEqual({ tx: 100, ty: 200, zoom: 1.8 })
     expect(graph.zoomToRect).toHaveBeenCalled()
     expect(graph.zoomTo).not.toHaveBeenCalledWith(0.45)
     expect(graph.translate).not.toHaveBeenCalledWith(-300, -400)

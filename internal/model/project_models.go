@@ -657,16 +657,8 @@ type CanvasAnnotationPatch struct {
 	ZIndex         *int     `json:"z_index"`
 }
 
-// CanvasViewport stores per-project pan/zoom state in project_meta (D6).
-type CanvasViewport struct {
-	TX   float64 `json:"tx"`
-	TY   float64 `json:"ty"`
-	Zoom float64 `json:"zoom"`
-}
-
-// CanvasState bundles saved viewport, canvas preferences, saved layout views, and canvas-only annotations/schematic nodes.
+// CanvasState bundles canvas preferences, saved layout views, and canvas-only annotations/schematic nodes.
 type CanvasState struct {
-	Viewport       *CanvasViewport       `json:"viewport"`
 	Prefs          json.RawMessage       `json:"prefs,omitempty"`
 	ActiveLayoutID string                `json:"active_layout_id"`
 	Layouts        []CanvasLayoutSummary `json:"layouts"`
@@ -685,7 +677,6 @@ type CanvasLayoutPosition struct {
 // CanvasLayoutPayload stores a complete restorable topology layout snapshot (visual state only).
 type CanvasLayoutPayload struct {
 	Positions   []CanvasLayoutPosition `json:"positions"`
-	Viewport    *CanvasViewport        `json:"viewport,omitempty"`
 	Annotations []CanvasAnnotation     `json:"annotations"`
 	Prefs       json.RawMessage        `json:"prefs,omitempty"`
 }
@@ -708,7 +699,6 @@ type CanvasLayoutDetail struct {
 	Summary     CanvasLayoutSummary    `json:"summary"`
 	Positions   []CanvasLayoutPosition `json:"positions"`
 	Annotations []CanvasAnnotation     `json:"annotations"`
-	Viewport    *CanvasViewport        `json:"viewport"`
 	Prefs       json.RawMessage        `json:"prefs"`
 }
 
@@ -716,7 +706,6 @@ type CanvasLayoutDetail struct {
 type SaveCanvasLayoutRequest struct {
 	Name        string          `json:"name"`
 	Description string          `json:"description"`
-	Viewport    *CanvasViewport `json:"viewport,omitempty"`
 	Prefs       json.RawMessage `json:"prefs,omitempty"`
 	OverwriteID string          `json:"overwrite_id,omitempty"`
 }
@@ -726,7 +715,6 @@ type UpdateCanvasLayoutRequest struct {
 	Name           *string         `json:"name,omitempty"`
 	Description    *string         `json:"description,omitempty"`
 	UpdateSnapshot bool            `json:"update_snapshot,omitempty"`
-	Viewport       *CanvasViewport `json:"viewport,omitempty"`
 	Prefs          json.RawMessage `json:"prefs,omitempty"`
 }
 
@@ -741,7 +729,6 @@ type ApplyCanvasLayoutResult struct {
 	Layout         CanvasLayoutSummary `json:"layout"`
 	AppliedDevices int                 `json:"applied_devices"`
 	SkippedDevices int                 `json:"skipped_devices"`
-	Viewport       *CanvasViewport     `json:"viewport,omitempty"`
 	Prefs          json.RawMessage     `json:"prefs,omitempty"`
 }
 

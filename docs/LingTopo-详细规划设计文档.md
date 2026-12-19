@@ -75,7 +75,7 @@ flowchart TB
             RackSvc["RackService (U 高校验、冲突检测、空间迁移)"]
             TopoSvc["TopologyPlanService / ExcelImportService (连线表还原与台账 Upsert)"]
             GuardSvc["HealthService / MediaValidator / DesignDiffService / BackupService"]
-            CanvasSvc["CanvasService (视口/偏好/标注/布局)"]
+            CanvasSvc["CanvasService (偏好/标注/布局)"]
             ExportSvc["ExportCenterService / LLDExportService / PDFExportService / StarterTemplateService"]
         end
 
@@ -266,7 +266,7 @@ CREATE TABLE linecard_templates (
 ```sql
 -- 1. 项目内部元信息快照表（使单个 .ltopo 文件具备自包含可移植性）
 CREATE TABLE project_meta (
-    key             TEXT PRIMARY KEY,              -- project_id / name / customer / author / version / canvas_viewport
+    key             TEXT PRIMARY KEY,              -- project_id / name / customer / author / version / canvas_prefs
     value           TEXT NOT NULL
 );
 
@@ -621,7 +621,7 @@ CREATE TABLE project_links (
 - Excel 与拓扑还原（6）：`GET /excel/template`、`POST /excel/preview`、`POST /excel/import`、`GET /topology-plan/template`、`POST /topology-plan/preview`、`POST /topology-plan/restore`
 - 导出中心（11）：`POST /export/lld`、`GET /export/table`、`GET /export/port-allocation`、`GET /export/cable-labels`、`GET /export/racks/svg`、`POST /export/racks/pdf`、`POST /export/pdf`、`POST /export/delivery-package`、`GET /exports/history`、`GET /exports/history/:hid/download`、`DELETE /exports/history/:hid`
 - 健康/备份/回收站（13）：`GET /health-check`、`GET|POST /backups`、`POST /backups/:bid/restore`、`DELETE /backups/:bid`、`GET /backups/diff`、`GET /backups/diff/export`、`GET /recycle-bin`、`POST /recycle-bin/batches/:bid/restore`、`DELETE /recycle-bin/batches/:bid`、`POST /recycle-bin/:rid/restore`、`DELETE /recycle-bin/:rid`、`DELETE /recycle-bin`
-- 画布（11）：`GET /canvas/state`、`PUT /canvas/viewport`、`POST /canvas/annotations`、`PUT|DELETE /canvas/annotations/:aid`、`PUT /canvas/prefs`、`GET|POST /canvas/layouts`、`PUT|DELETE /canvas/layouts/:lid`、`POST /canvas/layouts/:lid/apply`
+- 画布（10）：`GET /canvas/state`、`POST /canvas/annotations`、`PUT|DELETE /canvas/annotations/:aid`、`PUT /canvas/prefs`、`GET|POST /canvas/layouts`、`PUT|DELETE /canvas/layouts/:lid`、`POST /canvas/layouts/:lid/apply`
 
 > 静态资源由 `http.FileServer(http.FS(deps.WebDistFS))` 托管，`r.NoRoute` 对 `/api/` 未知路径返回 JSON 404，其余路径回退到 `index.html`（SPA fallback）。
 
@@ -662,7 +662,7 @@ LingTopo/
 │   │   ├── excel_import_svc.go         # 设备导入模板与 hostname Upsert
 │   │   ├── topology_plan_svc.go        # 连线表模板/预检/还原、端口别名、速率协商、自动布局
 │   │   ├── health_svc.go               # 交付前健康自检（HA/LAG、管理 IP、介质等）
-│   │   ├── canvas_svc.go               # viewport、偏好、标注、布局快照
+│   │   ├── canvas_svc.go               # 偏好、标注、布局快照
 │   │   ├── lld_export_svc.go           # 7 基础 + 3 可选 Sheet 的 LLD Excel
 │   │   ├── pdf_export_svc.go           # Edge/Chrome 无头 PDF（A4~A0）与 SVG
 │   │   ├── export_center_svc.go        # 交付 ZIP、导出历史持久化
@@ -772,7 +772,7 @@ cd web && npm test
 | 备份与回收站 | `internal/service/backup_svc.go` | 已落地；自动/手动快照、每工程最多 20 份、恢复、软删除回收站、迁移前备份 |
 | 设计对比 | `internal/service/diff_svc.go` | 已落地；快照/当前设计对比与差异 Excel 导出 |
 | 健康自检 | `internal/service/health_svc.go` | 已落地；设备/链路/机柜/介质/HA/LAG/管理 IP 交付前检查 |
-| 画布 | `internal/service/canvas_svc.go` | 已落地；viewport、偏好、文字/云/框标注、外部节点、布局快照与应用 |
+| 画布 | `internal/service/canvas_svc.go` | 已落地；偏好、文字/云/框标注、外部节点、布局快照与应用（镜头视口不持久化） |
 | LLD / PDF / 导出中心 | `internal/service/lld_export_svc.go`、`pdf_export_svc.go`、`export_center_svc.go` | 已落地；7 基础 + 3 可选 Sheet、A4~A0 PDF/SVG、交付 ZIP 与导出历史 |
 | 启动模板 | `internal/service/starter_templates_svc.go` | 已落地；园区、Spine-Leaf、中小分支等示例工程一键生成 |
 | API 与 WS | `internal/api/router.go`、`ws_hub.go` | 已落地；122 条路由、统一响应、panic 恢复、scope 广播、严格 Host/Origin 校验与请求排空 |

@@ -874,12 +874,6 @@ export interface CanvasAnnotation {
   updated_at: string
 }
 
-export interface CanvasViewport {
-  tx: number
-  ty: number
-  zoom: number
-}
-
 export interface CanvasLayoutSummary {
   id: string
   name: string
@@ -904,14 +898,12 @@ export interface CanvasLayoutDetail {
   summary: CanvasLayoutSummary
   positions: CanvasLayoutPosition[]
   annotations: CanvasAnnotation[]
-  viewport: CanvasViewport | null
   prefs: Record<string, any> | null
 }
 
 export interface SaveCanvasLayoutRequest {
   name: string
   description?: string
-  viewport?: CanvasViewport | null
   prefs?: Record<string, any> | null
   overwrite_id?: string
 }
@@ -920,7 +912,6 @@ export interface UpdateCanvasLayoutRequest {
   name?: string
   description?: string
   update_snapshot?: boolean
-  viewport?: CanvasViewport | null
   prefs?: Record<string, any> | null
 }
 
@@ -928,12 +919,10 @@ export interface ApplyCanvasLayoutResult {
   layout: CanvasLayoutSummary
   applied_devices: number
   skipped_devices: number
-  viewport?: CanvasViewport | null
   prefs?: Record<string, any> | null
 }
 
 export interface CanvasState {
-  viewport: CanvasViewport | null
   prefs?: Record<string, any> | null
   active_layout_id?: string
   layouts?: CanvasLayoutSummary[]

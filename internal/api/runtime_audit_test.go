@@ -79,7 +79,7 @@ func TestRuntimeAuditSnapshotRejectsCorruptCanvas(t *testing.T) {
 		t.Fatal(err)
 	}
 	endpoint := fmt.Sprintf("/api/v1/projects/%s/snapshot", project.ID)
-	for _, key := range []string{"canvas_viewport", "canvas_prefs"} {
+	for _, key := range []string{"canvas_prefs"} {
 		t.Run(key, func(t *testing.T) {
 			const corrupt = "{broken-json"
 			if _, err := pdb.Exec("INSERT OR REPLACE INTO project_meta(key, value) VALUES(?, ?)", key, corrupt); err != nil {

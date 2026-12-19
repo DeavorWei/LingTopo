@@ -114,16 +114,9 @@ func TestCanvasFilterLayoutSummariesAndIndependentRestore(t *testing.T) {
 	if err := s.SaveCanvasPrefs(pid, globalPrefs); err != nil {
 		t.Fatal(err)
 	}
-	liveVP := model.CanvasViewport{TX: 77, TY: 88, Zoom: 1.75}
-	if err := s.SaveCanvasViewport(pid, liveVP); err != nil {
-		t.Fatal(err)
-	}
-
 	prefsLAN := json.RawMessage(`{"showGrid":true,"nodeStyle":"compact","filter":{"enabled":true,"tags":["LAN"],"regions":["east"]}}`)
 	prefsWAN := json.RawMessage(`{"showGrid":false,"canvasTheme":"eye_care","filter":{"enabled":true,"tags":["WAN"]}}`)
-	vpLAN := model.CanvasViewport{TX: 11, TY: 12, Zoom: 1.2}
-	vpWAN := model.CanvasViewport{TX: 21, TY: 22, Zoom: 2.2}
-	lan, err := s.SaveCanvasLayout(pid, &model.SaveCanvasLayoutRequest{Name: "LAN view", Prefs: prefsLAN, Viewport: &vpLAN})
+	lan, err := s.SaveCanvasLayout(pid, &model.SaveCanvasLayoutRequest{Name: "LAN view", Prefs: prefsLAN})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -134,7 +127,7 @@ func TestCanvasFilterLayoutSummariesAndIndependentRestore(t *testing.T) {
 	if _, err := s.UpdateAnnotation(pid, ann.ID, &model.CanvasAnnotationPatch{Title: &wanTitle}); err != nil {
 		t.Fatal(err)
 	}
-	wan, err := s.SaveCanvasLayout(pid, &model.SaveCanvasLayoutRequest{Name: "WAN view", Prefs: prefsWAN, Viewport: &vpWAN})
+	wan, err := s.SaveCanvasLayout(pid, &model.SaveCanvasLayoutRequest{Name: "WAN view", Prefs: prefsWAN})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -173,16 +166,13 @@ func TestCanvasFilterLayoutSummariesAndIndependentRestore(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if result.Viewport != nil {
-			t.Fatalf("expected apply result viewport nil, got %+v", result.Viewport)
-		}
 		requireCanvasFilterSummary(t, result.Layout, 3, 2, tc.layout.Name[:3])
 		state, err := s.GetCanvasState(pid)
 		if err != nil {
 			t.Fatal(err)
 		}
-		if state.ActiveLayoutID != tc.layout.ID || !reflect.DeepEqual(state.Viewport, &liveVP) || len(state.Annotations) != 1 || state.Annotations[0].Title != tc.title {
-			t.Fatalf("view did not restore independently while keeping live viewport: %+v", state)
+		if state.ActiveLayoutID != tc.layout.ID || len(state.Annotations) != 1 || state.Annotations[0].Title != tc.title {
+			t.Fatalf("view did not restore independently: %+v", state)
 		}
 		var gotPrefs, wantPrefs map[string]any
 		if err := json.Unmarshal(state.Prefs, &gotPrefs); err != nil {
@@ -241,23 +231,16 @@ func TestCanvasFilterLayoutSummariesAndIndependentRestore(t *testing.T) {
 	}
 	requireCanvasFilterSummary(t, *overwritten, 4, 2, "LAN")
 
-	// Legacy saved view containing old viewport and global style/display settings:
-	// applying it must keep current live global settings and viewport intact.
+	// Legacy saved view containing retired viewport data and global style/display settings:
+	// applying it must keep current live global settings intact and ignore viewport.
 	legacyPayload := `{"positions":[{"device_id":"lan-a","on_canvas":true,"canvas_x":55,"canvas_y":66,"canvas_color":"#eeeeee"}],"annotations":[],"viewport":{"tx":-300,"ty":-400,"zoom":0.4},"prefs":{"canvasTheme":"pure_white","gridMode":"none","nodeStyle":"compact","labelFields":{"hostname":false},"edgeRouting":{"routerMode":"direct"},"filter":{"enabled":true,"tags":["LAN"]},"collapsedFrameKeys":["room::east"]}}`
 	canvasFilterExec(t, db, `INSERT INTO canvas_layouts (id,name,description,device_count,payload_json,created_at,updated_at) VALUES ('legacy-global','Legacy global','',1,?,'old','old')`, legacyPayload)
-	legacyRes, err := s.ApplyCanvasLayout(pid, "legacy-global")
-	if err != nil {
+	if _, err := s.ApplyCanvasLayout(pid, "legacy-global"); err != nil {
 		t.Fatal(err)
-	}
-	if legacyRes.Viewport != nil {
-		t.Fatalf("expected legacy apply viewport nil, got %+v", legacyRes.Viewport)
 	}
 	afterLegacy, err := s.GetCanvasState(pid)
 	if err != nil {
 		t.Fatal(err)
-	}
-	if !reflect.DeepEqual(afterLegacy.Viewport, &liveVP) {
-		t.Fatalf("legacy apply overwrote live viewport: got %+v want %+v", afterLegacy.Viewport, liveVP)
 	}
 	var gotLegacyPrefs, wantLegacyPrefs map[string]any
 	if err := json.Unmarshal(afterLegacy.Prefs, &gotLegacyPrefs); err != nil {
@@ -355,7 +338,7 @@ func TestCanvasFilterLegacySummaryRemainsHistoricalCount(t *testing.T) {
 }
 
 // Compare every persisted column in the canvas tables, including preferences,
-// viewport, active view, annotations, and captured payloads after failure.
+// active view, annotations, and captured payloads after failure.
 func canvasFilterDBFingerprint(t *testing.T, db *sql.DB) string {
 	t.Helper()
 	tables := []struct{ table, order string }{{"project_devices", "id"}, {"canvas_layouts", "id"}, {"project_meta", "key"}, {"canvas_annotations", "id"}}
@@ -412,17 +395,13 @@ func TestCanvasFilterSummaryFailuresRollbackWrites(t *testing.T) {
 					t.Fatal(err)
 				}
 				prefs := json.RawMessage(`{"filter":{"enabled":true,"tags":["LAN"]}}`)
-				vp := model.CanvasViewport{TX: 1, TY: 2, Zoom: 1.5}
-				layout, err := s.SaveCanvasLayout(pid, &model.SaveCanvasLayoutRequest{Name: "saved", Prefs: prefs, Viewport: &vp})
+				layout, err := s.SaveCanvasLayout(pid, &model.SaveCanvasLayoutRequest{Name: "saved", Prefs: prefs})
 				if err != nil {
 					t.Fatal(err)
 				}
 				canvasFilterExec(t, db, "UPDATE project_devices SET canvas_x=99,canvas_color='#abcdef'")
 				currentTitle := "current"
 				if _, err := s.UpdateAnnotation(pid, ann.ID, &model.CanvasAnnotationPatch{Title: &currentTitle}); err != nil {
-					t.Fatal(err)
-				}
-				if err := s.SaveCanvasViewport(pid, model.CanvasViewport{TX: 99, TY: 88, Zoom: 2}); err != nil {
 					t.Fatal(err)
 				}
 				if err := s.SaveCanvasPrefs(pid, json.RawMessage(`{"showGrid":false}`)); err != nil {

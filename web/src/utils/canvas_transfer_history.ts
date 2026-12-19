@@ -96,12 +96,6 @@ export function createTransferHistoryController(graph: Graph) {
   }
 }
 
-export interface TransferHistoryViewport {
-  tx: number
-  ty: number
-  zoom: number
-}
-
 /** Dependencies are captured per transfer; the factory has no component or graph dependency. */
 export interface TransferHistoryEffectOptions<TPrefs> {
   pid: string
@@ -111,14 +105,10 @@ export interface TransferHistoryEffectOptions<TPrefs> {
   afterColors: Map<string, string>
   beforePrefs: TPrefs | null
   afterPrefs: TPrefs | null
-  beforeViewport: TransferHistoryViewport | null
-  getAfterViewport: () => TransferHistoryViewport | null | undefined
   getAnnotations: () => CanvasAnnotation[]
   replaceAnnotations: (annotations: CanvasAnnotation[]) => void
   getDisplayPrefs: () => TPrefs | null
   applyDisplayPrefs: (prefs: TPrefs | null) => void
-  getViewport: () => TransferHistoryViewport | null
-  applyViewport: (viewport: TransferHistoryViewport | null | undefined) => void
   ownsProject: () => boolean
   persistColors: (colors: Map<string, string>, current?: () => boolean) => Promise<void>
   setColors: (colors: Map<string, string>) => void
@@ -151,11 +141,9 @@ export function createTransferHistoryEffect<TPrefs>(options: TransferHistoryEffe
     const previousClones = [...cloned]
     const created: CanvasAnnotation[] = [], deleted: CanvasAnnotation[] = []
     const previousPrefs = o.getDisplayPrefs()
-    const previousViewport = o.getViewport()
     const previousIndices = new Map(o.getAnnotations().map((annotation, index) => [annotation.id, index]))
     let localCommitted = false
     let appliedPrefs: TPrefs | null = null
-    let appliedViewport: TransferHistoryViewport | null = null
     try {
       await o.persistColors(colors, current)
       if (forward) {
@@ -185,10 +173,7 @@ export function createTransferHistoryEffect<TPrefs>(options: TransferHistoryEffe
       }
       o.setColors(colors)
       if (o.afterPrefs) o.applyDisplayPrefs(forward ? o.afterPrefs : o.beforePrefs)
-      const afterViewport = o.getAfterViewport()
-      if (afterViewport) o.applyViewport(forward ? afterViewport : o.beforeViewport)
       appliedPrefs = o.getDisplayPrefs()
-      appliedViewport = o.getViewport()
       localCommitted = true
       o.rebuild()
       await o.flush()
@@ -227,9 +212,8 @@ export function createTransferHistoryEffect<TPrefs>(options: TransferHistoryEffe
           // Fresh server IDs change the graph fingerprint even before the local commit.
           o.setColors(rollbackColors)
           // Compensate only fields still owned by this replay; later user
-          // preference/viewport edits are not part of the failed transaction.
+          // preference edits are not part of the failed transaction.
           if (o.afterPrefs && localCommitted) o.applyDisplayPrefs(transferPrefsRollback(previousPrefs, appliedPrefs, o.getDisplayPrefs()))
-          if (o.getAfterViewport() && JSON.stringify(o.getViewport()) === JSON.stringify(appliedViewport)) o.applyViewport(previousViewport)
           o.rebuild()
         }
       }

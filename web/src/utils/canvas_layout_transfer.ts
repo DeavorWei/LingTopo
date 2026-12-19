@@ -517,13 +517,11 @@ export interface LayoutTransferTemplate {
   partition: TransferPartition
   slots: LayoutTemplateSlot[]
   prefs?: LayoutTemplatePrefs
-  viewport?: { tx: number; ty: number; zoom: number }
 }
 export interface CreateLayoutTemplateOptions {
   name?: string
   partition?: TransferPartition
   prefs?: unknown
-  viewport?: unknown
 }
 
 function validNumber(value: unknown, min: number, max: number): value is number {
@@ -577,13 +575,9 @@ function parsePrefs(value: unknown): LayoutTemplatePrefs {
   }
   return output as LayoutTemplatePrefs
 }
-function parseViewport(value: unknown): { tx: number; ty: number; zoom: number } {
-  const input = record(value, ['tx', 'ty', 'zoom'], '模板视口')
-  if (!validNumber(input.tx, -MAX_COORDINATE, MAX_COORDINATE) || !validNumber(input.ty, -MAX_COORDINATE, MAX_COORDINATE) || !validNumber(input.zoom, 0.02, 10)) throw new Error('模板视口数值无效')
-  return { tx: input.tx, ty: input.ty, zoom: input.zoom }
-}
 const SLOT_KEYS = ['slotId', 'x', 'y', 'region', 'room', 'tier', 'category', 'formFactor', 'model', 'role', 'visibleDegree', 'haSide', 'cabinet', 'uStart', 'numberIndex', 'nameRank', 'color', 'width', 'height'] as const
 function validateTemplate(value: unknown): LayoutTransferTemplate {
+  // Legacy templates may still carry the retired canvas viewport field; accept and ignore it.
   const input = record(value, ['format', 'version', 'name', 'partition', 'slots', 'prefs', 'viewport'], '布局模板')
   if (input.format !== 'lingtopo-layout' || input.version !== 1 || !PARTITIONS.includes(input.partition as TransferPartition)) throw new Error('不支持的布局模板格式或版本')
   const name = stringFeature(input.name, '模板名称')
@@ -610,7 +604,6 @@ function validateTemplate(value: unknown): LayoutTransferTemplate {
   })
   const result: LayoutTransferTemplate = { format: 'lingtopo-layout', version: 1, name, partition: input.partition as TransferPartition, slots }
   if (own(input, 'prefs')) result.prefs = parsePrefs(input.prefs)
-  if (own(input, 'viewport')) result.viewport = parseViewport(input.viewport)
   return result
 }
 
@@ -641,7 +634,6 @@ export function createLayoutTransferTemplate(source: readonly TransferDevice[], 
     if (isRecord(selected.edgeRouting)) selected.edgeRouting = Object.fromEntries(Object.entries(selected.edgeRouting).filter(([key]) => ROUTING_KEYS.includes(key as typeof ROUTING_KEYS[number])))
     result.prefs = parsePrefs(selected)
   }
-  if (options.viewport !== undefined && options.viewport !== null) result.viewport = parseViewport(options.viewport)
   return validateTemplate(result)
 }
 function utf8Size(value: string): number {

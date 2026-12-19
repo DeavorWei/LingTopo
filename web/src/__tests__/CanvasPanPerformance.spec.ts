@@ -41,9 +41,8 @@ vi.mock('@/api/client', async (original) => ({
     getSystemInfo: vi.fn(), getProject: vi.fn(), listProjects: vi.fn(),
     getProjectSnapshot: vi.fn().mockResolvedValue({ devices: [], links: [], racks: [] }),
     patchPositions: vi.fn().mockResolvedValue({ updated: 1 }),
-    saveCanvasViewport: vi.fn().mockResolvedValue({ saved: true }),
     saveCanvasPrefs: vi.fn().mockResolvedValue({ saved: true }),
-    getCanvasState: vi.fn().mockResolvedValue({ viewport: null, annotations: [], layouts: [], active_layout_id: '' }),
+  getCanvasState: vi.fn().mockResolvedValue({ annotations: [], layouts: [], active_layout_id: '' }),
     clearActiveCanvasLayout: vi.fn().mockResolvedValue({ cleared: true }),
     applyCanvasLayout: vi.fn(), saveCanvasLayout: vi.fn(), updateCanvasLayout: vi.fn(), deleteCanvasLayout: vi.fn(),
     batchUpdateDevices: vi.fn().mockResolvedValue({ updated_count: 0, media_warnings: [] }),
@@ -257,7 +256,6 @@ describe('TopologyCanvas GPU-composited panning regressions with real X6', () =>
     }
     store.canvasLayouts = []
     store.activeCanvasLayoutId = ''
-    store.savedViewport = { tx: 0, ty: 0, zoom: 1 }
     store.selectedDeviceIds = []
 
     const Wrapper = defineComponent({
@@ -277,6 +275,11 @@ describe('TopologyCanvas GPU-composited panning regressions with real X6', () =>
     const state = (canvas.vm as any).$.setupState
     state.setInteractionMode('select')
     const graph = graphs.at(-1)!
+    // Let the deferred initial fitView settle, then pin the viewport to a known origin.
+    await new Promise((resolve) => setTimeout(resolve, 70))
+    graph.zoomTo(1)
+    graph.translate(0, 0)
+    flushRaf()
     return { store, wrapper, canvas, state, graph }
   }
 

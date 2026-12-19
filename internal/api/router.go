@@ -1959,7 +1959,7 @@ func NewRouter(deps *ServerDeps) *gin.Engine {
 				okResp(c, result)
 			})
 
-			// Canvas Viewport & D5 Annotations / External Schematic Nodes
+			// Canvas State, Preferences & D5 Annotations / External Schematic Nodes
 			proj.GET("/canvas/state", func(c *gin.Context) {
 				state, err := deps.CanvasSvc.GetCanvasState(c.Param("pid"))
 				if err != nil {
@@ -1967,19 +1967,6 @@ func NewRouter(deps *ServerDeps) *gin.Engine {
 					return
 				}
 				okResp(c, state)
-			})
-
-			proj.PUT("/canvas/viewport", func(c *gin.Context) {
-				var req model.CanvasViewport
-				if err := c.ShouldBindJSON(&req); err != nil {
-					errResp(c, http.StatusBadRequest, err)
-					return
-				}
-				if err := deps.CanvasSvc.SaveCanvasViewport(c.Param("pid"), req); err != nil {
-					errResp(c, http.StatusBadRequest, err)
-					return
-				}
-				okResp(c, gin.H{"saved": true})
 			})
 
 			proj.POST("/canvas/annotations", func(c *gin.Context) {

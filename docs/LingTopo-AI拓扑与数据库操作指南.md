@@ -12,7 +12,7 @@
 - 查询或新增全局设备中心模板（自定义机型、线卡、光模块、光纤、端口别名）
 - 在指定工程（`prj_*.ltopo`）中创建、修改、克隆、删除设备，配置框式设备槽位板卡，管理设备标签与机柜 U 位/半宽槽位
 - 建立、修改、批量调整或删除物理端口连线，执行端口速率切换与介质匹配
-- 规划与批量写入拓扑画布坐标（`canvas_x`, `canvas_y`）、节点配色、画布偏好（`canvas_prefs`）、视口（`canvas_viewport`）、外部云/文字标注（`canvas_annotations`）及多子网命名拓扑视图（`canvas_layouts`）
+- 规划与批量写入拓扑画布坐标（`canvas_x`, `canvas_y`）、节点配色、画布偏好（`canvas_prefs`）、外部云/文字标注（`canvas_annotations`）及多子网命名拓扑视图（`canvas_layouts`）
 - 创建安全快照备份、运行健康自检与 SQL 完整性核验
 
 ### 1.2 严禁触碰的红线（Out-of-Scope & Hard Guardrails）
@@ -64,7 +64,7 @@ lingTopoData/
     X-LingTopo-Client: 1
     ```
   - 若服务启用了远程鉴权（`--allow-remote` + `LINGTOPO_AUTH_TOKEN`），需先 `POST /api/v1/auth/login` 获取会话 Cookie 与 CSRF Token，写请求再附带 `X-LingTopo-CSRF`。
-- **不会自动广播 WebSocket 的两个画布接口**：`PUT /api/v1/projects/:pid/canvas/prefs` 与 `PUT /api/v1/projects/:pid/canvas/viewport` 落盘成功但**不**推送 WS 事件；修改后需刷新页面或通过 `POST /api/v1/projects/:pid/canvas/layouts/:lid/apply` 触发界面同步。其余设备、坐标、连线、机柜、标签、标注、视图变更均会自动推送 WS。
+- **不会自动广播 WebSocket 的画布接口**：`PUT /api/v1/projects/:pid/canvas/prefs` 落盘成功但**不**推送 WS 事件；修改后需刷新页面或通过 `POST /api/v1/projects/:pid/canvas/layouts/:lid/apply` 触发界面同步。其余设备、坐标、连线、机柜、标签、标注、视图变更均会自动推送 WS。画布镜头视口不持久化，前端每次打开/切换视图自动 `fitView`。
 
 #### B. 直连 SQLite 通道的致命陷阱：自定义 SQLite 函数
 LingTopo 在 Go 驱动层注册了两个确定性自定义函数，并直接用于唯一表达式索引与查询：
@@ -145,7 +145,7 @@ LingTopo 在 Go 驱动层注册了两个确定性自定义函数，并直接用�
 
 ### 3.3 工程实例库 `projects/prj_*.ltopo`（Schema v8，共 10 张表）
 
-#### 1. `project_meta`（工程元数据、空间规划、画布视口与偏好）
+#### 1. `project_meta`（工程元数据、空间规划与画布偏好）
 主键 `key TEXT PRIMARY KEY`, `value TEXT NOT NULL`。常用键名如下：
 
 | `key` | 值格式 | 说明 |
@@ -163,7 +163,6 @@ LingTopo 在 Go 驱动层注册了两个确定性自定义函数，并直接用�
 | `settings_auto_round_cable_length` | `"true"` / `"false"` | BOM 线缆长度向上取整开关 |
 | `settings_standard_cable_lengths_json` | `{"dac":[1,2,3,5,7],...}` | 自定义成品线缆标准长度表（正数数组） |
 | `settings_title_block_json` | `TitleBlockConfig` JSON 对象 | 工程图签配置 |
-| `canvas_viewport` | `{"tx": 0, "ty": 0, "zoom": 1}` | 镜头位置与缩放（**`zoom` 必须在 `[0.1, 5.0]` 且均为有限实数**） |
 | `canvas_prefs` | `CanvasPreferences` JSON 对象 | 实时画布风格、分组框模式、筛选条件、排列与连线路由偏好（完整结构见 5.6 节） |
 | `active_canvas_layout_id` | 字符串（如 `"tlay_..."`）或删除该键 | 当前激活的命名拓扑视图 ID；删除此键即切换为“全部/实时画布”模式 |
 
@@ -281,12 +280,11 @@ LingTopo 在 Go 驱动层注册了两个确定性自定义函数，并直接用�
         "canvas_color": ""
       }
     ],
-    "viewport": { "tx": 120, "ty": 80, "zoom": 0.85 },
     "annotations": [ /* CanvasAnnotation 数组，没有则填 [] */ ],
     "prefs": { /* CanvasPreferences JSON 对象（含 filter / edgeRouting / frameGroupMode 等） */ }
   }
   ```
-  > 校验红线：`positions` 与 `annotations` 字段**必须存在且为数组**；`positions` 中不能有空白或重复的 `device_id`，每条必须包含 `device_id`、`on_canvas`、`canvas_x`、`canvas_y`；`annotations` 每条必须包含 `id`、`kind`、`x`、`y`、`width`、`height` 且满足 `canvas_annotations` 的非空与正尺寸约束；`viewport` 若存在则 `zoom` 必须在 `[0.1, 5.0]`。
+  > 校验红线：`positions` 与 `annotations` 字段**必须存在且为数组**；`positions` 中不能有空白或重复的 `device_id`，每条必须包含 `device_id`、`on_canvas`、`canvas_x`、`canvas_y`；`annotations` 每条必须包含 `id`、`kind`、`x`、`y`、`width`、`height` 且满足 `canvas_annotations` 的非空与正尺寸约束。已移除画布镜头视口保存，旧快照中的 `viewport` 字段会被忽略。
 
 #### 10. `recycle_bin_items`（软删除回收站）
 - API 删除设备/连线时会自动写入快照以支持前端还原；直连 SQLite 删除一般不写此表（改前已有整库备份兜底）。
@@ -362,11 +360,11 @@ LingTopo 在 Go 驱动层注册了两个确定性自定义函数，并直接用�
 
 ### 4.7 实时画布 vs 命名视图（`canvas_layouts`）一致性陷阱
 这是 AI 操作 LingTopo 数据库时**最常踩的架构坑**：
-- **实时画布状态** 存于：`project_devices.(on_canvas, canvas_x, canvas_y, canvas_color)` + `canvas_annotations` + `project_meta.(canvas_viewport, canvas_prefs, active_canvas_layout_id)`。
-- **命名拓扑视图快照** 存于：`canvas_layouts.payload_json`（每个视图拥有**完全独立**的 `positions`、`annotations`、`viewport`、`prefs`）。
+- **实时画布状态** 存于：`project_devices.(on_canvas, canvas_x, canvas_y, canvas_color)` + `canvas_annotations` + `project_meta.(canvas_prefs, active_canvas_layout_id)`。
+- **命名拓扑视图快照** 存于：`canvas_layouts.payload_json`（每个视图拥有**完全独立**的 `positions`、`annotations`、`prefs`）。
 - **操作准则**：
   1. 若用户只说“调整当前/实时画布”，修改实时表即可；但若 `project_meta.active_canvas_layout_id` 非空，应核实是否需要同步更新该命名视图的 `payload_json`，否则用户下次点选该视图按钮时，实时画布会被旧快照覆盖！
-  2. 若用户要求“为某子网新建/更新一个视图”，应将排好后的坐标、筛选 `prefs`、标注与视口一并写入 `canvas_layouts`（并更新 `device_count`）；若希望打开项目默认看到该视图，同步应用到实时表并将 `active_canvas_layout_id` 设为该视图 ID。
+  2. 若用户要求“为某子网新建/更新一个视图”，应将排好后的坐标、筛选 `prefs`、标注一并写入 `canvas_layouts`（并更新 `device_count`）；若希望打开项目默认看到该视图，同步应用到实时表并将 `active_canvas_layout_id` 设为该视图 ID。视图不含镜头视口。
   3. 删除设备时，直连 SQL 必须同步清理 `canvas_annotations` 中指向它的 `linked_device_id`（置 `''` 并清空 `link_label`）以及所有 `canvas_layouts.payload_json` 中对应的 `positions` 条目、`annotations.linked_device_id` 与 `device_count`。
 
 ### 4.8 健康自检 23 条规则速查（目标：`ErrorCount == 0`）
@@ -716,17 +714,17 @@ def finalize_ltopo(conn: sqlite3.Connection) -> None:
   - 批量追加/移除/覆盖标签：`PATCH /api/v1/projects/:pid/devices/batch-update`，Body `{"device_ids": [...], "tag_op": "append", "tags": ["LAN A", "核心"]}`（`tag_op` 为 `append` \| `remove` \| `replace`）。
   - 项目级全局重命名/移除标签（自动联动设备、标签配色与所有视图筛选；设备标签不再影响链路染色规则，染色仅按链路标签）：`PUT /api/v1/projects/:pid/tags/rename`（`{"old_tag":"...","new_tag":"..."}`）、`DELETE /api/v1/projects/:pid/tags?tag=<URL编码>`。
   - 更新当前画布筛选与偏好：`PUT /api/v1/projects/:pid/canvas/prefs`。
-  - 保存/覆盖命名视图：`POST /api/v1/projects/:pid/canvas/layouts`（传 `name`, `description`, `viewport`, `prefs`，覆盖传 `overwrite_id`）；或 `PUT /api/v1/projects/:pid/canvas/layouts/:lid`（传 `update_snapshot: true`）。
+  - 保存/覆盖命名视图：`POST /api/v1/projects/:pid/canvas/layouts`（传 `name`, `description`, `prefs`，覆盖传 `overwrite_id`）；或 `PUT /api/v1/projects/:pid/canvas/layouts/:lid`（传 `update_snapshot: true`）。
   - 切换命名视图：`POST /api/v1/projects/:pid/canvas/layouts/:lid/apply`；切回“全部/实时”模式：`DELETE /api/v1/projects/:pid/canvas/active-layout`。
   - 只读读取另一视图坐标用于同构 A/B 网排版参考：`GET /api/v1/projects/:pid/canvas/layouts/:lid`。
 - **离线 SQL**：
   1. 更新设备 `tags_json` 时严格遵守 4.6 节规范化规则；
   2. 保存命名视图时，构建完整合法的 `payload_json`（见 3.3 节第 9 条），计算 `device_count = sum(1 for p in positions if p["on_canvas"])`，写入 `canvas_layouts`；
-  3. **同步策略**：若同时希望成为当前默认展示视图，将同一份坐标/配色写回 `project_devices`，标注写回 `canvas_annotations`，偏好/视口写入 `project_meta`，并设置 `project_meta.active_canvas_layout_id = layout_id`。
+  3. **同步策略**：若同时希望成为当前默认展示视图，将同一份坐标/配色写回 `project_devices`，标注写回 `canvas_annotations`，偏好写入 `project_meta`，并设置 `project_meta.active_canvas_layout_id = layout_id`。
 
 ---
 
-### SOP 6：批量排版布放设备坐标与设置镜头视口
+### SOP 6：批量排版布放设备坐标
 1. **计算坐标**：
    - 按第五章规则分组（先按 `region` -> `room` -> `tier` / HA 对），所有 `(canvas_x, canvas_y)` 对齐 `16px` 整数倍；
    - 保证同机房设备紧凑排矩阵（`compact` 推荐步长 `192 × 128` 或 `224 × 160`），不同机房之间无包围盒交叉，走廊留足 `>= 96px`。
@@ -743,8 +741,7 @@ def finalize_ltopo(conn: sqlite3.Connection) -> None:
      *(注：框式设备必须先完成板卡配置 `chassis_ready = true`，否则返回 400)*。
    - 在线批量改节点高亮底色：`PATCH /api/v1/projects/:pid/devices/colors`，Body `{"device_ids": [...], "canvas_color": "#dbeafe"}`（传 `""` 恢复按分类默认）。
    - 离线：`UPDATE project_devices SET on_canvas=1, canvas_x=?, canvas_y=?, updated_at=? WHERE id=?`（并按需同步当前激活的 `canvas_layouts`）。
-3. **更新视口（可选）**：
-   - 设全部可见节点包围盒为 `[minX, maxX] × [minY, maxY]`，可估算适合 `1440×900` 视窗的缩放 `zoom = clamp(min(1300/(W+200), 760/(H+200)), 0.1, 1.2)`，`tx = round(720 - (minX+maxX)/2 * zoom, 1)`，`ty = round(450 - (minY+maxY)/2 * zoom, 1)`，写入 `canvas_viewport`（或删除 `project_meta` 中的 `canvas_viewport` 让前端首次打开自动 `fitView`）。
+3. **镜头视口不持久化**：已移除保存画布视角功能，前端每次打开/切换视图自动 `fitView` 到可见内容；无需也禁止再写入 `canvas_viewport`。
 
 ---
 
@@ -824,10 +821,10 @@ def finalize_ltopo(conn: sqlite3.Connection) -> None:
 | **机柜与 BOM** | `GET\|POST /projects/:pid/racks` \| `PUT\|DELETE /projects/:pid/racks/:id` | 机柜列表、创建、更新、删除 |
 | | `PATCH /projects/:pid/racks/:id/capacities` \| `PATCH /projects/:pid/racks/batch-u` | 调整机柜功耗/承重上限或批量改 U 高 |
 | | `GET /projects/:pid/stats/bom` | 获取实时光模块、线缆、设备、线卡 BOM 统计 |
-| **画布与视图** | `GET /projects/:pid/canvas/state` | 读取视口、偏好、激活视图 ID、视图摘要、全部标注 |
+| **画布与视图** | `GET /projects/:pid/canvas/state` | 读取偏好、激活视图 ID、视图摘要、全部标注 |
 | | `PATCH /projects/:pid/devices/positions` | 批量更新设备入图状态与坐标 (`positions: [...]`) |
 | | `PATCH /projects/:pid/devices/colors` | 批量设置/清除节点自定义底色 |
-| | `PUT /projects/:pid/canvas/prefs` \| `PUT /projects/:pid/canvas/viewport` | 保存画布偏好 / 镜头视口（不发 WS，见 2.3 节） |
+| | `PUT /projects/:pid/canvas/prefs` | 保存画布偏好（不发 WS，见 2.3 节） |
 | | `POST /projects/:pid/canvas/annotations` \| `PUT\|DELETE /projects/:pid/canvas/annotations/:aid` | 增改删画布标注与外部云/互联网节点 |
 | | `GET\|POST /projects/:pid/canvas/layouts` | 列出 / 保存命名拓扑视图 |
 | | `GET\|PUT\|DELETE /projects/:pid/canvas/layouts/:lid` | 只读查看详情 / 更新元数据或快照 / 删除视图 |

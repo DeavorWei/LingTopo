@@ -6,7 +6,6 @@ import type {
   BOMSummaryResponse,
   CanvasAnnotation,
   CanvasLayoutSummary,
-  CanvasViewport,
   DeviceTemplate,
   FiberTypeDict,
   HealthCheckIssue,
@@ -98,7 +97,6 @@ export const useWorkspaceStore = defineStore('workspace', () => {
   const links = ref<ProjectLink[]>([])
   const racks = ref<ProjectCabinet[]>([])
   const annotations = ref<CanvasAnnotation[]>([])
-  const savedViewport = ref<CanvasViewport | null>(null)
   const savedCanvasPrefs = ref<Record<string, any> | null>(null)
   const canvasLayouts = ref<CanvasLayoutSummary[]>([])
   const activeCanvasLayoutId = ref<string>('')
@@ -554,7 +552,6 @@ export const useWorkspaceStore = defineStore('workspace', () => {
   function applyCanvasState(pid: string, canvas: import('@/types/models').CanvasState | null | undefined) {
     const rows = canvas?.annotations || []
     annotations.value = canvasPersistence?.mergeAnnotations(pid, rows) || rows
-    savedViewport.value = canvas?.viewport || null
     savedCanvasPrefs.value = canvas?.prefs || null
     canvasLayouts.value = canvas?.layouts || []
     activeCanvasLayoutId.value = canvas?.active_layout_id || ''
@@ -651,7 +648,6 @@ export const useWorkspaceStore = defineStore('workspace', () => {
       links.value = []
       racks.value = []
       annotations.value = []
-      savedViewport.value = null
       savedCanvasPrefs.value = null
       canvasLayouts.value = []
       activeCanvasLayoutId.value = ''
@@ -900,7 +896,6 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     links,
     racks,
     annotations,
-    savedViewport,
     savedCanvasPrefs,
     canvasLayouts,
     activeCanvasLayoutId,

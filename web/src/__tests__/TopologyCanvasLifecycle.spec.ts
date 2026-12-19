@@ -246,9 +246,8 @@ vi.mock('@/api/client', async (original) => ({
     listProjects: vi.fn(),
     getProjectSnapshot: vi.fn().mockResolvedValue({ devices: [], links: [], racks: [] }),
     patchPositions: vi.fn().mockResolvedValue({ updated: 1 }),
-    saveCanvasViewport: vi.fn().mockResolvedValue({ saved: true }),
     saveCanvasPrefs: vi.fn().mockResolvedValue({ saved: true }),
-    getCanvasState: vi.fn().mockResolvedValue({ viewport: null, annotations: [], layouts: [], active_layout_id: '' }),
+  getCanvasState: vi.fn().mockResolvedValue({ annotations: [], layouts: [], active_layout_id: '' }),
     saveCanvasLayout: vi.fn(),
     updateCanvasLayout: vi.fn(),
     applyCanvasLayout: vi.fn(),
@@ -339,9 +338,8 @@ describe('TopologyCanvas.vue keep-alive & lifecycle guards', () => {
     setAuthSession({ enabled: false, authenticated: false })
     localStorage.clear()
     vi.mocked(api.patchPositions).mockResolvedValue({ updated: 1 })
-    vi.mocked(api.saveCanvasViewport).mockResolvedValue({ saved: true })
     vi.mocked(api.saveCanvasPrefs).mockResolvedValue({ saved: true })
-    vi.mocked(api.getCanvasState).mockResolvedValue({ viewport: null, annotations: [], layouts: [], active_layout_id: '' })
+  vi.mocked(api.getCanvasState).mockResolvedValue({ annotations: [], layouts: [], active_layout_id: '' })
     vi.mocked(api.listDevices).mockResolvedValue([])
     vi.mocked(api.listDeviceInterfaces).mockResolvedValue([])
     vi.mocked(api.getProjectSnapshot).mockResolvedValue({ devices: [], links: [], racks: [] } as any)
@@ -576,7 +574,6 @@ describe('TopologyCanvas.vue keep-alive & lifecycle guards', () => {
       racks: store.racks,
       canvas: {
         annotations: store.annotations,
-        viewport: store.savedViewport,
         prefs: store.savedCanvasPrefs,
         layouts: store.canvasLayouts,
         active_layout_id: store.activeCanvasLayoutId
@@ -632,7 +629,6 @@ describe('TopologyCanvas.vue keep-alive & lifecycle guards', () => {
     const savedPrefs = { nodeStyle: 'card', canvasTheme: 'pure_white' }
     const store = showProject('A', savedPrefs)
     store.devices = [makeDevice('shared', 'same-device', 10, 20)]
-    store.savedViewport = { tx: 10, ty: 20, zoom: 1.1 }
     mountCanvas()
     await flushPromises()
     const graph = mockGraphInstances[0]
@@ -644,7 +640,6 @@ describe('TopologyCanvas.vue keep-alive & lifecycle guards', () => {
 
     showProject('B', { ...savedPrefs })
     store.devices = [makeDevice('shared', 'same-device', 10, 20)]
-    store.savedViewport = { tx: 70, ty: 80, zoom: 1.4 }
     await flushPromises()
 
     expect(store.currentProject?.id).toBe('B')
@@ -654,9 +649,6 @@ describe('TopologyCanvas.vue keep-alive & lifecycle guards', () => {
     expect(graph.getCellById('ann_node_shared')).not.toBe(previousAnnotationNode)
     expect(graph.getCellById('shared').getPosition()).toEqual({ x: 10, y: 20 })
     expect(graph.getCellById('shared').getSize().width).toBe(CARD_NODE_W)
-    // Dirty-view snapshots also call the zero-argument getter; assert every viewport write.
-    expect(graph.translate.mock.calls.filter((args: unknown[]) => args.length > 0)).toEqual([[70, 80]])
-    expect(graph.zoomTo).toHaveBeenLastCalledWith(1.4)
   })
 
   it('isolates keyboard shortcuts, blocks zero-size ResizeObserver, flushes positions, and defers sync when inactive', async () => {
@@ -1092,7 +1084,6 @@ describe('TopologyCanvas.vue keep-alive & lifecycle guards', () => {
       layout: store.canvasLayouts[0],
       applied_devices: 2,
       skipped_devices: 0,
-      viewport: { tx: 25, ty: 35, zoom: 1.2 },
       prefs: { nodeStyle: 'compact' }
     })
     vi.mocked(api.listDevices).mockResolvedValue([
@@ -1100,7 +1091,6 @@ describe('TopologyCanvas.vue keep-alive & lifecycle guards', () => {
       makeDevice('dev_2', 'SW-PERF-02', 700, 400)
     ])
     vi.mocked(api.getCanvasState).mockResolvedValue({
-      viewport: { tx: 25, ty: 35, zoom: 1.2 },
       annotations: [],
       layouts: store.canvasLayouts,
       active_layout_id: 'tlay_demo'
@@ -1249,7 +1239,7 @@ describe('TopologyCanvas.vue keep-alive & lifecycle guards', () => {
     graph.emitMock('node:moved', { node })
   }
 
-  it.each(['positions', 'viewport', 'prefs'] as const)('invalidates the real auth session after native %s keepalive returns 401', async (kind) => {
+  it.each(['positions', 'prefs'] as const)('invalidates the real auth session after native %s keepalive returns 401', async (kind) => {
     const { state, canvasRef, graph } = await persistenceCanvas()
     setAuthSession({ enabled: true, authenticated: true, csrf_token: 'csrf-canvas' })
     const fetcher = vi.fn().mockResolvedValue({ status: 401, ok: false })
@@ -1258,7 +1248,6 @@ describe('TopologyCanvas.vue keep-alive & lifecycle guards', () => {
     window.addEventListener('lingtopo:auth-required', authRequired)
     try {
       if (kind === 'positions') move(graph, 'shared', 30, 40)
-      else if (kind === 'viewport') state.scheduleSaveViewport()
       else state.prefs.canvasTheme = 'dark_tech'
       await expect(canvasRef.value.flushPendingSaves(true)).rejects.toThrow()
       const endpoint = kind === 'positions' ? 'devices/positions' : `canvas/${kind}`
@@ -1271,7 +1260,6 @@ describe('TopologyCanvas.vue keep-alive & lifecycle guards', () => {
       expect(canSendSessionRequest()).toBe(false)
       expect(sessionWriteHeaders()).toEqual({})
       expect(api.patchPositions).not.toHaveBeenCalled()
-      expect(api.saveCanvasViewport).not.toHaveBeenCalled()
       expect(api.saveCanvasPrefs).not.toHaveBeenCalled()
     } finally {
       window.removeEventListener('lingtopo:auth-required', authRequired)
@@ -1437,14 +1425,14 @@ describe('TopologyCanvas.vue keep-alive & lifecycle guards', () => {
     expect(store.loadingProject).toBe(false)
   })
 
-  it.each(['device', 'annotation', 'preferences', 'viewport'] as const)('waits for %s edits added while a coordinate flush is still pending', async (resource) => {
+  it.each(['device', 'annotation', 'preferences'] as const)('waits for %s edits added while a coordinate flush is still pending', async (resource) => {
     const { canvasRef, state, graph } = await persistenceCanvas()
     const first = deferred()
     const last = deferred()
     vi.mocked(api.updateAnnotation).mockImplementationOnce(() => first.promise)
     const lastWrite = resource === 'device' ? vi.mocked(api.patchPositions)
       : resource === 'annotation' ? vi.mocked(api.updateAnnotation)
-        : resource === 'preferences' ? vi.mocked(api.saveCanvasPrefs) : vi.mocked(api.saveCanvasViewport)
+        : vi.mocked(api.saveCanvasPrefs)
     lastWrite.mockImplementationOnce(() => last.promise)
     move(graph, 'ann_node_shared', 30, 40)
     let settled = false
@@ -1452,11 +1440,7 @@ describe('TopologyCanvas.vue keep-alive & lifecycle guards', () => {
     await flushPromises()
     if (resource === 'device') move(graph, 'shared', 50, 60)
     else if (resource === 'annotation') move(graph, 'ann_node_shared', 50, 60)
-    else if (resource === 'preferences') state.prefs.canvasTheme = 'dark_tech'
-    else {
-      graph.translate.mockReturnValue({ tx: 50, ty: 60 })
-      graph.emitMock('translate', {})
-    }
+    else state.prefs.canvasTheme = 'dark_tech'
     await flushPromises()
     first.resolve(makeAnnotation('shared', 30, 40))
     await flushPromises()
@@ -1540,7 +1524,7 @@ describe('TopologyCanvas.vue keep-alive & lifecycle guards', () => {
     localStorage.setItem(CANVAS_PREFS_STORAGE_KEY + ':A', JSON.stringify({ canvasTheme: 'dark_tech', nodeStyle: 'card' }))
     const { store, state, wrapper, canvasRef } = await persistenceCanvas()
     vi.mocked(api.getCanvasState).mockResolvedValueOnce({
-      annotations: [makeAnnotation('shared')], viewport: null,
+      annotations: [makeAnnotation('shared')],
       prefs: { canvasTheme: 'dark_tech', aggregateLinksMode: true, nodeStyle: 'card' }
     })
     await store.reloadByScopes('A', ['canvas'])
@@ -1548,7 +1532,7 @@ describe('TopologyCanvas.vue keep-alive & lifecycle guards', () => {
     expect(state.prefs.canvasTheme).toBe('dark_tech')
     expect(store.aggregateLinksMode).toBe(true)
     expect(wrapper.find('.canvas-wrapper').classes()).toContain('dark-stage')
-    vi.mocked(api.getCanvasState).mockResolvedValueOnce({ annotations: [], viewport: null, prefs: null })
+    vi.mocked(api.getCanvasState).mockResolvedValueOnce({ annotations: [], prefs: null })
     await store.reloadByScopes('A', ['canvas'])
     await flushPromises()
     expect(state.prefs.canvasTheme).toBe(DEFAULT_CANVAS_PREFS.canvasTheme)
@@ -1647,7 +1631,7 @@ describe('TopologyCanvas.vue keep-alive & lifecycle guards', () => {
     showProject('B', { canvasTheme: 'eye_care' })
     await flushPromises()
     devices.resolve([makeDevice('shared', 'stale-A', 90, 90)])
-    canvas.resolve({ annotations: [], prefs: null, layouts: [], viewport: null })
+    canvas.resolve({ annotations: [], prefs: null, layouts: [] })
     await operation
     expectBIntact(store, state)
   })
@@ -1659,13 +1643,13 @@ describe('TopologyCanvas.vue keep-alive & lifecycle guards', () => {
     vi.mocked(api.applyCanvasLayout).mockResolvedValueOnce({ layout: layout('A-layout'), prefs: null, applied_devices: 1, skipped_devices: 0 })
     vi.mocked(api.listDevices).mockImplementationOnce(() => devices.promise)
     vi.mocked(api.getCanvasState).mockImplementationOnce(() => canvas.promise).mockResolvedValueOnce({
-      annotations: [makeAnnotation('remote', 70, 80)], prefs: { canvasTheme: 'eye_care' }, viewport: null, layouts: [layout('remote-layout')], active_layout_id: 'remote-layout'
+      annotations: [makeAnnotation('remote', 70, 80)], prefs: { canvasTheme: 'eye_care' }, layouts: [layout('remote-layout')], active_layout_id: 'remote-layout'
     })
     const operation = invokeLayout(state, 'switch')
     await flushPromises()
     await store.reloadByScopes('A', ['canvas'])
     devices.resolve([makeDevice('shared', 'stale', 90, 90)])
-    canvas.resolve({ annotations: [], prefs: null, layouts: [], viewport: null })
+    canvas.resolve({ annotations: [], prefs: null, layouts: [] })
     await operation
     expect(store.devices[0].hostname).toBe('A')
     expect(store.annotations[0].id).toBe('remote')
@@ -1735,9 +1719,9 @@ describe('TopologyCanvas.vue keep-alive & lifecycle guards', () => {
 
   it('preserves global style settings and fits panorama when switching to a layout with null preferences', async () => {
     const { store, state, graph } = await persistenceCanvas()
-    vi.mocked(api.applyCanvasLayout).mockResolvedValueOnce({ layout: layout('A-layout'), prefs: null, viewport: { tx: 40, ty: 50, zoom: 2.1 }, applied_devices: 1, skipped_devices: 0 })
+    vi.mocked(api.applyCanvasLayout).mockResolvedValueOnce({ layout: layout('A-layout'), prefs: null, applied_devices: 1, skipped_devices: 0 })
     vi.mocked(api.listDevices).mockResolvedValueOnce([makeDevice('shared', 'A', 90, 90)])
-    vi.mocked(api.getCanvasState).mockResolvedValueOnce({ annotations: [], viewport: { tx: 40, ty: 50, zoom: 2.1 }, prefs: { canvasTheme: 'dark_tech' }, layouts: [layout('A-layout')] })
+    vi.mocked(api.getCanvasState).mockResolvedValueOnce({ annotations: [], prefs: { canvasTheme: 'dark_tech' }, layouts: [layout('A-layout')] })
     await invokeLayout(state, 'switch')
     expect(state.prefs.canvasTheme).toBe('pure_white')
     expect(store.savedCanvasPrefs?.canvasTheme).toBe('pure_white')

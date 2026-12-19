@@ -31,9 +31,8 @@ vi.mock('@/api/client', async (original) => ({
     getSystemInfo: vi.fn(), getProject: vi.fn(), listProjects: vi.fn(),
     getProjectSnapshot: vi.fn().mockResolvedValue({ devices: [], links: [], racks: [] }),
     patchPositions: vi.fn().mockResolvedValue({ updated: 2 }),
-    saveCanvasViewport: vi.fn().mockResolvedValue({ saved: true }),
     saveCanvasPrefs: vi.fn().mockResolvedValue({ saved: true }),
-    getCanvasState: vi.fn().mockResolvedValue({ viewport: null, annotations: [], layouts: [], active_layout_id: '' }),
+  getCanvasState: vi.fn().mockResolvedValue({ annotations: [], layouts: [], active_layout_id: '' }),
     clearActiveCanvasLayout: vi.fn().mockResolvedValue({ cleared: true }),
     getCanvasLayout: vi.fn(), applyCanvasLayout: vi.fn(), saveCanvasLayout: vi.fn(),
     updateCanvasLayout: vi.fn(), deleteCanvasLayout: vi.fn(),
@@ -71,8 +70,7 @@ function sourceDetail(): CanvasLayoutDetail {
     ],
     annotations: [annotation('source-linked', 's1'), annotation('source-unlinked')],
     prefs: { nodeStyle: 'compact', gridMode: 'mesh', showMiniMap: true,
-      labelFields: { hostname: true, model: false }, filter: { pinnedHiddenIds: ['t1', 't2'] } },
-    viewport: { tx: 120, ty: 80, zoom: 1.5 }
+      labelFields: { hostname: true, model: false }, filter: { pinnedHiddenIds: ['t1', 't2'] } }
   }
 }
 const mounted: VueWrapper[] = []
@@ -86,7 +84,6 @@ async function setup() {
   store.canvasLayouts = []
   store.activeCanvasLayoutId = ''
   store.selectedDeviceIds = []
-  store.savedViewport = { tx: 8, ty: 9, zoom: 0.9 }
   const active = ref(true)
   const Wrapper = defineComponent({ setup: () => () => h(NMessageProvider, null, {
     default: () => h(NDialogProvider, null, { default: () => h(NNotificationProvider, null, {
@@ -117,9 +114,9 @@ function node(graph: Graph, id: string): Node {
 function positions(fixture: Fixture) {
   return fixture.store.devices.map(row => ({ id: row.id, x: row.canvas_x, y: row.canvas_y, onCanvas: row.on_canvas }))
 }
-function payload(options: Partial<TransferOptions & { copyDisplayPrefs: boolean; copyViewport: boolean; copyAnnotations: boolean }> = {}, detail = sourceDetail()) {
+function payload(options: Partial<TransferOptions & { copyDisplayPrefs: boolean; copyAnnotations: boolean }> = {}, detail = sourceDetail()) {
   const effective = { partition: 'global' as const, mode: 'offset_right' as const, copyColors: true,
-    copyDisplayPrefs: false, copyViewport: false, copyAnnotations: false, ...options }
+    copyDisplayPrefs: false, copyAnnotations: false, ...options }
   const source = makeTransferDevices(detail.positions.map(row => device(row.device_id, row.canvas_x, row.canvas_y, row.canvas_color)))
   const target = makeTransferDevices([device('t1', 10, 20), device('t2', 510, 80)])
   return { plan: buildLayoutTransfer(source, target, effective), sourceDetail: detail, options: effective }
@@ -188,7 +185,7 @@ function annotationContent(rows: Iterable<CanvasAnnotation>) {
   return [...rows].map(({ id, created_at, updated_at, ...values }) => values).sort((a, b) => a.title.localeCompare(b.title))
 }
 function assertNoWrites() {
-  for (const method of ['patchPositions', 'saveCanvasPrefs', 'saveCanvasViewport', 'batchUpdateDeviceColors',
+    for (const method of ['patchPositions', 'saveCanvasPrefs', 'batchUpdateDeviceColors',
     'createAnnotation', 'deleteAnnotation', 'updateAnnotation', 'applyCanvasLayout', 'saveCanvasLayout',
     'updateCanvasLayout', 'deleteCanvasLayout', 'batchUpdateDevices', 'updateDevice', 'createLinks', 'updateLink', 'deleteLink'] as const) {
     expect(api[method], method).not.toHaveBeenCalled()
@@ -198,7 +195,6 @@ beforeEach(() => {
   setActivePinia(createPinia())
   vi.resetAllMocks()
   vi.mocked(api.patchPositions).mockResolvedValue({ updated: 2 })
-  vi.mocked(api.saveCanvasViewport).mockResolvedValue({ saved: true })
   vi.mocked(api.saveCanvasPrefs).mockResolvedValue({ saved: true })
   vi.mocked(api.batchUpdateDeviceColors).mockResolvedValue({ updated: 1 } as any)
   vi.mocked(api.deleteAnnotation).mockResolvedValue({ deleted: true } as any)
@@ -285,20 +281,16 @@ describe('TopologyCanvas layout transfer with real X6 History', () => {
     expect(api.createAnnotation).not.toHaveBeenCalled()
   })
 
-  it('undoes and redoes coordinates, colors, display prefs, viewport and linked annotation clones in one step', async () => {
+  it('undoes and redoes coordinates, colors, display prefs and linked annotation clones in one step', async () => {
     const fixture = await setup()
     const { graph, state, store } = fixture
-    graph.zoomTo(0.9)
-    graph.translate(8, 9)
-    expect(graph.zoom()).toBeCloseTo(0.9)
-    expect(graph.translate()).toEqual({ tx: 8, ty: 9 })
     await settle(fixture)
     vi.clearAllMocks()
     const before = positions(fixture)
     const beforeColors = store.devices.map(row => row.canvas_color)
     const beforePrefs = JSON.parse(JSON.stringify(state.serializeCanvasPrefsPayload()))
     const beforeAnnotations = JSON.parse(JSON.stringify(store.annotations))
-    const data = payload({ copyDisplayPrefs: true, copyViewport: true, copyAnnotations: true })
+    const data = payload({ mode: 'in_place', copyDisplayPrefs: true, copyAnnotations: true })
     const untouchedSource = JSON.stringify(data.sourceDetail)
     open(fixture)
     await state.applyLayoutTransfer(data)
@@ -306,8 +298,6 @@ describe('TopologyCanvas layout transfer with real X6 History', () => {
     expect(state.prefs.nodeStyle).toBe('compact')
     expect(state.prefs.filter).toEqual(beforePrefs.filter)
     expect(state.prefs.gridMode).toBe('mesh')
-    expect(graph.zoom()).toBeCloseTo(1.5)
-    expect(graph.translate()).toEqual({ tx: 120, ty: 80 })
     for (const match of data.plan.matches) {
       expect(node(graph, match.targetId).getPosition()).toEqual({ x: match.x, y: match.y })
       expect(store.devices.find(row => row.id === match.targetId)?.canvas_color).toBe(match.color)
@@ -323,15 +313,12 @@ describe('TopologyCanvas layout transfer with real X6 History', () => {
     expect(positions(fixture)).toEqual(before)
     expect(store.devices.map(row => row.canvas_color)).toEqual(beforeColors)
     expect(state.serializeCanvasPrefsPayload()).toEqual(beforePrefs)
-    expect(graph.zoom()).toBeCloseTo(0.9)
-    expect(graph.translate()).toEqual({ tx: 8, ty: 9 })
     expect(store.annotations).toEqual(beforeAnnotations)
     expect(graph.canUndo()).toBe(false)
     expect(graph.canRedo()).toBe(true)
     historyKey(true)
     await settle(fixture)
     expect(state.prefs.nodeStyle).toBe('compact')
-    expect(graph.zoom()).toBeCloseTo(1.5)
     expect(store.annotations).toHaveLength(2)
     expect(store.annotations.at(-1)?.id).not.toBe('clone-1')
     expect(store.devices.find(row => row.id === 't1')?.canvas_x).toBe(data.plan.matches.find(row => row.targetId === 't1')!.x)
@@ -348,11 +335,11 @@ describe('TopologyCanvas layout transfer with real X6 History', () => {
     expect(api.updateDevice).not.toHaveBeenCalled()
   })
 
-  it.each(['colors', 'display', 'viewport', 'annotations'] as const)('retains one undo and redo when copying only %s', async (kind) => {
+  it.each(['colors', 'display', 'annotations'] as const)('retains one undo and redo when copying only %s', async (kind) => {
     const fixture = await setup()
     const before = positions(fixture)
     const data = payload({ copyColors: kind === 'colors', copyDisplayPrefs: kind === 'display',
-      copyViewport: kind === 'viewport', copyAnnotations: kind === 'annotations' })
+      copyAnnotations: kind === 'annotations' })
     open(fixture)
     await fixture.state.applyLayoutTransfer(data)
     await settle(fixture)
@@ -375,9 +362,8 @@ describe('TopologyCanvas layout transfer with real X6 History', () => {
     const colors = fixture.store.devices.map(row => row.canvas_color)
     const prefs = JSON.stringify(fixture.state.serializeCanvasPrefsPayload())
     const annotations = JSON.stringify(fixture.store.annotations)
-    const beforeViewport = { ...fixture.graph.translate(), zoom: fixture.graph.zoom() }
     open(fixture)
-    await fixture.state.applyLayoutTransfer(payload({ copyColors: false }))
+    await fixture.state.applyLayoutTransfer(payload({ copyColors: false, mode: 'in_place' }))
     await settle(fixture)
     expect(positions(fixture)).not.toEqual(before)
     expect(fixture.store.devices.map(row => row.canvas_color)).toEqual(colors)
@@ -386,16 +372,12 @@ describe('TopologyCanvas layout transfer with real X6 History', () => {
     expect(api.batchUpdateDeviceColors).not.toHaveBeenCalled()
     expect(api.createAnnotation).not.toHaveBeenCalled()
     expect(api.saveCanvasPrefs).not.toHaveBeenCalled()
-    const focusedViewport = { ...fixture.graph.translate(), zoom: fixture.graph.zoom() }
-    expect(focusedViewport).not.toEqual(beforeViewport)
     historyKey()
     await settle(fixture)
     expect(positions(fixture)).toEqual(before)
-    expect({ ...fixture.graph.translate(), zoom: fixture.graph.zoom() }).toEqual(beforeViewport)
     expect(fixture.graph.canUndo()).toBe(false)
     historyKey(true)
     await settle(fixture)
-    expect({ ...fixture.graph.translate(), zoom: fixture.graph.zoom() }).toEqual(focusedViewport)
   })
 
   it('admits only one concurrent Apply while preparation is awaiting colors', async () => {
@@ -443,14 +425,13 @@ describe('TopologyCanvas layout transfer with real X6 History', () => {
     const detail = sourceDetail()
     detail.annotations.push(annotation('second-linked', 's2'))
     open(fixture)
-    const applying = fixture.state.applyLayoutTransfer(payload({ copyAnnotations: true, copyDisplayPrefs: true, copyViewport: true }, detail))
+    const applying = fixture.state.applyLayoutTransfer(payload({ copyAnnotations: true, copyDisplayPrefs: true }, detail))
     await flushPromises()
     expect(phase === 'colors' ? api.batchUpdateDeviceColors : api.createAnnotation).toHaveBeenCalledTimes(1)
     await switchTransferContext(fixture, 'view-return')
     fixture.graph.zoomTo(2.25)
     fixture.graph.translate(700, 500)
     await nextTick()
-    const nextViewport = { ...fixture.graph.translate(), zoom: fixture.graph.zoom() }
     const nextPrefs = JSON.parse(JSON.stringify(fixture.state.serializeCanvasPrefsPayload()))
     pending.resolve()
     await applying
@@ -461,7 +442,6 @@ describe('TopologyCanvas layout transfer with real X6 History', () => {
     expect.soft([...server.annotations.values()]).toEqual(beforeAnnotations)
     expect.soft(fixture.store.annotations).toEqual(beforeAnnotations)
     expect.soft(fixture.state.serializeCanvasPrefsPayload()).toEqual(nextPrefs)
-    expect.soft({ ...fixture.graph.translate(), zoom: fixture.graph.zoom() }).toEqual(nextViewport)
     expect.soft(api.createAnnotation).toHaveBeenCalledTimes(phase === 'colors' ? 0 : 1)
     expect.soft(api.deleteAnnotation).toHaveBeenCalledTimes(phase === 'colors' ? 0 : 1)
     if (phase === 'annotation') expect.soft(api.deleteAnnotation).toHaveBeenCalledWith('A', 'late-initial-clone')
@@ -480,7 +460,7 @@ describe('TopologyCanvas layout transfer with real X6 History', () => {
     vi.mocked(api.createAnnotation).mockResolvedValueOnce({ ...annotation('prepared-clone', 't1') })
       .mockRejectedValueOnce(new Error('clone preparation failed'))
     open(fixture)
-    await fixture.state.applyLayoutTransfer(payload({ copyAnnotations: true, copyDisplayPrefs: true, copyViewport: true }, detail))
+    await fixture.state.applyLayoutTransfer(payload({ copyAnnotations: true, copyDisplayPrefs: true }, detail))
     await settle(fixture)
     expect(positions(fixture)).toEqual(before)
     expect(fixture.store.devices.map(row => row.canvas_color)).toEqual(colors)
@@ -494,9 +474,9 @@ describe('TopologyCanvas layout transfer with real X6 History', () => {
     expect(fixture.state.transferApplying).toBe(false)
   })
 
-  it.each(['view', 'filter', 'inactive', 'loading', 'view-return', 'filter-return', 'inactive-return', 'loading-return'] as const)('does not apply stale undo prefs or viewport after same-project %s changes during its color request', async change => {
+  it.each(['view', 'filter', 'inactive', 'loading', 'view-return', 'filter-return', 'inactive-return', 'loading-return'] as const)('does not apply stale undo prefs after same-project %s changes during its color request', async change => {
     const fixture = await setup()
-    const data = payload({ copyAnnotations: true, copyDisplayPrefs: true, copyViewport: true })
+    const data = payload({ copyAnnotations: true, copyDisplayPrefs: true })
     open(fixture)
     await fixture.state.applyLayoutTransfer(data)
     await settle(fixture)
@@ -509,7 +489,6 @@ describe('TopologyCanvas layout transfer with real X6 History', () => {
     fixture.graph.zoomTo(2.25)
     fixture.graph.translate(700, 500)
     await nextTick()
-    const nextViewport = { ...fixture.graph.translate(), zoom: fixture.graph.zoom() }
     const nextFilter = JSON.parse(JSON.stringify(fixture.state.prefs.filter))
     const nextAnnotations = JSON.parse(JSON.stringify(fixture.store.annotations))
     pending.resolve({ updated: 1 })
@@ -517,7 +496,6 @@ describe('TopologyCanvas layout transfer with real X6 History', () => {
     expect.soft(fixture.state.prefs.nodeStyle).toBe('compact')
     expect.soft(fixture.state.prefs.filter).toEqual(nextFilter)
     expect.soft(fixture.store.annotations).toEqual(nextAnnotations)
-    expect.soft({ ...fixture.graph.translate(), zoom: fixture.graph.zoom() }).toEqual(nextViewport)
     expect.soft(api.deleteAnnotation).not.toHaveBeenCalled()
   })
 
@@ -532,7 +510,6 @@ describe('TopologyCanvas layout transfer with real X6 History', () => {
     await settle(fixture)
     const beforeRedoPositions = positions(fixture)
     const beforeRedoColors = fixture.store.devices.map(row => row.canvas_color)
-    const beforeRedoViewport = { ...fixture.graph.translate(), zoom: fixture.graph.zoom() }
     vi.clearAllMocks()
     vi.mocked(api.createAnnotation).mockResolvedValueOnce(annotation('redo-first', 't1'))
       .mockRejectedValueOnce(new Error('second redo clone failed'))
@@ -545,7 +522,6 @@ describe('TopologyCanvas layout transfer with real X6 History', () => {
     expect.soft(fixture.store.annotations).toEqual([annotation('existing', 't2')])
     expect.soft(positions(fixture)).toEqual(beforeRedoPositions)
     expect.soft(fixture.store.devices.map(row => row.canvas_color)).toEqual(beforeRedoColors)
-    expect.soft({ ...fixture.graph.translate(), zoom: fixture.graph.zoom() }).toEqual(beforeRedoViewport)
     expect.soft(fixture.graph.canUndo()).toBe(false)
     expect.soft(fixture.graph.canRedo()).toBe(true)
   })
@@ -555,16 +531,14 @@ describe('TopologyCanvas layout transfer with real X6 History', () => {
     const ledger = installServerLedger(fixture)
     const originalPositions = positions(fixture)
     const originalColors = new Map(ledger.colors)
-    const originalViewport = { ...fixture.graph.translate(), zoom: fixture.graph.zoom() }
     const detail = sourceDetail()
     detail.annotations.push(annotation('second-linked', 's2'))
     open(fixture)
-    await fixture.state.applyLayoutTransfer(payload({ copyAnnotations: true, copyDisplayPrefs: true, copyViewport: true }, detail))
+    await fixture.state.applyLayoutTransfer(payload({ copyAnnotations: true, copyDisplayPrefs: true }, detail))
     await settle(fixture)
     const appliedPositions = positions(fixture)
     const appliedColors = new Map(ledger.colors)
     const appliedPrefs = fixture.state.serializeCanvasPrefsPayload()
-    const appliedViewport = { ...fixture.graph.translate(), zoom: fixture.graph.zoom() }
     const appliedAnnotations = annotationContent(fixture.store.annotations)
     vi.clearAllMocks()
     vi.mocked(api.deleteAnnotation).mockImplementationOnce(async (_pid, id) => {
@@ -583,7 +557,6 @@ describe('TopologyCanvas layout transfer with real X6 History', () => {
     expect.soft(fixture.store.devices.map(row => [row.id, row.canvas_color])).toEqual([...appliedColors])
     expect.soft(positions(fixture)).toEqual(appliedPositions)
     expect.soft(fixture.state.serializeCanvasPrefsPayload()).toEqual(appliedPrefs)
-    expect.soft({ ...fixture.graph.translate(), zoom: fixture.graph.zoom() }).toEqual(appliedViewport)
     expect.soft(fixture.graph.canUndo()).toBe(true)
     expect.soft(fixture.graph.canRedo()).toBe(false)
 
@@ -593,7 +566,6 @@ describe('TopologyCanvas layout transfer with real X6 History', () => {
     expect.soft(fixture.store.annotations.map(row => row.id)).toEqual(['existing'])
     expect.soft(ledger.colors).toEqual(originalColors)
     expect.soft(positions(fixture)).toEqual(originalPositions)
-    expect.soft({ ...fixture.graph.translate(), zoom: fixture.graph.zoom() }).toEqual(originalViewport)
     expect.soft(fixture.graph.canUndo()).toBe(false)
     expect.soft(fixture.graph.canRedo()).toBe(true)
   })
@@ -604,7 +576,7 @@ describe('TopologyCanvas layout transfer with real X6 History', () => {
     const detail = sourceDetail()
     detail.annotations.push(annotation('second-linked', 's2'))
     open(fixture)
-    await fixture.state.applyLayoutTransfer(payload({ copyAnnotations: true, copyDisplayPrefs: true, copyViewport: true }, detail))
+    await fixture.state.applyLayoutTransfer(payload({ copyAnnotations: true, copyDisplayPrefs: true }, detail))
     await settle(fixture)
     historyKey()
     await settle(fixture)
@@ -626,7 +598,6 @@ describe('TopologyCanvas layout transfer with real X6 History', () => {
     await nextTick()
     const nextPrefs = fixture.state.serializeCanvasPrefsPayload()
     const nextAnnotations = JSON.parse(JSON.stringify(fixture.store.annotations))
-    const nextViewport = { ...fixture.graph.translate(), zoom: fixture.graph.zoom() }
     pending.resolve()
     await settle(fixture)
     expect.soft(api.createAnnotation).toHaveBeenCalledTimes(1)
@@ -634,7 +605,6 @@ describe('TopologyCanvas layout transfer with real X6 History', () => {
     expect.soft([...ledger.annotations.keys()]).toEqual(['existing'])
     expect.soft(fixture.store.annotations).toEqual(nextAnnotations)
     expect.soft(fixture.state.serializeCanvasPrefsPayload()).toEqual(nextPrefs)
-    expect.soft({ ...fixture.graph.translate(), zoom: fixture.graph.zoom() }).toEqual(nextViewport)
   })
 
   it('serializes rapid keyboard undo redo undo effects and keeps later redo functional', async () => {
@@ -642,11 +612,10 @@ describe('TopologyCanvas layout transfer with real X6 History', () => {
     const ledger = installServerLedger(fixture)
     const originalPositions = positions(fixture)
     const originalColors = new Map(ledger.colors)
-    const originalViewport = { ...fixture.graph.translate(), zoom: fixture.graph.zoom() }
     const detail = sourceDetail()
     detail.annotations.push(annotation('second-linked', 's2'))
     open(fixture)
-    await fixture.state.applyLayoutTransfer(payload({ copyAnnotations: true, copyDisplayPrefs: true, copyViewport: true }, detail))
+    await fixture.state.applyLayoutTransfer(payload({ copyAnnotations: true, copyDisplayPrefs: true }, detail))
     await settle(fixture)
     const appliedPositions = positions(fixture)
     const appliedColors = new Map(ledger.colors)
@@ -674,7 +643,6 @@ describe('TopologyCanvas layout transfer with real X6 History', () => {
     expect.soft(fixture.store.devices.map(row => [row.id, row.canvas_color])).toEqual([...originalColors])
     expect.soft([...ledger.annotations.keys()]).toEqual(['existing'])
     expect.soft(fixture.store.annotations.map(row => row.id)).toEqual(['existing'])
-    expect.soft({ ...fixture.graph.translate(), zoom: fixture.graph.zoom() }).toEqual(originalViewport)
     expect.soft(fixture.state.prefs.nodeStyle).toBe('card')
     expect.soft(fixture.graph.canUndo()).toBe(false)
     expect.soft(fixture.graph.canRedo()).toBe(true)

@@ -38,9 +38,8 @@ vi.mock('@/api/client', async (original) => ({
     getSystemInfo: vi.fn(), getProject: vi.fn(), listProjects: vi.fn(),
     getProjectSnapshot: vi.fn().mockResolvedValue({ devices: [], links: [], racks: [] }),
     patchPositions: vi.fn().mockResolvedValue({ updated: 1 }),
-    saveCanvasViewport: vi.fn().mockResolvedValue({ saved: true }),
     saveCanvasPrefs: vi.fn().mockResolvedValue({ saved: true }),
-    getCanvasState: vi.fn().mockResolvedValue({ viewport: null, annotations: [], layouts: [], active_layout_id: '' }),
+  getCanvasState: vi.fn().mockResolvedValue({ annotations: [], layouts: [], active_layout_id: '' }),
     clearActiveCanvasLayout: vi.fn().mockResolvedValue({ cleared: true }),
     applyCanvasLayout: vi.fn(), saveCanvasLayout: vi.fn(), updateCanvasLayout: vi.fn(), deleteCanvasLayout: vi.fn(),
     batchUpdateDevices: vi.fn().mockResolvedValue({ updated_count: 0, media_warnings: [] }),
@@ -267,7 +266,7 @@ async function reactivate(fixture: Fixture) {
 }
 
 describe('TopologyCanvas viewport navigation regressions with real X6', () => {
-  it('keeps a saved view clean when panning, zooming or fitting while still saving its viewport', async () => {
+  it('keeps a saved view clean when panning, zooming or fitting without persisting viewport', async () => {
     const f = await setup()
     f.store.canvasLayouts = [{ id: 'saved', name: 'Saved', description: '', device_count: 7, created_at: '', updated_at: '' }]
     f.store.activeCanvasLayoutId = 'saved'
@@ -282,7 +281,6 @@ describe('TopologyCanvas viewport navigation regressions with real X6', () => {
     f.state.fitView()
     expect(f.state.canvasViewDirty).toBe(false)
     await f.state.flushPendingSaves()
-    expect(api.saveCanvasViewport).toHaveBeenLastCalledWith('projection-A', f.state.getCurrentViewportSnapshot())
     expectPhysicalUnchanged(f, before)
     await f.state.switchToRealtimeView()
     expect(api.clearActiveCanvasLayout).toHaveBeenCalledWith('projection-A')

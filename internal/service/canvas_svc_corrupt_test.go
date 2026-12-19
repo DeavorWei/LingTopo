@@ -2,7 +2,6 @@ package service
 
 import (
 	"database/sql"
-	"math"
 	"os"
 	"path/filepath"
 	"testing"
@@ -119,7 +118,6 @@ func TestCanvasRejectsStructurallyInvalidSnapshotsWithoutMutating(t *testing.T) 
 		{"mixed_case_positions", `{"positions":[],"annotations":[],"Positions":[{"device_id":"d","on_canvas":true,"canvas_x":0,"canvas_y":0}]}`},
 		{"mixed_case_annotations", `{"positions":[],"annotations":[],"Annotations":[{"id":"a","kind":"text","x":0,"y":0,"width":10,"height":10}]}`},
 		{"mixed_case_positions_first", `{"Positions":[],"positions":[],"annotations":[]}`},
-		{"mixed_case_viewport", `{"positions":[],"annotations":[],"Viewport":{"tx":0,"ty":0,"zoom":1}}`},
 		{"mixed_case_prefs", `{"positions":[],"annotations":[],"Prefs":{"grid":true}}`},
 		{"null_position", `{"positions":[null],"annotations":[]}`},
 		{"empty_position", `{"positions":[{}],"annotations":[]}`},
@@ -129,8 +127,6 @@ func TestCanvasRejectsStructurallyInvalidSnapshotsWithoutMutating(t *testing.T) 
 		{"empty_annotation", `{"positions":[],"annotations":[{}]}`},
 		{"bad_annotation_kind", `{"positions":[],"annotations":[{"id":"a","kind":"bogus","x":0,"y":0,"width":10,"height":10}]}`},
 		{"duplicate_annotation", `{"positions":[],"annotations":[{"id":"a","kind":"text","title":"first","x":0,"y":0,"width":10,"height":10},{"id":"a","kind":"text","title":"second","x":0,"y":0,"width":10,"height":10}]}`},
-		{"viewport_null", `{"positions":[],"annotations":[],"viewport":null}`},
-		{"viewport_incomplete", `{"positions":[],"annotations":[],"viewport":{"zoom":1}}`},
 		{"prefs_null", `{"positions":[],"annotations":[],"prefs":null}`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -183,23 +179,6 @@ func TestCanvasLayoutWritesRollBackWhenActiveMetadataFails(t *testing.T) {
 	}
 	if err := db.QueryRow("SELECT COUNT(*) FROM canvas_layouts WHERE id=?", original.ID).Scan(&count); err != nil || count != 1 {
 		t.Fatalf("failed delete removed layout: %d %v", count, err)
-	}
-}
-
-func TestCanvasViewportRequiresCompleteFiniteCoordinates(t *testing.T) {
-	canvas, mgr, projectID := newCanvasCorruptionFixture(t)
-	db, err := mgr.GetProjectDB(projectID)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := db.Exec("INSERT INTO project_meta(key,value) VALUES('canvas_viewport', ?)", `{"zoom":1}`); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := canvas.GetCanvasState(projectID); err == nil {
-		t.Fatal("incomplete viewport silently became zero coordinates")
-	}
-	if err := canvas.SaveCanvasViewport(projectID, model.CanvasViewport{TX: math.NaN(), Zoom: 1}); err == nil {
-		t.Fatal("nonfinite viewport was accepted")
 	}
 }
 

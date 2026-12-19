@@ -25,7 +25,7 @@ func TestCanvasRealtimeSelectionPersistsWithoutChangingContent(t *testing.T) {
 		t.Fatalf("create annotation: %d", code)
 	}
 	var layout model.CanvasLayoutSummary
-	if code := env.doJSON(http.MethodPost, base+"/canvas/layouts", map[string]any{"name": "LAN named", "prefs": map[string]any{"filter": map[string]any{"enabled": true, "tags": []string{"LAN"}}}, "viewport": map[string]any{"tx": 10, "ty": 20, "zoom": 1.25}}, &layout); code != http.StatusOK {
+	if code := env.doJSON(http.MethodPost, base+"/canvas/layouts", map[string]any{"name": "LAN named", "prefs": map[string]any{"filter": map[string]any{"enabled": true, "tags": []string{"LAN"}}}}, &layout); code != http.StatusOK {
 		t.Fatalf("save layout: %d", code)
 	}
 	if code := env.doJSON(http.MethodPost, base+"/canvas/layouts/"+layout.ID+"/apply", map[string]any{}, nil); code != http.StatusOK {
