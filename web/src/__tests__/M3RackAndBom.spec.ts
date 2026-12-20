@@ -469,4 +469,74 @@ describe('M3 RackStudioView & BomCenterView', () => {
     expect(store.activeView).toBe('links')
     expect(store.pendingIntent).toEqual({ linkSubTab: 'links', onlyMissingLength: true })
   })
+
+  it('renders room-level summary tables 4-2 and 5-2 and renumbers subsequent tables in BomCenterView', async () => {
+    const store = useWorkspaceStore()
+    store.activeView = 'bom'
+    store.bom = {
+      optics_totals: [
+        {
+          optic_type: '10G-SR',
+          module_class: '光模块',
+          rate: '10G',
+          connector: 'LC',
+          total_count: 4,
+          rooms_summary: 'RM-A'
+        }
+      ],
+      optics_by_room: [
+        { room: 'RM-A', optic_type: '10G-SR', count: 4 },
+        { room: 'RM-B', optic_type: '10G-LR', count: 2 }
+      ],
+      optics_by_device: [
+        { room: 'RM-A', hostname: 'SW-A1', model: 'CE6881', optic_type: '10G-SR', count: 4 }
+      ],
+      cable_purchase: [],
+      cable_by_room: [
+        { room: 'RM-A', fiber_type: 'OM3-LC', count: 2, total_meters: 8, has_length: true },
+        { room: '跨机房', fiber_type: 'OS2-LC', count: 1, total_meters: 0, has_length: false }
+      ],
+      cross_room_routes: [],
+      cross_cabinet_routes: [],
+      total_optics_count: 6,
+      total_cables_count: 3,
+      missing_length_count: 1,
+      media_warning_count: 0
+    }
+
+    const wrapper = mount(wrapWithProviders(BomCenterView))
+    await flushPromises()
+
+    const opticsPill = wrapper.findAll('.bom-pill').find((b) => b.text().includes('光模块 BOM'))
+    expect(opticsPill).toBeDefined()
+    await opticsPill!.trigger('click')
+    await flushPromises()
+
+    const opticsTxt = wrapper.text()
+    expect(opticsTxt).toContain('表 4-1：光模块 / 光电模块总需求汇总')
+    expect(opticsTxt).toContain('表 4-2：按机房光模块种类数量统计')
+    expect(opticsTxt).toContain('表 4-3：按机房与设备领料明细')
+    expect(opticsTxt).toContain('RM-A')
+    expect(opticsTxt).toContain('10G-SR')
+    expect(opticsTxt).toContain('RM-B')
+    expect(opticsTxt).toContain('10G-LR')
+
+    const cablesPill = wrapper.findAll('.bom-pill').find((b) => b.text().includes('线缆与跨机房统计'))
+    expect(cablesPill).toBeDefined()
+    await cablesPill!.trigger('click')
+    await flushPromises()
+
+    const cablesTxt = wrapper.text()
+    expect(cablesTxt).toContain('表 5-1：线缆采购汇总表')
+    expect(cablesTxt).toContain('表 5-2：按机房线缆类型与数量统计（跨机房单列）')
+    expect(cablesTxt).toContain('表 5-3：跨区域 / 跨机房主干布线路由')
+    expect(cablesTxt).toContain('表 5-4：同机房跨机柜布线统计')
+    expect(cablesTxt).toContain('OM3-LC')
+    expect(cablesTxt).toContain('8')
+    expect(cablesTxt).toContain('跨机房')
+    expect(cablesTxt).toContain('OS2-LC')
+    expect(cablesTxt).toContain('-')
+
+    wrapper.unmount()
+  })
 })

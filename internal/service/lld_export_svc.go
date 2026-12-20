@@ -157,6 +157,7 @@ func (s *LLDExportService) GenerateLLDWorkbook(projectID string, opts LLDExportO
 	}
 
 	f.SetActiveSheet(0)
+	autoFitWorkbook(f)
 
 	var buf bytes.Buffer
 	if err := f.Write(&buf); err != nil {
@@ -192,7 +193,6 @@ func (s *LLDExportService) buildSheet1Overview(
 	}
 
 	_ = f.MergeCell(sheet, "B2", "G2")
-	_ = f.SetRowHeight(sheet, 2, 38)
 	_ = f.SetCellValue(sheet, "B2", fmt.Sprintf("%s —— 网络物理拓扑与详细设计台账 (LLD)", proj.Name))
 	_ = f.SetCellStyle(sheet, "B2", "G2", st.titleBanner)
 
@@ -203,7 +203,6 @@ func (s *LLDExportService) buildSheet1Overview(
 	}
 	for idx, r := range metaRows {
 		rowNo := 4 + idx
-		_ = f.SetRowHeight(sheet, rowNo, 24)
 		for pair := 0; pair < 3; pair++ {
 			lblCol, _ := excelize.ColumnNumberToName(2 + pair*2)
 			valCol, _ := excelize.ColumnNumberToName(3 + pair*2)
@@ -227,7 +226,6 @@ func (s *LLDExportService) buildSheet1Overview(
 	}
 
 	_ = f.MergeCell(sheet, "B7", "G7")
-	_ = f.SetRowHeight(sheet, 7, 26)
 	_ = f.SetCellValue(sheet, "B7", "一、 工程规模与健康核查指标概览")
 	_ = f.SetCellStyle(sheet, "B7", "G7", st.sectionHeader)
 
@@ -240,8 +238,6 @@ func (s *LLDExportService) buildSheet1Overview(
 		bom.TotalOpticsCount,
 		fmt.Sprintf("待填长 %d 条 / U冲突 %d 台", bom.MissingLengthCount, uConflictDevs),
 	}
-	_ = f.SetRowHeight(sheet, 8, 24)
-	_ = f.SetRowHeight(sheet, 9, 26)
 	for i := 0; i < 6; i++ {
 		col, _ := excelize.ColumnNumberToName(2 + i)
 		_ = f.SetCellValue(sheet, col+"8", kpiHeaders[i])
@@ -254,7 +250,6 @@ func (s *LLDExportService) buildSheet1Overview(
 		_ = f.SetCellStyle(sheet, col+"9", col+"9", valStyle)
 	}
 
-	_ = f.SetRowHeight(sheet, 10, 24)
 	_ = f.SetCellValue(sheet, "B10", "设计自检结论")
 	_ = f.SetCellStyle(sheet, "B10", "B10", st.metaLabel)
 	_ = f.MergeCell(sheet, "C10", "G10")
@@ -271,7 +266,6 @@ func (s *LLDExportService) buildSheet1Overview(
 	_ = f.SetCellStyle(sheet, "C10", "G10", healthStyle)
 
 	_ = f.MergeCell(sheet, "B12", "G12")
-	_ = f.SetRowHeight(sheet, 12, 26)
 	_ = f.SetCellValue(sheet, "B12", "二、 网络物理拓扑架构图")
 	_ = f.SetCellStyle(sheet, "B12", "G12", st.sectionHeader)
 
@@ -299,7 +293,6 @@ func (s *LLDExportService) buildSheet2Devices(f *excelize.File, sheet string, st
 		"设备名称", "设备角色", "厂商", "设备形态", "设备型号", "框式已配板卡摘要", "管理IP", "设备状态", "序列号", "网络层级", "标签", "备注",
 	}
 	widths := []float64{7, 16, 18, 12, 10, 10, 13, 24, 16, 12, 12, 32, 34, 16, 12, 22, 12, 22, 26}
-	_ = f.SetRowHeight(sheet, 1, 28)
 	for i, h := range headers {
 		col, _ := excelize.ColumnNumberToName(i + 1)
 		_ = f.SetCellValue(sheet, col+"1", h)
@@ -309,7 +302,6 @@ func (s *LLDExportService) buildSheet2Devices(f *excelize.File, sheet string, st
 
 	for idx, d := range devices {
 		r := idx + 2
-		_ = f.SetRowHeight(sheet, r, 22)
 		ffLabel := "盒式固定口"
 		if d.FormFactor == "chassis" {
 			ffLabel = "框式插卡"
@@ -366,7 +358,6 @@ func (s *LLDExportService) buildSheet3CableMatrix(f *excelize.File, sheet string
 		16, 20, 14, 26, 14,
 		14, 12, 12, 26, 16,
 	}
-	_ = f.SetRowHeight(sheet, 1, 30)
 	for i, h := range headers {
 		col, _ := excelize.ColumnNumberToName(i + 1)
 		_ = f.SetCellValue(sheet, col+"1", h)
@@ -387,7 +378,6 @@ func (s *LLDExportService) buildSheet3CableMatrix(f *excelize.File, sheet string
 
 	for idx, l := range links {
 		r := idx + 2
-		_ = f.SetRowHeight(sheet, r, 22)
 		var lenVal any = ""
 		if l.CableLength != nil {
 			lenVal = *l.CableLength
@@ -443,7 +433,6 @@ func (s *LLDExportService) buildSheet4OpticsBOM(f *excelize.File, sheet string, 
 	}
 	row := 1
 	_ = f.MergeCell(sheet, "A1", endCol+"1")
-	_ = f.SetRowHeight(sheet, 1, 28)
 	_ = f.SetCellValue(sheet, "A1", "表 4-1：光模块与光电模块采购汇总表 (Optics BOM，已自动剔除内置电口与一体式 DAC/AOC/堆叠线缆)")
 	_ = f.SetCellStyle(sheet, "A1", endCol+"1", st.sectionHeader)
 
@@ -452,7 +441,6 @@ func (s *LLDExportService) buildSheet4OpticsBOM(f *excelize.File, sheet string, 
 	if withSpare {
 		h1 = []string{"序号", "光模块/光电模块型号规格", "模块类别", "适用速率", "连接器封装", "需求数量(个)", fmt.Sprintf("备品(%.0f%%)", spareRatio*100), "采购总数(个)", "涉及机房分布"}
 	}
-	_ = f.SetRowHeight(sheet, row, 26)
 	for i, h := range h1 {
 		col, _ := excelize.ColumnNumberToName(i + 1)
 		_ = f.SetCellValue(sheet, fmt.Sprintf("%s%d", col, row), h)
@@ -463,7 +451,6 @@ func (s *LLDExportService) buildSheet4OpticsBOM(f *excelize.File, sheet string, 
 	totalSpare := 0
 	totalPurchase := 0
 	for idx, it := range bom.OpticsTotals {
-		_ = f.SetRowHeight(sheet, row, 22)
 		var vals []any
 		if withSpare {
 			sp := calcSpareCount(it.TotalCount, spareRatio)
@@ -488,7 +475,6 @@ func (s *LLDExportService) buildSheet4OpticsBOM(f *excelize.File, sheet string, 
 		row++
 	}
 	// Total row
-	_ = f.SetRowHeight(sheet, row, 24)
 	_ = f.MergeCell(sheet, fmt.Sprintf("A%d", row), fmt.Sprintf("E%d", row))
 	_ = f.SetCellValue(sheet, fmt.Sprintf("A%d", row), "光模块/光电模块总计")
 	_ = f.SetCellValue(sheet, fmt.Sprintf("F%d", row), bom.TotalOpticsCount)
@@ -499,15 +485,57 @@ func (s *LLDExportService) buildSheet4OpticsBOM(f *excelize.File, sheet string, 
 	_ = f.SetCellStyle(sheet, fmt.Sprintf("A%d", row), fmt.Sprintf("%s%d", endCol, row), st.tdTotalRow)
 	row += 2
 
-	// Sub-table 4-2
+	// Sub-table 4-2: Optics summary by room (4 columns)
+	_ = f.MergeCell(sheet, fmt.Sprintf("A%d", row), fmt.Sprintf("D%d", row))
+	_ = f.SetCellValue(sheet, fmt.Sprintf("A%d", row), "表 4-2：按机房光模块种类数量统计表")
+	_ = f.SetCellStyle(sheet, fmt.Sprintf("A%d", row), fmt.Sprintf("D%d", row), st.sectionHeader)
+	row++
+
+	hRoom := []string{"序号", "所属机房", "光模块型号", "需求数量(个)"}
+	for i, h := range hRoom {
+		col, _ := excelize.ColumnNumberToName(i + 1)
+		cell := fmt.Sprintf("%s%d", col, row)
+		_ = f.SetCellValue(sheet, cell, h)
+		_ = f.SetCellStyle(sheet, cell, cell, st.thGreen)
+	}
+	row++
+	if len(bom.OpticsByRoom) == 0 {
+		_ = f.MergeCell(sheet, fmt.Sprintf("A%d", row), fmt.Sprintf("D%d", row))
+		_ = f.SetCellValue(sheet, fmt.Sprintf("A%d", row), "当前工程暂无光模块/光电模块统计记录")
+		_ = f.SetCellStyle(sheet, fmt.Sprintf("A%d", row), fmt.Sprintf("D%d", row), st.tdCenter)
+		row++
+	} else {
+		totalRoomOptics := 0
+		for idx, it := range bom.OpticsByRoom {
+			totalRoomOptics += it.Count
+			vals := []any{idx + 1, it.Room, it.OpticType, it.Count}
+			for cIdx, v := range vals {
+				col, _ := excelize.ColumnNumberToName(cIdx + 1)
+				cell := fmt.Sprintf("%s%d", col, row)
+				_ = f.SetCellValue(sheet, cell, v)
+				if cIdx == 0 || cIdx == 3 {
+					_ = f.SetCellStyle(sheet, cell, cell, st.tdCenter)
+				} else {
+					_ = f.SetCellStyle(sheet, cell, cell, st.tdNormal)
+				}
+			}
+			row++
+		}
+		_ = f.MergeCell(sheet, fmt.Sprintf("A%d", row), fmt.Sprintf("C%d", row))
+		_ = f.SetCellValue(sheet, fmt.Sprintf("A%d", row), "光模块/光电模块总计")
+		_ = f.SetCellValue(sheet, fmt.Sprintf("D%d", row), totalRoomOptics)
+		_ = f.SetCellStyle(sheet, fmt.Sprintf("A%d", row), fmt.Sprintf("D%d", row), st.tdTotalRow)
+		row++
+	}
+	row++
+
+	// Sub-table 4-3
 	_ = f.MergeCell(sheet, fmt.Sprintf("A%d", row), fmt.Sprintf("F%d", row))
-	_ = f.SetRowHeight(sheet, row, 28)
-	_ = f.SetCellValue(sheet, fmt.Sprintf("A%d", row), "表 4-2：按机房与设备维度领用明细表")
+	_ = f.SetCellValue(sheet, fmt.Sprintf("A%d", row), "表 4-3：按机房与设备维度领用明细表")
 	_ = f.SetCellStyle(sheet, fmt.Sprintf("A%d", row), fmt.Sprintf("F%d", row), st.sectionHeader)
 	row++
 
 	h2 := []string{"序号", "所属机房", "设备名称", "设备型号", "模块型号/规格", "数量(个)"}
-	_ = f.SetRowHeight(sheet, row, 26)
 	for i, h := range h2 {
 		col, _ := excelize.ColumnNumberToName(i + 1)
 		cell := fmt.Sprintf("%s%d", col, row)
@@ -516,7 +544,6 @@ func (s *LLDExportService) buildSheet4OpticsBOM(f *excelize.File, sheet string, 
 	}
 	row++
 	for idx, d := range bom.OpticsByDevice {
-		_ = f.SetRowHeight(sheet, row, 22)
 		vals := []any{idx + 1, d.Room, d.Hostname, d.Model, d.OpticType, d.Count}
 		for cIdx, v := range vals {
 			col, _ := excelize.ColumnNumberToName(cIdx + 1)
@@ -547,7 +574,6 @@ func (s *LLDExportService) buildSheet5CablesBOM(f *excelize.File, sheet string, 
 	row := 1
 	// Sub-table 5-1: Cable Purchase Totals
 	_ = f.MergeCell(sheet, "A1", endCol+"1")
-	_ = f.SetRowHeight(sheet, 1, 28)
 	_ = f.SetCellValue(sheet, "A1", "表 5-1：线缆采购汇总总表 (按 线缆类型 + 自定义长度规格 + 互斥空间场景 汇总)")
 	_ = f.SetCellStyle(sheet, "A1", endCol+"1", st.sectionHeader)
 	row = 2
@@ -556,7 +582,6 @@ func (s *LLDExportService) buildSheet5CablesBOM(f *excelize.File, sheet string, 
 	if withSpare {
 		h1 = []string{"序号", "光纤/网线/成品线缆类型", "线缆长度规格", "适用空间场景", "需求根数(条)", fmt.Sprintf("备品(%.0f%%)", spareRatio*100), "采购总数(条)", "累计米数(m)"}
 	}
-	_ = f.SetRowHeight(sheet, row, 26)
 	for i, h := range h1 {
 		col, _ := excelize.ColumnNumberToName(i + 1)
 		cell := fmt.Sprintf("%s%d", col, row)
@@ -568,7 +593,6 @@ func (s *LLDExportService) buildSheet5CablesBOM(f *excelize.File, sheet string, 
 	totalSpare := 0
 	totalPurchase := 0
 	for idx, cp := range bom.CablePurchase {
-		_ = f.SetRowHeight(sheet, row, 22)
 		rowMeters := cp.PlannedMeters
 		if rowMeters == 0 && cp.TotalMeters > 0 {
 			rowMeters = cp.TotalMeters
@@ -606,7 +630,6 @@ func (s *LLDExportService) buildSheet5CablesBOM(f *excelize.File, sheet string, 
 		}
 		row++
 	}
-	_ = f.SetRowHeight(sheet, row, 24)
 	_ = f.MergeCell(sheet, fmt.Sprintf("A%d", row), fmt.Sprintf("D%d", row))
 	_ = f.SetCellValue(sheet, fmt.Sprintf("A%d", row), "线缆总计")
 	_ = f.SetCellValue(sheet, fmt.Sprintf("E%d", row), bom.TotalCablesCount)
@@ -620,15 +643,70 @@ func (s *LLDExportService) buildSheet5CablesBOM(f *excelize.File, sheet string, 
 	_ = f.SetCellStyle(sheet, fmt.Sprintf("A%d", row), fmt.Sprintf("%s%d", endCol, row), st.tdTotalRow)
 	row += 2
 
-	// Sub-table 5-2: Cross-Room Trunk Routes
+	// Sub-table 5-2: Cable Summary by Room (cross-room grouped under "跨机房")
+	_ = f.MergeCell(sheet, fmt.Sprintf("A%d", row), fmt.Sprintf("E%d", row))
+	_ = f.SetCellValue(sheet, fmt.Sprintf("A%d", row), "表 5-2：按机房线缆类型与数量统计表 (跨机房链路单独归为“跨机房”分组)")
+	_ = f.SetCellStyle(sheet, fmt.Sprintf("A%d", row), fmt.Sprintf("E%d", row), st.sectionHeader)
+	row++
+
+	hRoom := []string{"序号", "所属机房", "光纤/网线/成品线缆类型", "需求根数(条)", "累计米数(m)"}
+	for i, h := range hRoom {
+		col, _ := excelize.ColumnNumberToName(i + 1)
+		cell := fmt.Sprintf("%s%d", col, row)
+		_ = f.SetCellValue(sheet, cell, h)
+		_ = f.SetCellStyle(sheet, cell, cell, st.thSlate)
+	}
+	row++
+	if len(bom.CableByRoom) == 0 {
+		_ = f.MergeCell(sheet, fmt.Sprintf("A%d", row), fmt.Sprintf("E%d", row))
+		_ = f.SetCellValue(sheet, fmt.Sprintf("A%d", row), "当前工程暂无线缆连线记录")
+		_ = f.SetCellStyle(sheet, fmt.Sprintf("A%d", row), fmt.Sprintf("E%d", row), st.tdCenter)
+		row++
+	} else {
+		roomCableCount := 0
+		var roomCableMeters float64
+		anyHasLength := false
+		for idx, rc := range bom.CableByRoom {
+			roomCableCount += rc.Count
+			var metersCell any = "-"
+			if rc.HasLength {
+				metersCell = rc.TotalMeters
+				roomCableMeters = roundMeters(roomCableMeters + rc.TotalMeters)
+				anyHasLength = true
+			}
+			vals := []any{idx + 1, rc.Room, rc.FiberType, rc.Count, metersCell}
+			for cIdx, v := range vals {
+				col, _ := excelize.ColumnNumberToName(cIdx + 1)
+				cell := fmt.Sprintf("%s%d", col, row)
+				_ = f.SetCellValue(sheet, cell, v)
+				if cIdx == 0 || cIdx == 3 || cIdx == 4 {
+					_ = f.SetCellStyle(sheet, cell, cell, st.tdCenter)
+				} else {
+					_ = f.SetCellStyle(sheet, cell, cell, st.tdNormal)
+				}
+			}
+			row++
+		}
+		var totalMetersCell any = "-"
+		if anyHasLength {
+			totalMetersCell = roomCableMeters
+		}
+		_ = f.MergeCell(sheet, fmt.Sprintf("A%d", row), fmt.Sprintf("C%d", row))
+		_ = f.SetCellValue(sheet, fmt.Sprintf("A%d", row), "线缆总计")
+		_ = f.SetCellValue(sheet, fmt.Sprintf("D%d", row), roomCableCount)
+		_ = f.SetCellValue(sheet, fmt.Sprintf("E%d", row), totalMetersCell)
+		_ = f.SetCellStyle(sheet, fmt.Sprintf("A%d", row), fmt.Sprintf("E%d", row), st.tdTotalRow)
+		row++
+	}
+	row++
+
+	// Sub-table 5-3: Cross-Room Trunk Routes
 	_ = f.MergeCell(sheet, fmt.Sprintf("A%d", row), fmt.Sprintf("H%d", row))
-	_ = f.SetRowHeight(sheet, row, 28)
-	_ = f.SetCellValue(sheet, fmt.Sprintf("A%d", row), "表 5-2：跨区域 / 跨机房主干布线路由统计表 (无向路径聚合)")
+	_ = f.SetCellValue(sheet, fmt.Sprintf("A%d", row), "表 5-3：跨区域 / 跨机房主干布线路由统计表 (无向路径聚合)")
 	_ = f.SetCellStyle(sheet, fmt.Sprintf("A%d", row), fmt.Sprintf("H%d", row), st.sectionHeader)
 	row++
 
 	h2 := []string{"序号", "本端区域-机房", "对端区域-机房", "光纤/线缆类型", "线缆长度规格", "主干需求条数(根)", "累计米数(m)", "涉及链路用途"}
-	_ = f.SetRowHeight(sheet, row, 26)
 	for i, h := range h2 {
 		col, _ := excelize.ColumnNumberToName(i + 1)
 		cell := fmt.Sprintf("%s%d", col, row)
@@ -643,7 +721,6 @@ func (s *LLDExportService) buildSheet5CablesBOM(f *excelize.File, sheet string, 
 		row++
 	} else {
 		for idx, cr := range bom.CrossRoomRoutes {
-			_ = f.SetRowHeight(sheet, row, 22)
 			vals := []any{idx + 1, cr.EndpointA, cr.EndpointB, cr.FiberType, cr.LengthLabel, cr.Count, cr.TotalMeters, cr.UsageSummary}
 			for cIdx, v := range vals {
 				col, _ := excelize.ColumnNumberToName(cIdx + 1)
@@ -662,15 +739,13 @@ func (s *LLDExportService) buildSheet5CablesBOM(f *excelize.File, sheet string, 
 	}
 	row++
 
-	// Sub-table 5-3: Intra-Room Cross-Cabinet Routes
+	// Sub-table 5-4: Intra-Room Cross-Cabinet Routes
 	_ = f.MergeCell(sheet, fmt.Sprintf("A%d", row), fmt.Sprintf("G%d", row))
-	_ = f.SetRowHeight(sheet, row, 28)
-	_ = f.SetCellValue(sheet, fmt.Sprintf("A%d", row), "表 5-3：同机房跨机柜布线统计表 (互斥口径，不含跨机房链路)")
+	_ = f.SetCellValue(sheet, fmt.Sprintf("A%d", row), "表 5-4：同机房跨机柜布线统计表 (互斥口径，不含跨机房链路)")
 	_ = f.SetCellStyle(sheet, fmt.Sprintf("A%d", row), fmt.Sprintf("G%d", row), st.sectionHeader)
 	row++
 
 	h3 := []string{"序号", "所属机房", "机柜间路径 (A <-> B)", "光纤/线缆类型", "线缆长度规格", "需求条数(根)", "累计米数(m)"}
-	_ = f.SetRowHeight(sheet, row, 26)
 	for i, h := range h3 {
 		col, _ := excelize.ColumnNumberToName(i + 1)
 		cell := fmt.Sprintf("%s%d", col, row)
@@ -684,7 +759,6 @@ func (s *LLDExportService) buildSheet5CablesBOM(f *excelize.File, sheet string, 
 		_ = f.SetCellStyle(sheet, fmt.Sprintf("A%d", row), fmt.Sprintf("G%d", row), st.tdCenter)
 	} else {
 		for idx, cc := range bom.CrossCabinetRoutes {
-			_ = f.SetRowHeight(sheet, row, 22)
 			vals := []any{idx + 1, cc.Room, cc.CabinetPair, cc.FiberType, cc.LengthLabel, cc.Count, cc.TotalMeters}
 			for cIdx, v := range vals {
 				col, _ := excelize.ColumnNumberToName(cIdx + 1)
@@ -736,7 +810,6 @@ func (s *LLDExportService) buildSheet6RackElevation(f *excelize.File, sheet stri
 
 	for _, grp := range groups {
 		// Room banner
-		_ = f.SetRowHeight(sheet, curRow, 28)
 		bannerEndCol, _ := excelize.ColumnNumberToName(minInt(len(grp.cabs), cabsPerRow)*4 - 1)
 		if bannerEndCol == "" {
 			bannerEndCol = "E"
@@ -761,11 +834,6 @@ func (s *LLDExportService) buildSheet6RackElevation(f *excelize.File, sheet stri
 			topURow := curRow + 1
 			footerRow := topURow + maxU
 			conflictRow := footerRow + 1
-			_ = f.SetRowHeight(sheet, headerRow, 28)
-			for uRow := topURow; uRow < footerRow; uRow++ {
-				_ = f.SetRowHeight(sheet, uRow, 18)
-			}
-			_ = f.SetRowHeight(sheet, footerRow, 24)
 
 			hasAnyConflictInChunk := false
 
@@ -828,11 +896,13 @@ func (s *LLDExportService) buildSheet6RackElevation(f *excelize.File, sheet stri
 						for u := dv.UStart; u <= uEnd; u++ {
 							r := topURow + (maxU - u)
 							if needLeft {
+								renderedLeft[u] = true
 								c := fmt.Sprintf("%s%d", leftCol, r)
 								_ = f.SetCellValue(sheet, c, fmt.Sprintf("[U位冲突] %s", dv.Hostname))
 								_ = f.SetCellStyle(sheet, c, c, st.rackConflict)
 							}
 							if needRight {
+								renderedRight[u] = true
 								c := fmt.Sprintf("%s%d", rightCol, r)
 								_ = f.SetCellValue(sheet, c, fmt.Sprintf("[U位冲突] %s", dv.Hostname))
 								_ = f.SetCellStyle(sheet, c, c, st.rackConflict)
@@ -863,12 +933,19 @@ func (s *LLDExportService) buildSheet6RackElevation(f *excelize.File, sheet stri
 					if topCell != botCell {
 						_ = f.MergeCell(sheet, topCell, botCell)
 					}
-					label := fmt.Sprintf("%s [%s]", dv.Hostname, dv.Model)
-					if dv.UHeight >= 2 && dv.Role != "" {
-						label = fmt.Sprintf("%s\n[%s · %s]", dv.Hostname, dv.Model, dv.Role)
-					}
-					_ = f.SetCellValue(sheet, topCell, label)
+					_ = f.SetCellValue(sheet, topCell, dv.Hostname)
 					_ = f.SetCellStyle(sheet, topCell, botCell, pickRackDeviceStyle(st, dv))
+				}
+
+				// Merge completely empty U rows across leftCol:rightCol so the middle divider line disappears
+				for u := cab.TotalU; u >= 1; u-- {
+					if !renderedLeft[u] && !renderedRight[u] {
+						r := topURow + (maxU - u)
+						lCell := fmt.Sprintf("%s%d", leftCol, r)
+						rCell := fmt.Sprintf("%s%d", rightCol, r)
+						_ = f.MergeCell(sheet, lCell, rCell)
+						_ = f.SetCellStyle(sheet, lCell, rCell, st.rackEmptyU)
+					}
 				}
 
 				// Rack Footer Summary (with E3 power & weight totals)
@@ -887,7 +964,6 @@ func (s *LLDExportService) buildSheet6RackElevation(f *excelize.File, sheet stri
 
 				if cab.HasConflict && len(cab.Conflicts) > 0 {
 					hasAnyConflictInChunk = true
-					_ = f.SetRowHeight(sheet, conflictRow, 28)
 					_ = f.MergeCell(sheet, fmt.Sprintf("%s%d", uCol, conflictRow), fmt.Sprintf("%s%d", rightCol, conflictRow))
 					_ = f.SetCellValue(sheet, fmt.Sprintf("%s%d", uCol, conflictRow), "告警: "+strings.Join(cab.Conflicts, " | "))
 					_ = f.SetCellStyle(sheet, fmt.Sprintf("%s%d", uCol, conflictRow), fmt.Sprintf("%s%d", rightCol, conflictRow), st.tdAlertRed)
@@ -940,7 +1016,7 @@ func buildLLDStyles(f *excelize.File) lldStyleBundle {
 		id, _ := f.NewStyle(&excelize.Style{
 			Font:      &excelize.Font{Bold: true, Color: "#FFFFFF", Size: 10, Family: "Microsoft YaHei"},
 			Fill:      excelize.Fill{Type: "pattern", Color: []string{bgHex}, Pattern: 1},
-			Alignment: &excelize.Alignment{Horizontal: "center", Vertical: "center", WrapText: true},
+			Alignment: &excelize.Alignment{Horizontal: "center", Vertical: "center"},
 			Border:    thinBorders,
 		})
 		return id
@@ -949,7 +1025,7 @@ func buildLLDStyles(f *excelize.File) lldStyleBundle {
 		id, _ := f.NewStyle(&excelize.Style{
 			Font:      &excelize.Font{Bold: true, Color: fgHex, Size: 9, Family: "Microsoft YaHei"},
 			Fill:      excelize.Fill{Type: "pattern", Color: []string{bgHex}, Pattern: 1},
-			Alignment: &excelize.Alignment{Horizontal: "center", Vertical: "center", WrapText: true},
+			Alignment: &excelize.Alignment{Horizontal: "center", Vertical: "center"},
 			Border:    rackSlotBorders,
 		})
 		return id
@@ -968,30 +1044,30 @@ func buildLLDStyles(f *excelize.File) lldStyleBundle {
 	})
 	tdNorm, _ := f.NewStyle(&excelize.Style{
 		Font:      &excelize.Font{Color: "#1E293B", Size: 10, Family: "Microsoft YaHei"},
-		Alignment: &excelize.Alignment{Horizontal: "left", Vertical: "center", WrapText: true},
+		Alignment: &excelize.Alignment{Horizontal: "left", Vertical: "center"},
 		Border:    thinBorders,
 	})
 	tdCtr, _ := f.NewStyle(&excelize.Style{
 		Font:      &excelize.Font{Color: "#1E293B", Size: 10, Family: "Microsoft YaHei"},
-		Alignment: &excelize.Alignment{Horizontal: "center", Vertical: "center", WrapText: true},
+		Alignment: &excelize.Alignment{Horizontal: "center", Vertical: "center"},
 		Border:    thinBorders,
 	})
 	tdWarn, _ := f.NewStyle(&excelize.Style{
 		Font:      &excelize.Font{Bold: true, Color: "#92400E", Size: 10, Family: "Microsoft YaHei"},
 		Fill:      excelize.Fill{Type: "pattern", Color: []string{"#FEF3C7"}, Pattern: 1},
-		Alignment: &excelize.Alignment{Horizontal: "center", Vertical: "center", WrapText: true},
+		Alignment: &excelize.Alignment{Horizontal: "center", Vertical: "center"},
 		Border:    thinBorders,
 	})
 	tdRed, _ := f.NewStyle(&excelize.Style{
 		Font:      &excelize.Font{Bold: true, Color: "#991B1B", Size: 10, Family: "Microsoft YaHei"},
 		Fill:      excelize.Fill{Type: "pattern", Color: []string{"#FEE2E2"}, Pattern: 1},
-		Alignment: &excelize.Alignment{Horizontal: "left", Vertical: "center", WrapText: true},
+		Alignment: &excelize.Alignment{Horizontal: "left", Vertical: "center"},
 		Border:    thinBorders,
 	})
 	tdPass, _ := f.NewStyle(&excelize.Style{
 		Font:      &excelize.Font{Bold: true, Color: "#166534", Size: 10, Family: "Microsoft YaHei"},
 		Fill:      excelize.Fill{Type: "pattern", Color: []string{"#DCFCE7"}, Pattern: 1},
-		Alignment: &excelize.Alignment{Horizontal: "center", Vertical: "center", WrapText: true},
+		Alignment: &excelize.Alignment{Horizontal: "center", Vertical: "center"},
 		Border:    thinBorders,
 	})
 	tdTot, _ := f.NewStyle(&excelize.Style{
@@ -1031,14 +1107,7 @@ func buildLLDStyles(f *excelize.File) lldStyleBundle {
 	})
 	rackEmpty, _ := f.NewStyle(&excelize.Style{
 		Font:      &excelize.Font{Color: "#94A3B8", Size: 8, Family: "Microsoft YaHei"},
-		Fill:      excelize.Fill{Type: "pattern", Color: []string{"#FFFFFF"}, Pattern: 1},
 		Alignment: &excelize.Alignment{Horizontal: "center", Vertical: "center"},
-		Border: []excelize.Border{
-			{Type: "left", Color: "#94A3B8", Style: 1},
-			{Type: "right", Color: "#334155", Style: 2},
-			{Type: "top", Color: "#E2E8F0", Style: 3},
-			{Type: "bottom", Color: "#E2E8F0", Style: 3},
-		},
 	})
 
 	return lldStyleBundle{
@@ -1197,12 +1266,10 @@ func (s *LLDExportService) buildSheet7Procurement(f *excelize.File, sheet string
 	}
 
 	_ = f.MergeCell(sheet, "A1", "L1")
-	_ = f.SetRowHeight(sheet, 1, 28)
 	_ = f.SetCellValue(sheet, "A1", "表 7-1：设备按型号采购汇总表（新增/利旧/搬迁计入规划总量，退网另列；利旧设备不计入新购数量）")
 	_ = f.SetCellStyle(sheet, "A1", "L1", st.sectionHeader)
 
 	h1 := []string{"序号", "厂商", "设备类别", "设备形态", "单台U高", "设备型号", "规划总量(台)", "新购数量", "利旧数量", "搬迁数量", "替换退网", "涉及机房分布"}
-	_ = f.SetRowHeight(sheet, 2, 26)
 	for i, h := range h1 {
 		col, _ := excelize.ColumnNumberToName(i + 1)
 		_ = f.SetCellValue(sheet, col+"2", h)
@@ -1214,7 +1281,6 @@ func (s *LLDExportService) buildSheet7Procurement(f *excelize.File, sheet string
 	row := 3
 	totAll, totNew, totReused, totReloc, totRet := 0, 0, 0, 0, 0
 	for idx, item := range devList {
-		_ = f.SetRowHeight(sheet, row, 22)
 		ffLabel := "盒式"
 		if item.FormFactor == "chassis" {
 			ffLabel = "框式机框"
@@ -1242,7 +1308,6 @@ func (s *LLDExportService) buildSheet7Procurement(f *excelize.File, sheet string
 		row++
 	}
 
-	_ = f.SetRowHeight(sheet, row, 24)
 	_ = f.MergeCell(sheet, fmt.Sprintf("A%d", row), fmt.Sprintf("F%d", row))
 	_ = f.SetCellValue(sheet, fmt.Sprintf("A%d", row), "设备总计")
 	_ = f.SetCellValue(sheet, fmt.Sprintf("G%d", row), totAll)
@@ -1255,13 +1320,11 @@ func (s *LLDExportService) buildSheet7Procurement(f *excelize.File, sheet string
 
 	// Table 7-2: Chassis Linecards Summary
 	_ = f.MergeCell(sheet, fmt.Sprintf("A%d", row), fmt.Sprintf("G%d", row))
-	_ = f.SetRowHeight(sheet, row, 28)
 	_ = f.SetCellValue(sheet, fmt.Sprintf("A%d", row), "表 7-2：框式交换机业务板卡采购汇总表")
 	_ = f.SetCellStyle(sheet, fmt.Sprintf("A%d", row), fmt.Sprintf("G%d", row), st.sectionHeader)
 	row++
 
 	h2 := []string{"序号", "板卡型号", "规划总量(块)", "新购设备板卡", "利旧/搬迁设备板卡", "所在设备及槽位分布", "替换退网板卡"}
-	_ = f.SetRowHeight(sheet, row, 26)
 	for i, h := range h2 {
 		col, _ := excelize.ColumnNumberToName(i + 1)
 		cell := fmt.Sprintf("%s%d", col, row)
@@ -1278,7 +1341,6 @@ func (s *LLDExportService) buildSheet7Procurement(f *excelize.File, sheet string
 	} else {
 		totCards, totNewCards, totOldCards, totRetiredCards := 0, 0, 0, 0
 		for idx, item := range cardList {
-			_ = f.SetRowHeight(sheet, row, 22)
 			totCards += item.TotalCount
 			totNewCards += item.NewCount
 			totOldCards += item.OldCount
@@ -1296,7 +1358,6 @@ func (s *LLDExportService) buildSheet7Procurement(f *excelize.File, sheet string
 			}
 			row++
 		}
-		_ = f.SetRowHeight(sheet, row, 24)
 		_ = f.MergeCell(sheet, fmt.Sprintf("A%d", row), fmt.Sprintf("B%d", row))
 		_ = f.SetCellValue(sheet, fmt.Sprintf("A%d", row), "业务板卡总计")
 		_ = f.SetCellValue(sheet, fmt.Sprintf("C%d", row), totCards)
@@ -1311,13 +1372,11 @@ func (s *LLDExportService) buildSheet7Procurement(f *excelize.File, sheet string
 	if len(accList) > 0 {
 		row++
 		_ = f.MergeCell(sheet, fmt.Sprintf("A%d", row), fmt.Sprintf("L%d", row))
-		_ = f.SetRowHeight(sheet, row, 28)
 		_ = f.SetCellValue(sheet, fmt.Sprintf("A%d", row), "表 7-3：机柜附件与配套无源部件采购清单（理线架 / ODF / 配线架 / PDU / 盲板等）")
 		_ = f.SetCellStyle(sheet, fmt.Sprintf("A%d", row), fmt.Sprintf("L%d", row), st.sectionHeader)
 		row++
 
 		h3 := []string{"序号", "厂商", "附件类别", "形态", "单台U高", "规格型号", "规划总量(件)", "新购数量", "利旧数量", "搬迁数量", "替换退网", "涉及机房分布"}
-		_ = f.SetRowHeight(sheet, row, 26)
 		for i, h := range h3 {
 			col, _ := excelize.ColumnNumberToName(i + 1)
 			cell := fmt.Sprintf("%s%d", col, row)
@@ -1328,7 +1387,6 @@ func (s *LLDExportService) buildSheet7Procurement(f *excelize.File, sheet string
 
 		accTot, accNew, accOld, accReloc, accRet := 0, 0, 0, 0, 0
 		for idx, item := range accList {
-			_ = f.SetRowHeight(sheet, row, 22)
 			accTot += item.TotalCount
 			accNew += item.NewCount
 			accOld += item.ReusedCount
@@ -1347,7 +1405,6 @@ func (s *LLDExportService) buildSheet7Procurement(f *excelize.File, sheet string
 			}
 			row++
 		}
-		_ = f.SetRowHeight(sheet, row, 24)
 		_ = f.MergeCell(sheet, fmt.Sprintf("A%d", row), fmt.Sprintf("F%d", row))
 		_ = f.SetCellValue(sheet, fmt.Sprintf("A%d", row), "附件总计")
 		_ = f.SetCellValue(sheet, fmt.Sprintf("G%d", row), accTot)
@@ -1368,7 +1425,6 @@ func (s *LLDExportService) buildSheet8HealthReport(f *excelize.File, sheet strin
 	}
 
 	_ = f.MergeCell(sheet, "A1", "G1")
-	_ = f.SetRowHeight(sheet, 1, 28)
 	statusTxt := "设计自检通过"
 	if !health.Passed {
 		statusTxt = "设计自检未通过（存在错误）"
@@ -1378,7 +1434,6 @@ func (s *LLDExportService) buildSheet8HealthReport(f *excelize.File, sheet strin
 	_ = f.SetCellStyle(sheet, "A1", "G1", st.sectionHeader)
 
 	headers := []string{"序号", "规则编号", "级别", "规则名称", "关联对象", "问题描述", "建议修复方式"}
-	_ = f.SetRowHeight(sheet, 2, 26)
 	for i, h := range headers {
 		col, _ := excelize.ColumnNumberToName(i + 1)
 		_ = f.SetCellValue(sheet, col+"2", h)
@@ -1394,7 +1449,6 @@ func (s *LLDExportService) buildSheet8HealthReport(f *excelize.File, sheet strin
 
 	for idx, iss := range health.Issues {
 		r := idx + 3
-		_ = f.SetRowHeight(sheet, r, 22)
 		sevLabel := "提示"
 		sevStyle := st.tdCenter
 		switch iss.Severity {
@@ -1864,6 +1918,7 @@ func (s *LLDExportService) ExportTableXLSXFilteredContext(ctx context.Context, p
 	if err := ctx.Err(); err != nil {
 		return nil, "", err
 	}
+	autoFitWorkbook(f)
 	var buf bytes.Buffer
 	if err := f.Write(&buf); err != nil {
 		return nil, "", err
@@ -1903,7 +1958,6 @@ func (s *LLDExportService) buildFilteredPortsSheetContext(ctx context.Context, f
 		_ = f.SetCellStyle(sheet, col+"1", col+"1", st.thNavy)
 		_ = f.SetColWidth(sheet, col, col, widths[i])
 	}
-	_ = f.SetRowHeight(sheet, 1, 28)
 	count := 0
 	writeRow := func(p model.ProjectInterfaceRow) error {
 		if err := ctx.Err(); err != nil {
@@ -1981,7 +2035,6 @@ func buildOOBCoverageSheet(f *excelize.File, sheet string, st lldStyleBundle, de
 		_ = f.SetColWidth(sheet, col, col, w)
 	}
 	headers := []string{"序号", "设备名称", "网络层级", "管理 IP", "带外覆盖状态", "管理连线数", "带外接入对端详情"}
-	_ = f.SetRowHeight(sheet, 1, 28)
 	for i, h := range headers {
 		col, _ := excelize.ColumnNumberToName(i + 1)
 		_ = f.SetCellValue(sheet, col+"1", h)
@@ -2003,7 +2056,6 @@ func buildOOBCoverageSheet(f *excelize.File, sheet string, st lldStyleBundle, de
 
 	for idx, d := range devices {
 		r := idx + 2
-		_ = f.SetRowHeight(sheet, r, 22)
 		peers := oobPeers[d.ID]
 		covered := "已覆盖"
 		stStyle := st.tdPassGreen
@@ -2091,7 +2143,6 @@ func (s *LLDExportService) buildSheet9PortAllocation(f *excelize.File, sheet str
 	}
 
 	_ = f.MergeCell(sheet, "A1", "N1")
-	_ = f.SetRowHeight(sheet, 1, 28)
 	_ = f.SetCellValue(sheet, "A1", fmt.Sprintf("全量设备端口分配与空闲率明细表 —— 总端口 %d / 已用 %d / 空闲 %d（利用率 %.1f%%）",
 		totalPorts, usedPorts, totalPorts-usedPorts, utilPct))
 	_ = f.SetCellStyle(sheet, "A1", "N1", st.sectionHeader)
@@ -2100,7 +2151,6 @@ func (s *LLDExportService) buildSheet9PortAllocation(f *excelize.File, sheet str
 		"序号", "设备名称", "设备型号", "机房/机柜", "端口名称", "速率", "连接器类型",
 		"占用状态", "对端设备", "对端端口", "链路用途", "本端光模块", "线缆编号", "备注",
 	}
-	_ = f.SetRowHeight(sheet, 2, 26)
 	for i, h := range headers {
 		col, _ := excelize.ColumnNumberToName(i + 1)
 		_ = f.SetCellValue(sheet, col+"2", h)
@@ -2115,7 +2165,6 @@ func (s *LLDExportService) buildSheet9PortAllocation(f *excelize.File, sheet str
 			loc = "-"
 		}
 		for _, p := range devIfaces[d.ID] {
-			_ = f.SetRowHeight(sheet, row, 21)
 			alloc, busy := allocMap[p.ID]
 			stText := "空闲"
 			stStyle := st.tdPassGreen
@@ -2159,7 +2208,6 @@ func (s *LLDExportService) buildSheet10CableLabels(f *excelize.File, sheet strin
 	}
 
 	_ = f.MergeCell(sheet, "A1", "K1")
-	_ = f.SetRowHeight(sheet, 1, 28)
 	_ = f.SetCellValue(sheet, "A1", fmt.Sprintf("工程线缆跳线标签打印表（共 %d 条链路 / %d 张 A-B 双端对贴标签）", len(links), len(links)*2))
 	_ = f.SetCellStyle(sheet, "A1", "K1", st.sectionHeader)
 
@@ -2167,7 +2215,6 @@ func (s *LLDExportService) buildSheet10CableLabels(f *excelize.File, sheet strin
 		"线缆编号", "标签方向", "本端设备", "本端位置(机房/机柜/U位)", "本端端口",
 		"对端设备", "对端位置(机房/机柜/U位)", "对端端口", "光纤/线缆规格", "长度(m)", "标签简码(打印直接粘贴)",
 	}
-	_ = f.SetRowHeight(sheet, 2, 26)
 	for i, h := range headers {
 		col, _ := excelize.ColumnNumberToName(i + 1)
 		_ = f.SetCellValue(sheet, col+"2", h)
@@ -2214,7 +2261,6 @@ func (s *LLDExportService) buildSheet10CableLabels(f *excelize.File, sheet strin
 			{"B端(宿端)", l.DstHostname, dstLoc, l.DstPortName, l.SrcHostname, srcLoc, l.SrcPortName},
 		}
 		for _, e := range entries {
-			_ = f.SetRowHeight(sheet, row, 22)
 			sticker := fmt.Sprintf("[%s] %s:%s -> %s:%s (%s)", tag, e.selfDev, e.selfPort, e.peerDev, e.peerPort, emptyFallback(l.FiberType, partCategoryLabel(l.PartCategory)))
 			vals := []any{
 				tag, e.dir, e.selfDev, e.selfLoc, e.selfPort,
@@ -2259,6 +2305,7 @@ func (s *LLDExportService) ExportPortAllocationXLSX(projectID string) ([]byte, s
 	if err := s.buildSheet9PortAllocation(f, sheet, st, projectID, devices, links); err != nil {
 		return nil, "", err
 	}
+	autoFitWorkbook(f)
 
 	var buf bytes.Buffer
 	if err := f.Write(&buf); err != nil {
@@ -2285,6 +2332,7 @@ func (s *LLDExportService) ExportCableLabelsXLSX(projectID string) ([]byte, stri
 	sheet := "跳线标签打印表"
 	f.SetSheetName("Sheet1", sheet)
 	s.buildSheet10CableLabels(f, sheet, st, links)
+	autoFitWorkbook(f)
 
 	var buf bytes.Buffer
 	if err := f.Write(&buf); err != nil {

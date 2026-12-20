@@ -504,7 +504,6 @@ func (s *DesignDiffService) ExportDesignDiffXLSX(projectID, baseID, targetID str
 	_ = f.SetColWidth(s1, "A", "A", 24)
 	_ = f.SetColWidth(s1, "B", "B", 54)
 	_ = f.MergeCell(s1, "A1", "B1")
-	_ = f.SetRowHeight(s1, 1, 28)
 	_ = f.SetCellValue(s1, "A1", fmt.Sprintf("%s — 设计变更说明表", proj.Name))
 	_ = f.SetCellStyle(s1, "A1", "B1", st.titleBanner)
 
@@ -521,7 +520,6 @@ func (s *DesignDiffService) ExportDesignDiffXLSX(projectID, baseID, targetID str
 	}
 	for i, r := range rows1 {
 		rowNo := i + 3
-		_ = f.SetRowHeight(s1, rowNo, 22)
 		_ = f.SetCellValue(s1, fmt.Sprintf("A%d", rowNo), r[0])
 		_ = f.SetCellValue(s1, fmt.Sprintf("B%d", rowNo), r[1])
 		_ = f.SetCellStyle(s1, fmt.Sprintf("A%d", rowNo), fmt.Sprintf("A%d", rowNo), st.metaLabel)
@@ -544,7 +542,6 @@ func (s *DesignDiffService) ExportDesignDiffXLSX(projectID, baseID, targetID str
 	_ = f.SetColWidth(s2, "B", "B", 24)
 	_ = f.SetColWidth(s2, "C", "C", 26)
 	_ = f.SetColWidth(s2, "D", "D", 64)
-	_ = f.SetRowHeight(s2, 1, 26)
 	for idx, h := range []string{"变更类型", "设备名称", "设备型号", "变更字段与前后对比明细"} {
 		col, _ := excelize.ColumnNumberToName(idx + 1)
 		_ = f.SetCellValue(s2, col+"1", h)
@@ -552,7 +549,6 @@ func (s *DesignDiffService) ExportDesignDiffXLSX(projectID, baseID, targetID str
 	}
 	for i, d := range rep.DeviceDiffs {
 		r := i + 2
-		_ = f.SetRowHeight(s2, r, 22)
 		lbl, actSt := actionLabel(d.Action)
 		_ = f.SetCellValue(s2, fmt.Sprintf("A%d", r), lbl)
 		_ = f.SetCellStyle(s2, fmt.Sprintf("A%d", r), fmt.Sprintf("A%d", r), actSt)
@@ -569,7 +565,6 @@ func (s *DesignDiffService) ExportDesignDiffXLSX(projectID, baseID, targetID str
 	_ = f.SetColWidth(s3, "A", "A", 10)
 	_ = f.SetColWidth(s3, "B", "B", 44)
 	_ = f.SetColWidth(s3, "C", "C", 64)
-	_ = f.SetRowHeight(s3, 1, 26)
 	for idx, h := range []string{"变更类型", "物理链路两端 (A <-> B)", "变更字段与前后对比明细"} {
 		col, _ := excelize.ColumnNumberToName(idx + 1)
 		_ = f.SetCellValue(s3, col+"1", h)
@@ -577,7 +572,6 @@ func (s *DesignDiffService) ExportDesignDiffXLSX(projectID, baseID, targetID str
 	}
 	for i, l := range rep.LinkDiffs {
 		r := i + 2
-		_ = f.SetRowHeight(s3, r, 22)
 		lbl, actSt := actionLabel(l.Action)
 		_ = f.SetCellValue(s3, fmt.Sprintf("A%d", r), lbl)
 		_ = f.SetCellStyle(s3, fmt.Sprintf("A%d", r), fmt.Sprintf("A%d", r), actSt)
@@ -587,6 +581,7 @@ func (s *DesignDiffService) ExportDesignDiffXLSX(projectID, baseID, targetID str
 		_ = f.SetCellStyle(s3, fmt.Sprintf("C%d", r), fmt.Sprintf("C%d", r), st.tdNormal)
 	}
 	freezeTopRow(f, s3)
+	autoFitWorkbook(f)
 
 	var buf bytes.Buffer
 	if err := f.Write(&buf); err != nil {

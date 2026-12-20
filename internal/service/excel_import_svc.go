@@ -90,7 +90,7 @@ func (s *ExcelImportService) buildDeviceImportTemplate(templates []model.DeviceT
 	headerStyle, _ := f.NewStyle(&excelize.Style{
 		Font:      &excelize.Font{Bold: true, Color: "#FFFFFF", Size: 11, Family: "Microsoft YaHei"},
 		Fill:      excelize.Fill{Type: "pattern", Color: []string{"#1E40AF"}, Pattern: 1},
-		Alignment: &excelize.Alignment{Horizontal: "center", Vertical: "center", WrapText: true},
+		Alignment: &excelize.Alignment{Horizontal: "center", Vertical: "center"},
 		Border: []excelize.Border{
 			{Type: "left", Color: "#CBD5E1", Style: 1},
 			{Type: "right", Color: "#CBD5E1", Style: 1},
@@ -108,7 +108,6 @@ func (s *ExcelImportService) buildDeviceImportTemplate(templates []model.DeviceT
 		_ = f.SetCellStyle(mainSheet, cell, cell, headerStyle)
 		_ = f.SetColWidth(mainSheet, col, col, widths[i])
 	}
-	_ = f.SetRowHeight(mainSheet, 1, 28)
 
 	// Sample example rows
 	samples := [][]any{
@@ -167,6 +166,8 @@ func (s *ExcelImportService) buildDeviceImportTemplate(templates []model.DeviceT
 		TopLeftCell: "A2",
 		ActivePane:  "bottomLeft",
 	})
+
+	autoFitWorkbook(f)
 
 	var buf bytes.Buffer
 	if err := f.Write(&buf); err != nil {

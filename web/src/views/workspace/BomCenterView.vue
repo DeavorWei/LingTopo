@@ -111,8 +111,8 @@
       </div>
 
       <!-- Tab 2: Optics BOM -->
-      <div v-else-if="activeTab === 'optics'" class="bom-split-2">
-        <section class="bom-card full-h">
+      <div v-else-if="activeTab === 'optics'" class="bom-optics-grid">
+        <section class="bom-card full-h span-2">
           <div class="card-head">
             <strong>表 4-1：光模块 / 光电模块总需求汇总</strong>
             <span class="card-badge tabular-nums">总计 {{ store.bom.total_optics_count }} 个</span>
@@ -131,7 +131,24 @@
 
         <section class="bom-card full-h">
           <div class="card-head">
-            <strong>表 4-2：按机房与设备领料明细</strong>
+            <strong>表 4-2：按机房光模块种类数量统计</strong>
+            <span class="card-badge tabular-nums">{{ opticsByRoomList.length }} 项</span>
+          </div>
+          <n-data-table
+            :columns="opticsRoomColumns"
+            :data="opticsByRoomList"
+            :row-key="(r: OpticsRoomSummaryItem, i?: number) => `${r.room}_${r.optic_type}_${i}`"
+            size="small"
+            striped
+            :bordered="true"
+            flex-height
+            style="flex: 1; min-height: 0"
+          />
+        </section>
+
+        <section class="bom-card full-h">
+          <div class="card-head">
+            <strong>表 4-3：按机房与设备领料明细</strong>
             <span class="card-badge tabular-nums">{{ store.bom.optics_by_device.length }} 项</span>
           </div>
           <n-data-table
@@ -148,7 +165,7 @@
       </div>
 
       <!-- Tab 3: Cables & Cross-Room/Cross-Cabinet -->
-      <div v-else class="bom-split-3">
+      <div v-else class="bom-grid-2x2">
         <section class="bom-card full-h">
           <div class="card-head">
             <strong>表 5-1：线缆采购汇总表</strong>
@@ -167,7 +184,24 @@
 
         <section class="bom-card full-h">
           <div class="card-head">
-            <strong>表 5-2：跨区域 / 跨机房主干布线路由</strong>
+            <strong>表 5-2：按机房线缆类型与数量统计（跨机房单列）</strong>
+            <span class="card-badge tabular-nums">{{ cableByRoomList.length }} 项</span>
+          </div>
+          <n-data-table
+            :columns="cableRoomColumns"
+            :data="cableByRoomList"
+            :row-key="(r: CableRoomSummaryItem, i?: number) => `${r.room}_${r.fiber_type}_${i}`"
+            size="small"
+            striped
+            :bordered="true"
+            flex-height
+            style="flex: 1; min-height: 0"
+          />
+        </section>
+
+        <section class="bom-card full-h">
+          <div class="card-head">
+            <strong>表 5-3：跨区域 / 跨机房主干布线路由</strong>
           </div>
           <n-data-table
             :columns="crossRouteColumns"
@@ -183,7 +217,7 @@
 
         <section class="bom-card full-h">
           <div class="card-head">
-            <strong>表 5-3：同机房跨机柜布线统计</strong>
+            <strong>表 5-4：同机房跨机柜布线统计</strong>
           </div>
           <n-data-table
             :columns="crossCabinetColumns"
@@ -211,12 +245,14 @@ import { useNavigationStore } from '@/stores/navigation'
 import { api } from '@/api/client'
 import type {
   CablePurchaseBOMItem,
+  CableRoomSummaryItem,
   CrossCabinetRouteItem,
   CrossRoomRouteItem,
   DevicePurchaseBOMItem,
   LinecardPurchaseBOMItem,
   OpticsBOMItem,
-  OpticsDeviceDetailItem
+  OpticsDeviceDetailItem,
+  OpticsRoomSummaryItem
 } from '@/types/models'
 
 defineEmits<{
@@ -232,6 +268,8 @@ const exportingTab = ref(false)
 const devicePurchaseList = computed(() => store.bom.device_purchase || [])
 const accessoryPurchaseList = computed(() => store.bom.accessory_purchase || [])
 const linecardPurchaseList = computed(() => store.bom.linecard_purchase || [])
+const opticsByRoomList = computed(() => store.bom.optics_by_room || [])
+const cableByRoomList = computed(() => store.bom.cable_by_room || [])
 const totalDevicesCount = computed(
   () => store.bom.total_devices_count ?? devicePurchaseList.value.reduce((s, x) => s + x.total_count, 0)
 )
@@ -296,6 +334,13 @@ const opticsTotalColumns: DataTableColumns<OpticsBOMItem> = [
   { title: '涉及机房', key: 'rooms_summary', minWidth: 120, ellipsis: { tooltip: true } }
 ]
 
+const opticsRoomColumns: DataTableColumns<OpticsRoomSummaryItem> = [
+  { title: '#', key: 'seq', width: 48, align: 'center', render: (_r, i) => i + 1 },
+  { title: '所属机房', key: 'room', width: 130, sorter: 'default', ellipsis: { tooltip: true } },
+  { title: '光模块型号', key: 'optic_type', minWidth: 180, sorter: 'default', ellipsis: { tooltip: true } },
+  { title: '需求数量(个)', key: 'count', width: 100, align: 'center', sorter: (a, b) => a.count - b.count, className: 'tabular-nums' }
+]
+
 const opticsDeviceColumns: DataTableColumns<OpticsDeviceDetailItem> = [
   { title: '机房', key: 'room', width: 120, sorter: 'default' },
   { title: '设备名称', key: 'hostname', width: 145, sorter: 'default' },
@@ -309,6 +354,22 @@ const cablePurchaseColumns: DataTableColumns<CablePurchaseBOMItem> = [
   { title: '空间场景', key: 'space_label', width: 105, align: 'center', sorter: 'default' },
   { title: '根数', key: 'count', width: 70, align: 'center', sorter: (a, b) => a.count - b.count, className: 'tabular-nums' },
   { title: '总米数', key: 'total_meters', width: 85, align: 'center', sorter: (a, b) => a.total_meters - b.total_meters, className: 'tabular-nums' }
+]
+
+const cableRoomColumns: DataTableColumns<CableRoomSummaryItem> = [
+  { title: '#', key: 'seq', width: 48, align: 'center', render: (_r, i) => i + 1 },
+  { title: '所属机房', key: 'room', width: 115, sorter: 'default', ellipsis: { tooltip: true } },
+  { title: '光纤/网线/成品缆类型', key: 'fiber_type', minWidth: 170, sorter: 'default', ellipsis: { tooltip: true } },
+  { title: '需求根数', key: 'count', width: 82, align: 'center', sorter: (a, b) => a.count - b.count, className: 'tabular-nums' },
+  {
+    title: '累计米数(m)',
+    key: 'total_meters',
+    width: 96,
+    align: 'center',
+    sorter: (a, b) => a.total_meters - b.total_meters,
+    className: 'tabular-nums',
+    render: (r) => (r.has_length ? r.total_meters : '-')
+  }
 ]
 
 const crossRouteColumns: DataTableColumns<CrossRoomRouteItem> = [
@@ -434,18 +495,23 @@ const crossCabinetColumns: DataTableColumns<CrossCabinetRouteItem> = [
   padding: 2px 8px;
   border-radius: 999px;
 }
-.bom-split-2 {
+.bom-optics-grid {
   flex: 1;
   min-height: 0;
   display: grid;
   grid-template-columns: 1fr 1fr;
+  grid-template-rows: minmax(240px, 1fr) minmax(260px, 1fr);
   gap: 12px;
 }
-.bom-split-3 {
+.bom-optics-grid .span-2 {
+  grid-column: 1 / -1;
+}
+.bom-grid-2x2 {
   flex: 1;
   min-height: 0;
   display: grid;
-  grid-template-columns: 1.15fr 1fr 0.95fr;
+  grid-template-columns: 1fr 1fr;
+  grid-template-rows: minmax(250px, 1fr) minmax(250px, 1fr);
   gap: 12px;
 }
 </style>

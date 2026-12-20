@@ -378,6 +378,20 @@ export interface OpticsDeviceDetailItem {
   count: number
 }
 
+export interface OpticsRoomSummaryItem {
+  room: string
+  optic_type: string
+  count: number
+}
+
+export interface CableRoomSummaryItem {
+  room: string
+  fiber_type: string
+  count: number
+  total_meters: number
+  has_length: boolean
+}
+
 export interface CablePurchaseBOMItem {
   fiber_type: string
   length_label: string
@@ -433,8 +447,10 @@ export interface LinecardPurchaseBOMItem {
 
 export interface BOMSummaryResponse {
   optics_totals: OpticsBOMItem[]
+  optics_by_room?: OpticsRoomSummaryItem[]
   optics_by_device: OpticsDeviceDetailItem[]
   cable_purchase: CablePurchaseBOMItem[]
+  cable_by_room?: CableRoomSummaryItem[]
   cross_room_routes: CrossRoomRouteItem[]
   cross_cabinet_routes: CrossCabinetRouteItem[]
   device_purchase?: DevicePurchaseBOMItem[]

@@ -118,13 +118,13 @@ func (s *TopologyPlanService) GenerateLinkPlanTemplate(projectID string) ([]byte
 	headerStyle, _ := f.NewStyle(&excelize.Style{
 		Font:      &excelize.Font{Bold: true, Color: "#FFFFFF", Size: 10.5, Family: "Microsoft YaHei"},
 		Fill:      excelize.Fill{Type: "pattern", Color: []string{"#1E40AF"}, Pattern: 1},
-		Alignment: &excelize.Alignment{Horizontal: "center", Vertical: "center", WrapText: true},
+		Alignment: &excelize.Alignment{Horizontal: "center", Vertical: "center"},
 		Border:    thinBorders,
 	})
 	tealHeaderStyle, _ := f.NewStyle(&excelize.Style{
 		Font:      &excelize.Font{Bold: true, Color: "#FFFFFF", Size: 10.5, Family: "Microsoft YaHei"},
 		Fill:      excelize.Fill{Type: "pattern", Color: []string{"#0F766E"}, Pattern: 1},
-		Alignment: &excelize.Alignment{Horizontal: "center", Vertical: "center", WrapText: true},
+		Alignment: &excelize.Alignment{Horizontal: "center", Vertical: "center"},
 		Border:    thinBorders,
 	})
 	secStyle, _ := f.NewStyle(&excelize.Style{
@@ -135,12 +135,12 @@ func (s *TopologyPlanService) GenerateLinkPlanTemplate(projectID string) ([]byte
 	})
 	cellStyle, _ := f.NewStyle(&excelize.Style{
 		Font:      &excelize.Font{Color: "#1E293B", Size: 10, Family: "Microsoft YaHei"},
-		Alignment: &excelize.Alignment{Horizontal: "left", Vertical: "center", WrapText: true},
+		Alignment: &excelize.Alignment{Horizontal: "left", Vertical: "center"},
 		Border:    thinBorders,
 	})
 	centerStyle, _ := f.NewStyle(&excelize.Style{
 		Font:      &excelize.Font{Color: "#1E293B", Size: 10, Family: "Microsoft YaHei"},
-		Alignment: &excelize.Alignment{Horizontal: "center", Vertical: "center", WrapText: true},
+		Alignment: &excelize.Alignment{Horizontal: "center", Vertical: "center"},
 		Border:    thinBorders,
 	})
 
@@ -150,7 +150,6 @@ func (s *TopologyPlanService) GenerateLinkPlanTemplate(projectID string) ([]byte
 		"光纤/线缆类型", "线缆长度(m)", "备注",
 	}
 	widths := []float64{8, 22, 16, 22, 16, 16, 16, 16, 22, 22, 24, 13, 24}
-	_ = f.SetRowHeight(mainSheet, 1, 28)
 	for i, h := range headers {
 		col, _ := excelize.ColumnNumberToName(i + 1)
 		cell := col + "1"
@@ -174,12 +173,10 @@ func (s *TopologyPlanService) GenerateLinkPlanTemplate(projectID string) ([]byte
 	}
 
 	_ = f.MergeCell(refSheet, "A1", "H1")
-	_ = f.SetRowHeight(refSheet, 1, 26)
 	_ = f.SetCellValue(refSheet, "A1", "一、 填写示例（请在「物理连线规划表」中填写，源/目的设备必须已在当前项目中录入）")
 	_ = f.SetCellStyle(refSheet, "A1", "H1", secStyle)
 
 	exHeaders := []string{"源设备名称", "源接口", "目的设备名称", "目的接口", "链路用途", "逻辑组/聚合号", "光纤/线缆类型", "线缆长度(m)（可留空）"}
-	_ = f.SetRowHeight(refSheet, 2, 24)
 	for i, h := range exHeaders {
 		col, _ := excelize.ColumnNumberToName(i + 1)
 		cell := fmt.Sprintf("%s2", col)
@@ -193,7 +190,6 @@ func (s *TopologyPlanService) GenerateLinkPlanTemplate(projectID string) ([]byte
 	}
 	for idx, row := range examples {
 		r := 3 + idx
-		_ = f.SetRowHeight(refSheet, r, 21)
 		for cIdx, val := range row {
 			col, _ := excelize.ColumnNumberToName(cIdx + 1)
 			cell := fmt.Sprintf("%s%d", col, r)
@@ -203,12 +199,10 @@ func (s *TopologyPlanService) GenerateLinkPlanTemplate(projectID string) ([]byte
 	}
 
 	_ = f.MergeCell(refSheet, "A7", "H7")
-	_ = f.SetRowHeight(refSheet, 7, 26)
 	_ = f.SetCellValue(refSheet, "A7", fmt.Sprintf("二、 本项目已录入设备清单与可用接口参考（共 %d 台设备）", len(devs)))
 	_ = f.SetCellStyle(refSheet, "A7", "H7", secStyle)
 
 	devHeaders := []string{"设备名称 (可用于下拉)", "设备角色", "设备型号", "区域 / 机房 / 机柜", "板卡状态", "总端口数", "空闲端口数", "可用接口范围参考"}
-	_ = f.SetRowHeight(refSheet, 8, 24)
 	for i, h := range devHeaders {
 		col, _ := excelize.ColumnNumberToName(i + 1)
 		cell := fmt.Sprintf("%s8", col)
@@ -226,7 +220,6 @@ func (s *TopologyPlanService) GenerateLinkPlanTemplate(projectID string) ([]byte
 	const devStartRow = 9
 	for idx, d := range devs {
 		r := devStartRow + idx
-		_ = f.SetRowHeight(refSheet, r, 22)
 		ifList := ifsByDev[d.ID]
 		freeCount := 0
 		for _, it := range ifList {
@@ -278,6 +271,7 @@ func (s *TopologyPlanService) GenerateLinkPlanTemplate(projectID string) ([]byte
 	dvCat.Sqref = "H2:H1000"
 	_ = dvCat.SetDropList([]string{"光模块+光纤", "光电模块+网线", "DAC高速铜缆", "AOC有源光缆", "专用堆叠电缆", "内置电口+网线", "Console线缆"})
 	_ = f.AddDataValidation(mainSheet, dvCat)
+	autoFitWorkbook(f)
 
 	var buf bytes.Buffer
 	if err := f.Write(&buf); err != nil {

@@ -276,13 +276,29 @@ type OpticsBOMItem struct {
 	RoomsSummary string `json:"rooms_summary"`
 }
 
-// OpticsDeviceDetailItem is per-room/device transceiver breakdown for Sheet 4-2.
+// OpticsDeviceDetailItem is per-room/device transceiver breakdown for Sheet 4-3.
 type OpticsDeviceDetailItem struct {
 	Room      string `json:"room"`
 	Hostname  string `json:"hostname"`
 	Model     string `json:"model"`
 	OpticType string `json:"optic_type"`
 	Count     int    `json:"count"`
+}
+
+// OpticsRoomSummaryItem is per-room transceiver aggregation for Sheet 4-2.
+type OpticsRoomSummaryItem struct {
+	Room      string `json:"room"`
+	OpticType string `json:"optic_type"`
+	Count     int    `json:"count"`
+}
+
+// CableRoomSummaryItem is per-room cable type aggregation for Sheet 5-2 (cross-room links grouped under "跨机房").
+type CableRoomSummaryItem struct {
+	Room        string  `json:"room"`
+	FiberType   string  `json:"fiber_type"`
+	Count       int     `json:"count"`
+	TotalMeters float64 `json:"total_meters"`
+	HasLength   bool    `json:"has_length"`
 }
 
 // CablePurchaseBOMItem is Sheet 5-1 aggregated by cable_type + length + space_type.
@@ -346,8 +362,10 @@ type LinecardPurchaseBOMItem struct {
 // BOMSummaryResponse bundles all real-time BOM statistics for online BOM Center & LLD export.
 type BOMSummaryResponse struct {
 	OpticsTotals        []OpticsBOMItem           `json:"optics_totals"`
+	OpticsByRoom        []OpticsRoomSummaryItem   `json:"optics_by_room"`
 	OpticsByDevice      []OpticsDeviceDetailItem  `json:"optics_by_device"`
 	CablePurchase       []CablePurchaseBOMItem    `json:"cable_purchase"`
+	CableByRoom         []CableRoomSummaryItem    `json:"cable_by_room"`
 	CrossRoomRoutes     []CrossRoomRouteItem      `json:"cross_room_routes"`
 	CrossCabinetRoutes  []CrossCabinetRouteItem   `json:"cross_cabinet_routes"`
 	DevicePurchase      []DevicePurchaseBOMItem   `json:"device_purchase"`

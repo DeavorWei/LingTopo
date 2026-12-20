@@ -1535,8 +1535,10 @@ func BuildBOMSummaryFromLinksWithSettings(links []model.ProjectLink, settings *m
 
 	res := &model.BOMSummaryResponse{
 		OpticsTotals:       []model.OpticsBOMItem{},
+		OpticsByRoom:       []model.OpticsRoomSummaryItem{},
 		OpticsByDevice:     []model.OpticsDeviceDetailItem{},
 		CablePurchase:      []model.CablePurchaseBOMItem{},
+		CableByRoom:        []model.CableRoomSummaryItem{},
 		CrossRoomRoutes:    []model.CrossRoomRouteItem{},
 		CrossCabinetRoutes: []model.CrossCabinetRouteItem{},
 		TotalCablesCount:   len(links),
@@ -1547,6 +1549,7 @@ func BuildBOMSummaryFromLinksWithSettings(links []model.ProjectLink, settings *m
 		rooms map[string]bool
 	}
 	opticMap := make(map[string]*opticAgg)
+	roomOpticMap := make(map[string]*model.OpticsRoomSummaryItem)
 	devOpticMap := make(map[string]*model.OpticsDeviceDetailItem)
 
 	addOptic := func(opticType, rate, connector, room, host, devModel, partCat string) {
@@ -1581,6 +1584,18 @@ func BuildBOMSummaryFromLinksWithSettings(links []model.ProjectLink, settings *m
 			agg.rooms[strings.TrimSpace(room)] = true
 		}
 
+		rm := emptyFallback(room, "未分配机房")
+		rKey := rm + "||" + opticType
+		rItem, rExists := roomOpticMap[rKey]
+		if !rExists {
+			rItem = &model.OpticsRoomSummaryItem{
+				Room:      rm,
+				OpticType: opticType,
+			}
+			roomOpticMap[rKey] = rItem
+		}
+		rItem.Count++
+
 		dKey := room + "||" + host + "||" + opticType
 		dItem, exists := devOpticMap[dKey]
 		if !exists {
@@ -1596,6 +1611,7 @@ func BuildBOMSummaryFromLinksWithSettings(links []model.ProjectLink, settings *m
 	}
 
 	cableMap := make(map[string]*model.CablePurchaseBOMItem)
+	roomCableMap := make(map[string]*model.CableRoomSummaryItem)
 	type crossRoomAgg struct {
 		item   model.CrossRoomRouteItem
 		usages map[string]bool
@@ -1655,7 +1671,27 @@ func BuildBOMSummaryFromLinksWithSettings(links []model.ProjectLink, settings *m
 			cp.TotalMeters = roundMeters(cp.TotalMeters + *bomLenPtr)
 		}
 
-		// 3. Sheet 5-2 Cross-Room Trunk Routes
+		// 2b. Sheet 5-2 Cable Summary by Room (cross-room links grouped under "跨机房")
+		roomBucket := emptyFallback(l.SrcRoom, emptyFallback(l.DstRoom, "未分配机房"))
+		if l.SpaceType == "cross_room" {
+			roomBucket = "跨机房"
+		}
+		rcKey := roomBucket + "||" + fiber
+		rc, ok := roomCableMap[rcKey]
+		if !ok {
+			rc = &model.CableRoomSummaryItem{
+				Room:      roomBucket,
+				FiberType: fiber,
+			}
+			roomCableMap[rcKey] = rc
+		}
+		rc.Count++
+		if l.CableLength != nil {
+			rc.TotalMeters = roundMeters(rc.TotalMeters + *l.CableLength)
+			rc.HasLength = true
+		}
+
+		// 3. Sheet 5-3 Cross-Room Trunk Routes
 		if l.SpaceType == "cross_room" {
 			ep1, ep2 := canonicalPair(formatRegionRoom(l.SrcRegion, l.SrcRoom), formatRegionRoom(l.DstRegion, l.DstRoom))
 			rKey := ep1 + "||" + ep2 + "||" + fiber + "||" + rawLenLabel
@@ -1715,6 +1751,16 @@ func BuildBOMSummaryFromLinksWithSettings(links []model.ProjectLink, settings *m
 		return res.OpticsTotals[i].OpticType < res.OpticsTotals[j].OpticType
 	})
 
+	for _, r := range roomOpticMap {
+		res.OpticsByRoom = append(res.OpticsByRoom, *r)
+	}
+	sort.Slice(res.OpticsByRoom, func(i, j int) bool {
+		if res.OpticsByRoom[i].Room != res.OpticsByRoom[j].Room {
+			return res.OpticsByRoom[i].Room < res.OpticsByRoom[j].Room
+		}
+		return res.OpticsByRoom[i].OpticType < res.OpticsByRoom[j].OpticType
+	})
+
 	for _, d := range devOpticMap {
 		res.OpticsByDevice = append(res.OpticsByDevice, *d)
 	}
@@ -1736,6 +1782,23 @@ func BuildBOMSummaryFromLinksWithSettings(links []model.ProjectLink, settings *m
 			return res.CablePurchase[i].FiberType < res.CablePurchase[j].FiberType
 		}
 		return res.CablePurchase[i].LengthLabel < res.CablePurchase[j].LengthLabel
+	})
+
+	for _, rc := range roomCableMap {
+		res.CableByRoom = append(res.CableByRoom, *rc)
+	}
+	sort.Slice(res.CableByRoom, func(i, j int) bool {
+		ri, rj := res.CableByRoom[i].Room, res.CableByRoom[j].Room
+		if ri != rj {
+			if ri == "跨机房" {
+				return false
+			}
+			if rj == "跨机房" {
+				return true
+			}
+			return ri < rj
+		}
+		return res.CableByRoom[i].FiberType < res.CableByRoom[j].FiberType
 	})
 
 	for _, cr := range crossRoomMap {

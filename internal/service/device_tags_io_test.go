@@ -217,8 +217,8 @@ func TestBackendIOTagsTemplateAndLLDRoundTrip(t *testing.T) {
 		t.Fatalf("template column mismatch: %v", rows)
 	}
 	width, _ := f.GetColWidth("设备清单", "N")
-	if width != 22 {
-		t.Fatalf("tag column width=%v", width)
+	if width < 14 || width > 40 {
+		t.Fatalf("tag column auto-fitted width=%v out of expected range [14, 40]", width)
 	}
 	for _, cell := range []string{"N1", "O1"} {
 		style, _ := f.GetCellStyle("设备清单", cell)

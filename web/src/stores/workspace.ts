@@ -55,7 +55,7 @@ export interface WorkspaceViewIntent {
 
 function emptyBOM(): BOMSummaryResponse {
   return {
-    optics_totals: [], optics_by_device: [], cable_purchase: [], cross_room_routes: [],
+    optics_totals: [], optics_by_room: [], optics_by_device: [], cable_purchase: [], cable_by_room: [], cross_room_routes: [],
     cross_cabinet_routes: [], device_purchase: [], accessory_purchase: [], linecard_purchase: [],
     total_devices_count: 0, total_linecards_count: 0, total_optics_count: 0,
     total_cables_count: 0, missing_length_count: 0, media_warning_count: 0
@@ -111,8 +111,10 @@ export const useWorkspaceStore = defineStore('workspace', () => {
   })
   const bom = ref<BOMSummaryResponse>({
     optics_totals: [],
+    optics_by_room: [],
     optics_by_device: [],
     cable_purchase: [],
+    cable_by_room: [],
     cross_room_routes: [],
     cross_cabinet_routes: [],
     device_purchase: [],
