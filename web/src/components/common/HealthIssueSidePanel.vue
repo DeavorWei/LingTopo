@@ -40,7 +40,7 @@
         size="tiny"
         clearable
         placeholder="筛选规则或对象..."
-        style="width: 118px"
+        class="hp-filter-input"
       />
     </div>
 
@@ -209,14 +209,18 @@ async function runRecheck() {
   gap: 2px;
 }
 .hp-filter-bar {
-  height: 38px;
   min-height: 38px;
-  padding: 0 10px;
+  padding: 6px 10px;
   border-bottom: 1px solid #e2e8f0;
   display: flex;
   align-items: center;
   justify-content: space-between;
+  flex-wrap: wrap;
   gap: 6px;
+}
+.hp-filter-input {
+  flex: 1 1 108px;
+  min-width: 100px;
 }
 .sev-pills {
   display: flex;

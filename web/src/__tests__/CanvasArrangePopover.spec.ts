@@ -3,6 +3,7 @@ import { mount, type VueWrapper } from '@vue/test-utils'
 import { defineComponent, h, nextTick, type ComponentPublicInstance } from 'vue'
 import { NPopover, NSlider } from 'naive-ui'
 import CanvasArrangePopover from '@/components/CanvasArrangePopover.vue'
+import type { ArrangeUplinkCandidate } from '@/utils/canvas_arrange'
 import { DEFAULT_ARRANGE_PREFS, type CanvasArrangePrefs } from '@/utils/canvas_theme'
 
 // Keep real Naive UI inputs/sliders; only remove the teleport/placement shell.
@@ -14,7 +15,15 @@ const PopoverStub = defineComponent({
     return () => h('div', [h('div', { 'data-testid': 'trigger' }, slots.trigger?.()), props.show ? slots.default?.() : null])
   }
 })
-const defaults = { modelValue: { ...DEFAULT_ARRANGE_PREFS }, show: true, selectedCount: 3, frameCount: 2, canAlignBaselines: true }
+const defaults = {
+  modelValue: { ...DEFAULT_ARRANGE_PREFS },
+  show: true,
+  selectedCount: 3,
+  frameCount: 2,
+  canAlignBaselines: true,
+  uplinkCandidates: [] as ArrangeUplinkCandidate[],
+  selectedUplinkId: ''
+}
 const wrappers: VueWrapper[] = []
 function mountPanel(props: Partial<typeof defaults> = {}, slots: Record<string, string> = {}, listeners: { onPreviewEnd?: (commit: boolean) => void; 'onUpdate:modelValue'?: (prefs: CanvasArrangePrefs) => void } = {}) {
   const wrapper = mount(CanvasArrangePopover, { props: { ...defaults, modelValue: { ...DEFAULT_ARRANGE_PREFS }, ...props, ...listeners }, slots, attachTo: document.body, global: { stubs: { NPopover: PopoverStub, Popover: PopoverStub } } })
@@ -287,5 +296,53 @@ describe('CanvasArrangePopover', () => {
     slider(wrapper).vm.$emit('dragend')
     expect(wrapper.emitted('previewStart')).toEqual([['h'], ['h']])
     expect(wrapper.emitted('previewEnd')).toEqual([[false], [true]])
+  })
+
+  it('shows the uplink port checkbox dynamically and handles single vs multiple upstream candidates', async () => {
+    const mgmt: ArrangeUplinkCandidate = {
+      deviceId: 'mgmt-a',
+      hostname: 'FB317-CMS-S5732-MGMT-A',
+      linkKind: 'mgmt',
+      portByDeviceId: { d1: 'GE1/0/1', d2: 'GE1/0/2', d3: 'GE1/0/3' },
+      minPortName: 'GE1/0/1',
+      maxPortName: 'GE1/0/3'
+    }
+    const biz: ArrangeUplinkCandidate = {
+      deviceId: 'acc-1',
+      hostname: 'FB317-RDN-Access-1',
+      linkKind: 'normal',
+      portByDeviceId: { d1: 'GE1/0/3', d2: 'GE1/0/1', d3: 'GE1/0/2' },
+      minPortName: 'GE1/0/1',
+      maxPortName: 'GE1/0/3'
+    }
+
+    const wrapper = mountPanel({ selectedCount: 3, uplinkCandidates: [] })
+    expect(wrapper.find('[data-testid="grid-order-uplink-port"]').exists()).toBe(false)
+
+    // Hidden when selectedCount < 3 even if candidates exist
+    await wrapper.setProps({ selectedCount: 2, uplinkCandidates: [mgmt] })
+    expect(wrapper.find('[data-testid="grid-order-uplink-port"]').exists()).toBe(false)
+
+    // Single candidate shows checkbox + hint, no dropdown
+    await wrapper.setProps({ selectedCount: 3, uplinkCandidates: [mgmt], selectedUplinkId: 'mgmt-a' })
+    expect(wrapper.find('[data-testid="grid-order-uplink-port"]').exists()).toBe(true)
+    expect(wrapper.get('[data-testid="grid-uplink-hint"]').text()).toContain('FB317-CMS-S5732-MGMT-A')
+    expect(wrapper.find('[data-testid="grid-uplink-select"]').exists()).toBe(false)
+
+    // Multiple candidates show dropdown and emit selection changes
+    await wrapper.setProps({ uplinkCandidates: [biz, mgmt], selectedUplinkId: 'acc-1' })
+    expect(wrapper.find('[data-testid="grid-uplink-hint"]').exists()).toBe(false)
+    const select = control(wrapper, 'grid-uplink-select')
+    expect(select.props('value')).toBe('acc-1')
+    select.vm.$emit('update:value', 'mgmt-a')
+    await nextTick()
+    expect(wrapper.emitted('update:selectedUplinkId')).toEqual([['mgmt-a']])
+
+    // Toggling off updates prefs and hides the dropdown
+    control(wrapper, 'grid-order-uplink-port').vm.$emit('update:checked', false)
+    await nextTick()
+    expect(lastPrefs(wrapper).gridOrderByUplinkPort).toBe(false)
+    await wrapper.setProps({ modelValue: { ...DEFAULT_ARRANGE_PREFS, gridOrderByUplinkPort: false } })
+    expect(wrapper.find('[data-testid="grid-uplink-select"]').exists()).toBe(false)
   })
 })

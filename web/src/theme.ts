@@ -21,8 +21,8 @@ export const lingTopoThemeOverrides: GlobalThemeOverrides = {
     errorColorPressed: '#B91C1C',
     fontFamily: SYSTEM_FONT_FAMILY,
     fontFamilyMono: SYSTEM_FONT_FAMILY,
-    borderRadius: '8px',
-    borderRadiusSmall: '6px',
+    borderRadius: '6px',
+    borderRadiusSmall: '4px',
     borderColor: '#E2E8F0',
     dividerColor: '#E2E8F0',
     bodyColor: '#F4F6FA',
@@ -38,32 +38,45 @@ export const lingTopoThemeOverrides: GlobalThemeOverrides = {
     textColor2: '#334155',
     textColor3: '#64748B',
     placeholderColor: '#94A3B8',
+    heightTiny: '22px',
     heightSmall: '28px',
-    heightMedium: '34px',
-    heightLarge: '40px',
-    fontSize: '13.5px',
-    fontSizeSmall: '12.5px',
-    fontSizeMedium: '13.5px',
-    fontSizeLarge: '14.5px',
+    heightMedium: '32px',
+    heightLarge: '38px',
+    fontSize: '13px',
+    fontSizeMini: '11px',
+    fontSizeTiny: '11.5px',
+    fontSizeSmall: '12px',
+    fontSizeMedium: '13px',
+    fontSizeLarge: '14px',
     boxShadow1: '0 1px 2px rgba(15, 23, 42, 0.05)',
     boxShadow2: '0 8px 24px -4px rgba(15, 23, 42, 0.12), 0 2px 6px -1px rgba(15, 23, 42, 0.06)',
     boxShadow3: '0 20px 50px -12px rgba(15, 23, 42, 0.25), 0 8px 16px -4px rgba(15, 23, 42, 0.08)'
   },
   Button: {
+    borderRadiusTiny: '5px',
     borderRadiusSmall: '6px',
-    borderRadiusMedium: '8px',
-    borderRadiusLarge: '10px',
+    borderRadiusMedium: '7px',
+    borderRadiusLarge: '8px',
     fontWeight: '500',
+    fontSizeTiny: '11.5px',
+    fontSizeSmall: '12px',
+    fontSizeMedium: '13px',
+    paddingTiny: '0 8px',
     paddingSmall: '0 10px',
     paddingMedium: '0 14px'
   },
   Card: {
-    borderRadius: '12px',
+    borderRadius: '10px',
     borderColor: '#E2E8F0',
-    titleFontSizeMedium: '16px',
+    titleFontSizeMedium: '15px',
     titleFontWeight: '600',
     paddingMedium: '18px 22px',
     paddingLarge: '22px 24px'
+  },
+  Popover: {
+    borderRadius: '10px',
+    fontSize: '12px',
+    padding: '10px 12px'
   },
   Modal: {
     boxShadow: '0 24px 60px -12px rgba(15, 23, 42, 0.28), 0 0 0 1px rgba(15, 23, 42, 0.06)'
@@ -95,16 +108,69 @@ export const lingTopoThemeOverrides: GlobalThemeOverrides = {
     tabBorderColor: '#E2E8F0'
   },
   Tag: {
-    borderRadius: '6px'
+    borderRadius: '5px',
+    fontSizeTiny: '11px',
+    fontSizeSmall: '11.5px',
+    fontSizeMedium: '12px',
+    heightSmall: '20px'
+  },
+  Checkbox: {
+    borderRadius: '3.5px',
+    border: '1px solid #CBD5E1',
+    fontSizeSmall: '12px',
+    fontSizeMedium: '13px'
+  },
+  Radio: {
+    buttonBorderRadius: '6px',
+    buttonBorderColor: '#CBD5E1',
+    fontSizeSmall: '12px',
+    fontSizeMedium: '13px'
   },
   Input: {
-    borderRadius: '8px',
+    borderRadius: '6px',
     border: '1px solid #CBD5E1',
     borderHover: '1px solid #94A3B8',
-    borderFocus: '1px solid #2563EB'
+    borderFocus: '1px solid #2563EB',
+    paddingTiny: '0 7px',
+    paddingSmall: '0 9px',
+    fontSizeTiny: '11.5px',
+    fontSizeSmall: '12px',
+    fontSizeMedium: '13px'
+  },
+  Select: {
+    peers: {
+      InternalSelection: {
+        borderRadius: '6px',
+        border: '1px solid #CBD5E1',
+        borderHover: '1px solid #94A3B8',
+        borderActive: '1px solid #2563EB',
+        borderFocus: '1px solid #2563EB',
+        paddingSingle: '0 24px 0 9px',
+        paddingMultiple: '2px 24px 0 6px',
+        arrowSize: '14px',
+        clearSize: '14px',
+        fontSizeTiny: '11.5px',
+        fontSizeSmall: '12px',
+        fontSizeMedium: '13px'
+      },
+      InternalSelectMenu: {
+        borderRadius: '8px',
+        optionFontSizeTiny: '11.5px',
+        optionFontSizeSmall: '12px',
+        optionFontSizeMedium: '13px',
+        optionHeightTiny: '24px',
+        optionHeightSmall: '28px',
+        optionHeightMedium: '32px',
+        optionPaddingTiny: '0 8px',
+        optionPaddingSmall: '0 10px'
+      }
+    }
   },
   Form: {
     labelFontWeight: '500',
-    labelTextColor: '#334155'
+    labelTextColor: '#334155',
+    labelFontSizeTopSmall: '12px',
+    labelFontSizeLeftSmall: '12px',
+    labelFontSizeTopMedium: '13px'
   }
 }

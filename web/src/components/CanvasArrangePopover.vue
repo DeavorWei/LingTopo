@@ -72,6 +72,16 @@
           <span class="field-label">末行</span>
           <n-select size="small" :value="draft.gridLastRowAlign" :options="lastRowOptions" :disabled="!canGrid" data-testid="grid-last-row" @update:value="updatePref('gridLastRowAlign', $event)" />
         </div>
+        <div v-if="hasCommonUplink" class="uplink-port-block">
+          <div class="uplink-check-row">
+            <n-checkbox size="small" :checked="draft.gridOrderByUplinkPort" data-testid="grid-order-uplink-port" @update:checked="updatePref('gridOrderByUplinkPort', $event)">基于端口序号排列</n-checkbox>
+            <span v-if="uplinkList.length === 1 && activeUplink" class="section-hint uplink-hint" :title="activeUplink.hostname" data-testid="grid-uplink-hint">依据：{{ activeUplink.hostname }}</span>
+          </div>
+          <div v-if="uplinkList.length >= 2 && draft.gridOrderByUplinkPort" class="field-row">
+            <span class="field-label">参考上行</span>
+            <n-select size="small" :value="activeUplink?.deviceId ?? null" :options="uplinkOptions" data-testid="grid-uplink-select" @update:value="onUplinkSelect" />
+          </div>
+        </div>
         <n-button size="small" block :disabled="!canGrid" data-testid="grid" @click="applyGrid">应用网格矩阵排列</n-button>
       </section>
       <section class="arrange-section">
@@ -101,6 +111,7 @@ import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { NButton, NCheckbox, NInputNumber, NPopover, NRadioButton, NRadioGroup, NSelect, NSlider } from 'naive-ui'
 import { LayoutGrid } from 'lucide-vue-next'
 import { normalizeCanvasArrangePrefs, type CanvasArrangePrefs } from '@/utils/canvas_theme'
+import type { ArrangeUplinkCandidate } from '@/utils/canvas_arrange'
 
 type Axis = 'h' | 'v'
 type PreviewSource = 'pointer' | 'keyboard' | 'instant'
@@ -111,10 +122,13 @@ const props = defineProps<{
   frameCount: number
   canAlignBaselines: boolean
   disabled?: boolean
+  uplinkCandidates?: ArrangeUplinkCandidate[]
+  selectedUplinkId?: string
 }>()
 const emit = defineEmits<{
   'update:modelValue': [prefs: CanvasArrangePrefs]
   'update:show': [show: boolean]
+  'update:selectedUplinkId': [deviceId: string]
   arrange: [axis: Axis]
   grid: []
   sample: [axis: Axis]
@@ -127,6 +141,23 @@ const emit = defineEmits<{
 const draft = ref(normalizeCanvasArrangePrefs(props.modelValue))
 const canSpace = computed(() => props.selectedCount >= 2)
 const canGrid = computed(() => props.selectedCount >= 3)
+const uplinkList = computed(() => props.uplinkCandidates ?? [])
+const hasCommonUplink = computed(() => canGrid.value && uplinkList.value.length > 0)
+const activeUplink = computed(() =>
+  uplinkList.value.find((item) => item.deviceId === props.selectedUplinkId) || uplinkList.value[0] || null
+)
+const uplinkOptions = computed(() =>
+  uplinkList.value.map((item) => {
+    const kindLabel = item.linkKind === 'mgmt' ? '管理' : item.linkKind === 'mixed' ? '业务/管理' : '业务'
+    const portRange = item.minPortName
+      ? (item.minPortName === item.maxPortName ? item.minPortName : `${item.minPortName} ~ ${item.maxPortName}`)
+      : ''
+    return {
+      label: `${item.hostname}（${kindLabel}${portRange ? ' · ' + portRange : ''}）`,
+      value: item.deviceId
+    }
+  })
+)
 const canFrames = computed(() => props.frameCount >= 2)
 const spacingMin = computed(() => draft.value.spacingMode === 'pitch' ? 1 : 0)
 const axes = [
@@ -229,6 +260,11 @@ function updatePref(key: keyof CanvasArrangePrefs, value: unknown) {
   finishPreview(false)
   publish(normalizeCanvasArrangePrefs({ ...draft.value, [key]: value }))
 }
+function onUplinkSelect(value: string | null) {
+  if (!value) return
+  finishPreview(false)
+  emit('update:selectedUplinkId', value)
+}
 function applyPreset(x: number, y: number) {
   finishPreview(false)
   publish({ ...draft.value, horizontalValue: x, verticalValue: y })
@@ -271,12 +307,12 @@ onBeforeUnmount(() => {
 </script>
 
 <style scoped>
-.arrange-panel { display: flex; flex-direction: column; gap: 12px; max-height: min(720px, calc(100dvh - 130px)); overflow-y: auto; }
+.arrange-panel { display: flex; flex-direction: column; gap: 12px; max-height: min(720px, calc(100dvh - 130px)); overflow-y: auto; padding: 2px; }
 .arrange-section { display: flex; flex-direction: column; gap: 9px; }
 .arrange-section + .arrange-section { border-top: 1px solid var(--n-divider-color, #e2e8f0); padding-top: 12px; }
 .section-heading, .field-row, .check-row, .action-row, .snap-row { display: flex; align-items: center; gap: 8px; }
 .section-heading { justify-content: space-between; font-size: 12px; font-weight: 700; }
-.section-hint { color: var(--n-text-color-disabled, #94a3b8); font-size: 11px; font-weight: 400; }
+.section-hint { color: var(--lt-text-muted, #64748b); font-size: 11px; font-weight: 400; }
 .field-label { flex-shrink: 0; font-size: 12px; }
 .field-row > .n-select, .field-row > .n-input-number { flex: 1; min-width: 0; }
 .preset-row { display: flex; gap: 6px; }
@@ -287,6 +323,9 @@ onBeforeUnmount(() => {
 .action-row > .section-hint { margin-right: auto; }
 .column-shortcuts { display: flex; gap: 4px; }
 .column-shortcuts .n-button { min-width: 25px; padding: 0 6px; }
+.uplink-port-block { display: flex; flex-direction: column; gap: 6px; }
+.uplink-check-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.uplink-hint { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 210px; }
 .paired-actions { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
 .snap-row { justify-content: space-between; border-top: 1px solid var(--n-divider-color, #e2e8f0); padding-top: 10px; }
 @media (max-width: 480px) {

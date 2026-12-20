@@ -144,7 +144,7 @@
               <n-select v-model:value="prefs.edgeRouting.connectorMode" size="small" style="margin-top: 8px" :options="edgeConnectorOptions" aria-label="连线转角样式" />
               <div class="pop-toggle-item" style="margin-top: 8px"><span>避让第三方机房</span><n-switch v-model:value="prefs.edgeRouting.avoidThirdPartyRooms" size="small" /></div>
               <div class="pop-toggle-item"><span>跨机房干线汇总</span><n-switch v-model:value="prefs.edgeRouting.crossRoomTrunkBundling" size="small" /></div>
-              <div class="pop-toggle-item"><span>干线最少物理链路</span><input v-model.number="prefs.edgeRouting.trunkMinLinkCount" aria-label="干线最少物理链路" type="number" min="2" max="50" style="width: 54px" @change="prefs.edgeRouting = normalizeCanvasEdgeRoutingPrefs(prefs.edgeRouting)" /></div>
+              <div class="pop-toggle-item"><span>干线最少物理链路</span><input v-model.number="prefs.edgeRouting.trunkMinLinkCount" class="pop-num-input tabular-nums" aria-label="干线最少物理链路" type="number" min="2" max="50" @change="prefs.edgeRouting = normalizeCanvasEdgeRoutingPrefs(prefs.edgeRouting)" /></div>
               <n-button v-if="prefs.collapsedFrameKeys.length" size="tiny" secondary @click="expandAllFrames">展开全部分组</n-button>
               <div class="pop-toggle-item" style="margin-top: 10px">
                 <span>拖拽吸附网格 (16px)</span>
@@ -172,10 +172,12 @@
           <CanvasArrangePopover
             v-model="prefs.arrangePrefs"
             v-model:show="arrangePopoverVisible"
+            v-model:selected-uplink-id="selectedGridUplinkId"
             :disabled="isPreviewMode"
             :selected-count="selectedArrangeCount"
             :frame-count="arrangeFrameCount"
             :can-align-baselines="canAlignRoomBaselines"
+            :uplink-candidates="selectedGridUplinkCandidates"
             @arrange="applySelectedSpacing"
             @grid="applySelectedGrid"
             @sample="sampleSelectedSpacing"
@@ -308,7 +310,7 @@
             </div>
           </n-popover>
 
-          <n-popover trigger="click" placement="bottom-start" :width="420">
+          <n-popover trigger="click" placement="bottom-start" :width="380">
             <template #trigger>
               <n-button size="tiny" secondary :type="prefs.filter.enabled ? 'primary' : 'default'">
                 筛选 {{ canvasDevicesCount }}/{{ totalCanvasDevicesCount }}
@@ -316,34 +318,38 @@
             </template>
             <div class="pop-section canvas-filter-panel">
               <div class="pop-title-row"><span>当前画布筛选</span><n-switch v-model:value="prefs.filter.enabled" size="small" /></div>
-              <small>隐藏的设备仍在台账中；关闭筛选会暂时绕过设备与链路规则，手动隐藏除外。</small>
-              <div class="canvas-filter-actions"><n-button size="tiny" @click="resetCanvasFilter">清除筛选</n-button><n-button size="tiny" @click="restoreCanvasHidden">恢复手动隐藏</n-button></div>
-              <div class="canvas-filter-tag-header"><label class="canvas-filter-label">标签</label><n-button size="tiny" quaternary @click="tagManagerVisible = true">管理标签</n-button></div>
-              <n-radio-group v-model:value="prefs.filter.tagMode" size="small" @update:value="enableCanvasRules">
-                <n-radio-button value="any">任一</n-radio-button>
-                <n-radio-button value="all">同时</n-radio-button>
-                <n-radio-button value="exclude">排除</n-radio-button>
-              </n-radio-group>
-              <div class="canvas-tag-shortcuts" aria-label="标签快捷筛选">
-                <button v-for="tag in filterTagOptions" :key="tag.value" type="button" class="canvas-tag-chip" :class="{ active: isCanvasTagSelected(tag.value) }" :aria-pressed="isCanvasTagSelected(tag.value)" :style="canvasTagChipStyle(tag.value)" @click="toggleCanvasTag(tag.value)">{{ tag.label }} <span>{{ tag.count }}</span></button>
-                <button type="button" class="canvas-tag-chip" :class="{ active: canvasUntaggedSelected }" :aria-pressed="canvasUntaggedSelected" @click="toggleCanvasUntagged">未打标签 <span>{{ untaggedDeviceCount }}</span></button>
+              <small class="canvas-filter-desc">隐藏的设备仍在台账中；关闭筛选会暂时绕过设备与链路规则，手动隐藏除外。</small>
+              <div class="canvas-filter-actions">
+                <n-button size="tiny" secondary @click="resetCanvasFilter">清除筛选</n-button>
+                <n-button size="tiny" secondary @click="restoreCanvasHidden">恢复手动隐藏</n-button>
+              </div>
+              <div class="pop-divider"></div>
+              <div class="canvas-filter-tag-header">
+                <div class="canvas-filter-label-group">
+                  <label class="canvas-filter-label">设备标签</label>
+                  <span v-if="prefs.filter.tags.length > 0" class="canvas-filter-mode-chip">{{ formatTagFilterMode(prefs.filter.tagMode) }}</span>
+                </div>
+                <n-button size="tiny" quaternary @click="tagManagerVisible = true">管理标签</n-button>
               </div>
               <DeviceTagFilter @update:model-value="enableCanvasRules" @update:mode="enableCanvasRules" v-model="prefs.filter.tags" v-model:mode="prefs.filter.tagMode" :options="filterTagOptions" />
               <n-checkbox v-model:checked="prefs.filter.includeUntagged" @update:checked="enableCanvasRules" size="small">同时包含未打标签</n-checkbox>
               <label class="canvas-filter-label">区域 / 机房 / 层级 / 类别 / 形态 / 状态 / 角色</label>
               <div class="canvas-filter-grid">
-                <n-select @update:value="enableCanvasRules" v-model:value="prefs.filter.regions" multiple clearable size="small" placeholder="区域" :options="filterOptions('region')" />
-                <n-select @update:value="enableCanvasRules" v-model:value="prefs.filter.rooms" multiple clearable size="small" placeholder="机房" :options="filterOptions('room')" />
-                <n-select @update:value="enableCanvasRules" v-model:value="prefs.filter.tiers" multiple clearable size="small" placeholder="层级" :options="filterOptions('tier')" />
-                <n-select @update:value="enableCanvasRules" v-model:value="prefs.filter.categories" multiple clearable size="small" placeholder="类别" :options="filterOptions('category')" />
-                <n-select @update:value="enableCanvasRules" v-model:value="prefs.filter.formFactors" multiple clearable size="small" placeholder="形态" :options="formFactorOptions" />
-                <n-select @update:value="enableCanvasRules" v-model:value="prefs.filter.statuses" multiple clearable size="small" placeholder="状态" :options="statusOptions" />
-                <n-select @update:value="enableCanvasRules" v-model:value="prefs.filter.roles" multiple clearable size="small" placeholder="角色" :options="filterOptions('role')" />
+                <n-select @update:value="enableCanvasRules" v-model:value="prefs.filter.regions" multiple clearable :max-tag-count="1" size="small" placeholder="区域" :options="filterOptions('region')" />
+                <n-select @update:value="enableCanvasRules" v-model:value="prefs.filter.rooms" multiple clearable :max-tag-count="1" size="small" placeholder="机房" :options="filterOptions('room')" />
+                <n-select @update:value="enableCanvasRules" v-model:value="prefs.filter.tiers" multiple clearable :max-tag-count="1" size="small" placeholder="层级" :options="filterOptions('tier')" />
+                <n-select @update:value="enableCanvasRules" v-model:value="prefs.filter.categories" multiple clearable :max-tag-count="1" size="small" placeholder="类别" :options="filterOptions('category')" />
+                <n-select @update:value="enableCanvasRules" v-model:value="prefs.filter.formFactors" multiple clearable :max-tag-count="1" size="small" placeholder="形态" :options="formFactorOptions" />
+                <n-select @update:value="enableCanvasRules" v-model:value="prefs.filter.statuses" multiple clearable :max-tag-count="1" size="small" placeholder="状态" :options="statusOptions" />
+                <n-select @update:value="enableCanvasRules" v-model:value="prefs.filter.roles" multiple clearable :max-tag-count="1" size="small" placeholder="角色" :options="filterOptions('role')" class="canvas-filter-grid-wide" />
               </div>
               <n-input @update:value="enableCanvasRules" v-model:value="prefs.filter.keyword" size="small" clearable placeholder="名称 / 管理 IP / 型号 / 机柜" />
               <div class="pop-divider"></div>
               <div class="pop-title-row">
-                <span>链路标签筛选</span>
+                <div class="canvas-filter-label-group">
+                  <span>链路标签筛选</span>
+                  <span v-if="prefs.filter.linkTags.length > 0" class="canvas-filter-mode-chip">{{ formatTagFilterMode(prefs.filter.linkTagMode) }}</span>
+                </div>
                 <small class="canvas-filter-hint">只筛连线，不隐藏设备</small>
               </div>
               <DeviceTagFilter
@@ -352,10 +358,13 @@
                 v-model="prefs.filter.linkTags"
                 v-model:mode="prefs.filter.linkTagMode"
                 :options="canvasLinkTagFilterOptions"
+                :use-project-colors="false"
                 placeholder="按链路标签筛选连线"
               />
-              <small>当前显示 {{ visibleCanvasLinkCount }} / {{ totalCanvasLinkCount }} 条链路</small>
-              <small>手动隐藏 {{ prefs.filter.pinnedHiddenIds.length }} · 强制显示 {{ prefs.filter.pinnedVisibleIds.length }}</small>
+              <div class="canvas-filter-meta tabular-nums">
+                <span>当前显示 {{ visibleCanvasLinkCount }} / {{ totalCanvasLinkCount }} 条链路</span>
+                <span>手动隐藏 {{ prefs.filter.pinnedHiddenIds.length }} · 强制显示 {{ prefs.filter.pinnedVisibleIds.length }}</span>
+              </div>
             </div>
           </n-popover>
         </div>
@@ -1186,12 +1195,13 @@ import type { CanvasLayoutDetail } from '@/types/models'
 import {
   arrangeNodesWithSpacing, arrangeNodesInGrid, measureNodeSpacing,
   arrangeGroupFrames, alignCrossRoomTierBaselines,
-  type ArrangeNode, type ArrangeFrame, type ArrangePosition
+  findCommonUplinkCandidates, withUplinkPorts,
+  type ArrangeNode, type ArrangeFrame, type ArrangePosition, type ArrangeLink, type ArrangeUplinkCandidate
 } from '@/utils/canvas_arrange'
 import DeviceTagInput from '@/components/common/DeviceTagInput.vue'
 import DeviceTagFilter from '@/components/common/DeviceTagFilter.vue'
 import ProjectTagManager from '@/components/common/ProjectTagManager.vue'
-import { matchesDeviceTags, projectTagOptions, UNTAGGED_TAG } from '@/utils/device_tags'
+import { projectTagOptions, UNTAGGED_TAG } from '@/utils/device_tags'
 import type { CanvasFilterState } from '@/types/models'
 import { tagBadgeColors } from '@/utils/tag_palette'
 import { buildLinkLegend, normalizeLinkColorRulesConfig, resolveEffectiveLinkRules } from '@/utils/link_color'
@@ -3459,25 +3469,8 @@ const canvasLinkTagFilterOptions = computed(() => {
 })
 const linkLegendItems = computed(() => buildLinkLegend(linkColorRulesConfig.value.rules, effectiveLinkRules.value, visibleCanvasLinkIdSet.value, linkColorRulesConfig.value.legend.only_matched))
 const linkLegendPalette = computed(() => legendPaletteForTheme(themeColors.value))
-const untaggedDeviceCount = computed(() => store.devices.filter((device) => matchesDeviceTags(device.tags, [UNTAGGED_TAG])).length)
-const canvasUntaggedSelected = computed(() => prefs.filter.includeUntagged || prefs.filter.tags.some((tag) => tag.trim().toLowerCase() === UNTAGGED_TAG))
-function isCanvasTagSelected(tag: string) {
-  return prefs.filter.tags.some((selected) => selected.trim().toLowerCase() === tag.trim().toLowerCase())
-}
-function toggleCanvasTag(tag: string) {
-  const selected = isCanvasTagSelected(tag)
-  prefs.filter.tags = selected ? prefs.filter.tags.filter((value) => value.trim().toLowerCase() !== tag.trim().toLowerCase()) : [...prefs.filter.tags, tag]
-  enableCanvasRules()
-}
-function toggleCanvasUntagged() {
-  const selected = canvasUntaggedSelected.value
-  prefs.filter.tags = prefs.filter.tags.filter((tag) => tag.trim().toLowerCase() !== UNTAGGED_TAG)
-  prefs.filter.includeUntagged = !selected
-  enableCanvasRules()
-}
-function canvasTagChipStyle(tag: string) {
-  const colors = tagBadgeColors(tag, store.projectSettings.tag_colors)
-  return { color: colors.textColor, background: colors.color, borderColor: colors.borderColor }
+function formatTagFilterMode(mode: 'any' | 'all' | 'exclude') {
+  return mode === 'all' ? '同时' : mode === 'exclude' ? '排除' : '任一'
 }
 const FILTER_FIELDS: Record<string, keyof ProjectDevice> = { region: 'region', room: 'room', tier: 'tier', category: 'category', role: 'role' }
 const filterOptions = (key: string) => [...new Set(store.devices.map((device) => String(device[FILTER_FIELDS[key]] || '').trim()).filter(Boolean))].sort((a, b) => a.localeCompare(b, 'zh-CN')).map((value) => ({ label: value, value }))
@@ -5317,6 +5310,48 @@ const selectedArrangeCount = computed(() => {
   return new Set(store.selectedDeviceIds.filter((id) => visible.has(id))).size
 })
 
+function collectVisibleArrangeLinks(): ArrangeLink[] {
+  return visibleCanvasLinks.value.map((link) => ({
+    srcDeviceId: link.src_device_id,
+    dstDeviceId: link.dst_device_id,
+    srcPortName: link.src_port_name,
+    dstPortName: link.dst_port_name,
+    linkUsage: link.link_usage
+  }))
+}
+
+const selectedGridUplinkCandidates = computed<ArrangeUplinkCandidate[]>(() => {
+  void graphLayoutTick.value
+  void store.devices
+  if (!graph || selectedArrangeCount.value < 3) return []
+  const selectedIds = new Set(store.selectedDeviceIds)
+  const allNodes = collectArrangeNodes()
+  const selectedNodes = allNodes.filter((n) => selectedIds.has(n.id))
+  if (selectedNodes.length < 3) return []
+  return findCommonUplinkCandidates(selectedNodes, allNodes, collectVisibleArrangeLinks())
+})
+
+const selectedGridUplinkId = ref('')
+
+watch(
+  () => [...store.selectedDeviceIds].sort().join(','),
+  () => {
+    selectedGridUplinkId.value = selectedGridUplinkCandidates.value[0]?.deviceId || ''
+  }
+)
+
+watch(
+  selectedGridUplinkCandidates,
+  (candidates) => {
+    if (!candidates.length) {
+      selectedGridUplinkId.value = ''
+    } else if (!candidates.some((c) => c.deviceId === selectedGridUplinkId.value)) {
+      selectedGridUplinkId.value = candidates[0]!.deviceId
+    }
+  },
+  { immediate: true }
+)
+
 function collectArrangeFrames(kind?: 'room' | 'region'): ArrangeFrame[] {
   if (!graph || !prefs.showRoomFrames) return []
   const visible = visibleCanvasDeviceIdSet.value
@@ -5403,8 +5438,14 @@ function applySelectedSpacing(axis: ArrangeAxis) {
 function applySelectedGrid() {
   if (isPreviewMode.value) return
   finishSpacingPreview(false)
-  const nodes = collectArrangeNodes(store.selectedDeviceIds)
-  if (nodes.length >= 3) commitArrangePositions(arrangeNodesInGrid(nodes, prefs.arrangePrefs))
+  const allNodes = collectArrangeNodes()
+  const selectedIds = new Set(store.selectedDeviceIds)
+  const nodes = allNodes.filter((n) => selectedIds.has(n.id))
+  if (nodes.length < 3) return
+  const candidates = findCommonUplinkCandidates(nodes, allNodes, collectVisibleArrangeLinks())
+  const chosen = candidates.find((c) => c.deviceId === selectedGridUplinkId.value) || candidates[0] || null
+  const arrangedInput = prefs.arrangePrefs.gridOrderByUplinkPort ? withUplinkPorts(nodes, chosen) : nodes
+  commitArrangePositions(arrangeNodesInGrid(arrangedInput, prefs.arrangePrefs))
 }
 function sampleSelectedSpacing(axis: ArrangeAxis) {
   finishSpacingPreview(false)
@@ -5441,8 +5482,14 @@ function arrangeContextFrameMembers() {
   if (isPreviewMode.value) return
   finishSpacingPreview(false)
   const ids: string[] = graph?.getCellById(ctxMenu.targetId)?.getData()?.memberDeviceIds || []
-  const nodes = collectArrangeNodes(ids)
-  if (nodes.length >= 2) commitArrangePositions(arrangeNodesInGrid(nodes, { ...prefs.arrangePrefs, anchor: 'start', snapToGrid: false }))
+  const allNodes = collectArrangeNodes()
+  const memberIds = new Set(ids)
+  const nodes = allNodes.filter((n) => memberIds.has(n.id))
+  if (nodes.length >= 2) {
+    const candidates = findCommonUplinkCandidates(nodes, allNodes, collectVisibleArrangeLinks())
+    const arrangedInput = prefs.arrangePrefs.gridOrderByUplinkPort ? withUplinkPorts(nodes, candidates[0] || null) : nodes
+    commitArrangePositions(arrangeNodesInGrid(arrangedInput, { ...prefs.arrangePrefs, anchor: 'start', snapToGrid: false }))
+  }
   closeContextMenu()
 }
 
@@ -9841,15 +9888,19 @@ onBeforeUnmount(() => {
 .dark-stage .canvas-view-toggle-btn { color: #cbd5e1; background: #1e293b; border-color: #475569; }
 .dark-stage .canvas-view-toggle-btn:hover { color: #bfdbfe; background: #1e3a5f; border-color: #3b82f6; }
 .dark-stage .canvas-view-dirty { color: #fbbf24; }
-.canvas-filter-panel { display: flex; flex-direction: column; gap: 10px; max-height: min(640px, 75vh); overflow-y: auto; }
+.canvas-filter-panel { display: flex; flex-direction: column; gap: 8px; max-height: min(640px, 75vh); overflow-y: auto; padding: 2px; }
+.canvas-filter-desc { font-size: 11.5px; line-height: 1.45; color: var(--lt-text-muted, #64748b); }
 .canvas-filter-actions, .canvas-filter-tag-header { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
-.canvas-filter-label { font-size: 12px; font-weight: 600; }
-.canvas-filter-hint { font-size: 11px; font-weight: 400; color: #64748b; }
-.canvas-filter-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
-.canvas-tag-shortcuts { display: flex; flex-wrap: wrap; gap: 6px; max-height: 160px; overflow-y: auto; }
-.canvas-tag-chip { display: inline-flex; align-items: center; gap: 5px; padding: 4px 9px; border: 1px solid var(--border-color); border-radius: 999px; color: var(--text-color-2); background: var(--bg-color); cursor: pointer; font-size: 12px; }
-.canvas-tag-chip.active { outline: 2px solid var(--primary-color, #2563eb); outline-offset: 1px; }
-.canvas-tag-chip span { font-size: 11px; opacity: .8; }
+.canvas-filter-label-group { display: inline-flex; align-items: center; gap: 6px; }
+.canvas-filter-label { font-size: 12px; font-weight: 600; color: var(--lt-text, #0f172a); }
+.canvas-filter-mode-chip { display: inline-flex; align-items: center; height: 18px; padding: 0 6px; border-radius: 999px; background: var(--lt-primary-soft, #eff6ff); border: 1px solid #bfdbfe; color: #1d4ed8; font-size: 10.5px; font-weight: 600; line-height: 1; }
+.canvas-filter-hint { font-size: 11px; font-weight: 400; color: var(--lt-text-muted, #64748b); }
+.canvas-filter-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 6px; }
+.canvas-filter-grid-wide { grid-column: 1 / -1; }
+.canvas-filter-meta { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding-top: 6px; border-top: 1px dashed var(--lt-border, #e2e8f0); font-size: 11px; color: var(--lt-text-muted, #64748b); }
+.pop-num-input { width: 58px; height: 24px; padding: 0 6px; border: 1px solid #cbd5e1; border-radius: 5px; background: #ffffff; color: #0f172a; font-size: 12px; text-align: right; outline: none; transition: border-color 0.15s ease, box-shadow 0.15s ease; }
+.pop-num-input:hover { border-color: #94a3b8; }
+.pop-num-input:focus { border-color: #2563eb; box-shadow: 0 0 0 2px rgba(37, 99, 235, 0.2); }
 .canvas-wrapper {
   flex: 1;
   min-width: 0;

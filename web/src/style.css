@@ -38,6 +38,13 @@ code,
   font-family: var(--lt-mono);
 }
 
+button,
+input,
+select,
+textarea {
+  font-family: inherit;
+}
+
 .tabular-nums {
   font-variant-numeric: tabular-nums;
 }

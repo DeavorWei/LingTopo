@@ -35,5 +35,5 @@ const hiddenTags = computed(() => normalizedTags.value.slice(limit.value))
 .device-tag-badges { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 4px; max-width: 100%; }
 .device-tag-badges :deep(.n-tag__content) { max-width: 180px; overflow: hidden; text-overflow: ellipsis; }
 .device-tag-overflow { cursor: help; }
-.device-tag-empty { color: var(--text-color-3, #94a3b8); }
+.device-tag-empty { color: var(--lt-text-muted, #94a3b8); }
 </style>

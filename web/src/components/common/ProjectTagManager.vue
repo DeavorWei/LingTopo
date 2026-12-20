@@ -84,10 +84,10 @@ async function removeTag(tag: string) {
 </script>
 
 <style scoped>
-.tag-manager-hint { margin: 0 0 16px; color: var(--text-color-2, #64748b); font-size: 13px; }
-.tag-manager-row { display: grid; grid-template-columns: 1fr auto; gap: 10px; padding: 14px 0; border-bottom: 1px solid var(--border-color, #e2e8f0); }
-.tag-manager-summary { display: flex; align-items: center; gap: 10px; font-size: 12px; color: var(--text-color-2, #64748b); }
-.tag-manager-rename { display: flex; align-items: center; gap: 6px; }
-.tag-manager-rename { grid-column: 1; }
+.tag-manager-hint { margin: 0 0 14px; color: var(--lt-text-muted, #64748b); font-size: 12.5px; }
+.tag-manager-row { display: grid; grid-template-columns: 1fr auto; gap: 10px; padding: 12px 0; border-bottom: 1px solid var(--lt-border, #e2e8f0); }
+.tag-manager-row:last-child { border-bottom: none; padding-bottom: 4px; }
+.tag-manager-summary { display: flex; align-items: center; gap: 10px; font-size: 12px; color: var(--lt-text-muted, #64748b); }
+.tag-manager-rename { grid-column: 1; display: flex; align-items: center; gap: 6px; }
 .tag-manager-row > :last-child { grid-column: 2; grid-row: 1 / 3; align-self: center; }
 </style>

@@ -532,7 +532,7 @@ onBeforeUnmount(revoke)
 </script>
 
 <style scoped>
-.transfer-body { display: flex; flex-direction: column; gap: 16px; max-height: min(76dvh, 860px); overflow-y: auto; }
+.transfer-body { display: flex; flex-direction: column; gap: 16px; max-height: min(76dvh, 860px); overflow-y: auto; padding: 2px 4px 2px 2px; }
 .transfer-notice { padding: 10px 12px; border: 1px solid var(--n-divider-color, #e2e8f0); border-radius: 6px; font-size: 12px; }
 .transfer-notice span { display: block; margin-top: 4px; }
 .transfer-section { display: flex; flex-direction: column; gap: 10px; }
@@ -544,7 +544,7 @@ onBeforeUnmount(revoke)
 .configuration-grid { display: grid; grid-template-columns: 1fr 1.2fr 160px; gap: 12px; }
 .field { display: flex; flex-direction: column; gap: 6px; font-size: 12px; }
 .field .n-input-number { width: 100%; }
-.muted { color: var(--n-text-color-disabled, #64748b); font-size: 12px; }
+.muted { color: var(--lt-text-muted, #64748b); font-size: 12px; }
 .diagnostic { display: flex; flex-wrap: wrap; gap: 6px 14px; padding: 12px; border-left: 3px solid #22a06b; background: rgba(34, 160, 107, 0.07); font-size: 12px; }
 .diagnostic strong { width: 100%; }
 .diagnostic.caution { border-left-color: #d49a22; background: rgba(212, 154, 34, 0.08); }

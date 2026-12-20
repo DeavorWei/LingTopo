@@ -62,7 +62,7 @@ function makeDevice(id: string, x: number, y: number, extra: Partial<ProjectDevi
   }
 }
 
-function makeLink(id: string, src: string, dst: string): ProjectLink {
+function makeLink(id: string, src: string, dst: string, extra: Partial<ProjectLink> = {}): ProjectLink {
   return {
     id, src_device_id: src, src_interface_id: src + '-p1', dst_device_id: dst, dst_interface_id: dst + '-p1',
     part_category: '光纤', src_optic_type: '10GBASE-SR', dst_optic_type: '10GBASE-SR', fiber_type: '多模',
@@ -71,7 +71,8 @@ function makeLink(id: string, src: string, dst: string): ProjectLink {
     src_hostname: src, src_model: 'CE6881', src_region: '', src_room: '', src_cabinet: '', src_u_text: '',
     src_port_name: '10GE1/0/1', src_connector: 'SFP+', src_port_rate: '10G', src_supported_rates: ['10G'],
     dst_hostname: dst, dst_model: 'CE6881', dst_region: '', dst_room: '', dst_cabinet: '', dst_u_text: '',
-    dst_port_name: '10GE1/0/1', dst_connector: 'SFP+', dst_port_rate: '10G', dst_supported_rates: ['10G'], media_warning: ''
+    dst_port_name: '10GE1/0/1', dst_connector: 'SFP+', dst_port_rate: '10G', dst_supported_rates: ['10G'], media_warning: '',
+    ...extra
   }
 }
 
@@ -698,5 +699,78 @@ describe('TopologyCanvas arrangement integration with real X6 History', () => {
     expect(graphPositions(graphs.at(-1)!)).toEqual([{ id: 'd1', x: 120, y: 220 }, { id: 'd2', x: 720, y: 280 }])
     expect(store.devices.find((device) => device.id === 'd2')).toMatchObject({ canvas_x: 720, canvas_y: 280 })
     expect(api.patchPositions).toHaveBeenCalledTimes(1)
+  })
+
+  it('orders selected devices by common MGMT uplink port in filtered view (respecting linkTags) and supports undo', async () => {
+    const devices = [
+      makeDevice('mgmt', 400, 0, { hostname: 'FB317-CMS-S5732-MGMT-A', role: '带外管理交换机', tier: '接入', tags: ['MGMT-A'] }),
+      makeDevice('biz', 400, 40, { hostname: 'FB317-RDN-Access-1', role: '接入交换机', tier: '接入', tags: ['MGMT-A'] }),
+      makeDevice('d_p10', 100, 200, { hostname: 'SPS-A', role: '串口服务器', tier: '服务器', tags: ['MGMT-A'] }),
+      makeDevice('d_p2', 300, 200, { hostname: 'SPS-B', role: '串口服务器', tier: '服务器', tags: ['MGMT-A'] }),
+      makeDevice('d_p1', 500, 200, { hostname: 'Core-A', role: '核心交换机', tier: '核心', tags: ['MGMT-A'] })
+    ]
+    const links = [
+      makeLink('m1', 'mgmt', 'd_p1', { src_port_name: 'GE1/0/1', dst_port_name: 'ETH', link_usage: 'mgmt', tags: ['MGMT'] }),
+      makeLink('m2', 'mgmt', 'd_p2', { src_port_name: 'GE1/0/2', dst_port_name: 'meth', link_usage: 'mgmt', tags: ['MGMT'] }),
+      makeLink('m10', 'mgmt', 'd_p10', { src_port_name: 'GE1/0/10', dst_port_name: 'meth', link_usage: 'mgmt', tags: ['MGMT'] }),
+      // Filtered-out business links should NOT affect candidate detection in MGMT-A view
+      makeLink('b1', 'biz', 'd_p1', { src_port_name: 'GE1/0/3', dst_port_name: 'p1', link_usage: 'normal', tags: [] }),
+      makeLink('b2', 'biz', 'd_p2', { src_port_name: 'GE1/0/2', dst_port_name: 'p1', link_usage: 'normal', tags: [] }),
+      makeLink('b3', 'biz', 'd_p10', { src_port_name: 'GE1/0/1', dst_port_name: 'p1', link_usage: 'normal', tags: [] })
+    ]
+    const fixture = await setup(devices, {
+      filter: {
+        enabled: true, tagMode: 'all', tags: ['MGMT-A'], includeUntagged: false,
+        linkTags: ['MGMT'], linkTagMode: 'any',
+        regions: [], rooms: [], tiers: [], categories: [], formFactors: [], statuses: [], roles: [],
+        keyword: '', pinnedVisibleIds: [], pinnedHiddenIds: []
+      }
+    }, links)
+    const { graph, panel, state } = fixture
+    await select(fixture, ['d_p10', 'd_p2', 'd_p1'])
+    const uplinkCandidates = panel.props('uplinkCandidates') ?? []
+    expect(uplinkCandidates).toHaveLength(1)
+    expect(uplinkCandidates[0]!.deviceId).toBe('mgmt')
+    await setArrangePrefs(fixture, { gridColumns: 3, gridOrderBy: 'hostname_natural', gridOrderByUplinkPort: true, horizontalValue: 220, includeLabelBounds: false, preventOverlap: false })
+    panel.vm.$emit('grid')
+    await state.flushPositionsNow()
+    const order = ['d_p10', 'd_p2', 'd_p1'].sort((a, b) => deviceNode(graph, a).getPosition().x - deviceNode(graph, b).getPosition().x)
+    expect(order).toEqual(['d_p1', 'd_p2', 'd_p10'])
+    pressKey('z', { ctrlKey: true })
+    await state.flushPositionsNow()
+    expect(deviceNode(graph, 'd_p10').getPosition().x).toBe(100)
+  })
+
+  it('supports switching between multiple visible common upstreams', async () => {
+    const devices = [
+      makeDevice('mgmt', 400, 0, { hostname: 'MGMT-SW', role: '带外管理交换机', tier: '接入' }),
+      makeDevice('biz', 400, 20, { hostname: 'BIZ-SW', role: '接入交换机', tier: '接入' }),
+      makeDevice('s1', 100, 200, { hostname: 'SPS-1' }),
+      makeDevice('s2', 300, 200, { hostname: 'SPS-2' }),
+      makeDevice('s3', 500, 200, { hostname: 'SPS-3' })
+    ]
+    const links = [
+      makeLink('m1', 'mgmt', 's3', { src_port_name: 'GE1/0/1', link_usage: 'mgmt' }),
+      makeLink('m2', 'mgmt', 's2', { src_port_name: 'GE1/0/2', link_usage: 'mgmt' }),
+      makeLink('m3', 'mgmt', 's1', { src_port_name: 'GE1/0/3', link_usage: 'mgmt' }),
+      makeLink('b1', 'biz', 's1', { src_port_name: 'GE1/0/1', link_usage: 'normal' }),
+      makeLink('b2', 'biz', 's2', { src_port_name: 'GE1/0/2', link_usage: 'normal' }),
+      makeLink('b3', 'biz', 's3', { src_port_name: 'GE1/0/3', link_usage: 'normal' })
+    ]
+    const fixture = await setup(devices, {}, links)
+    const { graph, panel, state } = fixture
+    await select(fixture, ['s1', 's2', 's3'])
+    const candidates = panel.props('uplinkCandidates') ?? []
+    expect(candidates.map((c) => c.deviceId)).toEqual(['biz', 'mgmt'])
+    await setArrangePrefs(fixture, { gridColumns: 3, gridOrderByUplinkPort: true, horizontalValue: 220, includeLabelBounds: false, preventOverlap: false })
+    panel.vm.$emit('grid')
+    await state.flushPositionsNow()
+    expect(['s1', 's2', 's3'].sort((a, b) => deviceNode(graph, a).getPosition().x - deviceNode(graph, b).getPosition().x)).toEqual(['s1', 's2', 's3'])
+
+    panel.vm.$emit('update:selectedUplinkId', 'mgmt')
+    await nextTick()
+    panel.vm.$emit('grid')
+    await state.flushPositionsNow()
+    expect(['s1', 's2', 's3'].sort((a, b) => deviceNode(graph, a).getPosition().x - deviceNode(graph, b).getPosition().x)).toEqual(['s3', 's2', 's1'])
   })
 })

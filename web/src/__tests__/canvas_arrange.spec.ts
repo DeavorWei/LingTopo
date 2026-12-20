@@ -5,9 +5,13 @@ import {
   arrangeGroupFrames,
   arrangeNodesInGrid,
   arrangeNodesWithSpacing,
+  comparePortNames,
+  findCommonUplinkCandidates,
   measureNodeSpacing,
   snapArrangeCoordinate,
+  withUplinkPorts,
   type ArrangeFrame,
+  type ArrangeLink,
   type ArrangeNode,
   type ArrangePosition
 } from '@/utils/canvas_arrange'
@@ -16,7 +20,7 @@ function prefs(patch: Partial<CanvasArrangePrefs> = {}): CanvasArrangePrefs {
   return {
     spacingMode: 'pitch', includeLabelBounds: true, preventOverlap: true,
     anchor: 'start', orthogonalAlign: 'top', horizontalValue: 192, verticalValue: 128,
-    gridColumns: 4, gridOrderBy: 'canvas_reading', gridLastRowAlign: 'center',
+    gridColumns: 4, gridOrderBy: 'canvas_reading', gridOrderByUplinkPort: true, gridLastRowAlign: 'center',
     roomGapX: 80, roomGapY: 64, snapToGrid: false, ...patch
   }
 }
@@ -233,13 +237,26 @@ describe('arrangeNodesInGrid', () => {
     expect(cy(arranged[2]!) - cy(arranged[0]!)).toBe(40.125)
   })
 
-  it('centers a partial last row against the visual width of the whole grid', () => {
-    const input = Array.from({ length: 6 }, (_, index) => node(String(index), { x: index * 300, y: 200, sidePad: index === 4 ? 45 : 10 }))
+  it('aligns a same-parity partial last row onto centered column tracks without label overlap', () => {
+    const input = Array.from({ length: 6 }, (_, index) =>
+      node(String(index), { x: index * 300, y: 200, sidePad: index === 5 ? 90 : index === 4 ? 45 : 10 })
+    )
     const options = prefs({ spacingMode: 'gap', horizontalValue: 20.5, gridColumns: 4, gridLastRowAlign: 'center' })
     const arranged = apply(input, arrangeNodesInGrid(input, options))
-    expect(visual(arranged.slice(4)).cx).toBeCloseTo(visual(arranged).cx)
+    expect(cx(arranged[4]!)).toBeCloseTo(cx(arranged[1]!))
+    expect(cx(arranged[5]!)).toBeCloseTo(cx(arranged[2]!))
+    expect(gapX(arranged[4]!, arranged[5]!)).toBeGreaterThanOrEqual(20.5 - 1e-6)
     const left = apply(input, arrangeNodesInGrid(input, { ...options, gridLastRowAlign: 'left' }))
     expect(cx(left[4]!)).toBe(cx(left[0]!))
+  })
+
+  it('centers an opposite-parity partial last row by icon body bounds despite asymmetric labels', () => {
+    const input = Array.from({ length: 7 }, (_, index) =>
+      node(String(index), { x: index * 300, y: 200, sidePad: index === 6 ? 120 : 10 })
+    )
+    const options = prefs({ spacingMode: 'gap', horizontalValue: 20.5, gridColumns: 4, gridLastRowAlign: 'center' })
+    const arranged = apply(input, arrangeNodesInGrid(input, options))
+    expect(visual(arranged.slice(4), false).cx).toBeCloseTo(visual(arranged.slice(0, 4), false).cx)
   })
 
   it('orders hostnames naturally and keeps equal names stable', () => {
@@ -294,6 +311,86 @@ describe('arrangeNodesInGrid', () => {
     expect(input).toEqual(before)
     expect(arrangeNodesInGrid([], prefs())).toEqual([])
     expect(arrangeNodesInGrid([input[0]!], prefs())).toEqual([{ id: 'a', x: 0, y: 0 }])
+  })
+
+  it('orders by uplink port first and falls back to gridOrderBy on ties or when disabled', () => {
+    const input = [
+      node('d10', { hostname: 'SW-A', uplinkPort: 'GE1/0/10' }),
+      node('d2b', { hostname: 'SW-Z', uplinkPort: 'GE1/0/2' }),
+      node('d2a', { hostname: 'SW-B', uplinkPort: 'GE1/0/2' }),
+      node('d1', { hostname: 'SW-C', uplinkPort: 'GE1/0/1' }),
+      node('missing', { hostname: 'SW-0' })
+    ]
+    const before = structuredClone(input)
+    const byPort = apply(input, arrangeNodesInGrid(input, prefs({ gridOrderBy: 'hostname_natural', gridOrderByUplinkPort: true, gridColumns: 5 })))
+    expect(inReadingOrder(byPort)).toEqual(['d1', 'd2a', 'd2b', 'd10', 'missing'])
+    const byHost = apply(input, arrangeNodesInGrid(input, prefs({ gridOrderBy: 'hostname_natural', gridOrderByUplinkPort: false, gridColumns: 5 })))
+    expect(inReadingOrder(byHost)).toEqual(['missing', 'd10', 'd2a', 'd1', 'd2b'])
+    expect(input).toEqual(before)
+  })
+})
+
+describe('common uplink detection and port sorting', () => {
+  it('compares port names naturally and sorts empty names last', () => {
+    const sorted = ['', '100GE1/0/1', 'GE1/0/10', 'GE1/0/2', '10GE1/0/13', 'GE1/0/1'].sort(comparePortNames)
+    expect(sorted).toEqual(['10GE1/0/13', '100GE1/0/1', 'GE1/0/1', 'GE1/0/2', 'GE1/0/10', ''])
+    expect(comparePortNames('', ' ')).toBe(0)
+  })
+
+  it('detects a single MGMT upstream managing a Core switch while ignoring console/HA links', () => {
+    const mgmt = node('mgmt', { hostname: 'FB317-CMS-S5732-MGMT-A', y: 0, tier: 3 })
+    const core = node('core', { hostname: 'FB317-RDN-S6750-Core-A', x: 100, y: 200, tier: 1 })
+    const sps1 = node('sps1', { hostname: 'SPS-1', x: 200, y: 200, tier: 4 })
+    const sps2 = node('sps2', { hostname: 'SPS-2', x: 300, y: 200, tier: 4 })
+    const consoleHub = node('con', { hostname: 'CON-1', y: -50, tier: 3 })
+    const partial = node('acc', { hostname: 'ACC-1', y: 100, tier: 3 })
+    const hidden = node('hidden', { hostname: 'HID-1', y: -100, tier: 1 })
+    const selected = [sps2, core, sps1]
+    const allVisible = [mgmt, consoleHub, partial, ...selected]
+    const links: ArrangeLink[] = [
+      { srcDeviceId: 'mgmt', dstDeviceId: 'core', srcPortName: 'GE1/0/1', dstPortName: 'ETH', linkUsage: 'mgmt' },
+      { srcDeviceId: 'mgmt', dstDeviceId: 'sps1', srcPortName: 'GE1/0/10', dstPortName: 'meth', linkUsage: 'mgmt' },
+      { srcDeviceId: 'mgmt', dstDeviceId: 'sps2', srcPortName: 'GE1/0/2', dstPortName: 'meth', linkUsage: 'mgmt' },
+      // Multi-link takes the smallest uplink port
+      { srcDeviceId: 'sps1', dstDeviceId: 'mgmt', srcPortName: 'meth2', dstPortName: 'GE1/0/4', linkUsage: 'mgmt' },
+      // Ignored usages
+      ...selected.map((d, i) => ({ srcDeviceId: 'con', dstDeviceId: d.id, srcPortName: `C${i + 1}`, linkUsage: 'console' })),
+      { srcDeviceId: 'sps1', dstDeviceId: 'sps2', srcPortName: 'p1', dstPortName: 'p1', linkUsage: 'peer-link' },
+      // Partial coverage excluded
+      { srcDeviceId: 'partial', dstDeviceId: 'sps1', srcPortName: 'GE1/0/1', linkUsage: 'normal' },
+      { srcDeviceId: 'acc', dstDeviceId: 'sps1', srcPortName: 'GE1/0/1', linkUsage: 'normal' },
+      // Invisible node excluded
+      ...selected.map((d, i) => ({ srcDeviceId: hidden.id, dstDeviceId: d.id, srcPortName: `GE1/0/${i + 1}`, linkUsage: 'normal' }))
+    ]
+    const candidates = findCommonUplinkCandidates(selected, allVisible, links)
+    expect(candidates).toHaveLength(1)
+    expect(candidates[0]).toEqual({
+      deviceId: 'mgmt',
+      hostname: 'FB317-CMS-S5732-MGMT-A',
+      linkKind: 'mgmt',
+      portByDeviceId: { core: 'GE1/0/1', sps1: 'GE1/0/4', sps2: 'GE1/0/2' },
+      minPortName: 'GE1/0/1',
+      maxPortName: 'GE1/0/4'
+    })
+    const before = structuredClone(selected)
+    const annotated = withUplinkPorts(selected, candidates[0])
+    expect(annotated.map((n) => n.uplinkPort)).toEqual(['GE1/0/2', 'GE1/0/1', 'GE1/0/4'])
+    expect(selected).toEqual(before)
+  })
+
+  it('orders multiple common upstream candidates by above > linkKind > tier > position > hostname', () => {
+    const selected = [node('s1', { y: 300 }), node('s2', { y: 300 }), node('s3', { y: 300 })]
+    const mgmtAbove = node('mgmtAbove', { hostname: 'MGMT-1', y: 100, tier: 1 })
+    const bizAbove = node('bizAbove', { hostname: 'BIZ-1', y: 120, tier: 3 })
+    const bizBelow = node('bizBelow', { hostname: 'BIZ-BELOW', y: 500, tier: 1 })
+    const allVisible = [mgmtAbove, bizAbove, bizBelow, ...selected]
+    const links: ArrangeLink[] = [
+      ...selected.map((d, i) => ({ srcDeviceId: 'mgmtAbove', dstDeviceId: d.id, srcPortName: `GE1/0/${i + 1}`, linkUsage: 'mgmt' })),
+      ...selected.map((d, i) => ({ srcDeviceId: 'bizAbove', dstDeviceId: d.id, srcPortName: `GE1/0/${i + 1}`, linkUsage: 'normal' })),
+      ...selected.map((d, i) => ({ srcDeviceId: 'bizBelow', dstDeviceId: d.id, srcPortName: `GE1/0/${i + 1}`, linkUsage: 'normal' }))
+    ]
+    const candidates = findCommonUplinkCandidates(selected, allVisible, links)
+    expect(candidates.map((c) => c.deviceId)).toEqual(['bizAbove', 'mgmtAbove', 'bizBelow'])
   })
 })
 

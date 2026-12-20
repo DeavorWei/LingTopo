@@ -15,6 +15,24 @@ export interface ArrangeNode {
   tier?: number
   haPeerIds?: string[]
   roomKey?: string
+  uplinkPort?: string
+}
+
+export interface ArrangeLink {
+  srcDeviceId: string
+  dstDeviceId: string
+  srcPortName?: string
+  dstPortName?: string
+  linkUsage?: string
+}
+
+export interface ArrangeUplinkCandidate {
+  deviceId: string
+  hostname: string
+  linkKind: 'normal' | 'mgmt' | 'mixed'
+  portByDeviceId: Record<string, string>
+  minPortName: string
+  maxPortName: string
 }
 
 export interface ArrangePosition {
@@ -37,7 +55,123 @@ type Bounds = { left: number; top: number; right: number; bottom: number }
 type Extents = { before: number; after: number }
 const MIN_GAP = 12
 const ROW_TOLERANCE = 36
+const IGNORED_UPLINK_LINK_USAGES = new Set(['console', 'peer-link', 'stack-link', 'dad'])
 const naturalOrder = new Intl.Collator('zh-CN', { numeric: true, sensitivity: 'base' })
+
+/** Compare port names naturally (e.g. GE1/0/1 < GE1/0/2 < GE1/0/10); empty names sort last. */
+export function comparePortNames(a: string, b: string): number {
+  const aTrim = (a || '').trim()
+  const bTrim = (b || '').trim()
+  if (!aTrim && !bTrim) return 0
+  if (!aTrim) return 1
+  if (!bTrim) return -1
+  return naturalOrder.compare(aTrim, bTrim)
+}
+
+/**
+ * Find visible external devices connected directly to every selected node.
+ * Ignores console/peer-link/stack-link/dad; keeps normal and mgmt links.
+ * Does not filter candidates by tier (e.g. an OOB MGMT switch may manage a Core switch).
+ */
+export function findCommonUplinkCandidates(
+  selectedNodes: readonly ArrangeNode[],
+  allVisibleNodes: readonly ArrangeNode[],
+  visibleLinks: readonly ArrangeLink[]
+): ArrangeUplinkCandidate[] {
+  if (selectedNodes.length < 2) return []
+  const selectedIds = new Set(selectedNodes.map((n) => n.id))
+  const visibleById = new Map(allVisibleNodes.map((n) => [n.id, n]))
+  const avgSelectedCenterY = selectedNodes.reduce((sum, n) => sum + bodyCenter(n, 'v'), 0) / selectedNodes.length
+
+  interface CandidateAcc {
+    portsBySelected: Map<string, string>
+    hasNormal: boolean
+    hasMgmt: boolean
+  }
+  const byUplink = new Map<string, CandidateAcc>()
+
+  for (const link of visibleLinks) {
+    const usage = (link.linkUsage || 'normal').trim().toLowerCase()
+    if (IGNORED_UPLINK_LINK_USAGES.has(usage)) continue
+    const srcIn = selectedIds.has(link.srcDeviceId)
+    const dstIn = selectedIds.has(link.dstDeviceId)
+    if (srcIn === dstIn) continue
+    const uplinkId = srcIn ? link.dstDeviceId : link.srcDeviceId
+    const selectedId = srcIn ? link.srcDeviceId : link.dstDeviceId
+    if (!visibleById.has(uplinkId)) continue
+    const uplinkPort = (srcIn ? link.dstPortName : link.srcPortName)?.trim() || ''
+
+    let acc = byUplink.get(uplinkId)
+    if (!acc) {
+      acc = { portsBySelected: new Map(), hasNormal: false, hasMgmt: false }
+      byUplink.set(uplinkId, acc)
+    }
+    if (usage === 'mgmt') acc.hasMgmt = true
+    else acc.hasNormal = true
+
+    const prev = acc.portsBySelected.get(selectedId)
+    if (prev === undefined || comparePortNames(uplinkPort, prev) < 0) {
+      acc.portsBySelected.set(selectedId, uplinkPort)
+    }
+  }
+
+  const linkKindRank = (kind: ArrangeUplinkCandidate['linkKind']): number =>
+    kind === 'normal' ? 0 : kind === 'mixed' ? 1 : 2
+
+  const candidates: Array<{ candidate: ArrangeUplinkCandidate; node: ArrangeNode }> = []
+  for (const [uplinkId, acc] of byUplink) {
+    if (acc.portsBySelected.size !== selectedIds.size) continue
+    const uplinkNode = visibleById.get(uplinkId)!
+    const portByDeviceId: Record<string, string> = {}
+    const nonEmptyPorts: string[] = []
+    for (const [selId, port] of acc.portsBySelected) {
+      portByDeviceId[selId] = port
+      if (port) nonEmptyPorts.push(port)
+    }
+    nonEmptyPorts.sort(comparePortNames)
+    const linkKind: ArrangeUplinkCandidate['linkKind'] =
+      acc.hasNormal && acc.hasMgmt ? 'mixed' : acc.hasMgmt ? 'mgmt' : 'normal'
+    candidates.push({
+      node: uplinkNode,
+      candidate: {
+        deviceId: uplinkId,
+        hostname: uplinkNode.hostname || uplinkId,
+        linkKind,
+        portByDeviceId,
+        minPortName: nonEmptyPorts[0] || '',
+        maxPortName: nonEmptyPorts[nonEmptyPorts.length - 1] || ''
+      }
+    })
+  }
+
+  candidates.sort((a, b) => {
+    const aAbove = bodyCenter(a.node, 'v') < avgSelectedCenterY
+    const bAbove = bodyCenter(b.node, 'v') < avgSelectedCenterY
+    if (aAbove !== bAbove) return aAbove ? -1 : 1
+    const kindDiff = linkKindRank(a.candidate.linkKind) - linkKindRank(b.candidate.linkKind)
+    if (kindDiff !== 0) return kindDiff
+    const tierDiff = tierOf(a.node) - tierOf(b.node)
+    if (tierDiff !== 0) return tierDiff
+    const cyDiff = bodyCenter(a.node, 'v') - bodyCenter(b.node, 'v')
+    if (cyDiff !== 0) return cyDiff
+    const cxDiff = bodyCenter(a.node, 'h') - bodyCenter(b.node, 'h')
+    if (cxDiff !== 0) return cxDiff
+    const hostDiff = naturalOrder.compare(a.candidate.hostname, b.candidate.hostname)
+    if (hostDiff !== 0) return hostDiff
+    return a.candidate.deviceId.localeCompare(b.candidate.deviceId)
+  })
+
+  return candidates.map((entry) => entry.candidate)
+}
+
+/** Return shallow copies of nodes annotated with uplink-side port names without mutating inputs. */
+export function withUplinkPorts(
+  nodes: readonly ArrangeNode[],
+  candidate: ArrangeUplinkCandidate | null | undefined
+): ArrangeNode[] {
+  if (!candidate) return [...nodes]
+  return nodes.map((node) => ({ ...node, uplinkPort: candidate.portByDeviceId[node.id] }))
+}
 
 function positive(value: number | undefined): number {
   return Number.isFinite(value) ? Math.max(0, value!) : 0
@@ -241,14 +375,24 @@ function trackCenters(tracks: Extents[], value: number, prefs: CanvasArrangePref
 /** Rows/columns share body centers; track extents include the widest/tallest labels. */
 export function arrangeNodesInGrid(nodes: readonly ArrangeNode[], prefs: CanvasArrangePrefs): ArrangePosition[] {
   if (nodes.length < 2) return positions(nodes)
-  const ordered = gridOrder(nodes, prefs.gridOrderBy)
+  const baseOrdered = gridOrder(nodes, prefs.gridOrderBy)
+  const ordered = prefs.gridOrderByUplinkPort && baseOrdered.some((n) => Boolean(n.uplinkPort?.trim()))
+    ? [...baseOrdered].sort((a, b) => comparePortNames(a.uplinkPort || '', b.uplinkPort || ''))
+    : baseOrdered
   const columns = Math.min(nodes.length, Math.max(1, Math.floor(prefs.gridColumns) || 1))
   const rowCount = Math.ceil(nodes.length / columns)
+  const remaining = nodes.length % columns
+  const lastRowStart = nodes.length - remaining
+  const centeredColumnShift =
+    remaining && prefs.gridLastRowAlign === 'center' && (columns - remaining) % 2 === 0
+      ? (columns - remaining) / 2
+      : 0
+  const columnOf = (index: number) => (index >= lastRowStart ? centeredColumnShift : 0) + (index % columns)
   const columnExtents: Extents[] = Array.from({ length: columns }, () => ({ before: 0, after: 0 }))
   const rowExtents: Extents[] = Array.from({ length: rowCount }, () => ({ before: 0, after: 0 }))
   ordered.forEach((node, index) => {
     for (const [target, extent] of [
-      [columnExtents[index % columns]!, extents(node, 'h', prefs.includeLabelBounds)],
+      [columnExtents[columnOf(index)]!, extents(node, 'h', prefs.includeLabelBounds)],
       [rowExtents[Math.floor(index / columns)]!, extents(node, 'v', prefs.includeLabelBounds)]
     ] as const) {
       target.before = Math.max(target.before, extent.before)
@@ -259,14 +403,13 @@ export function arrangeNodesInGrid(nodes: readonly ArrangeNode[], prefs: CanvasA
   const ys = trackCenters(rowExtents, positive(prefs.verticalValue), prefs)
   const arranged = ordered.map((node, index) => ({
     ...node,
-    x: xs[index % columns]! - node.width / 2,
+    x: xs[columnOf(index)]! - node.width / 2,
     y: ys[Math.floor(index / columns)]! - node.height / 2
   }))
-  const remaining = nodes.length % columns
-  if (remaining && prefs.gridLastRowAlign === 'center') {
+  if (remaining && prefs.gridLastRowAlign === 'center' && centeredColumnShift === 0) {
     const lastRow = arranged.slice(-remaining)
-    const lastBounds = boundsOf(lastRow, prefs.includeLabelBounds)
-    const fullBounds = boundsOf(arranged.slice(0, -remaining), prefs.includeLabelBounds)
+    const lastBounds = boundsOf(lastRow, false)
+    const fullBounds = boundsOf(arranged.slice(0, -remaining), false)
     const offset = (fullBounds.left + fullBounds.right - lastBounds.left - lastBounds.right) / 2
     for (const node of lastRow) node.x += offset
   }

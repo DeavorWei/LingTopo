@@ -94,12 +94,12 @@ function columnTitleText(column: unknown): string {
 }
 
 /** Approximate natural header width: CJK glyphs are wider than ASCII, plus cell padding. */
-export function adaptiveColumnWidth(title: string): number {
+export function adaptiveColumnWidth(title: string, extraPadding = 0): number {
   let width = 0
   for (const char of title) {
     width += /[\u2E80-\u9FFF\uF900-\uFAFF\uFF00-\uFFEF]/.test(char) ? 13 : 7
   }
-  return Math.max(40, Math.ceil(width + 24))
+  return Math.max(40, Math.ceil(width + 24 + extraPadding))
 }
 
 export function tableColumnDefinitions<T extends Record<string, any>>(columns: DataTableColumns<T>): TableColumnDefinition[] {

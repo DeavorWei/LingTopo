@@ -1147,21 +1147,39 @@ type ProjectInterfaceRow struct {
 
 // ProjectInterfacesFilter defines server-side query and pagination parameters for project-wide port lookup.
 type ProjectInterfacesFilter struct {
-	Tag          string   `json:"tag"`
-	Tags         []string `json:"tags"`
-	TagMode      string   `json:"tag_mode"`
-	Keyword      string   `json:"keyword"`
-	KeywordMode  string   `json:"keyword_mode"`
-	KeywordField string   `json:"keyword_field"`
-	DeviceID     string   `json:"device_id"`
-	Room         string   `json:"room"`
-	Role         string   `json:"role"`
-	PortRate     string   `json:"port_rate"`
-	Connector    string   `json:"connector"`
-	PortRole     string   `json:"port_role"`
-	Occupied     string   `json:"occupied"` // "" | "free" | "used"
-	Page         int      `json:"page"`
-	PageSize     int      `json:"page_size"`
+	Tag          string              `json:"tag"`
+	Tags         []string            `json:"tags"`
+	TagMode      string              `json:"tag_mode"`
+	Keyword      string              `json:"keyword"`
+	KeywordMode  string              `json:"keyword_mode"`
+	KeywordField string              `json:"keyword_field"`
+	DeviceID     string              `json:"device_id"`
+	Room         string              `json:"room"`
+	Role         string              `json:"role"`
+	PortRate     string              `json:"port_rate"`
+	Connector    string              `json:"connector"`
+	PortRole     string              `json:"port_role"`
+	Occupied     string              `json:"occupied"` // "" | "free" | "used"
+	ColFilters   map[string][]string `json:"col_filters,omitempty"`
+	SortBy       string              `json:"sort_by,omitempty"`
+	SortOrder    string              `json:"sort_order,omitempty"`
+	Page         int                 `json:"page"`
+	PageSize     int                 `json:"page_size"`
+}
+
+// ColumnValueOption represents one distinct filter option and its matching row count.
+type ColumnValueOption struct {
+	Value string `json:"value"`
+	Label string `json:"label"`
+	Count int    `json:"count"`
+}
+
+// ProjectInterfaceColumnValues returns server-side distinct values for a port matrix column.
+type ProjectInterfaceColumnValues struct {
+	Column        string              `json:"column"`
+	Items         []ColumnValueOption `json:"items"`
+	TotalDistinct int                 `json:"total_distinct"`
+	Truncated     bool                `json:"truncated"`
 }
 
 // ProjectInterfacesPage returns a paginated slice of project interfaces and available filter facets.

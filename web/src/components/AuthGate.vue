@@ -99,7 +99,8 @@ onBeforeUnmount(() => {
 .auth-card { width: min(420px, calc(100vw - 48px)); box-sizing: border-box; padding: 28px; border: 1px solid #cbd5e1; border-radius: 12px; background: white; display: flex; flex-direction: column; gap: 14px; }
 .auth-card h1 { font-size: 24px; margin: 0; }
 .auth-card p { margin: 0; }
-.auth-card input { padding: 10px; border: 1px solid #94a3b8; border-radius: 6px; }
+.auth-card input { padding: 8px 10px; border: 1px solid #cbd5e1; border-radius: 6px; font-size: 13px; color: #0f172a; outline: none; transition: border-color 0.15s ease, box-shadow 0.15s ease; }
+.auth-card input:focus { border-color: #2563eb; box-shadow: 0 0 0 2px rgba(37, 99, 235, 0.2); }
 .auth-card [role=alert] { color: #b91c1c; }
 .auth-session-control { position: fixed; right: 12px; bottom: 8px; z-index: 9999; }
 </style>

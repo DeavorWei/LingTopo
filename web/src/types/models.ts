@@ -702,8 +702,24 @@ export interface ProjectInterfacesFilter {
   connector?: string
   port_role?: string
   occupied?: '' | 'free' | 'used'
+  col_filters?: Record<string, string[]>
+  sort_by?: string
+  sort_order?: 'asc' | 'desc'
   page?: number
   page_size?: number
+}
+
+export interface PortColumnValueOption {
+  value: string
+  label: string
+  count: number
+}
+
+export interface ProjectInterfaceColumnValues {
+  column: string
+  items: PortColumnValueOption[]
+  total_distinct: number
+  truncated: boolean
 }
 
 export interface ProjectInterfacesPage {
@@ -1141,6 +1157,9 @@ export interface TableExportQuery {
   fiber_type?: string
   only_missing_length?: boolean
   only_media_warning?: boolean
+  col_filters?: Record<string, string[]>
+  sort_by?: string
+  sort_order?: 'asc' | 'desc'
 }
 
 export interface ChangeTemplatePortMapping {

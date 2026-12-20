@@ -349,8 +349,34 @@ export const api = {
     }),
   listProjectInterfaces: (pid: string, filter: import('@/types/models').ProjectInterfacesFilter, signal?: AbortSignal) =>
     http.get<any, import('@/types/models').ProjectInterfacesPage>(`/projects/${pid}/interfaces`, {
-      params: { ...filter, ...(filter.tags ? { tags: JSON.stringify(filter.tags) } : {}) }, signal
+      params: {
+        ...filter,
+        ...(filter.tags ? { tags: JSON.stringify(filter.tags) } : {}),
+        ...(filter.col_filters ? { col_filters: JSON.stringify(filter.col_filters) } : {})
+      },
+      signal
     }),
+  listProjectInterfaceColumnValues: (
+    pid: string,
+    column: string,
+    filter: import('@/types/models').ProjectInterfacesFilter,
+    search = '',
+    signal?: AbortSignal,
+    limit = 500
+  ) => {
+    const { page: _page, page_size: _pageSize, sort_by: _sortBy, sort_order: _sortOrder, ...rest } = filter
+    return http.get<any, import('@/types/models').ProjectInterfaceColumnValues>(`/projects/${pid}/interfaces/column-values`, {
+      params: {
+        ...rest,
+        ...(rest.tags ? { tags: JSON.stringify(rest.tags) } : {}),
+        ...(rest.col_filters ? { col_filters: JSON.stringify(rest.col_filters) } : {}),
+        column,
+        ...(search ? { search } : {}),
+        limit
+      },
+      signal
+    })
+  },
   switchInterfaceRate: (pid: string, interfaceId: string, portRate: string, confirmLinked = false) =>
     http.patch<any, import('@/types/models').SwitchInterfaceRateResult>(`/projects/${pid}/interfaces/${interfaceId}`, {
       port_rate: portRate,
@@ -447,7 +473,13 @@ export const api = {
     if (filters) {
       for (const [k, v] of Object.entries(filters)) {
         if (v !== undefined && v !== null && v !== '' && v !== false) {
-          params[k] = Array.isArray(v) ? JSON.stringify(v) : v
+          if (typeof v === 'object') {
+            if (Array.isArray(v) || Object.keys(v).length > 0) {
+              params[k] = JSON.stringify(v)
+            }
+          } else {
+            params[k] = v
+          }
         }
       }
     }

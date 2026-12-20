@@ -751,23 +751,21 @@ describe('TopologyCanvas view and filter regressions', () => {
     expect(graph.toPNG.mock.calls.at(-1)[1]).toMatchObject({ padding: 64, ratio: '2' })
   })
 
-  it('shares exact tag and untagged semantics across chips and the filter dropdown', async () => {
+  it('applies exact tag and untagged semantics through the filter dropdown and includeUntagged toggle', async () => {
     const { store, state } = await setup()
     store.devices[0].tags = ['Core']
     store.devices.push({ ...makeDevice('untagged', 'empty'), tags: [] }, { ...makeDevice('partial', 'partial'), tags: ['Core-X'] })
     await flushPromises()
-    state.toggleCanvasTag('core')
+    state.prefs.filter.tags = ['core']
+    state.enableCanvasRules()
     expect([...state.visibleCanvasDeviceIdSet]).toEqual(['shared'])
-    state.toggleCanvasUntagged()
+    state.prefs.filter.includeUntagged = true
     expect([...state.visibleCanvasDeviceIdSet]).toEqual(['shared', 'untagged'])
     state.prefs.filter.tags = ['__untagged__']
     state.prefs.filter.includeUntagged = false
     expect([...state.visibleCanvasDeviceIdSet]).toEqual(['untagged'])
-    expect(state.canvasUntaggedSelected).toBe(true)
-    state.toggleCanvasUntagged()
-    expect(state.prefs.filter.tags).toEqual([])
-    expect(state.prefs.filter.includeUntagged).toBe(false)
-    expect(state.canvasUntaggedSelected).toBe(false)
+    state.prefs.filter.tags = []
+    expect([...state.visibleCanvasDeviceIdSet]).toEqual(['shared', 'untagged', 'partial'])
   })
 
   it('excludes global style and display settings from saved views and always fits panorama on view switch', async () => {

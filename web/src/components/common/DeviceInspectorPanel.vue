@@ -208,10 +208,10 @@
                   size="small"
                   style="flex: 1; min-width: 140px"
                 />
-                <n-button size="tiny" type="primary" secondary :disabled="!batchCardId" @click="applyBatchToEmptySlots">
+                <n-button size="small" type="primary" secondary :disabled="!batchCardId" @click="applyBatchToEmptySlots">
                   填满空槽
                 </n-button>
-                <n-button size="tiny" secondary :disabled="!batchCardId" @click="applyBatchToAllSlots">
+                <n-button size="small" secondary :disabled="!batchCardId" @click="applyBatchToAllSlots">
                   覆盖全部
                 </n-button>
               </div>
@@ -249,7 +249,7 @@
                   <n-radio-button value="free">空闲 ({{ freePortCount }})</n-radio-button>
                   <n-radio-button value="occupied">已占 ({{ occupiedPortCount }})</n-radio-button>
                 </n-radio-group>
-                <n-input v-model:value="portKeyword" size="tiny" clearable placeholder="搜索端口/对端..." style="width: 150px" />
+                <n-input v-model:value="portKeyword" size="small" clearable placeholder="搜索端口/对端..." style="width: 150px" />
               </div>
 
               <div v-if="loadingPorts" class="panel-loading">加载端口数据中...</div>
@@ -1279,6 +1279,7 @@ defineExpose({
   display: flex;
   flex-wrap: wrap;
   gap: 6px;
+  padding: 2px;
 }
 .insp-color-dot {
   width: 20px;
@@ -1397,6 +1398,7 @@ defineExpose({
   flex-direction: column;
   gap: 5px;
   overflow-x: auto;
+  padding: 3px;
 }
 .port-matrix-row {
   display: flex;

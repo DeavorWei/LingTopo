@@ -1452,6 +1452,9 @@ type TableExportFilter struct {
 	FiberType         string
 	OnlyMissingLength bool
 	OnlyMediaWarning  bool
+	ColFilters        map[string][]string
+	SortBy            string
+	SortOrder         string
 }
 
 // The export predicate mirrors matchesDeviceTags in the table UI. Tags are whole
@@ -1553,6 +1556,21 @@ func (s *LLDExportService) ExportTableXLSXFilteredContext(ctx context.Context, p
 		return nil, "", err
 	}
 	flt.KeywordField = string(keywordField)
+	if len(flt.ColFilters) > 0 {
+		validCols, colErr := filter.ValidateColumnFilters(keywordScope, flt.ColFilters)
+		if colErr != nil {
+			return nil, "", colErr
+		}
+		flt.ColFilters = validCols
+	}
+	if flt.SortBy != "" || flt.SortOrder != "" {
+		sortBy, sortOrder, sortErr := filter.NormalizeTableSort(keywordScope, flt.SortBy, flt.SortOrder)
+		if sortErr != nil {
+			return nil, "", sortErr
+		}
+		flt.SortBy = sortBy
+		flt.SortOrder = sortOrder
+	}
 	if err := ctx.Err(); err != nil {
 		return nil, "", err
 	}
@@ -1660,6 +1678,8 @@ func (s *LLDExportService) ExportTableXLSXFilteredContext(ctx context.Context, p
 			}
 			links = filtered
 		}
+		links = filterLinksByColumns(links, flt.ColFilters)
+		sortLinksByColumn(links, flt.SortBy, flt.SortOrder)
 		s.buildSheet3CableMatrix(f, sheetName, st, links)
 	case "procurement":
 		sheetName = "设备与板卡采购汇总"
@@ -1741,6 +1761,8 @@ func (s *LLDExportService) ExportTableXLSXFilteredContext(ctx context.Context, p
 			}
 			devices = filteredDevs
 		}
+		devices = filterOOBDevicesByColumns(devices, links, flt.ColFilters)
+		sortOOBDevicesByColumn(devices, links, flt.SortBy, flt.SortOrder)
 		buildOOBCoverageSheet(f, sheetName, st, devices, links)
 	default:
 		sheetName = "设备位置台账"
@@ -1834,6 +1856,8 @@ func (s *LLDExportService) ExportTableXLSXFilteredContext(ctx context.Context, p
 			}
 			devices = filteredDevs
 		}
+		devices = filterDevicesByColumns(devices, flt.ColFilters)
+		sortDevicesByColumn(devices, flt.SortBy, flt.SortOrder)
 		s.buildSheet2Devices(f, sheetName, st, devices)
 	}
 
@@ -1857,7 +1881,8 @@ func (s *LLDExportService) buildFilteredPortsSheetContext(ctx context.Context, f
 		Tags: flt.Tags, TagMode: flt.TagMode, Keyword: flt.Keyword, KeywordMode: flt.KeywordMode, KeywordField: flt.KeywordField,
 		DeviceID: flt.DeviceID, Room: flt.Room, Role: flt.Role,
 		PortRate: flt.PortRate, Connector: flt.Connector, PortRole: flt.PortRole,
-		Occupied: flt.Occupied, Page: 1, PageSize: 200,
+		Occupied: flt.Occupied, ColFilters: flt.ColFilters, SortBy: flt.SortBy, SortOrder: flt.SortOrder,
+		Page: 1, PageSize: 200,
 	}
 	devices, err := s.devSvc.ListDevicesContext(ctx, projectID)
 	if err != nil {
@@ -1907,8 +1932,24 @@ func (s *LLDExportService) buildFilteredPortsSheetContext(ctx context.Context, f
 		return nil
 	}
 	if flt.KeywordMode == string(filter.KeywordModeRegex) {
-		if _, err := s.devSvc.iterateProjectInterfacesRegex(ctx, projectID, query, matcher, writeRow); err != nil {
-			return err
+		if query.SortBy == "" {
+			if _, err := s.devSvc.iterateProjectInterfacesRegex(ctx, projectID, query, matcher, writeRow); err != nil {
+				return err
+			}
+		} else {
+			matched := make([]model.ProjectInterfaceRow, 0, 200)
+			if _, err := s.devSvc.iterateProjectInterfacesRegex(ctx, projectID, query, matcher, func(p model.ProjectInterfaceRow) error {
+				matched = append(matched, p)
+				return nil
+			}); err != nil {
+				return err
+			}
+			sortProjectInterfaceRows(matched, query.SortBy, query.SortOrder)
+			for _, p := range matched {
+				if err := writeRow(p); err != nil {
+					return err
+				}
+			}
 		}
 	} else {
 		for {

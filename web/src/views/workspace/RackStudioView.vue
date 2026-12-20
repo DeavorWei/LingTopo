@@ -164,11 +164,11 @@
           <div class="pool-search-wrap">
             <n-input
               v-model:value="poolSearch"
-              size="tiny"
+              size="small"
               clearable
               placeholder="搜索主机 / 型号 / 标签..."
             >
-              <template #prefix><Search :size="12" class="text-muted" /></template>
+              <template #prefix><Search :size="13" class="text-muted" /></template>
             </n-input>
             <DeviceTagFilter v-model="poolTags" v-model:mode="poolTagMode" :options="tagOptions" style="width: 100%" />
           </div>

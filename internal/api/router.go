@@ -1111,6 +1111,11 @@ func NewRouter(deps *ServerDeps) *gin.Engine {
 					errResp(c, http.StatusBadRequest, err)
 					return
 				}
+				colFilters, err := filter.ParseColumnFiltersJSON("ports", c.Query("col_filters"))
+				if err != nil {
+					errResp(c, http.StatusBadRequest, err)
+					return
+				}
 				page, _ := strconv.Atoi(c.Query("page"))
 				pageSize, _ := strconv.Atoi(c.Query("page_size"))
 				flt := model.ProjectInterfacesFilter{
@@ -1126,12 +1131,61 @@ func NewRouter(deps *ServerDeps) *gin.Engine {
 					Occupied:     c.Query("occupied"),
 					Tags:         tags,
 					TagMode:      c.Query("tag_mode"),
+					ColFilters:   colFilters,
+					SortBy:       c.Query("sort_by"),
+					SortOrder:    c.Query("sort_order"),
 					Page:         page,
 					PageSize:     pageSize,
 				}
 				queryCtx, cancel := keywordQueryContext(c, deps)
 				defer cancel()
 				res, err := deps.DeviceSvc.ListProjectInterfacesContext(queryCtx, c.Param("pid"), flt)
+				if queryCtx.Err() != nil {
+					err = queryCtx.Err()
+				}
+				if err != nil {
+					keywordQueryError(c, err)
+					return
+				}
+				okResp(c, res)
+			})
+			proj.GET("/interfaces/column-values", func(c *gin.Context) {
+				tags, err := parseTagQuery(c)
+				if err != nil {
+					errResp(c, http.StatusBadRequest, err)
+					return
+				}
+				colFilters, err := filter.ParseColumnFiltersJSON("ports", c.Query("col_filters"))
+				if err != nil {
+					errResp(c, http.StatusBadRequest, err)
+					return
+				}
+				limit, _ := strconv.Atoi(c.Query("limit"))
+				flt := model.ProjectInterfacesFilter{
+					Keyword:      c.Query("keyword"),
+					KeywordMode:  c.Query("keyword_mode"),
+					KeywordField: c.Query("keyword_field"),
+					DeviceID:     c.Query("device_id"),
+					Room:         c.Query("room"),
+					Role:         c.Query("role"),
+					PortRate:     c.Query("port_rate"),
+					Connector:    c.Query("connector"),
+					PortRole:     c.Query("port_role"),
+					Occupied:     c.Query("occupied"),
+					Tags:         tags,
+					TagMode:      c.Query("tag_mode"),
+					ColFilters:   colFilters,
+				}
+				queryCtx, cancel := keywordQueryContext(c, deps)
+				defer cancel()
+				res, err := deps.DeviceSvc.ListProjectInterfaceColumnValuesContext(
+					queryCtx,
+					c.Param("pid"),
+					flt,
+					c.Query("column"),
+					c.Query("search"),
+					limit,
+				)
 				if queryCtx.Err() != nil {
 					err = queryCtx.Err()
 				}
@@ -1614,6 +1668,15 @@ func NewRouter(deps *ServerDeps) *gin.Engine {
 				if tab == "" {
 					tab = c.Query("tab")
 				}
+				colScope := strings.ToLower(strings.TrimSpace(tab))
+				if colScope != "links" && colScope != "ports" && colScope != "oob" {
+					colScope = "devices"
+				}
+				colFilters, err := filter.ParseColumnFiltersJSON(colScope, c.Query("col_filters"))
+				if err != nil {
+					errResp(c, http.StatusBadRequest, err)
+					return
+				}
 				isBoolTrue := func(v string) bool {
 					return strings.EqualFold(v, "1") || strings.EqualFold(v, "true")
 				}
@@ -1646,6 +1709,9 @@ func NewRouter(deps *ServerDeps) *gin.Engine {
 					FiberType:         c.Query("fiber_type"),
 					OnlyMissingLength: isBoolTrue(c.Query("only_missing_length")),
 					OnlyMediaWarning:  isBoolTrue(c.Query("only_media_warning")),
+					ColFilters:        colFilters,
+					SortBy:            c.Query("sort_by"),
+					SortOrder:         c.Query("sort_order"),
 				})
 				if err != nil {
 					keywordQueryError(c, err)

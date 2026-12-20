@@ -62,5 +62,5 @@ function updateTags(values: string[]) {
 
 <style scoped>
 .device-tag-input { width: 100%; min-width: 0; }
-.device-tag-error { margin-top: 4px; color: #d03050; font-size: 12px; }
+.device-tag-error { margin-top: 4px; color: #dc2626; font-size: 12px; }
 </style>

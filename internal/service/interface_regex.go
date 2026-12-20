@@ -59,6 +59,14 @@ func (s *DeviceService) iterateProjectInterfacesRegex(ctx context.Context, proje
 	if err != nil {
 		return 0, err
 	}
+	colWhere, colArgs, _, err := projectInterfaceColumnFiltersSQL(flt.ColFilters)
+	if err != nil {
+		return 0, err
+	}
+	if colWhere != "" {
+		where += " AND " + colWhere
+		args = append(args, colArgs...)
+	}
 	pdb, err := s.projMgr.GetProjectDB(projectID)
 	if err != nil {
 		return 0, err
@@ -150,18 +158,42 @@ func (s *DeviceService) listProjectInterfacesRegex(ctx context.Context, projectI
 	if int64(page-1) <= maxOffset/int64(size) {
 		offset = int64(page-1) * int64(size)
 	}
-	_, err := s.iterateProjectInterfacesRegex(ctx, projectID, flt, matcher, func(row model.ProjectInterfaceRow) error {
-		if row.OccupiedLinkID == nil {
-			result.FreeCount++
+	if flt.SortBy == "" {
+		_, err := s.iterateProjectInterfacesRegex(ctx, projectID, flt, matcher, func(row model.ProjectInterfaceRow) error {
+			if row.OccupiedLinkID == nil {
+				result.FreeCount++
+			}
+			if int64(result.Total) >= offset && len(result.Items) < size {
+				result.Items = append(result.Items, row)
+			}
+			result.Total++
+			return nil
+		})
+		if err != nil {
+			return nil, err
 		}
-		if int64(result.Total) >= offset && len(result.Items) < size {
-			result.Items = append(result.Items, row)
+	} else {
+		matched := make([]model.ProjectInterfaceRow, 0, size)
+		_, err := s.iterateProjectInterfacesRegex(ctx, projectID, flt, matcher, func(row model.ProjectInterfaceRow) error {
+			if row.OccupiedLinkID == nil {
+				result.FreeCount++
+			}
+			matched = append(matched, row)
+			return nil
+		})
+		if err != nil {
+			return nil, err
 		}
-		result.Total++
-		return nil
-	})
-	if err != nil {
-		return nil, err
+		sortProjectInterfaceRows(matched, flt.SortBy, flt.SortOrder)
+		result.Total = len(matched)
+		if offset < int64(len(matched)) {
+			start := int(offset)
+			end := start + size
+			if end > len(matched) {
+				end = len(matched)
+			}
+			result.Items = append(result.Items, matched[start:end]...)
+		}
 	}
 	pdb, err := s.projMgr.GetProjectDB(projectID)
 	if err != nil {

@@ -337,7 +337,7 @@ async function save() {
 .lcr-hint { color: #64748b; font-size: 12px; line-height: 1.7; margin-bottom: 10px; }
 .lcr-toolbar { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 10px; }
 .lcr-switch-line { display: inline-flex; align-items: center; gap: 8px; font-size: 12px; color: #334155; }
-.lcr-rule-list { display: flex; flex-direction: column; gap: 10px; max-height: 62vh; overflow: auto; padding-right: 4px; }
+.lcr-rule-list { display: flex; flex-direction: column; gap: 10px; max-height: 62vh; overflow: auto; padding: 2px 4px 2px 2px; }
 .lcr-rule-card { border: 1px solid #e2e8f0; border-radius: 10px; padding: 10px 12px; background: #fff; }
 .lcr-rule-head { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
 .lcr-order { display: inline-flex; align-items: center; justify-content: center; min-width: 22px; height: 22px; border-radius: 6px; background: #f1f5f9; color: #475569; font-size: 12px; font-weight: 700; }

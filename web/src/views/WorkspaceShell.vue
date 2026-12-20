@@ -330,7 +330,7 @@
             <n-input v-model:value="createForm.mgmt_ip" placeholder="选填，如 10.10.1.1" />
           </n-form-item-gi>
           <n-form-item-gi label="设备标签" :span="2">
-            <DeviceTagInput v-model="createForm.tags" :options="tagOptions" />
+            <DeviceTagInput v-model="createForm.tags" :options="tagOptions" size="medium" />
           </n-form-item-gi>
           <n-form-item-gi v-if="!createForm.isChassis" :span="2">
             <n-checkbox v-model:checked="createForm.on_canvas">创建后立即放入拓扑画布</n-checkbox>
@@ -1498,6 +1498,12 @@ function handleShutdown() {
   padding: 1px 6px 1px 8px;
   border-radius: 6px;
   border: 1px solid rgba(148, 163, 184, 0.2);
+  transition: border-color 0.15s ease, background-color 0.15s ease;
+}
+.proj-switcher:hover,
+.proj-switcher:focus-within {
+  border-color: rgba(96, 165, 250, 0.6);
+  background: rgba(255, 255, 255, 0.12);
 }
 .proj-icon {
   color: #60a5fa;
@@ -1511,6 +1517,11 @@ function handleShutdown() {
   --n-color: transparent !important;
   --n-color-active: transparent !important;
   --n-border: none !important;
+  --n-border-hover: none !important;
+  --n-border-active: none !important;
+  --n-border-focus: none !important;
+  --n-box-shadow-active: none !important;
+  --n-box-shadow-focus: none !important;
   --n-text-color: #f8fafc !important;
   --n-arrow-color: #cbd5e1 !important;
 }
@@ -1616,17 +1627,18 @@ function handleShutdown() {
   display: flex;
   flex-wrap: wrap;
   gap: 6px;
+  padding: 2px;
 }
 .insp-color-dot {
   width: 20px;
   height: 20px;
   border-radius: 50%;
-  border: 2px solid #cbd5e1;
+  border: 1.5px solid #cbd5e1;
   cursor: pointer;
 }
 .insp-color-dot.active {
-  border-color: #f59e0b;
-  box-shadow: 0 0 0 2px rgba(245, 158, 11, 0.35);
+  border-color: #2563eb;
+  box-shadow: 0 0 0 2px rgba(37, 99, 235, 0.25);
 }
 .modal-footer-end {
   display: flex;

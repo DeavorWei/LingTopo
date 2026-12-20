@@ -29,6 +29,7 @@ export interface CanvasArrangePrefs {
   verticalValue: number
   gridColumns: number
   gridOrderBy: 'canvas_reading' | 'hostname_natural' | 'cabinet_u' | 'tier_ha'
+  gridOrderByUplinkPort: boolean
   gridLastRowAlign: 'center' | 'left'
   roomGapX: number
   roomGapY: number
@@ -45,6 +46,7 @@ export const DEFAULT_ARRANGE_PREFS: CanvasArrangePrefs = {
   verticalValue: 128,
   gridColumns: 4,
   gridOrderBy: 'canvas_reading',
+  gridOrderByUplinkPort: true,
   gridLastRowAlign: 'center',
   roomGapX: 80,
   roomGapY: 64,
@@ -71,6 +73,7 @@ export function normalizeCanvasArrangePrefs(raw: unknown): CanvasArrangePrefs {
     gridColumns: Math.round(finite(value.gridColumns, defaults.gridColumns, 1, 50)),
     gridOrderBy: value.gridOrderBy === 'hostname_natural' || value.gridOrderBy === 'cabinet_u' || value.gridOrderBy === 'tier_ha'
       ? value.gridOrderBy : defaults.gridOrderBy,
+    gridOrderByUplinkPort: boolean(value.gridOrderByUplinkPort, defaults.gridOrderByUplinkPort),
     gridLastRowAlign: value.gridLastRowAlign === 'left' ? 'left' : defaults.gridLastRowAlign,
     roomGapX: finite(value.roomGapX, defaults.roomGapX),
     roomGapY: finite(value.roomGapY, defaults.roomGapY),

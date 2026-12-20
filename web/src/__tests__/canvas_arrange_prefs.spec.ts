@@ -16,7 +16,7 @@ describe('canvas arrangement preferences', () => {
     expect(DEFAULT_ARRANGE_PREFS).toEqual({
       spacingMode: 'pitch', includeLabelBounds: true, preventOverlap: true,
       anchor: 'start', orthogonalAlign: 'top', horizontalValue: 192, verticalValue: 128,
-      gridColumns: 4, gridOrderBy: 'canvas_reading', gridLastRowAlign: 'center',
+      gridColumns: 4, gridOrderBy: 'canvas_reading', gridOrderByUplinkPort: true, gridLastRowAlign: 'center',
       roomGapX: 80, roomGapY: 64, snapToGrid: false
     })
     const prefs = normalizeCanvasArrangePrefs({ futureRouting: 'ignored' })
@@ -34,11 +34,11 @@ describe('canvas arrangement preferences', () => {
   it('fills partial old preferences while retaining valid enums and false booleans', () => {
     const prefs = normalizeCanvasArrangePrefs({
       spacingMode: 'gap', includeLabelBounds: false, preventOverlap: false, snapToGrid: true,
-      anchor: 'end', orthogonalAlign: 'none', gridOrderBy: 'hostname_natural', gridLastRowAlign: 'left'
+      anchor: 'end', orthogonalAlign: 'none', gridOrderBy: 'hostname_natural', gridOrderByUplinkPort: false, gridLastRowAlign: 'left'
     })
     expect(prefs).toEqual({ ...DEFAULT_ARRANGE_PREFS,
       spacingMode: 'gap', includeLabelBounds: false, preventOverlap: false, snapToGrid: true,
-      anchor: 'end', orthogonalAlign: 'none', gridOrderBy: 'hostname_natural', gridLastRowAlign: 'left'
+      anchor: 'end', orthogonalAlign: 'none', gridOrderBy: 'hostname_natural', gridOrderByUplinkPort: false, gridLastRowAlign: 'left'
     })
     for (const gridOrderBy of ['canvas_reading', 'hostname_natural', 'cabinet_u', 'tier_ha']) {
       expect(normalizeCanvasArrangePrefs({ gridOrderBy }).gridOrderBy).toBe(gridOrderBy)
@@ -49,7 +49,7 @@ describe('canvas arrangement preferences', () => {
   it('does not coerce invalid types, unknown enum values, or non-finite numbers', () => {
     expect(normalizeCanvasArrangePrefs({
       spacingMode: 'visual', includeLabelBounds: 'false', preventOverlap: 0, snapToGrid: 'true',
-      anchor: {}, orthogonalAlign: 'left', gridOrderBy: 'random', gridLastRowAlign: 'right',
+      anchor: {}, orthogonalAlign: 'left', gridOrderBy: 'random', gridOrderByUplinkPort: 'false', gridLastRowAlign: 'right',
       horizontalValue: Infinity, verticalValue: NaN, gridColumns: -Infinity,
       roomGapX: '80', roomGapY: null
     })).toEqual(DEFAULT_ARRANGE_PREFS)

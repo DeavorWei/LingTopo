@@ -143,7 +143,7 @@
         />
         <DeviceTagFilter v-model="linkFilters.tags" v-model:mode="linkFilters.tagMode" :options="tagOptions" placeholder="端点设备标签" style="width: 200px" />
         <n-select v-model:value="linkFilters.tagScope" :options="linkTagScopeOptions" size="small" style="width: 126px" />
-        <n-select v-model:value="linkFilters.linkTags" :options="linkOwnTagOptions" multiple filterable clearable size="small" placeholder="链路标签" style="width: 150px" />
+        <n-select v-model:value="linkFilters.linkTags" :options="linkOwnTagOptions" multiple filterable clearable :max-tag-count="1" size="small" placeholder="链路标签" style="width: 150px" />
         <n-select v-model:value="linkFilters.linkTagMode" :options="linkOwnTagModeOptions" size="small" style="width: 80px" />
         <n-checkbox v-model:checked="linkFilters.onlyMissingLength" size="small">仅缺线长</n-checkbox>
         <n-checkbox v-model:checked="linkFilters.onlyMediaWarning" size="small">仅媒体告警</n-checkbox>
@@ -260,6 +260,17 @@
       {{ currentQueryNotice }}
       <n-button v-if="currentQueryError" size="tiny" quaternary @click="retryCurrentQuery">重试</n-button>
     </div>
+
+    <!-- Active Column Filter & Sort Chips Bar -->
+    <ActiveColumnFilterBar
+      :chips="activeHeaderFilterChips"
+      :sort-label="activeHeaderSortLabel"
+      :sort-order="activeHeaderSortOrder"
+      :disabled="currentQueryBlocked"
+      @clear-column="clearActiveColumnFilter"
+      @clear-sort="clearActiveColumnSort"
+      @clear-all="clearAllActiveColumnFilters"
+    />
 
     <!-- Main Full-Viewport Data Table -->
     <div class="lm-table-wrap">
@@ -408,6 +419,20 @@ import RegexFilterButton from '@/components/common/RegexFilterButton.vue'
 import KeywordFieldSelect from '@/components/common/KeywordFieldSelect.vue'
 import LinkBatchAttrModal from '@/components/LinkBatchAttrModal.vue'
 import TableColumnSettingsModal from '@/components/common/TableColumnSettingsModal.vue'
+import ActiveColumnFilterBar from '@/components/common/ActiveColumnFilterBar.vue'
+import { enhanceColumnWithHeader, useTableHeaderFilter } from '@/composables/useTableHeaderFilter'
+import {
+  buildActiveFilterChips,
+  formatFilterOptionValue,
+  hasActiveColumnFilters as checkHasActiveColumnFilters,
+  naturalCompare,
+  serializeColumnFilters,
+  type ColumnFilterMap,
+  type ColumnFilterSpec,
+  type ColumnSortKind,
+  type SortDirection,
+  type TableSortState
+} from '@/utils/table_column_filter'
 const LinkColorRulesModal = defineAsyncComponent(() => import('@/components/LinkColorRulesModal.vue'))
 const linkColorRulesVisible = ref(false)
 import { keywordPlaceholder, matchesKeywordText, type LinkKeywordField, type PortKeywordField, type OOBKeywordField } from '@/utils/keyword_fields'
@@ -581,7 +606,9 @@ const hasLinkFilters = computed(
         linkFilters.tags.length ||
         linkFilters.tagScope !== 'either' ||
         linkFilters.linkTags.length ||
-        linkFilters.linkTagMode !== 'any'
+        linkFilters.linkTagMode !== 'any' ||
+        linkHeaderFilter.hasColumnFilters.value ||
+        linkHeaderFilter.hasSort.value
     )
 )
 
@@ -597,9 +624,119 @@ function resetLinkFilters() {
   linkFilters.tagScope = 'either'
   linkFilters.linkTags = []
   linkFilters.linkTagMode = 'any'
+  linkHeaderFilter.resetAll()
 }
 
-const filteredLinks = computed(() => {
+function linkSrcLocDisplay(row: ProjectLink): string {
+  return `${row.src_room || '-'} / ${row.src_cabinet || '-'} ${row.src_u_text || ''}`.trim()
+}
+
+function linkDstLocDisplay(row: ProjectLink): string {
+  return `${row.dst_room || '-'} / ${row.dst_cabinet || '-'} ${row.dst_u_text || ''}`.trim()
+}
+
+const linkColumnSpecs: Record<string, ColumnFilterSpec<ProjectLink>> = {
+  src_loc: {
+    key: 'src_loc',
+    label: '源机房/机柜/U位',
+    sortKind: 'text',
+    getFilterValues: (r) => [linkSrcLocDisplay(r)]
+  },
+  src_hostname: {
+    key: 'src_hostname',
+    label: '源设备',
+    sortKind: 'text',
+    getFilterValues: (r) => [r.src_hostname]
+  },
+  src_port_name: {
+    key: 'src_port_name',
+    label: '源接口',
+    sortKind: 'text',
+    getFilterValues: (r) => [r.src_port_name]
+  },
+  src_optic_type: {
+    key: 'src_optic_type',
+    label: '源模块',
+    sortKind: 'text',
+    getFilterValues: (r) => [r.src_optic_type]
+  },
+  dst_loc: {
+    key: 'dst_loc',
+    label: '目机房/机柜/U位',
+    sortKind: 'text',
+    getFilterValues: (r) => [linkDstLocDisplay(r)]
+  },
+  dst_hostname: {
+    key: 'dst_hostname',
+    label: '目的设备',
+    sortKind: 'text',
+    getFilterValues: (r) => [r.dst_hostname]
+  },
+  dst_port_name: {
+    key: 'dst_port_name',
+    label: '目的接口',
+    sortKind: 'text',
+    getFilterValues: (r) => [r.dst_port_name]
+  },
+  dst_optic_type: {
+    key: 'dst_optic_type',
+    label: '目模块',
+    sortKind: 'text',
+    getFilterValues: (r) => [r.dst_optic_type]
+  },
+  link_group: {
+    key: 'link_group',
+    label: '逻辑组',
+    sortKind: 'text',
+    getFilterValues: (r) => [r.link_group]
+  },
+  link_usage: {
+    key: 'link_usage',
+    label: '用途',
+    sortKind: 'text',
+    getFilterValues: (r) => [r.link_usage]
+  },
+  fiber_type: {
+    key: 'fiber_type',
+    label: '光纤/线缆类型',
+    sortKind: 'text',
+    getFilterValues: (r) => [r.fiber_type]
+  },
+  link_tags: {
+    key: 'link_tags',
+    label: '链路标签',
+    emptyLabel: '(无标签)',
+    sortKind: 'text',
+    getFilterValues: (r) => r.tags || [],
+    getSortValue: (r) => {
+      const list = (r.tags || []).map((t) => t.trim()).filter(Boolean)
+      if (!list.length) return null
+      list.sort(naturalCompare)
+      return list[0]
+    }
+  },
+  cable_length: {
+    key: 'cable_length',
+    label: '长度(m)',
+    sortKind: 'number',
+    getFilterValues: (r) => (r.cable_length !== null && r.cable_length !== undefined ? [r.cable_length] : []),
+    getSortValue: (r) => r.cable_length
+  },
+  is_cross_cabinet: {
+    key: 'is_cross_cabinet',
+    label: '跨机柜',
+    sortKind: 'text',
+    getFilterValues: (r) => [r.is_cross_cabinet]
+  },
+  is_cross_room: {
+    key: 'is_cross_room',
+    label: '跨机房',
+    sortKind: 'text',
+    getFilterValues: (r) => [r.is_cross_room]
+  }
+}
+
+const baseFilteredLinks = computed(() => {
   const query = linkAppliedQuery.value
   return store.links.filter((l) => {
     if (linkFilters.usage && l.link_usage !== linkFilters.usage) return false
@@ -616,6 +753,20 @@ const filteredLinks = computed(() => {
     return matchesKeywordText('links', l, query.keyword, query.keywordField)
   })
 })
+
+const linkHeaderFilter = useTableHeaderFilter<ProjectLink>(baseFilteredLinks, linkColumnSpecs, {
+  onFilterChange: () => {
+    ++linkFilterGeneration
+    linkPagination.page = 1
+    const visible = new Set(linkHeaderFilter.filteredRows.value.map((l) => l.id))
+    selectedLinkIds.value = selectedLinkIds.value.filter((id) => visible.has(id))
+  },
+  onSortChange: () => {
+    linkPagination.page = 1
+  }
+})
+
+const filteredLinks = linkHeaderFilter.sortedRows
 
 const pagedLinks = computed(() => {
   const start = (linkPagination.page - 1) * linkPagination.pageSize
@@ -709,13 +860,12 @@ const baseLinkColumns: DataTableColumns<ProjectLink> = [
     key: 'src_loc',
     width: 145,
     ellipsis: { tooltip: true },
-    render: (row) => `${row.src_room || '-'} / ${row.src_cabinet || '-'} ${row.src_u_text || ''}`
+    render: (row) => linkSrcLocDisplay(row)
   },
   {
     title: '源设备',
     key: 'src_hostname',
     width: 138,
-    sorter: 'default',
     ellipsis: { tooltip: true },
     render: (row) =>
       h(
@@ -740,13 +890,12 @@ const baseLinkColumns: DataTableColumns<ProjectLink> = [
     key: 'dst_loc',
     width: 145,
     ellipsis: { tooltip: true },
-    render: (row) => `${row.dst_room || '-'} / ${row.dst_cabinet || '-'} ${row.dst_u_text || ''}`
+    render: (row) => linkDstLocDisplay(row)
   },
   {
     title: '目的设备',
     key: 'dst_hostname',
     width: 138,
-    sorter: 'default',
     ellipsis: { tooltip: true },
     render: (row) =>
       h(
@@ -766,17 +915,16 @@ const baseLinkColumns: DataTableColumns<ProjectLink> = [
     ellipsis: { tooltip: true },
     render: (row) => row.dst_optic_type || '-'
   },
-  { title: '逻辑组', key: 'link_group', width: 105, sorter: 'default', ellipsis: { tooltip: true } },
+  { title: '逻辑组', key: 'link_group', width: 105, ellipsis: { tooltip: true } },
   {
     title: '用途',
     key: 'link_usage',
     width: 96,
     align: 'center',
-    sorter: 'default',
     render: (row) =>
       h(NTag, { type: usageTagType(row.link_usage), size: 'small', bordered: false }, { default: () => row.link_usage })
   },
-  { title: '光纤/线缆类型', key: 'fiber_type', minWidth: 148, sorter: 'default', ellipsis: { tooltip: true } },
+  { title: '光纤/线缆类型', key: 'fiber_type', minWidth: 148, ellipsis: { tooltip: true } },
   {
     title: '链路标签',
     key: 'link_tags',
@@ -788,7 +936,6 @@ const baseLinkColumns: DataTableColumns<ProjectLink> = [
     key: 'cable_length',
     width: 96,
     align: 'center',
-    sorter: (a, b) => (a.cable_length ?? -1) - (b.cable_length ?? -1),
     render: (row) =>
       h('input', {
         class: ['inline-len-input', { empty: row.cable_length === null }],
@@ -834,7 +981,11 @@ const baseLinkColumns: DataTableColumns<ProjectLink> = [
 ]
 const linkColumns = computed<DataTableColumns<ProjectLink>>(() => [
   linkSelectionColumn,
-  ...applyTableColumnSettings(baseLinkColumns, columnSettings.links)
+  ...linkHeaderFilter.enhanceColumns(
+    applyTableColumnSettings(baseLinkColumns, columnSettings.links),
+    columnSettings.links,
+    linkQueryBlocked.value
+  )
 ])
 
 async function quickSaveLength(row: ProjectLink, rawVal: string) {
@@ -1031,6 +1182,88 @@ const portFilters = reactive<{
   page_size: 50
 })
 
+const portColFilters = ref<ColumnFilterMap>({})
+const portSort = ref<TableSortState | null>(null)
+
+interface PortColumnMeta {
+  label: string
+  sortKind: ColumnSortKind
+  formatValue?: (value: string) => string
+}
+const portColumnMeta: Record<string, PortColumnMeta> = {
+  hostname: { label: '设备主机名', sortKind: 'text' },
+  loc: { label: '机房 / 机柜', sortKind: 'text' },
+  slot_no: { label: '槽位', sortKind: 'number' },
+  port_name: { label: '端口名称', sortKind: 'text' },
+  port_rate: { label: '速率 / 切换', sortKind: 'rate' },
+  connector: { label: '封装', sortKind: 'text' },
+  port_role: { label: '端口角色', sortKind: 'text' },
+  status: {
+    label: '占用状态',
+    sortKind: 'custom',
+    formatValue: (v) => (v === 'used' ? '已占用' : v === 'free' ? '空闲' : v)
+  },
+  peer_summary: { label: '对端设备与端口', sortKind: 'text' },
+  link_usage: { label: '用途', sortKind: 'text' }
+}
+
+const portFilterChips = computed(() => buildActiveFilterChips(portColumnMeta, portColFilters.value))
+const portActiveSortLabel = computed(() => (portSort.value ? portColumnMeta[portSort.value.key]?.label || portSort.value.key : ''))
+
+function portSelectedSummary(key: string): string {
+  const values = portColFilters.value[key]
+  if (!values || values.length === 0) return ''
+  const meta = portColumnMeta[key]
+  const labels = values.map((v) => formatFilterOptionValue(meta, v))
+  const preview = labels.length <= 3 ? labels.join('、') : `${labels.slice(0, 3).join('、')} 等 ${labels.length} 项`
+  return `已筛选 ${values.length} 项：${preview}`
+}
+
+function applyPortColumnFilter(key: string, values: string[]) {
+  const next = { ...portColFilters.value }
+  if (!values || values.length === 0) delete next[key]
+  else next[key] = Array.from(new Set(values))
+  portColFilters.value = next
+}
+
+function clearPortColumnFilter(key: string) {
+  if (!(key in portColFilters.value)) return
+  const next = { ...portColFilters.value }
+  delete next[key]
+  portColFilters.value = next
+}
+
+function clearAllPortColumnFilters() {
+  if (!checkHasActiveColumnFilters(portColFilters.value)) return
+  portColFilters.value = {}
+}
+
+function setPortSort(key: string, order: SortDirection | null) {
+  portSort.value = order ? { key, order } : null
+}
+
+function togglePortSort(key: string) {
+  const cur = portSort.value
+  if (!cur || cur.key !== key) portSort.value = { key, order: 'asc' }
+  else if (cur.order === 'asc') portSort.value = { key, order: 'desc' }
+  else portSort.value = null
+}
+
+function clearPortSort() {
+  portSort.value = null
+}
+
+async function loadPortColumnOptions(columnKey: string, search: string, signal: AbortSignal) {
+  const pid = store.currentProject?.id
+  if (!pid) return { items: [], totalDistinct: 0, truncated: false }
+  const res = await api.listProjectInterfaceColumnValues(pid, columnKey, currentPortQuery(), search, signal)
+  return {
+    items: res.items || [],
+    totalDistinct: res.total_distinct || 0,
+    truncated: Boolean(res.truncated)
+  }
+}
+
 const loadingPorts = ref(false)
 const portPage = ref<ProjectInterfacesPage>({
   items: [],
@@ -1070,12 +1303,15 @@ const hasPortFilters = computed(
         portFilters.port_rate ||
         portFilters.connector ||
         portFilters.occupied ||
-        portFilters.tags.length
+        portFilters.tags.length ||
+        checkHasActiveColumnFilters(portColFilters.value) ||
+        portSort.value !== null
     )
 )
 
 function currentPortQuery(): ProjectInterfacesFilter {
   const keyword = portRegexEnabled.value ? portKeywordInput.value : portKeywordInput.value.trim()
+  const serializedCols = serializeColumnFilters(portColFilters.value)
   return {
     keyword: keyword || undefined,
     keyword_mode: portRegexEnabled.value ? 'regex' : undefined,
@@ -1087,6 +1323,8 @@ function currentPortQuery(): ProjectInterfacesFilter {
     occupied: portFilters.occupied || undefined,
     tags: portFilters.tags.length ? [...portFilters.tags] : undefined,
     tag_mode: portFilters.tags.length ? portFilters.tagMode : undefined,
+    ...(serializedCols ? { col_filters: serializedCols } : {}),
+    ...(portSort.value ? { sort_by: portSort.value.key, sort_order: portSort.value.order } : {}),
     page: portFilters.page,
     page_size: portFilters.page_size
   }
@@ -1133,6 +1371,8 @@ function resetPortFilters(reload = true) {
   portFilters.occupied = null
   portFilters.tags = []
   portFilters.tagMode = 'any'
+  portColFilters.value = {}
+  portSort.value = null
   portFilters.page = 1
   resettingPortFilters = false
   if (reload) queuePortQuery()
@@ -1163,8 +1403,17 @@ watch(() => portFilters.keyword, (keyword) => {
 }, { flush: 'sync' })
 
 watch(
-  () => [portFilters.device_id, portFilters.room, portFilters.port_rate, portFilters.connector,
-    portFilters.occupied, portFilters.tags.slice(), portFilters.tagMode],
+  () => [
+    portFilters.device_id,
+    portFilters.room,
+    portFilters.port_rate,
+    portFilters.connector,
+    portFilters.occupied,
+    portFilters.tags.slice(),
+    portFilters.tagMode,
+    portColFilters.value,
+    portSort.value
+  ],
   () => {
     if (resettingPortFilters) return
     invalidatePortQuery()
@@ -1443,7 +1692,30 @@ const basePortColumns: DataTableColumns<ProjectInterfaceRow> = [
   }
 ]
 const portColumns = computed<DataTableColumns<ProjectInterfaceRow>>(() =>
-  applyTableColumnSettings(basePortColumns, columnSettings.ports)
+  applyTableColumnSettings(basePortColumns, columnSettings.ports).map((col) => {
+    const raw = col as Record<string, any>
+    const key = raw.key === undefined || raw.key === null ? '' : String(raw.key)
+    const meta = key ? portColumnMeta[key] : undefined
+    if (!meta) return col
+    const selected = portColFilters.value[key] || []
+    const order = portSort.value?.key === key ? portSort.value.order : null
+    return enhanceColumnWithHeader(col, columnSettings.ports.widths[key], {
+      columnKey: key,
+      title: typeof raw.title === 'string' ? raw.title : meta.label,
+      sortKind: meta.sortKind,
+      sortable: true,
+      filterable: true,
+      sortOrder: order,
+      selectedValues: selected,
+      selectedSummary: portSelectedSummary(key),
+      loadOptions: (search: string, signal: AbortSignal) => loadPortColumnOptions(key, search, signal),
+      disabled: portQueryBlocked.value,
+      onApplyFilter: (vals: string[]) => applyPortColumnFilter(key, vals),
+      onClearFilter: () => clearPortColumnFilter(key),
+      onToggleSort: () => togglePortSort(key),
+      onSetSort: (nextOrder: SortDirection | null) => setPortSort(key, nextOrder)
+    })
+  })
 )
 
 // ===================== Subview 3: OOB Management Matrix =====================
@@ -1484,14 +1756,77 @@ const {
   onInvalidate: () => { oobPagination.page = 1 },
   onCommit: () => { oobPagination.page = 1 }
 })
-const hasOOBFilters = computed(() => Boolean(oobRegexEnabled.value || oobKeywordField.value !== 'all' || oobKeyword.value.trim() || oobOnlyMissing.value || oobOnlyMissingIP.value || oobTags.value.length))
+const hasOOBFilters = computed(() =>
+  Boolean(
+    oobRegexEnabled.value ||
+      oobKeywordField.value !== 'all' ||
+      oobKeyword.value.trim() ||
+      oobOnlyMissing.value ||
+      oobOnlyMissingIP.value ||
+      oobTags.value.length ||
+      oobHeaderFilter.hasColumnFilters.value ||
+      oobHeaderFilter.hasSort.value
+  )
+)
 function resetOOBFilters() {
   resetOOBQuery()
   oobOnlyMissing.value = false
   oobOnlyMissingIP.value = false
   oobTags.value = []
   oobTagMode.value = 'any'
+  oobHeaderFilter.resetAll()
   oobPagination.page = 1
+}
+
+function oobCoveredDisplay(r: OOBRow): string {
+  return r.mgmtCount > 0 ? `已覆盖 (${r.mgmtCount})` : '未接入带外'
+}
+
+function parseOOBCoveredCount(label: string): number {
+  if (label === '未接入带外') return 0
+  const m = label.match(/\((\d+)\)/)
+  return m ? Number(m[1]) : 1
+}
+
+const oobColumnSpecs: Record<string, ColumnFilterSpec<OOBRow>> = {
+  hostname: {
+    key: 'hostname',
+    label: '设备名称',
+    sortKind: 'text',
+    getFilterValues: (r) => [r.device.hostname]
+  },
+  loc: {
+    key: 'loc',
+    label: '机房 / 机柜',
+    sortKind: 'text',
+    getFilterValues: (r) => [`${r.device.room || '-'} / ${r.device.cabinet || '-'}`]
+  },
+  tier: {
+    key: 'tier',
+    label: '网络层级',
+    sortKind: 'text',
+    getFilterValues: (r) => [r.device.tier]
+  },
+  mgmt_ip: {
+    key: 'mgmt_ip',
+    label: '管理 IP',
+    sortKind: 'ip',
+    getFilterValues: (r) => [r.device.mgmt_ip]
+  },
+  covered: {
+    key: 'covered',
+    label: '带外覆盖状态',
+    sortKind: 'custom',
+    getFilterValues: (r) => [oobCoveredDisplay(r)],
+    compare: (a, b) => a.mgmtCount - b.mgmtCount,
+    compareOptionValues: (a, b) => parseOOBCoveredCount(a) - parseOOBCoveredCount(b)
+  },
+  peersSummary: {
+    key: 'peersSummary',
+    label: '带外接入对端详情',
+    sortKind: 'text',
+    getFilterValues: (r) => [r.peersSummary]
+  }
 }
 
 const oobRows = computed<OOBRow[]>(() => {
@@ -1517,7 +1852,7 @@ const oobRows = computed<OOBRow[]>(() => {
 })
 
 const oobCoveredCount = computed(() => oobRows.value.filter((r) => r.mgmtCount > 0).length)
-const filteredOOBRows = computed(() => {
+const baseFilteredOOBRows = computed(() => {
   const query = oobAppliedQuery.value
   return oobRows.value.filter((r) => {
     if (oobOnlyMissing.value && r.mgmtCount > 0) return false
@@ -1527,6 +1862,13 @@ const filteredOOBRows = computed(() => {
     return matchesKeywordText('oob', r.device, query.keyword, query.keywordField)
   })
 })
+
+const oobHeaderFilter = useTableHeaderFilter<OOBRow>(baseFilteredOOBRows, oobColumnSpecs, {
+  onFilterChange: () => { oobPagination.page = 1 },
+  onSortChange: () => { oobPagination.page = 1 }
+})
+
+const filteredOOBRows = oobHeaderFilter.sortedRows
 
 const pagedOOBRows = computed(() => {
   const start = (oobPagination.page - 1) * oobPagination.pageSize
@@ -1544,9 +1886,11 @@ watch([() => store.currentProject?.id, () => store.projectEpoch], () => {
   linkFilters.tags = []
   linkFilters.tagMode = 'any'
   linkFilters.tagScope = 'either'
+  linkHeaderFilter.resetAll()
   selectedLinkIds.value = []
   oobTags.value = []
   oobTagMode.value = 'any'
+  oobHeaderFilter.resetAll()
   loadingPorts.value = false
   portPage.value = {
     items: [],
@@ -1608,8 +1952,46 @@ const baseOobColumns: DataTableColumns<OOBRow> = [
   }
 ]
 const oobColumns = computed<DataTableColumns<OOBRow>>(() =>
-  applyTableColumnSettings(baseOobColumns, columnSettings.oob)
+  oobHeaderFilter.enhanceColumns(
+    applyTableColumnSettings(baseOobColumns, columnSettings.oob),
+    columnSettings.oob,
+    oobQueryBlocked.value
+  )
 )
+
+const activeHeaderFilterChips = computed(() => {
+  if (activeSubTab.value === 'links') return linkHeaderFilter.activeFilterChips.value
+  if (activeSubTab.value === 'ports') return portFilterChips.value
+  if (activeSubTab.value === 'oob') return oobHeaderFilter.activeFilterChips.value
+  return []
+})
+const activeHeaderSortLabel = computed(() => {
+  if (activeSubTab.value === 'links') return linkHeaderFilter.activeSortLabel.value
+  if (activeSubTab.value === 'ports') return portActiveSortLabel.value
+  if (activeSubTab.value === 'oob') return oobHeaderFilter.activeSortLabel.value
+  return ''
+})
+const activeHeaderSortOrder = computed(() => {
+  if (activeSubTab.value === 'links') return linkHeaderFilter.sortState.value?.order ?? null
+  if (activeSubTab.value === 'ports') return portSort.value?.order ?? null
+  if (activeSubTab.value === 'oob') return oobHeaderFilter.sortState.value?.order ?? null
+  return null
+})
+function clearActiveColumnFilter(key: string) {
+  if (activeSubTab.value === 'links') linkHeaderFilter.clearColumnFilter(key)
+  else if (activeSubTab.value === 'ports') clearPortColumnFilter(key)
+  else if (activeSubTab.value === 'oob') oobHeaderFilter.clearColumnFilter(key)
+}
+function clearActiveColumnSort() {
+  if (activeSubTab.value === 'links') linkHeaderFilter.clearSort()
+  else if (activeSubTab.value === 'ports') clearPortSort()
+  else if (activeSubTab.value === 'oob') oobHeaderFilter.clearSort()
+}
+function clearAllActiveColumnFilters() {
+  if (activeSubTab.value === 'links') linkHeaderFilter.clearAllColumnFilters()
+  else if (activeSubTab.value === 'ports') clearAllPortColumnFilters()
+  else if (activeSubTab.value === 'oob') oobHeaderFilter.clearAllColumnFilters()
+}
 const columnDefinitions = computed(() => {
   if (activeColumnTable.value === 'ports') return tableColumnDefinitions(basePortColumns)
   if (activeColumnTable.value === 'oob') return tableColumnDefinitions(baseOobColumns)
@@ -1658,6 +2040,11 @@ async function exportCurrentTabXLSX() {
         flt.tag_mode = linkFilters.tagMode
         flt.link_tag_scope = linkFilters.tagScope
       }
+      if (linkHeaderFilter.serializedColumnFilters.value) flt.col_filters = linkHeaderFilter.serializedColumnFilters.value
+      if (linkHeaderFilter.sortState.value) {
+        flt.sort_by = linkHeaderFilter.sortState.value.key
+        flt.sort_order = linkHeaderFilter.sortState.value.order
+      }
     } else if (tab === 'ports') {
       const query = appliedPortQuery.value!
       appendKeywordFilter(flt, { keyword: query.keyword || '', keywordMode: query.keyword_mode || 'text', keywordField: query.keyword_field || 'all' })
@@ -1670,6 +2057,11 @@ async function exportCurrentTabXLSX() {
         flt.tags = [...query.tags]
         flt.tag_mode = query.tag_mode
       }
+      if (query.col_filters) flt.col_filters = query.col_filters
+      if (query.sort_by) {
+        flt.sort_by = query.sort_by
+        flt.sort_order = query.sort_order
+      }
     } else if (tab === 'oob') {
       if (oobOnlyMissing.value) flt.oob_only_missing = true
       if (oobOnlyMissingIP.value) flt.oob_only_missing_ip = true
@@ -1678,6 +2070,11 @@ async function exportCurrentTabXLSX() {
         flt.tag_mode = oobTagMode.value
       }
       appendKeywordFilter(flt, oobAppliedQuery.value)
+      if (oobHeaderFilter.serializedColumnFilters.value) flt.col_filters = oobHeaderFilter.serializedColumnFilters.value
+      if (oobHeaderFilter.sortState.value) {
+        flt.sort_by = oobHeaderFilter.sortState.value.key
+        flt.sort_order = oobHeaderFilter.sortState.value.order
+      }
     }
     await api.exportTableXLSX(projectId, tab, flt)
     message.success('当前台账页签已导出为 .xlsx 文件')

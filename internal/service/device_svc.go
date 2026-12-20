@@ -1406,13 +1406,24 @@ func (s *DeviceService) ListProjectInterfacesContext(ctx context.Context, projec
 		return nil, err
 	}
 	flt.KeywordField = string(field)
+	validColFilters, err := filter.ValidateColumnFilters("ports", flt.ColFilters)
+	if err != nil {
+		return nil, err
+	}
+	flt.ColFilters = validColFilters
+	sortBy, sortOrder, err := filter.NormalizeTableSort("ports", flt.SortBy, flt.SortOrder)
+	if err != nil {
+		return nil, err
+	}
+	flt.SortBy = sortBy
+	flt.SortOrder = sortOrder
 	if flt.KeywordMode == string(filter.KeywordModeRegex) {
 		return s.listProjectInterfacesRegex(ctx, projectID, flt, matcher)
 	}
 	return s.listProjectInterfacesText(ctx, projectID, flt)
 }
 
-func (s *DeviceService) listProjectInterfacesText(ctx context.Context, projectID string, filter model.ProjectInterfacesFilter) (*model.ProjectInterfacesPage, error) {
+func (s *DeviceService) listProjectInterfacesText(ctx context.Context, projectID string, flt model.ProjectInterfacesFilter) (*model.ProjectInterfacesPage, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -1421,11 +1432,11 @@ func (s *DeviceService) listProjectInterfacesText(ctx context.Context, projectID
 		return nil, err
 	}
 
-	page := filter.Page
+	page := flt.Page
 	if page < 1 {
 		page = 1
 	}
-	pageSize := filter.PageSize
+	pageSize := flt.PageSize
 	if pageSize <= 0 {
 		pageSize = 50
 	}
@@ -1434,24 +1445,32 @@ func (s *DeviceService) listProjectInterfacesText(ctx context.Context, projectID
 	}
 	offset := (page - 1) * pageSize
 
-	whereSQL, args, err := projectInterfaceStructuredWhere(filter)
+	whereSQL, args, err := projectInterfaceStructuredWhere(flt)
 	if err != nil {
 		return nil, err
 	}
-	keywordSQL, keywordArgs, err := projectInterfaceKeywordSQL(filter)
+	colWhereSQL, colArgs, colJoin, err := projectInterfaceColumnFiltersSQL(flt.ColFilters)
 	if err != nil {
 		return nil, err
 	}
-	const linkJoinSQL = `
-		LEFT JOIN project_links l ON i.occupied_link_id = l.id
-		LEFT JOIN project_devices src_d ON l.src_device_id = src_d.id
-		LEFT JOIN device_interfaces src_i ON l.src_interface_id = src_i.id
-		LEFT JOIN project_devices dst_d ON l.dst_device_id = dst_d.id
-		LEFT JOIN device_interfaces dst_i ON l.dst_interface_id = dst_i.id`
+	if colWhereSQL != "" {
+		whereSQL += " AND " + colWhereSQL
+		args = append(args, colArgs...)
+	}
+	keywordSQL, keywordArgs, err := projectInterfaceKeywordSQL(flt)
+	if err != nil {
+		return nil, err
+	}
+	orderBySQL, _, err := projectInterfaceOrderBySQL(flt.SortBy, flt.SortOrder)
+	if err != nil {
+		return nil, err
+	}
 
 	countFromSQL := `FROM device_interfaces i JOIN project_devices d ON i.device_id = d.id`
+	if colJoin || keywordSQL != "" {
+		countFromSQL += portLinkJoinSQL
+	}
 	if keywordSQL != "" {
-		countFromSQL += linkJoinSQL
 		whereSQL += " AND " + keywordSQL
 		args = append(args, keywordArgs...)
 	}
@@ -1485,11 +1504,9 @@ func (s *DeviceService) listProjectInterfacesText(ctx context.Context, projectID
 		JOIN project_devices d ON i.device_id = d.id
 		%s
 		WHERE %s
-		ORDER BY d.hostname ASC,
-		         CASE WHEN i.slot_no = '' THEN 0 ELSE CAST(i.slot_no AS INTEGER) END ASC,
-		         i.slot_no ASC, i.port_index ASC, i.port_name ASC
+		ORDER BY %s
 		LIMIT ? OFFSET ?
-	`, portPeerSummarySQL, portPeerDeviceIDSQL, linkJoinSQL, whereSQL)
+	`, portPeerSummarySQL, portPeerDeviceIDSQL, portLinkJoinSQL, whereSQL, orderBySQL)
 
 	rows, err := pdb.QueryContext(ctx, dataQuery, pageArgs...)
 	if err != nil {

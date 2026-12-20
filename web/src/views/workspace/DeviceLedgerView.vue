@@ -169,6 +169,17 @@
       </div>
     </div>
 
+    <!-- Active Column Filter & Sort Chips Bar -->
+    <ActiveColumnFilterBar
+      :chips="deviceHeaderFilter.activeFilterChips.value"
+      :sort-label="deviceHeaderFilter.activeSortLabel.value"
+      :sort-order="deviceHeaderFilter.sortState.value?.order"
+      :disabled="keywordBlocked"
+      @clear-column="deviceHeaderFilter.clearColumnFilter"
+      @clear-sort="deviceHeaderFilter.clearSort"
+      @clear-all="deviceHeaderFilter.clearAllColumnFilters"
+    />
+
     <!-- Main Full-Viewport Data Table -->
     <div class="ledger-table-wrap">
       <n-data-table
@@ -492,6 +503,9 @@ import TableColumnSettingsModal from '@/components/common/TableColumnSettingsMod
 import ProjectTagManager from '@/components/common/ProjectTagManager.vue'
 import RegexFilterButton from '@/components/common/RegexFilterButton.vue'
 import KeywordFieldSelect from '@/components/common/KeywordFieldSelect.vue'
+import ActiveColumnFilterBar from '@/components/common/ActiveColumnFilterBar.vue'
+import { useTableHeaderFilter } from '@/composables/useTableHeaderFilter'
+import { naturalCompare, type ColumnFilterSpec } from '@/utils/table_column_filter'
 import { keywordPlaceholder, matchesKeywordText, type DeviceKeywordField } from '@/utils/keyword_fields'
 import { useRegexMatches } from '@/composables/useRegexMatches'
 import type {
@@ -661,6 +675,8 @@ const hasMoreFilters = computed(() => Boolean(filters.tier || filters.cabinet ||
 const hasAnyFilter = computed(
   () =>
     regexEnabled.value || keywordField.value !== 'all' || kpiFilter.value !== 'all' ||
+    deviceHeaderFilter.hasColumnFilters.value ||
+    deviceHeaderFilter.hasSort.value ||
     Boolean(
       filters.keyword.trim() ||
         filters.region ||
@@ -685,10 +701,136 @@ function resetFilters() {
   filters.status = null
   filters.tags = []
   filters.tagMode = 'any'
+  deviceHeaderFilter.resetAll()
   page.value = 1
 }
 
-const filteredDevices = computed(() => {
+const deviceStatusOrder: Record<string, number> = { new: 0, reused: 1, relocated: 2, retired: 3 }
+const deviceStatusTextMap: Record<string, string> = { new: '新增', reused: '利旧', relocated: '搬迁', retired: '退网' }
+const deviceCanvasOrder: Record<string, number> = { on_canvas: 0, chassis_unready: 1, off_canvas: 2 }
+const deviceCanvasLabelMap: Record<string, string> = { on_canvas: '已入图', chassis_unready: '待配卡', off_canvas: '未入图' }
+
+function deviceLocationDisplay(row: ProjectDevice): string {
+  const loc = [row.room, row.cabinet].filter(Boolean).join(' / ') || '未设机房'
+  const u = row.u_range_text || '未填U'
+  return `${loc} · ${u}`
+}
+
+function deviceCanvasStateValue(row: ProjectDevice): string {
+  if (row.on_canvas) return 'on_canvas'
+  if (row.form_factor === 'chassis' && !row.chassis_ready) return 'chassis_unready'
+  return 'off_canvas'
+}
+
+function compareDeviceLocation(a: ProjectDevice, b: ProjectDevice): number {
+  const roomCmp = naturalCompare(a.room?.trim() || '', b.room?.trim() || '')
+  if (roomCmp !== 0) return roomCmp
+  const cabCmp = naturalCompare(a.cabinet?.trim() || '', b.cabinet?.trim() || '')
+  if (cabCmp !== 0) return cabCmp
+  const ua = a.u_start != null && a.u_start > 0 ? a.u_start : Number.MAX_SAFE_INTEGER
+  const ub = b.u_start != null && b.u_start > 0 ? b.u_start : Number.MAX_SAFE_INTEGER
+  return ua - ub
+}
+
+const deviceColumnSpecs: Record<string, ColumnFilterSpec<ProjectDevice>> = {
+  hostname: {
+    key: 'hostname',
+    label: '设备名称',
+    sortKind: 'text',
+    getFilterValues: (d) => [d.hostname]
+  },
+  category: {
+    key: 'category',
+    label: '分类 / 形态',
+    sortKind: 'text',
+    getFilterValues: (d) => [`${d.category}·${d.form_factor === 'chassis' ? '框式' : '盒式'}`]
+  },
+  vendor: {
+    key: 'vendor',
+    label: '厂商',
+    sortKind: 'text',
+    getFilterValues: (d) => [d.vendor]
+  },
+  model: {
+    key: 'model',
+    label: '设备型号',
+    sortKind: 'text',
+    getFilterValues: (d) => [d.model]
+  },
+  tags: {
+    key: 'tags',
+    label: '标签',
+    emptyLabel: '(无标签)',
+    sortKind: 'text',
+    getFilterValues: (d) => d.tags || [],
+    getSortValue: (d) => {
+      const list = (d.tags || []).map((t) => t.trim()).filter(Boolean)
+      if (!list.length) return null
+      list.sort(naturalCompare)
+      return list[0]
+    }
+  },
+  tier: {
+    key: 'tier',
+    label: '层级 / 角色',
+    sortKind: 'text',
+    getFilterValues: (d) => [[d.tier, d.role].filter(Boolean).join(' · ')]
+  },
+  status: {
+    key: 'status',
+    label: '状态',
+    sortKind: 'custom',
+    getFilterValues: (d) => [d.status || 'new'],
+    formatValue: (v) => deviceStatusTextMap[v] || v,
+    compare: (a, b) => (deviceStatusOrder[a.status] ?? 99) - (deviceStatusOrder[b.status] ?? 99),
+    compareOptionValues: (a, b) => (deviceStatusOrder[a] ?? 99) - (deviceStatusOrder[b] ?? 99)
+  },
+  location: {
+    key: 'location',
+    label: '机房 / 机柜 / U位',
+    sortKind: 'custom',
+    getFilterValues: (d) => [deviceLocationDisplay(d)],
+    isEmptySortRow: (d) => !d.room?.trim() && !d.cabinet?.trim() && (d.u_start == null || d.u_start <= 0),
+    compare: compareDeviceLocation
+  },
+  u_height: {
+    key: 'u_height',
+    label: 'U高',
+    sortKind: 'number',
+    getFilterValues: (d) => [d.u_height],
+    formatValue: (v) => `${v}U`,
+    getSortValue: (d) => d.u_height
+  },
+  mgmt_ip: {
+    key: 'mgmt_ip',
+    label: '管理 IP',
+    sortKind: 'ip',
+    getFilterValues: (d) => [d.mgmt_ip]
+  },
+  ports: {
+    key: 'ports',
+    label: '端口占用',
+    sortKind: 'custom',
+    getFilterValues: (d) => [`${d.used_ports}/${d.total_ports}`],
+    compare: (a, b) => (a.used_ports - b.used_ports) || (a.total_ports - b.total_ports),
+    compareOptionValues: (a, b) => {
+      const [au = 0, at = 0] = a.split('/').map(Number)
+      const [bu = 0, bt = 0] = b.split('/').map(Number)
+      return (au - bu) || (at - bt)
+    }
+  },
+  on_canvas: {
+    key: 'on_canvas',
+    label: '画布',
+    sortKind: 'custom',
+    getFilterValues: (d) => [deviceCanvasStateValue(d)],
+    formatValue: (v) => deviceCanvasLabelMap[v] || v,
+    compare: (a, b) => (deviceCanvasOrder[deviceCanvasStateValue(a)] ?? 99) - (deviceCanvasOrder[deviceCanvasStateValue(b)] ?? 99),
+    compareOptionValues: (a, b) => (deviceCanvasOrder[a] ?? 99) - (deviceCanvasOrder[b] ?? 99)
+  }
+}
+
+const baseFilteredDevices = computed(() => {
   const query = appliedQuery.value
   return store.devices.filter((d) => {
     if (kpiFilter.value === 'new' && d.status !== 'new') return false
@@ -711,6 +853,19 @@ const filteredDevices = computed(() => {
     return matchesKeywordText('devices', d, query.keyword, query.keywordField)
   })
 })
+
+const deviceHeaderFilter = useTableHeaderFilter<ProjectDevice>(baseFilteredDevices, deviceColumnSpecs, {
+  onFilterChange: () => {
+    page.value = 1
+    const visible = new Set(deviceHeaderFilter.filteredRows.value.map((d) => d.id))
+    selectedRowKeys.value = selectedRowKeys.value.filter((id) => visible.has(id))
+  },
+  onSortChange: () => {
+    page.value = 1
+  }
+})
+
+const filteredDevices = deviceHeaderFilter.sortedRows
 
 watch(filteredDevices, () => {
   const maxPage = Math.max(1, Math.ceil(filteredDevices.value.length / pageSize.value))
@@ -1088,7 +1243,11 @@ const selectionColumn: DataTableColumns<ProjectDevice>[number] & { disabled: () 
 const columnDefinitions = computed(() => tableColumnDefinitions(baseColumns))
 const columns = computed<DataTableColumns<ProjectDevice>>(() => [
   selectionColumn,
-  ...applyTableColumnSettings(baseColumns, columnSetting.value)
+  ...deviceHeaderFilter.enhanceColumns(
+    applyTableColumnSettings(baseColumns, columnSetting.value),
+    columnSetting.value,
+    keywordBlocked.value
+  )
 ])
 
 // --- I/O Menu (Template / Import / Filtered Export) ---
@@ -1123,7 +1282,11 @@ async function handleIOCommand(key: string) {
         status: filters.status || undefined,
         kpi_preset: kpiFilter.value !== 'all' ? kpiFilter.value : undefined,
         tags: filters.tags.length ? [...filters.tags] : undefined,
-        tag_mode: filters.tags.length ? filters.tagMode : undefined
+        tag_mode: filters.tags.length ? filters.tagMode : undefined,
+        ...(deviceHeaderFilter.serializedColumnFilters.value ? { col_filters: deviceHeaderFilter.serializedColumnFilters.value } : {}),
+        ...(deviceHeaderFilter.sortState.value
+          ? { sort_by: deviceHeaderFilter.sortState.value.key, sort_order: deviceHeaderFilter.sortState.value.order }
+          : {})
       })
       message.success('已按当前筛选条件导出设备台账 .xlsx')
     } catch (e: any) {
@@ -1350,6 +1513,7 @@ async function submitBatchAttr() {
 watch([() => store.currentProject?.id, () => store.projectEpoch], () => {
   filters.tags = []
   filters.tagMode = 'any'
+  deviceHeaderFilter.resetAll()
   tagManagerVisible.value = false
   selectedRowKeys.value = []
   batchAttrVisible.value = false
@@ -1702,8 +1866,8 @@ onBeforeUnmount(() => {
 }
 .keyword-filter-group { display: flex; align-items: center; gap: 6px; flex: 1 1 420px; max-width: 520px; min-width: 0; }
 .keyword-input { flex: 1; min-width: 0; }
-.keyword-status { padding: 4px 12px; color: #b45309; font-size: 12px; display: flex; gap: 8px; align-items: center; }
-.keyword-status.error { color: #d03050; }
+.keyword-status { padding: 4px 12px; color: #b45309; background: #fffbeb; font-size: 12px; display: flex; gap: 8px; align-items: center; }
+.keyword-status.error { color: #b91c1c; background: #fef2f2; }
 .batch-tags-field {
   display: flex;
   align-items: center;
@@ -1749,7 +1913,7 @@ onBeforeUnmount(() => {
 .ledger-table-wrap :deep(.n-data-table-td) {
   height: 36px;
   padding: 4px 8px;
-  font-size: 12.5px;
+  font-size: 12px;
 }
 .ledger-table-wrap :deep(.row-ops-cell) {
   display: flex;
@@ -1790,6 +1954,7 @@ onBeforeUnmount(() => {
   display: flex;
   flex-wrap: wrap;
   gap: 6px;
+  padding: 2px;
 }
 .color-dots-row.disabled {
   opacity: 0.45;
