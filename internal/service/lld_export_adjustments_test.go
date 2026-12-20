@@ -165,6 +165,27 @@ func TestLLDExportAdjustments_AllExportersAndSubTablesAndRack(t *testing.T) {
 	if emptySt != nil && (emptySt.Fill.Pattern != 0 || len(emptySt.Fill.Color) > 0) {
 		t.Fatalf("Sheet 6 empty U42 style unexpectedly has fill: %+v", emptySt.Fill)
 	}
+	emptyEndSID, _ := wb.GetCellStyle(s6, emptyEnd)
+	emptyEndSt, _ := wb.GetStyle(emptyEndSID)
+	if emptyEndSt != nil && (emptyEndSt.Fill.Pattern != 0 || len(emptyEndSt.Fill.Color) > 0) {
+		t.Fatalf("Sheet 6 empty U42 right edge unexpectedly has fill: %+v", emptyEndSt.Fill)
+	}
+	if emptyEndSt == nil || len(emptyEndSt.Border) != 1 || emptyEndSt.Border[0].Type != "right" || emptyEndSt.Border[0].Style != 2 || !isOuterBorderColor(emptyEndSt.Border[0].Color) {
+		t.Fatalf("Sheet 6 empty U42 right edge must have only outer right border: %+v", emptyEndSt)
+	}
+	assertTableOuterBorder(t, wb, s6, 1, headerRow, 3, topURow+42)
+
+	// Verify outer borders on Sheet 1, Sheet 2 and Sheet 3
+	assertTableOuterBorder(t, wb, "1.项目总览与拓扑图", 2, 2, 7, 2)
+	assertTableOuterBorder(t, wb, "1.项目总览与拓扑图", 2, 4, 7, 5)
+	assertTableOuterBorder(t, wb, "1.项目总览与拓扑图", 2, 7, 7, 10)
+	assertTableOuterBorder(t, wb, "1.项目总览与拓扑图", 2, 12, 7, 15)
+	assertTableOuterBorder(t, wb, "2.设备清单与位置规划表", 1, 1, 19, 5)
+	assertTableOuterBorder(t, wb, "3.物理端口连线表", 1, 1, 27, 4)
+	assertTableOuterBorder(t, wb, "4.光模块数量统计表", 1, 1, 7, 5)
+	assertTableOuterBorder(t, wb, "5.线缆与跨机房布线统计表", 1, 1, 6, 6)
+	assertTableOuterBorder(t, wb, "7.设备与板卡采购汇总表", 1, 1, 12, 5)
+	assertTableOuterBorder(t, wb, "10.跳线标签打印表", 1, 1, 11, 8)
 
 	// Full-width 2U device at U10-U11: label must be ONLY hostname and keep borders
 	devA1Top := topURow + (42 - 11)
@@ -441,4 +462,40 @@ func itoa(v int) string {
 		v /= 10
 	}
 	return string(buf[i:])
+}
+
+func isOuterBorderColor(color string) bool {
+	c := strings.ToUpper(strings.TrimPrefix(strings.TrimSpace(color), "#"))
+	return c == "334155" || c == "FF334155"
+}
+
+func assertCellHasOuterSide(t *testing.T, wb *excelize.File, sheet string, col, row int, side string) {
+	t.Helper()
+	cell, _ := excelize.CoordinatesToCellName(col, row)
+	sid, err := wb.GetCellStyle(sheet, cell)
+	if err != nil {
+		t.Fatalf("%s %s: GetCellStyle failed: %v", sheet, cell, err)
+	}
+	st, err := wb.GetStyle(sid)
+	if err != nil || st == nil {
+		t.Fatalf("%s %s: GetStyle(%d) failed: %v", sheet, cell, sid, err)
+	}
+	for _, b := range st.Border {
+		if b.Type == side && b.Style == 2 && isOuterBorderColor(b.Color) {
+			return
+		}
+	}
+	t.Fatalf("%s %s: missing outer %s border (style=2, color=#334155), got %+v", sheet, cell, side, st.Border)
+}
+
+func assertTableOuterBorder(t *testing.T, wb *excelize.File, sheet string, startCol, startRow, endCol, endRow int) {
+	t.Helper()
+	for c := startCol; c <= endCol; c++ {
+		assertCellHasOuterSide(t, wb, sheet, c, startRow, "top")
+		assertCellHasOuterSide(t, wb, sheet, c, endRow, "bottom")
+	}
+	for r := startRow; r <= endRow; r++ {
+		assertCellHasOuterSide(t, wb, sheet, startCol, r, "left")
+		assertCellHasOuterSide(t, wb, sheet, endCol, r, "right")
+	}
 }
