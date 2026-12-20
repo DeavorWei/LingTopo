@@ -252,7 +252,7 @@
         @request-connect-devices="(p) => $emit('connect-devices', p)"
         @edit-link="(l) => $emit('edit-link', l)"
         @edit-device="(d) => store.openInspector(d.id, 'info')"
-        @open-port-panel="(d) => store.openInspector(d.id, 'ports')"
+        @open-port-panel="(d) => store.openPortPanel(d.id)"
         @config-chassis="(d) => store.openInspector(d.id, 'chassis')"
         @change-template="(d) => $emit('change-template', d)"
       />
@@ -261,7 +261,7 @@
 </template>
 
 <script setup lang="ts">
-import { ref, computed, watch, onMounted, onBeforeUnmount, nextTick, useId } from 'vue'
+import { ref, computed, watch, onBeforeUnmount, nextTick, useId } from 'vue'
 import { NInput, NButton, NTag, useMessage } from 'naive-ui'
 import { Search, Plus, Library, ListTodo, PanelLeftClose, PanelLeftOpen } from 'lucide-vue-next'
 import { useWorkspaceStore } from '@/stores/workspace'
@@ -301,7 +301,6 @@ function readPaletteCollapsed(): boolean {
 }
 const paletteContentId = useId()
 const paletteManuallyCollapsed = ref(readPaletteCollapsed())
-const paletteAutoExpanded = ref(false)
 const paletteExpandButtonRef = ref<HTMLButtonElement | null>(null)
 const paletteCollapseButtonRef = ref<HTMLButtonElement | null>(null)
 const leftTab = ref<'templates' | 'pending'>('templates')
@@ -335,32 +334,10 @@ const PALETTE_PAGE_SIZE = 40
 const paletteVisibleCount = ref(PALETTE_PAGE_SIZE)
 const tplListRef = ref<HTMLElement | null>(null)
 
-const viewportWidth = ref(typeof window !== 'undefined' ? window.innerWidth : 1920)
-function onResize() {
-  viewportWidth.value = window.innerWidth
-}
-onMounted(() => window.addEventListener('resize', onResize))
-onBeforeUnmount(() => window.removeEventListener('resize', onResize))
-
-const isPaletteAutoCollapsed = computed(
-  () =>
-    props.active &&
-    viewportWidth.value < 1440 &&
-    store.inspectorVisible &&
-    store.inspectorTab === 'ports'
-)
-const isPaletteCollapsed = computed(
-  () => paletteManuallyCollapsed.value || (isPaletteAutoCollapsed.value && !paletteAutoExpanded.value)
-)
-// Keep an explicit expansion for this ports session, even across resize or workspace switches.
-// Automatic collapse never overwrites the user's saved choice.
-watch(() => store.inspectorVisible && store.inspectorTab === 'ports', () => {
-  paletteAutoExpanded.value = false
-}, { flush: 'sync' })
+const isPaletteCollapsed = computed(() => paletteManuallyCollapsed.value)
 
 function setPaletteCollapsed(collapsed: boolean) {
   paletteManuallyCollapsed.value = collapsed
-  paletteAutoExpanded.value = !collapsed && store.inspectorVisible && store.inspectorTab === 'ports'
   try {
     localStorage.setItem(PALETTE_COLLAPSED_KEY, String(collapsed))
   } catch {

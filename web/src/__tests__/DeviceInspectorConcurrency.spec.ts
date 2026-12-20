@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { flushPromises, shallowMount } from '@vue/test-utils'
 import { createPinia, setActivePinia } from 'pinia'
 import DeviceInspectorPanel from '@/components/common/DeviceInspectorPanel.vue'
+import DevicePortPanelModal from '@/components/common/DevicePortPanelModal.vue'
 import { useWorkspaceStore } from '@/stores/workspace'
 import type { DeviceInterface, ProjectDevice, ProjectRegistry } from '@/types/models'
 
@@ -68,17 +69,26 @@ describe('inspector asynchronous request ownership', () => {
   })
   afterEach(() => { mounted.splice(0).forEach((wrapper) => wrapper.unmount()) })
 
-  function inspector(tab: 'info' | 'ports' | 'chassis' = 'ports') {
+  function inspector(tab: 'info' | 'chassis' = 'info') {
     const store = useWorkspaceStore()
     store.inspectorTab = tab
     const wrapper = shallowMount(DeviceInspectorPanel, { props: { mode: 'docked' } })
     mounted.push(wrapper)
     return { wrapper, state: (wrapper.vm as any).$.setupState, store }
   }
+  function portPanelModal() {
+    const store = useWorkspaceStore()
+    store.openPortPanel('dev-a')
+    const wrapper = shallowMount(DevicePortPanelModal)
+    mounted.push(wrapper)
+    return { wrapper, state: (wrapper.vm as any).$.setupState, store }
+  }
   function changeOwner(kind: OwnerChange, wrapper: ReturnType<typeof shallowMount>) {
     const store = useWorkspaceStore()
-    if (kind === 'device') store.inspectorDeviceId = 'dev-b'
-    else if (kind === 'project') {
+    if (kind === 'device') {
+      store.inspectorDeviceId = 'dev-b'
+      store.portPanelDeviceId = 'dev-b'
+    } else if (kind === 'project') {
       store.loadingProject = true
       store.currentProject = project('project-b')
       store.devices = [device('dev-a', 'project-b-card'), device('dev-b')]
@@ -90,7 +100,7 @@ describe('inspector asynchronous request ownership', () => {
   }
 
   it.each(['success', 'failure'] as const)('keeps a newer same-device load pending after an old %s', async (outcome) => {
-    const { state } = inspector()
+    const { state } = portPanelModal()
     await flushPromises()
     const old = deferred<DeviceInterface[]>()
     const latest = deferred<DeviceInterface[]>()
@@ -115,7 +125,7 @@ describe('inspector asynchronous request ownership', () => {
       'ignores a late port-load %s after ' + kind + ' changes', async (outcome) => {
         const old = deferred<DeviceInterface[]>()
         mocks.listDeviceInterfaces.mockReturnValueOnce(old.promise)
-        const { state, store, wrapper } = inspector()
+        const { state, store, wrapper } = portPanelModal()
         changeOwner(kind, wrapper)
         expect(state.ports).toEqual([])
         expect(state.activePort).toBeNull()
@@ -180,7 +190,7 @@ describe('inspector asynchronous request ownership', () => {
 
     it.each(['success', 'conflict'] as const)(
       'ignores a late rate-switch %s after ' + kind + ' changes', async (outcome) => {
-        const { state, store, wrapper } = inspector()
+        const { state, store, wrapper } = portPanelModal()
         await flushPromises()
         const request = deferred<{ warnings: string[] }>()
         mocks.switchInterfaceRate.mockReturnValueOnce(request.promise)
@@ -201,7 +211,7 @@ describe('inspector asynchronous request ownership', () => {
     )
 
     it('revokes a pending rate confirmation after ' + kind + ' changes', async () => {
-      const { state, wrapper } = inspector()
+      const { state, wrapper } = portPanelModal()
       await flushPromises()
       mocks.switchInterfaceRate.mockRejectedValueOnce({ status: 409, data: { requires_confirm: true }, message: 'needs confirmation' })
       await state.switchPortRate(state.activePort, '25G')
@@ -215,10 +225,10 @@ describe('inspector asynchronous request ownership', () => {
   }
 
   it('clears old port actions synchronously on a device change', async () => {
-    const { state, store } = inspector()
+    const { state, store } = portPanelModal()
     await flushPromises()
     const oldPort = state.activePort
-    store.inspectorDeviceId = 'dev-b'
+    store.portPanelDeviceId = 'dev-b'
     expect(state.ports).toEqual([])
     expect(state.activePort).toBeNull()
     await state.switchPortRate(oldPort, '25G')
@@ -260,7 +270,7 @@ describe('inspector asynchronous request ownership', () => {
   })
 
   it('confirms a current-device rate switch using its captured interface and project', async () => {
-    const { state, store } = inspector()
+    const { state, store } = portPanelModal()
     await flushPromises()
     mocks.switchInterfaceRate.mockRejectedValueOnce({ status: 409, data: { requires_confirm: true }, message: 'needs confirmation' })
       .mockResolvedValueOnce({ warnings: ['review link'] })
@@ -496,14 +506,14 @@ describe('inspector asynchronous request ownership', () => {
   })
 
   it('suppresses rate-switch feedback after moving devices during refresh', async () => {
-    const { state, store } = inspector()
+    const { state, store } = portPanelModal()
     await flushPromises()
     const refresh = deferred<void>()
     vi.mocked(store.reloadProjectAll).mockReturnValueOnce(refresh.promise)
     const saving = state.switchPortRate(state.activePort, '25G')
     await flushPromises()
     expect(store.reloadProjectAll).toHaveBeenCalledExactlyOnceWith('project-a')
-    store.inspectorDeviceId = 'dev-b'
+    store.portPanelDeviceId = 'dev-b'
     await flushPromises()
     refresh.resolve()
     await saving

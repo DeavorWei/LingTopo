@@ -123,6 +123,18 @@
               </n-button>
             </div>
           </div>
+
+          <div class="drawing-card drawing-card--full">
+            <div class="dc-title">设备端口面板图（批量自定义命名）</div>
+            <div class="dc-desc">
+              支持拖拽可视化自定义命名（同时作用于文件名与图片标题）、盒式业务口一排横置、管理/Console口可选隐藏/右置/单独导出，并打包导出高清 PNG 或矢量 SVG 压缩包 (.zip)。
+            </div>
+            <div class="dc-btns">
+              <n-button size="small" type="primary" @click="$emit('open-port-panel-export')">
+                配置并批量导出端口面板图 (.zip)
+              </n-button>
+            </div>
+          </div>
         </div>
       </n-tab-pane>
 
@@ -178,6 +190,7 @@ const props = defineProps<{
 defineEmits<{
   (e: 'update:modelValue', v: boolean): void
   (e: 'goto-titleblock'): void
+  (e: 'open-port-panel-export'): void
 }>()
 
 const store = useWorkspaceStore()
@@ -461,6 +474,9 @@ const historyColumns: DataTableColumns<ExportHistoryItem> = [
       ])
   }
 ]
+defineExpose({
+  loadHistory
+})
 </script>
 
 <style scoped>
@@ -529,6 +545,10 @@ const historyColumns: DataTableColumns<ExportHistoryItem> = [
   border-radius: 8px;
   padding: 14px;
   background: #f8fafc;
+}
+
+.drawing-card--full {
+  grid-column: 1 / -1;
 }
 
 .dc-title {

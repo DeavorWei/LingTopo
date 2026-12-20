@@ -23,7 +23,7 @@ import type {
 } from '@/types/models'
 
 export type WorkspaceViewKey = 'topology' | 'devices' | 'links' | 'racks' | 'bom' | 'settings'
-export type InspectorTabKey = 'info' | 'chassis' | 'ports'
+export type InspectorTabKey = 'info' | 'chassis'
 
 export interface WorkspaceNavigationDriver {
   openProject: (projectId: string) => Promise<boolean>
@@ -136,6 +136,9 @@ export const useWorkspaceStore = defineStore('workspace', () => {
   const inspectorVisible = ref<boolean>(false)
   const inspectorDeviceId = ref<string | null>(null)
   const inspectorTab = ref<InspectorTabKey>('info')
+  const inspectorPinned = ref<boolean>(false)
+  const portPanelVisible = ref<boolean>(false)
+  const portPanelDeviceId = ref<string | null>(null)
   const healthPanelOpen = ref<boolean>(false)
   const healthCursorIssues = ref<HealthCheckIssue[]>([])
   const healthCursorIndex = ref<number>(0)
@@ -143,6 +146,9 @@ export const useWorkspaceStore = defineStore('workspace', () => {
   let inspectorLeaveGuard: (() => Promise<boolean>) | null = null
   let navigationDriver: WorkspaceNavigationDriver | null = null
   let viewSequence = 0
+  let pointerGestureActive = false
+  let inspectorTriggerActive = false
+  let inspectorTriggerTimer: ReturnType<typeof setTimeout> | null = null
 
   function registerNavigationDriver(driver: WorkspaceNavigationDriver | null) {
     navigationDriver = driver
@@ -164,9 +170,77 @@ export const useWorkspaceStore = defineStore('workspace', () => {
   const inspectorDevice = computed(() =>
     devices.value.find((d) => d.id === inspectorDeviceId.value) || null
   )
+  const portPanelDevice = computed(() =>
+    devices.value.find((d) => d.id === portPanelDeviceId.value) || null
+  )
   const currentHealthCursorIssue = computed<HealthCheckIssue | null>(() =>
     healthCursorActive.value ? healthCursorIssues.value[healthCursorIndex.value] || null : null
   )
+
+  function beginInspectorPointerGesture() {
+    pointerGestureActive = true
+    inspectorTriggerActive = false
+    if (inspectorTriggerTimer) {
+      clearTimeout(inspectorTriggerTimer)
+      inspectorTriggerTimer = null
+    }
+  }
+
+  function endInspectorPointerGesture() {
+    pointerGestureActive = false
+  }
+
+  function markInspectorTriggered() {
+    inspectorTriggerActive = true
+    if (inspectorTriggerTimer) {
+      clearTimeout(inspectorTriggerTimer)
+      inspectorTriggerTimer = null
+    }
+    if (pointerGestureActive) {
+      inspectorTriggerTimer = setTimeout(() => {
+        inspectorTriggerActive = false
+        pointerGestureActive = false
+        inspectorTriggerTimer = null
+      }, 250)
+    } else {
+      queueMicrotask(() => {
+        if (!pointerGestureActive) {
+          inspectorTriggerActive = false
+        }
+      })
+    }
+  }
+
+  function consumeInspectorTriggered(): boolean {
+    const triggered = inspectorTriggerActive
+    inspectorTriggerActive = false
+    pointerGestureActive = false
+    if (inspectorTriggerTimer) {
+      clearTimeout(inspectorTriggerTimer)
+      inspectorTriggerTimer = null
+    }
+    return triggered
+  }
+
+  function setInspectorPinned(pinned: boolean) {
+    inspectorPinned.value = pinned
+  }
+
+  function toggleInspectorPinned() {
+    inspectorPinned.value = !inspectorPinned.value
+  }
+
+  function openPortPanel(deviceId: string) {
+    if (!deviceId) return
+    markInspectorTriggered()
+    portPanelDeviceId.value = deviceId
+    portPanelVisible.value = true
+  }
+
+  function closePortPanel() {
+    portPanelVisible.value = false
+    portPanelDeviceId.value = null
+  }
 
   function registerInspectorLeaveGuard(fn: (() => Promise<boolean>) | null) {
     inspectorLeaveGuard = fn
@@ -226,6 +300,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     tab: InspectorTabKey = 'info',
     opts?: { fromHealthCursor?: boolean }
   ): Promise<boolean> {
+    markInspectorTriggered()
     if (
       inspectorVisible.value &&
       inspectorDeviceId.value &&
@@ -243,9 +318,11 @@ export const useWorkspaceStore = defineStore('workspace', () => {
       healthCursorIssues.value = []
       healthCursorIndex.value = 0
     }
+    const targetDevice = devices.value.find((d) => d.id === deviceId)
+    const normalizedTab: InspectorTabKey = tab === 'chassis' && targetDevice && targetDevice.form_factor !== 'chassis' ? 'info' : tab
     inspectorDeviceId.value = deviceId
     selectedDeviceId.value = deviceId
-    inspectorTab.value = tab
+    inspectorTab.value = normalizedTab
     inspectorVisible.value = true
     return true
   }
@@ -512,6 +589,10 @@ export const useWorkspaceStore = defineStore('workspace', () => {
       inspectorVisible.value = false
       inspectorDeviceId.value = null
     }
+    if (portPanelDeviceId.value && !devices.value.some((d) => d.id === portPanelDeviceId.value)) {
+      portPanelVisible.value = false
+      portPanelDeviceId.value = null
+    }
   }
 
   async function initGlobalData() {
@@ -609,6 +690,8 @@ export const useWorkspaceStore = defineStore('workspace', () => {
       inspectorVisible.value = false
       inspectorDeviceId.value = null
       inspectorTab.value = 'info'
+      portPanelVisible.value = false
+      portPanelDeviceId.value = null
       applyProjectSnapshot(snap, proj, (resource) => previousId !== projectId || resourceSequences.get(resource) === versions.get(resource))
       disconnectWebSocket()
       connectWebSocket()
@@ -646,6 +729,8 @@ export const useWorkspaceStore = defineStore('workspace', () => {
       inspectorVisible.value = false
       inspectorDeviceId.value = null
       inspectorTab.value = 'info'
+      portPanelVisible.value = false
+      portPanelDeviceId.value = null
       devices.value = []
       links.value = []
       racks.value = []
@@ -915,7 +1000,11 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     inspectorVisible,
     inspectorDeviceId,
     inspectorTab,
+    inspectorPinned,
     inspectorDevice,
+    portPanelVisible,
+    portPanelDeviceId,
+    portPanelDevice,
     healthPanelOpen,
     healthCursorIssues,
     healthCursorIndex,
@@ -951,6 +1040,14 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     returnToHealthList,
     openInspector,
     closeInspector,
+    setInspectorPinned,
+    toggleInspectorPinned,
+    beginInspectorPointerGesture,
+    endInspectorPointerGesture,
+    markInspectorTriggered,
+    consumeInspectorTriggered,
+    openPortPanel,
+    closePortPanel,
     navigateToView,
     registerNavigationDriver,
     applyNavigationTarget,

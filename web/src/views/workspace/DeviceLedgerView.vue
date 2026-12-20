@@ -30,6 +30,9 @@
             <ChevronDown :size="13" style="margin-left: 4px" />
           </n-button>
         </n-dropdown>
+        <n-button size="small" secondary @click="$emit('export-port-panels', selectedRowKeys.length > 0 ? [...selectedRowKeys] : [])">
+          导出端口图
+        </n-button>
         <n-button size="small" secondary @click="openMgmtIPModal(false)">
           分配 IP
         </n-button>
@@ -162,6 +165,9 @@
         </n-tooltip>
         <n-button size="tiny" secondary @click="openBatchCloneModal">
           批量克隆
+        </n-button>
+        <n-button size="tiny" secondary type="info" @click="$emit('export-port-panels', [...selectedRowKeys])">
+          导出端口图
         </n-button>
         <n-button size="tiny" secondary type="error" :loading="batchDeleting" @click="confirmBatchDelete">
           批量删除
@@ -534,6 +540,7 @@ const emit = defineEmits<{
   (e: 'change-template', dev: ProjectDevice): void
   (e: 'locate-canvas', dev: ProjectDevice): void
   (e: 'locate-rack', dev: ProjectDevice): void
+  (e: 'export-port-panels', deviceIds: string[]): void
 }>()
 
 const store = useWorkspaceStore()
@@ -1209,7 +1216,7 @@ const baseColumns: DataTableColumns<ProjectDevice> = [
           : h(NButton, { text: true, size: 'tiny', type: 'primary', onClick: () => void store.openInspector(row.id, 'info') }, { default: () => '编辑' }),
         needsCards
           ? h(NButton, { text: true, size: 'tiny', type: 'primary', onClick: () => void store.openInspector(row.id, 'info') }, { default: () => '编辑' })
-          : h(NButton, { text: true, size: 'tiny', type: 'info', onClick: () => void store.openInspector(row.id, 'ports') }, { default: () => '端口' }),
+          : h(NButton, { text: true, size: 'tiny', type: 'info', onClick: () => store.openPortPanel(row.id) }, { default: () => '端口' }),
         h(
           NDropdown,
           { trigger: 'click', options: rowMoreOptions(row), onSelect: (k: string) => handleRowMoreSelect(row, k) },
@@ -1259,7 +1266,8 @@ const ioMenuOptions = computed(() => [
   { label: '下载设备 Excel 标准导入模板', key: 'template' },
   { label: '上传 Excel 增量合并导入', key: 'import' },
   { type: 'divider' as const, key: 'd1', label: '' },
-  { label: '导出当前筛选结果 (.xlsx)', key: 'export_xlsx', disabled: keywordBlocked.value }
+  { label: '导出当前筛选结果 (.xlsx)', key: 'export_xlsx', disabled: keywordBlocked.value },
+  { label: '导出设备端口面板图 (.zip)', key: 'export_port_panels' }
 ])
 
 async function handleIOCommand(key: string) {
@@ -1268,6 +1276,8 @@ async function handleIOCommand(key: string) {
     await api.downloadExcelTemplate(store.currentProject.id)
   } else if (key === 'import') {
     emit('import-excel')
+  } else if (key === 'export_port_panels') {
+    emit('export-port-panels', selectedRowKeys.value.length > 0 ? [...selectedRowKeys.value] : [])
   } else if (key === 'export_xlsx') {
     if (keywordBlocked.value) return
     exporting.value = true

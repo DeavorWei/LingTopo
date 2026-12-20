@@ -286,75 +286,21 @@ describe('TopologyStudioView collapsible palette', () => {
     expect(write).toHaveBeenLastCalledWith(STORAGE_KEY, 'false')
   })
 
-  it('keeps manual preference through automatic port sessions and lets an explicit expansion set a new preference', async () => {
+  it('keeps manual palette preference regardless of inspector visibility or port panel modal state', async () => {
     const write = vi.spyOn(Storage.prototype, 'setItem')
-    localStorage.setItem(STORAGE_KEY, 'true')
+    localStorage.setItem(STORAGE_KEY, 'false')
     write.mockClear()
     await resize(1439)
     const { wrapper, store } = open()
-    expectCollapsed(wrapper, true)
-    store.inspectorTab = 'ports'
-    store.inspectorVisible = true
-    await nextTick()
-    expectCollapsed(wrapper, true)
-    store.inspectorVisible = false
-    await nextTick()
-    expectCollapsed(wrapper, true)
-    expect(localStorage.getItem(STORAGE_KEY)).toBe('true')
-    expect(write).not.toHaveBeenCalled()
-
-    await wrapper.get('button.palette-expand-btn').trigger('click')
-    expect(localStorage.getItem(STORAGE_KEY)).toBe('false')
-    write.mockClear()
-    store.inspectorVisible = true
-    await nextTick()
-    expectCollapsed(wrapper, true)
-    expect(write).not.toHaveBeenCalled()
-    expect(wrapper.get('button.palette-expand-btn').isVisible()).toBe(true)
-    await wrapper.get('button.palette-expand-btn').trigger('click')
     expectCollapsed(wrapper, false)
-    expect(write).toHaveBeenCalledWith(STORAGE_KEY, 'false')
+    store.inspectorVisible = true
+    store.openPortPanel('dev-1')
+    await nextTick()
+    expectCollapsed(wrapper, false)
+    store.closePortPanel()
     store.inspectorVisible = false
     await nextTick()
     expectCollapsed(wrapper, false)
-    store.inspectorVisible = true
-    await nextTick()
-    expectCollapsed(wrapper, true)
-    expect(localStorage.getItem(STORAGE_KEY)).toBe('false')
-  })
-
-  it('gates automatic collapse at 1440px, active and ports, retaining expansion until the port session ends', async () => {
-    await resize(1439)
-    const { wrapper, store } = open(false)
-    store.inspectorVisible = true
-    store.inspectorTab = 'ports'
-    await nextTick()
-    expectCollapsed(wrapper, false)
-    await wrapper.setProps({ active: true })
-    expectCollapsed(wrapper, true)
-    await resize(1440)
-    expectCollapsed(wrapper, false)
-    await resize(1439)
-    expectCollapsed(wrapper, true)
-    store.inspectorTab = 'info'
-    await nextTick()
-    expectCollapsed(wrapper, false)
-    store.inspectorTab = 'ports'
-    await nextTick()
-    expectCollapsed(wrapper, true)
-
-    await wrapper.get('button.palette-rail-tab[data-tab="pending"]').trigger('click')
-    expectCollapsed(wrapper, false)
-    await resize(1600)
-    await resize(1439)
-    expectCollapsed(wrapper, false)
-    await wrapper.setProps({ active: false })
-    await wrapper.setProps({ active: true })
-    expectCollapsed(wrapper, false)
-    store.inspectorTab = 'info'
-    await nextTick()
-    store.inspectorTab = 'ports'
-    await nextTick()
-    expectCollapsed(wrapper, true)
+    expect(write).not.toHaveBeenCalled()
   })
 })

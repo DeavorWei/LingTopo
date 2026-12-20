@@ -1831,6 +1831,39 @@ func NewRouter(deps *ServerDeps) *gin.Engine {
 				c.Data(http.StatusOK, "application/zip", b)
 			})
 
+			// Port Panel Batch Data & ZIP Export
+			proj.GET("/port-panels", func(c *gin.Context) {
+				grouped, err := deps.DeviceSvc.ListAllDeviceInterfaces(c.Param("pid"))
+				if err != nil {
+					errResp(c, http.StatusBadRequest, err)
+					return
+				}
+				okResp(c, grouped)
+			})
+
+			proj.POST("/export/port-panels/zip", func(c *gin.Context) {
+				if deps.ExportCenterSvc == nil {
+					errResp(c, http.StatusInternalServerError, fmt.Errorf("导出中心服务未初始化"))
+					return
+				}
+				var req service.PortPanelsZipRequest
+				if err := c.ShouldBindJSON(&req); err != nil {
+					errResp(c, http.StatusBadRequest, err)
+					return
+				}
+				b, dlName, err := deps.ExportCenterSvc.BuildPortPanelsZip(c.Param("pid"), req)
+				if err != nil {
+					var warning *service.ExportMaintenanceWarning
+					if !errors.As(err, &warning) || len(b) == 0 || dlName == "" {
+						errResp(c, http.StatusBadRequest, err)
+						return
+					}
+					appendResponseWarning(c, warning.Error())
+				}
+				c.Header("Content-Disposition", fmt.Sprintf(`attachment; filename*=UTF-8''%s`, urlEncodeFilename(dlName)))
+				c.Data(http.StatusOK, "application/zip", b)
+			})
+
 			proj.GET("/exports/history", func(c *gin.Context) {
 				if deps.ExportCenterSvc == nil {
 					okResp(c, []model.ExportHistoryItem{})

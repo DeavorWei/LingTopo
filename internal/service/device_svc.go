@@ -1390,6 +1390,63 @@ func (s *DeviceService) ListDeviceInterfaces(projectID, deviceID string) ([]mode
 	return list, rows.Err()
 }
 
+// ListAllDeviceInterfaces returns all expanded physical ports in a project grouped by device_id in a single query.
+func (s *DeviceService) ListAllDeviceInterfaces(projectID string) (map[string][]model.DeviceInterface, error) {
+	pdb, err := s.projMgr.GetProjectDB(projectID)
+	if err != nil {
+		return nil, err
+	}
+
+	rows, err := pdb.Query(`
+		SELECT i.id, i.device_id, i.slot_no, i.interface_spec_code, i.port_name, i.port_index,
+		       i.connector, i.port_rate, i.supported_rates_json, i.port_role, i.occupied_link_id,
+		       CASE
+		           WHEN l.id IS NULL THEN ''
+		           WHEN l.src_interface_id = i.id THEN dst_d.hostname || ' (' || dst_i.port_name || ')'
+		           ELSE src_d.hostname || ' (' || src_i.port_name || ')'
+		       END AS peer_summary
+		FROM device_interfaces i
+		LEFT JOIN project_links l ON i.occupied_link_id = l.id
+		LEFT JOIN project_devices src_d ON l.src_device_id = src_d.id
+		LEFT JOIN device_interfaces src_i ON l.src_interface_id = src_i.id
+		LEFT JOIN project_devices dst_d ON l.dst_device_id = dst_d.id
+		LEFT JOIN device_interfaces dst_i ON l.dst_interface_id = dst_i.id
+		ORDER BY i.device_id ASC,
+		         CASE WHEN i.slot_no = '' THEN 0 ELSE CAST(i.slot_no AS INTEGER) END ASC,
+		         i.slot_no ASC, i.port_index ASC, i.port_name ASC
+	`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	grouped := make(map[string][]model.DeviceInterface)
+	for rows.Next() {
+		var it model.DeviceInterface
+		var ratesJSON string
+		var occ sql.NullString
+		if err := rows.Scan(
+			&it.ID, &it.DeviceID, &it.SlotNo, &it.InterfaceSpecCode, &it.PortName, &it.PortIndex,
+			&it.Connector, &it.PortRate, &ratesJSON, &it.PortRole, &occ, &it.PeerSummary,
+		); err != nil {
+			return nil, err
+		}
+		it.SupportedRates, err = model.DecodeSupportedRatesJSON(ratesJSON)
+		if err != nil {
+			return nil, fmt.Errorf("设备 [%s] 接口 [%s] supported_rates_json 损坏: %w", it.DeviceID, it.PortName, err)
+		}
+		if err := model.ValidateStoredPortRates(it.PortRate, it.SupportedRates); err != nil {
+			return nil, fmt.Errorf("设备 [%s] 接口 [%s] 速率能力无效: %w", it.DeviceID, it.PortName, err)
+		}
+		if occ.Valid && occ.String != "" {
+			s := occ.String
+			it.OccupiedLinkID = &s
+		}
+		grouped[it.DeviceID] = append(grouped[it.DeviceID], it)
+	}
+	return grouped, rows.Err()
+}
+
 // ListProjectInterfaces returns server-side filtered & paginated project-wide physical interfaces with peer link context.
 func (s *DeviceService) ListProjectInterfaces(projectID string, flt model.ProjectInterfacesFilter) (*model.ProjectInterfacesPage, error) {
 	return s.ListProjectInterfacesContext(context.Background(), projectID, flt)

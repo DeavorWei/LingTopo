@@ -4,6 +4,7 @@ import (
 	"archive/zip"
 	"bytes"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/json"
 	"encoding/xml"
 	"errors"
@@ -683,5 +684,130 @@ func (s *ExportCenterService) BuildDeliveryPackage(projectID string, opts model.
 		logger.Warn("export_center", "Record delivery package history failed proj=%s: %v", projectID, err)
 	}
 	logger.Info("export_center", "Built delivery package proj=%s file=%s size=%dB", projectID, zipName, zipBuf.Len())
+	return zipBuf.Bytes(), zipName, exportMaintenanceWarning(maintenanceErr)
+}
+
+type PortPanelZipFileEntry struct {
+	Filename      string `json:"filename"`
+	ContentBase64 string `json:"content_base64"`
+}
+
+type PortPanelsZipRequest struct {
+	ZipName string                  `json:"zip_name,omitempty"`
+	Files   []PortPanelZipFileEntry `json:"files"`
+}
+
+func sanitizePortPanelEntryName(raw string, fallbackIndex int) (string, string, error) {
+	cleaned := strings.TrimSpace(strings.ReplaceAll(raw, "\\", "/"))
+	base := filepath.Base(cleaned)
+	if base == "" || base == "." || base == "/" || base == ".." {
+		return "", "", fmt.Errorf("第 %d 个导出文件名为空或非法", fallbackIndex+1)
+	}
+	ext := strings.ToLower(filepath.Ext(base))
+	if ext != ".png" && ext != ".svg" {
+		return "", "", fmt.Errorf("不支持的端口面板图片格式 %q（仅支持 .png / .svg）", ext)
+	}
+	stem := strings.TrimSpace(strings.TrimSuffix(base, filepath.Ext(base)))
+	stem = sanitizeFilename(stem)
+	if stem == "" {
+		stem = fmt.Sprintf("device_%d", fallbackIndex+1)
+	}
+	return stem, ext, nil
+}
+
+// BuildPortPanelsZip packages client-rendered port panel images (PNG/SVG) into a single ZIP
+// and records the exported archive in the project's export history.
+func (s *ExportCenterService) BuildPortPanelsZip(projectID string, req PortPanelsZipRequest) ([]byte, string, error) {
+	if len(req.Files) == 0 {
+		return nil, "", fmt.Errorf("没有可打包导出的端口面板图片")
+	}
+	proj, err := s.projSvc.GetProject(projectID, false)
+	if err != nil {
+		return nil, "", err
+	}
+
+	var zipBuf bytes.Buffer
+	zw := zip.NewWriter(&zipBuf)
+	usedNames := make(map[string]int, len(req.Files))
+
+	for i, item := range req.Files {
+		stem, ext, err := sanitizePortPanelEntryName(item.Filename, i)
+		if err != nil {
+			_ = zw.Close()
+			return nil, "", err
+		}
+		rawB64 := strings.TrimSpace(item.ContentBase64)
+		if idx := strings.Index(rawB64, ","); idx >= 0 && strings.HasPrefix(strings.ToLower(rawB64[:idx]), "data:") {
+			rawB64 = rawB64[idx+1:]
+		}
+		if rawB64 == "" {
+			_ = zw.Close()
+			return nil, "", fmt.Errorf("文件 [%s%s] 内容为空", stem, ext)
+		}
+		payload, err := base64.StdEncoding.DecodeString(rawB64)
+		if err != nil {
+			_ = zw.Close()
+			return nil, "", fmt.Errorf("文件 [%s%s] Base64 解码失败: %w", stem, ext, err)
+		}
+		if len(payload) == 0 {
+			_ = zw.Close()
+			return nil, "", fmt.Errorf("文件 [%s%s] 内容为空", stem, ext)
+		}
+
+		finalName := stem + ext
+		lowerKey := strings.ToLower(finalName)
+		if count, exists := usedNames[lowerKey]; exists {
+			next := count + 1
+			for {
+				candidate := fmt.Sprintf("%s_%d%s", stem, next, ext)
+				if _, taken := usedNames[strings.ToLower(candidate)]; !taken {
+					finalName = candidate
+					usedNames[lowerKey] = next
+					usedNames[strings.ToLower(candidate)] = 1
+					break
+				}
+				next++
+			}
+		} else {
+			usedNames[lowerKey] = 1
+		}
+
+		hdr := &zip.FileHeader{
+			Name:     finalName,
+			Method:   zip.Deflate,
+			Modified: time.Now(),
+		}
+		if ext == ".png" {
+			hdr.Method = zip.Store
+		}
+		w, err := zw.CreateHeader(hdr)
+		if err != nil {
+			_ = zw.Close()
+			return nil, "", fmt.Errorf("写入 ZIP 条目 [%s] 失败: %w", finalName, err)
+		}
+		if _, err := w.Write(payload); err != nil {
+			_ = zw.Close()
+			return nil, "", fmt.Errorf("写入 ZIP 数据 [%s] 失败: %w", finalName, err)
+		}
+	}
+	if err := zw.Close(); err != nil {
+		return nil, "", fmt.Errorf("封装端口面板 ZIP 失败: %w", err)
+	}
+
+	safeProj := sanitizeFilename(proj.Name)
+	if safeProj == "" {
+		safeProj = projectID
+	}
+	zipName := fmt.Sprintf("%s_设备端口面板图_%s.zip", safeProj, time.Now().Format("20060102_1504"))
+	if custom := sanitizeFilename(strings.TrimSuffix(strings.TrimSpace(req.ZipName), ".zip")); custom != "" {
+		zipName = custom + ".zip"
+	}
+
+	var maintenanceErr error
+	if _, err := s.RecordFileExport(projectID, "port_panels_zip", zipName, zipBuf.Bytes()); err != nil {
+		maintenanceErr = err
+		logger.Warn("export_center", "Record port panels zip history failed proj=%s: %v", projectID, err)
+	}
+	logger.Info("export_center", "Built port panels zip proj=%s files=%d file=%s size=%dB", projectID, len(req.Files), zipName, zipBuf.Len())
 	return zipBuf.Bytes(), zipName, exportMaintenanceWarning(maintenanceErr)
 }

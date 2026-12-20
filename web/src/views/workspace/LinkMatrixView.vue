@@ -1571,7 +1571,7 @@ const basePortColumns: DataTableColumns<ProjectInterfaceRow> = [
         'button',
         {
           class: 'host-link mono',
-          onClick: () => void store.openInspector(row.device_id, 'ports')
+          onClick: () => store.openPortPanel(row.device_id)
         },
         row.hostname
       )

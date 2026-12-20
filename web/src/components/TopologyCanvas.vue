@@ -4206,7 +4206,7 @@ function onGlobalKeyDown(ev: KeyboardEvent) {
       setInteractionMode('select')
       return
     }
-    if (store.inspectorVisible) {
+    if (store.inspectorVisible && !store.portPanelVisible && !document.querySelector('.n-modal-mask')) {
       void store.closeInspector()
     }
     return
@@ -4652,12 +4652,18 @@ function initGraph() {
           closePortPicker()
           return
         }
-        void store.closeInspector().then((ok) => {
-          if (!ok) return
+        if (store.inspectorPinned) {
           store.selectedDeviceId = null
           store.selectedDeviceIds = []
           refreshNodeHighlights()
-        })
+        } else {
+          void store.closeInspector().then((ok) => {
+            if (!ok) return
+            store.selectedDeviceId = null
+            store.selectedDeviceIds = []
+            refreshNodeHighlights()
+          })
+        }
       }
       return
     }
@@ -4739,12 +4745,18 @@ function initGraph() {
       refreshNodeHighlights()
       return
     }
-    void store.closeInspector().then((ok) => {
-      if (!ok) return
+    if (store.inspectorPinned) {
       store.selectedDeviceId = null
       store.selectedDeviceIds = []
       refreshNodeHighlights()
-    })
+    } else {
+      void store.closeInspector().then((ok) => {
+        if (!ok) return
+        store.selectedDeviceId = null
+        store.selectedDeviceIds = []
+        refreshNodeHighlights()
+      })
+    }
   })
 
   graph.on('translate', () => {

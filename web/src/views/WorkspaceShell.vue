@@ -144,6 +144,7 @@
           @change-template="openChangeTemplateModal"
           @locate-canvas="locateDeviceOnCanvas"
           @locate-rack="locateDeviceInRack"
+          @export-port-panels="openPortPanelExportModal"
         />
 
         <!-- Independent Full-Viewport Link & 15k Port Matrix View -->
@@ -182,9 +183,6 @@
           @change-template="openChangeTemplateModal"
           @place-canvas="placeExistingDeviceSmart"
           @remove-from-canvas="removeSingleFromCanvas"
-          @connect-from-port="({ deviceId, interfaceId }) => openCreateLinkModal(deviceId, '', interfaceId, '')"
-          @edit-link="openEditLinkModal"
-          @focus-device="focusDeviceAcrossViews"
         >
           <template v-if="store.healthCursorActive && store.currentHealthCursorIssue" #top-banner>
             <div class="health-cursor-banner">
@@ -225,6 +223,13 @@
             </div>
           </template>
         </DeviceInspectorPanel>
+
+        <DevicePortPanelModal
+          @connect-from-port="({ deviceId, interfaceId }) => openCreateLinkModal(deviceId, '', interfaceId, '')"
+          @edit-link="openEditLinkModal"
+          @focus-device="focusDeviceAcrossViews"
+          @open-batch-export="(did: string) => openPortPanelExportModal([did])"
+        />
       </main>
     </div>
 
@@ -415,10 +420,18 @@
     />
     <ExportCenterModal
       v-if="openedModals.exportCenter || exportCenterVisible"
+      ref="exportCenterModalRef"
       v-model="exportCenterVisible"
       :capture-p-n-g="captureCanvasPNG"
       :capture-s-v-g="captureCanvasSVG"
       @goto-titleblock="onExportGotoTitleBlock"
+      @open-port-panel-export="openPortPanelExportModal([])"
+    />
+    <PortPanelExportModal
+      v-if="openedModals.portPanelExport || portPanelExportVisible"
+      v-model="portPanelExportVisible"
+      :initial-selected-ids="portPanelExportInitialIds"
+      @exported="exportCenterModalRef?.loadHistory?.()"
     />
   </div>
 </template>
@@ -470,6 +483,7 @@ const RackStudioView = defineAsyncComponent(() => import('@/views/workspace/Rack
 const BomCenterView = defineAsyncComponent(() => import('@/views/workspace/BomCenterView.vue'))
 const ProjectSettingsView = defineAsyncComponent(() => import('@/views/workspace/ProjectSettingsView.vue'))
 import DeviceInspectorPanel from '@/components/common/DeviceInspectorPanel.vue'
+import DevicePortPanelModal from '@/components/common/DevicePortPanelModal.vue'
 import HealthIssueSidePanel from '@/components/common/HealthIssueSidePanel.vue'
 import GlobalCommandPalette from '@/components/common/GlobalCommandPalette.vue'
 import ProjectSettingsModal from '@/components/ProjectSettingsModal.vue'
@@ -480,6 +494,7 @@ import BatchCreateDevicesModal from '@/components/BatchCreateDevicesModal.vue'
 import ExcelImportPreviewModal from '@/components/ExcelImportPreviewModal.vue'
 import ChangeDeviceTemplateModal from '@/components/ChangeDeviceTemplateModal.vue'
 import ExportCenterModal from '@/components/ExportCenterModal.vue'
+import PortPanelExportModal from '@/components/PortPanelExportModal.vue'
 import { NODE_COLOR_PRESETS } from '@/utils/canvas_theme'
 import DeviceTagInput from '@/components/common/DeviceTagInput.vue'
 import { normalizeDeviceTags, projectTagOptions } from '@/utils/device_tags'
@@ -502,6 +517,7 @@ const notification = useNotification()
 
 const topoStudioRef = ref<InstanceType<typeof TopologyStudioView> | null>(null)
 const inspectorPanelRef = ref<InstanceType<typeof DeviceInspectorPanel> | null>(null)
+const exportCenterModalRef = ref<InstanceType<typeof ExportCenterModal> | null>(null)
 const excelInputRef = ref<HTMLInputElement | null>(null)
 
 const cmdPaletteVisible = ref(false)
@@ -532,8 +548,17 @@ const openedModals = reactive({
   batchCreate: false,
   excelPreview: false,
   changeTemplate: false,
-  exportCenter: false
+  exportCenter: false,
+  portPanelExport: false
 })
+
+const portPanelExportVisible = ref(false)
+const portPanelExportInitialIds = ref<string[]>([])
+function openPortPanelExportModal(deviceIds: string[] = []) {
+  openedModals.portPanelExport = true
+  portPanelExportInitialIds.value = [...deviceIds]
+  portPanelExportVisible.value = true
+}
 
 const changeTemplateVisible = ref(false)
 const changeTemplateDevice = ref<ProjectDevice | null>(null)
@@ -1300,8 +1325,7 @@ async function dispatchHealthFix(issue: HealthCheckIssue, list: HealthCheckIssue
       if (issue.object_type === 'device') {
         const dev = store.devices.find((d) => d.id === issue.object_id)
         if (dev) {
-          store.setHealthCursor(list, index)
-          await store.openInspector(dev.id, 'ports', { fromHealthCursor: true })
+          store.openPortPanel(dev.id)
         }
       } else {
         store.closeHealthPanel()

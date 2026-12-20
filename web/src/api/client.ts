@@ -343,6 +343,8 @@ export const api = {
     }),
   listDeviceInterfaces: (pid: string, deviceId: string) =>
     http.get<any, DeviceInterface[]>(`/projects/${pid}/devices/${deviceId}/interfaces`),
+  listAllDeviceInterfaces: (pid: string) =>
+    http.get<any, Record<string, DeviceInterface[]>>(`/projects/${pid}/port-panels`),
   filterMatches: (pid: string, scope: import('@/types/models').FilterMatchScope, keyword: string, keywordMode: import('@/types/models').KeywordMode = 'text', signal?: AbortSignal, keywordField: import('@/utils/keyword_fields').KeywordField = 'all') =>
     http.get<any, import('@/types/models').FilterMatchesResult>(`/projects/${pid}/filter-matches`, {
       params: { scope, keyword, keyword_mode: keywordMode, ...(keywordField !== 'all' ? { keyword_field: keywordField } : {}) }, signal
@@ -592,6 +594,14 @@ export const api = {
     downloadFile(`/projects/${pid}/export/racks/pdf`, 'LingTopo_机柜立面布置图.pdf', { method: 'POST', data: payload }),
   exportDeliveryPackage: (pid: string, payload: DeliveryPackageOptions) =>
     downloadFile(`/projects/${pid}/export/delivery-package`, 'LingTopo_完整交付包.zip', { method: 'POST', data: payload }),
+  exportPortPanelsZip: (
+    pid: string,
+    payload: { zip_name?: string; files: { filename: string; content_base64: string }[] }
+  ) =>
+    downloadFile(`/projects/${pid}/export/port-panels/zip`, 'LingTopo_设备端口面板图.zip', {
+      method: 'POST',
+      data: payload
+    }),
   listExportHistory: (pid: string) => http.get<any, ExportHistoryItem[]>(`/projects/${pid}/exports/history`),
   downloadExportHistory: (pid: string, hid: string, fallbackName = 'export.bin') =>
     downloadFile(`/projects/${pid}/exports/history/${encodeURIComponent(hid)}/download`, fallbackName),

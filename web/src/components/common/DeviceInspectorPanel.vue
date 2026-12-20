@@ -1,9 +1,12 @@
 <template>
   <aside
     v-if="store.inspectorVisible && store.inspectorDevice"
+    ref="panelElRef"
     class="inspector-panel"
     :class="mode === 'docked' ? 'is-docked' : 'is-overlay'"
     :style="{ width: `${panelWidth}px`, minWidth: `${panelWidth}px` }"
+    @pointerdown="onPanelPointerDown"
+    @click="onPanelClick"
   >
     <slot name="top-banner" />
     <div class="insp-inner-shell">
@@ -13,9 +16,25 @@
           <strong class="insp-title-host mono">{{ store.inspectorDevice.hostname }}</strong>
           <n-tag v-if="isDirty" size="tiny" type="warning" :bordered="false">未保存</n-tag>
         </div>
-        <n-button quaternary circle size="tiny" title="关闭面板 (Esc)" @click="requestClose">
-          <template #icon><X :size="15" /></template>
-        </n-button>
+        <div class="insp-header-actions">
+          <n-button
+            :type="store.inspectorPinned ? 'primary' : 'default'"
+            :secondary="store.inspectorPinned"
+            :quaternary="!store.inspectorPinned"
+            circle
+            size="tiny"
+            class="insp-pin-btn"
+            :class="{ 'is-pinned': store.inspectorPinned }"
+            :aria-pressed="store.inspectorPinned"
+            :title="store.inspectorPinned ? '已置顶（点击取消置顶）' : '置顶面板（点击长期置顶不自动收起）'"
+            @click="store.toggleInspectorPinned()"
+          >
+            <template #icon><Pin :size="14" /></template>
+          </n-button>
+          <n-button quaternary circle size="tiny" title="关闭面板 (Esc)" @click="requestClose">
+            <template #icon><X :size="15" /></template>
+          </n-button>
+        </div>
       </div>
 
       <div class="insp-body-scroll">
@@ -37,14 +56,26 @@
           class="insp-tabs"
           @update:value="onTabChange"
         >
-          <n-tab-pane name="info" tab="属性与位置">
+          <n-tab-pane name="info" tab="设备详细信息">
             <div class="insp-summary-card">
               <div class="insp-model">{{ store.inspectorDevice.vendor }} · {{ store.inspectorDevice.model }}</div>
               <div class="insp-stat-row">
-                <span class="insp-stat-lbl">端口占用</span>
-                <span class="insp-stat-val tabular-nums">
-                  {{ store.inspectorDevice.used_ports }} / {{ store.inspectorDevice.total_ports }}
-                </span>
+                <div class="insp-stat-meta">
+                  <span class="insp-stat-lbl">端口占用</span>
+                  <span class="insp-stat-val tabular-nums">
+                    {{ store.inspectorDevice.used_ports }} / {{ store.inspectorDevice.total_ports }}
+                  </span>
+                </div>
+                <n-button
+                  size="tiny"
+                  type="primary"
+                  secondary
+                  class="insp-port-panel-btn"
+                  @click="openPortPanelModal"
+                >
+                  <template #icon><Grid2x2 :size="12" /></template>
+                  端口面板
+                </n-button>
               </div>
               <n-progress
                 type="line"
@@ -240,84 +271,6 @@
               </n-button>
             </div>
           </n-tab-pane>
-
-          <n-tab-pane name="ports" tab="端口面板">
-            <div class="ports-inline-box">
-              <div class="ports-filter-row">
-                <n-radio-group v-model:value="portStatusFilter" size="small">
-                  <n-radio-button value="all">全部 ({{ ports.length }})</n-radio-button>
-                  <n-radio-button value="free">空闲 ({{ freePortCount }})</n-radio-button>
-                  <n-radio-button value="occupied">已占 ({{ occupiedPortCount }})</n-radio-button>
-                </n-radio-group>
-                <n-input v-model:value="portKeyword" size="small" clearable placeholder="搜索端口/对端..." style="width: 150px" />
-              </div>
-
-              <div v-if="loadingPorts" class="panel-loading">加载端口数据中...</div>
-              <div v-else-if="portGroups.length === 0" class="panel-empty">暂无匹配端口</div>
-              <div v-else class="chassis-faceplate">
-                <div v-for="grp in portGroups" :key="grp.key" class="slot-module">
-                  <div class="slot-hdr">
-                    <span>{{ grp.title }}</span>
-                    <span class="slot-sub">{{ grp.free }} 空闲 / {{ grp.items.length }} 口</span>
-                  </div>
-                  <div class="port-matrix">
-                    <div v-for="rowIdx in [0, 1]" :key="rowIdx" class="port-matrix-row">
-                      <div
-                        v-for="p in grp.rows[rowIdx]"
-                        :key="p.id"
-                        class="port-cell"
-                        :class="[portStatusClass(p), { active: activePort?.id === p.id }]"
-                        :title="portTooltip(p)"
-                        @click="activePort = p"
-                      >
-                        <div class="port-num">{{ shortPortIndex(p.port_name) }}</div>
-                        <div class="port-socket" :class="p.connector === 'RJ45' ? 'rj45' : 'sfp'">
-                          <span class="socket-notch"></span>
-                        </div>
-                        <div class="port-rate">{{ p.port_rate }}</div>
-                      </div>
-                    </div>
-                  </div>
-                </div>
-              </div>
-
-              <div v-if="activePort" class="port-detail-card">
-                <div class="detail-line">
-                  <strong class="mono">{{ activePort.port_name }}</strong>
-                  <n-tag size="tiny" :bordered="false">{{ activePort.connector }}</n-tag>
-                  <n-tag size="tiny" type="primary" :bordered="false">{{ activePort.port_rate }}</n-tag>
-                </div>
-                <div v-if="activePortLink" class="peer-desc">
-                  对端：<strong>{{ activePortPeerName }}</strong>（{{ activePortLink.link_usage }} · {{ activePortLink.fiber_type || '未填线缆' }}）
-                </div>
-                <div v-else class="peer-free-desc">端口空闲，可直接发起物理连线</div>
-                <div class="detail-btns">
-                  <n-dropdown
-                    v-if="(activePort.supported_rates?.length || 0) > 1"
-                    trigger="click"
-                    :options="activePort.supported_rates.map((r) => ({ label: `切换速率 ${r}`, key: r }))"
-                    @select="(r: string) => switchPortRate(activePort!, r)"
-                  >
-                    <n-button size="tiny" secondary>切速率 ({{ activePort.port_rate }})</n-button>
-                  </n-dropdown>
-                  <n-button
-                    v-if="!activePort.occupied_link_id"
-                    size="tiny"
-                    type="primary"
-                    @click="$emit('connect-from-port', { deviceId: store.inspectorDevice!.id, interfaceId: activePort.id })"
-                  >
-                    发起连线
-                  </n-button>
-                  <template v-else-if="activePortLink">
-                    <n-button size="tiny" secondary type="primary" @click="$emit('edit-link', activePortLink)">
-                      编辑连线
-                    </n-button>
-                    <n-button size="tiny" secondary @click="jumpToPeerDevice">定位对端</n-button>
-                  </template>
-                </div>
-              </div>
-            </div>
-          </n-tab-pane>
         </n-tabs>
       </div>
 
@@ -393,14 +346,10 @@ import {
   NProgress,
   NTag,
   NButton,
-  NRadioGroup,
-  NRadioButton,
-  NDropdown,
   useMessage,
-  useDialog,
   useNotification
 } from 'naive-ui'
-import { X, Save, AlertTriangle } from 'lucide-vue-next'
+import { X, Save, AlertTriangle, Pin, Grid2x2 } from 'lucide-vue-next'
 import { useWorkspaceStore, type InspectorTabKey } from '@/stores/workspace'
 import { api } from '@/api/client'
 import { NODE_COLOR_PRESETS } from '@/utils/canvas_theme'
@@ -415,7 +364,7 @@ import {
   type DeviceInspectorFormModel,
   type InspectorTrackedField
 } from '@/utils/device_inspector_diff'
-import type { DeviceInterface, DeviceStatus, ProjectDevice, ProjectLink } from '@/types/models'
+import type { DeviceStatus, ProjectDevice } from '@/types/models'
 
 const props = withDefaults(
   defineProps<{
@@ -431,16 +380,13 @@ const emit = defineEmits<{
   (e: 'change-template', dev: ProjectDevice): void
   (e: 'place-canvas', dev: ProjectDevice): void
   (e: 'remove-from-canvas', dev: ProjectDevice): void
-  (e: 'connect-from-port', payload: { deviceId: string; interfaceId: string }): void
-  (e: 'edit-link', link: ProjectLink): void
-  (e: 'focus-device', deviceId: string): void
 }>()
 
 const store = useWorkspaceStore()
 const message = useMessage()
-const dialog = useDialog()
 const notification = useNotification()
 
+const panelElRef = ref<HTMLElement | null>(null)
 const saving = ref(false)
 const deleting = ref(false)
 const savingChassis = ref(false)
@@ -451,12 +397,6 @@ interface SlotRow {
 }
 const slotRows = ref<SlotRow[]>([])
 const batchCardId = ref<string | null>(null)
-const loadingPorts = ref(false)
-const ports = ref<DeviceInterface[]>([])
-let portsRequestSequence = 0
-const portStatusFilter = ref<'all' | 'free' | 'occupied'>('all')
-const portKeyword = ref('')
-const activePort = ref<DeviceInterface | null>(null)
 
 const loadedDeviceId = ref<string>('')
 const baseSnap = ref<DeviceInspectorFormModel>(
@@ -541,15 +481,11 @@ function isInspectorContextCurrent(owner: InspectorContext): boolean {
 
 function invalidateInspectorSession() {
   inspectorSession++
-  portsRequestSequence++
   settlePendingLeave(false)
   saving.value = false
   deleting.value = false
   savingChassis.value = false
-  loadingPorts.value = false
   loadedDeviceId.value = ''
-  ports.value = []
-  activePort.value = null
   slotRows.value = []
   batchCardId.value = null
 }
@@ -562,10 +498,7 @@ watch(
 
 const panelWidth = computed(() => {
   if (props.widthOverride && props.widthOverride > 0) return props.widthOverride
-  if (props.mode === 'docked') {
-    return store.inspectorTab === 'ports' ? 520 : 360
-  }
-  return store.inspectorTab === 'ports' ? 620 : 460
+  return props.mode === 'docked' ? 360 : 460
 })
 
 const dirtyFields = computed(() => computeDirtyFields(baseSnap.value, draft))
@@ -689,7 +622,6 @@ watch(
       conflictFields.value = []
       applySnapshotToDraftAndBase(extractInspectorSnapshot(dev))
       initChassisSlots(dev)
-      if (store.inspectorTab === 'ports') void loadPorts()
       return
     }
     const reconciled = reconcileRemoteDeviceUpdate(baseSnap.value, draft, dev)
@@ -717,9 +649,11 @@ function keepLocalConflicts() {
 
 function onTabChange(val: InspectorTabKey) {
   store.inspectorTab = val
-  if (val === 'ports' && store.inspectorDevice) {
-    void loadPorts()
-  }
+}
+
+function openPortPanelModal() {
+  if (!store.inspectorDevice) return
+  store.openPortPanel(store.inspectorDevice.id)
 }
 
 async function saveDeviceInfo(): Promise<boolean> {
@@ -877,8 +811,75 @@ async function requestClose() {
   await store.closeInspector()
 }
 
+const FLOATING_OVERLAY_SELECTOR = [
+  '.n-modal-container',
+  '.n-modal-mask',
+  '.n-dialog',
+  '.n-drawer-container',
+  '.n-popover',
+  '.n-base-select-menu',
+  '.n-dropdown-menu',
+  '.n-tooltip',
+  '.v-binder-follower-container',
+  '.n-message-container',
+  '.n-notification-container',
+  '.canvas-ctx-menu'
+].join(', ')
+
+const insidePanelEvents = new WeakSet<Event>()
+let pointerDownInsidePanelOrOverlay = false
+let pointerDownPos: { x: number; y: number } | null = null
+
+function isElementInsidePanelOrOverlay(el: EventTarget | null, ev?: Event): boolean {
+  const panel = panelElRef.value
+  if (panel && ev && typeof ev.composedPath === 'function' && ev.composedPath().includes(panel)) {
+    return true
+  }
+  if (!(el instanceof Element)) return false
+  if (panel && panel.contains(el)) return true
+  return Boolean(el.closest(FLOATING_OVERLAY_SELECTOR))
+}
+
+function onPanelPointerDown(ev: PointerEvent) {
+  pointerDownInsidePanelOrOverlay = true
+  insidePanelEvents.add(ev)
+}
+
+function onPanelClick(ev: MouseEvent) {
+  insidePanelEvents.add(ev)
+}
+
+function onDocumentPointerDown(ev: PointerEvent) {
+  store.beginInspectorPointerGesture()
+  pointerDownPos = { x: ev.clientX, y: ev.clientY }
+  pointerDownInsidePanelOrOverlay = isElementInsidePanelOrOverlay(ev.target, ev)
+}
+
+function onDocumentClick(ev: MouseEvent) {
+  const triggered = store.consumeInspectorTriggered()
+  const startedInside = pointerDownInsidePanelOrOverlay
+  const downPos = pointerDownPos
+  pointerDownInsidePanelOrOverlay = false
+  pointerDownPos = null
+
+  if (!store.inspectorVisible || store.inspectorPinned) return
+  if (unsavedModalVisible.value || store.portPanelVisible) return
+  if (triggered || startedInside || insidePanelEvents.has(ev)) return
+  if (downPos && Math.hypot(ev.clientX - downPos.x, ev.clientY - downPos.y) > 6) return
+  if (isElementInsidePanelOrOverlay(ev.target, ev)) return
+  if (typeof document !== 'undefined' && document.querySelector('.n-modal-mask')) return
+
+  void store.closeInspector()
+}
+
 function onEscKey(ev: KeyboardEvent) {
-  if (ev.key === 'Escape' && props.mode === 'overlay' && store.inspectorVisible && !unsavedModalVisible.value) {
+  if (
+    ev.key === 'Escape' &&
+    props.mode === 'overlay' &&
+    store.inspectorVisible &&
+    !unsavedModalVisible.value &&
+    !store.portPanelVisible
+  ) {
     ev.preventDefault()
     void store.closeInspector()
   }
@@ -887,13 +888,18 @@ function onEscKey(ev: KeyboardEvent) {
 onMounted(() => {
   store.registerInspectorLeaveGuard(leaveGuardFn)
   window.addEventListener('keydown', onEscKey)
+  document.addEventListener('pointerdown', onDocumentPointerDown, true)
+  document.addEventListener('click', onDocumentClick, false)
 })
 
 onBeforeUnmount(() => {
   inspectorDisposed = true
   invalidateInspectorSession()
+  store.endInspectorPointerGesture()
   store.registerInspectorLeaveGuard(null)
   window.removeEventListener('keydown', onEscKey)
+  document.removeEventListener('pointerdown', onDocumentPointerDown, true)
+  document.removeEventListener('click', onDocumentClick, false)
 })
 
 // --- Inline Chassis Slots ---
@@ -975,167 +981,6 @@ async function saveChassisConfig() {
   }
 }
 
-// --- Inline Port Faceplate Matrix ---
-const freePortCount = computed(() => ports.value.filter((p) => !p.occupied_link_id).length)
-const occupiedPortCount = computed(() => ports.value.filter((p) => Boolean(p.occupied_link_id)).length)
-const linkById = computed(() => {
-  const m: Record<string, ProjectLink> = {}
-  for (const l of store.links) m[l.id] = l
-  return m
-})
-const activePortLink = computed(() => {
-  if (!activePort.value?.occupied_link_id) return null
-  return linkById.value[activePort.value.occupied_link_id] || null
-})
-const activePortPeerName = computed(() => {
-  const lnk = activePortLink.value
-  const dev = store.inspectorDevice
-  if (!lnk || !dev) return ''
-  return lnk.src_device_id === dev.id
-    ? `${lnk.dst_hostname}:${lnk.dst_port_name}`
-    : `${lnk.src_hostname}:${lnk.src_port_name}`
-})
-
-async function loadPorts() {
-  const owner = captureInspectorContext()
-  if (!owner) return
-  const request = ++portsRequestSequence
-  const isCurrent = () => isInspectorContextCurrent(owner) && request === portsRequestSequence
-  loadingPorts.value = true
-  activePort.value = null
-  try {
-    const result = await api.listDeviceInterfaces(owner.project.projectId, owner.deviceId)
-    if (!isCurrent()) return
-    ports.value = result || []
-    if (ports.value.length > 0) activePort.value = ports.value[0]
-  } catch (e: any) {
-    if (isCurrent()) message.error(`加载端口列表失败: ${e.message}`)
-  } finally {
-    if (isCurrent()) loadingPorts.value = false
-  }
-}
-
-watch(
-  () => [store.inspectorTab, store.links.length] as const,
-  ([tab]) => {
-    if (tab === 'ports' && store.inspectorVisible && store.inspectorDevice) {
-      void loadPorts()
-    }
-  }
-)
-
-const filteredPorts = computed(() => {
-  const kw = portKeyword.value.trim().toLowerCase()
-  return ports.value.filter((p) => {
-    if (portStatusFilter.value === 'free' && p.occupied_link_id) return false
-    if (portStatusFilter.value === 'occupied' && !p.occupied_link_id) return false
-    if (!kw) return true
-    return (
-      p.port_name.toLowerCase().includes(kw) ||
-      p.port_rate.toLowerCase().includes(kw) ||
-      (p.peer_summary || '').toLowerCase().includes(kw)
-    )
-  })
-})
-
-const portGroups = computed(() => {
-  const map = new Map<string, DeviceInterface[]>()
-  for (const p of filteredPorts.value) {
-    const key = p.slot_no ? `Slot ${p.slot_no}` : p.interface_spec_code || '默认面板'
-    const arr = map.get(key) || []
-    arr.push(p)
-    map.set(key, arr)
-  }
-  const out: { key: string; title: string; free: number; items: DeviceInterface[]; rows: [DeviceInterface[], DeviceInterface[]] }[] = []
-  for (const [key, items] of map.entries()) {
-    const top: DeviceInterface[] = []
-    const bottom: DeviceInterface[] = []
-    items.forEach((p, idx) => {
-      if (idx % 2 === 0) top.push(p)
-      else bottom.push(p)
-    })
-    out.push({
-      key,
-      title: key,
-      free: items.filter((x) => !x.occupied_link_id).length,
-      items,
-      rows: [top, bottom]
-    })
-  }
-  return out
-})
-
-function portStatusClass(p: DeviceInterface): string {
-  if (!p.occupied_link_id) return 'st-free'
-  const lnk = linkById.value[p.occupied_link_id]
-  if (!lnk) return 'st-normal'
-  if (lnk.link_usage === 'peer-link') return 'st-peer'
-  if (lnk.link_usage === 'dad') return 'st-dad'
-  if (lnk.link_usage === 'stack-link') return 'st-stack'
-  if (lnk.link_usage === 'mgmt' || lnk.link_usage === 'console') return 'st-mgmt'
-  return 'st-normal'
-}
-
-function shortPortIndex(portName: string): string {
-  const m = portName.match(/(\d+)$/)
-  return m ? m[1] : portName.slice(0, 6)
-}
-
-function portTooltip(p: DeviceInterface): string {
-  if (!p.occupied_link_id) return `${p.port_name} (${p.connector} · ${p.port_rate}) - 空闲`
-  return `${p.port_name} (${p.port_rate}) → ${p.peer_summary || '已连线'}`
-}
-
-async function switchPortRate(p: DeviceInterface, rate: string) {
-  const owner = captureInspectorContext()
-  if (!owner || p.device_id !== owner.deviceId || !ports.value.some((port) => port.id === p.id && port.device_id === owner.deviceId)) return
-  const interfaceId = p.id
-  const portName = p.port_name
-  const runSwitch = async (confirmLinked: boolean) => {
-    if (!isInspectorContextCurrent(owner)) return
-    const res = await api.switchInterfaceRate(owner.project.projectId, interfaceId, rate, confirmLinked)
-    if (!isInspectorContextCurrent(owner)) return
-    await Promise.all([loadPorts(), store.reloadProjectAll(owner.project.projectId)])
-    if (!isInspectorContextCurrent(owner)) return
-    message.success(`${portName} 已切换为 ${rate}`)
-    if (res?.warnings?.length) {
-      message.warning(`速率变更提示：${res.warnings[0]}`)
-    }
-  }
-  try {
-    await runSwitch(false)
-  } catch (e: any) {
-    if (!isInspectorContextCurrent(owner)) return
-    if (e?.status === 409 && e?.data?.requires_confirm) {
-      dialog.warning({
-        title: '已连线端口速率切换保护',
-        content: e.message,
-        positiveText: '确认切换并复核链路',
-        negativeText: '取消',
-        onPositiveClick: async () => {
-          if (!isInspectorContextCurrent(owner)) return
-          try {
-            await runSwitch(true)
-          } catch (err2: any) {
-            if (isInspectorContextCurrent(owner)) message.error(err2.message)
-          }
-        }
-      })
-      return
-    }
-    message.error(e.message)
-  }
-}
-
-function jumpToPeerDevice() {
-  const lnk = activePortLink.value
-  const dev = store.inspectorDevice
-  if (!lnk || !dev) return
-  const peerId = lnk.src_device_id === dev.id ? lnk.dst_device_id : lnk.src_device_id
-  emit('focus-device', peerId)
-  void store.openInspector(peerId, 'info')
-}
-
 defineExpose({
   saveDeviceInfo,
   isDirty
@@ -1182,6 +1027,15 @@ defineExpose({
   align-items: center;
   gap: 6px;
   min-width: 0;
+}
+.insp-header-actions {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+.insp-pin-btn.is-pinned {
+  color: #2563eb;
 }
 .insp-badge {
   background: #dbeafe;
@@ -1244,9 +1098,16 @@ defineExpose({
 }
 .insp-stat-row {
   display: flex;
+  align-items: center;
   justify-content: space-between;
+  gap: 8px;
   font-size: 12px;
-  margin-bottom: 4px;
+  margin-bottom: 6px;
+}
+.insp-stat-meta {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
 }
 .insp-stat-lbl {
   color: #64748b;
@@ -1254,6 +1115,9 @@ defineExpose({
 .insp-stat-val {
   font-weight: 700;
   color: #0f172a;
+}
+.insp-port-panel-btn {
+  flex-shrink: 0;
 }
 .insp-conflict-alert {
   margin-top: 8px;
@@ -1315,8 +1179,7 @@ defineExpose({
   gap: 6px;
   justify-content: space-between;
 }
-.chassis-inline-box,
-.ports-inline-box {
+.chassis-inline-box {
   display: flex;
   flex-direction: column;
   gap: 10px;
@@ -1357,144 +1220,5 @@ defineExpose({
   font-size: 12px;
   color: #334155;
   text-align: right;
-}
-.ports-filter-row {
-  display: flex;
-  justify-content: space-between;
-  align-items: center;
-  flex-wrap: wrap;
-  gap: 8px;
-}
-.chassis-faceplate {
-  background: #1e293b;
-  border-radius: 8px;
-  padding: 10px;
-  max-height: 400px;
-  overflow: auto;
-  display: flex;
-  flex-direction: column;
-  gap: 10px;
-}
-.slot-module {
-  background: #0f172a;
-  border: 1px solid #334155;
-  border-radius: 6px;
-  padding: 8px 10px;
-}
-.slot-hdr {
-  display: flex;
-  justify-content: space-between;
-  color: #e2e8f0;
-  font-size: 11.5px;
-  font-weight: 700;
-  margin-bottom: 6px;
-}
-.slot-sub {
-  font-weight: 400;
-  color: #94a3b8;
-}
-.port-matrix {
-  display: flex;
-  flex-direction: column;
-  gap: 5px;
-  overflow-x: auto;
-  padding: 3px;
-}
-.port-matrix-row {
-  display: flex;
-  gap: 4px;
-}
-.port-cell {
-  width: 32px;
-  min-width: 32px;
-  padding: 3px 2px;
-  border-radius: 4px;
-  border: 1.5px solid #334155;
-  background: #1e293b;
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  gap: 2px;
-  cursor: pointer;
-}
-.port-cell:hover {
-  border-color: #93c5fd;
-}
-.port-cell.active {
-  border-color: #f59e0b !important;
-  box-shadow: 0 0 0 2px rgba(245, 158, 11, 0.35);
-}
-.port-num {
-  font-size: 9px;
-  color: #cbd5e1;
-  font-family: var(--lt-font);
-}
-.port-socket {
-  width: 20px;
-  height: 12px;
-  border-radius: 2px;
-  background: #334155;
-  position: relative;
-}
-.port-cell.st-normal .port-socket {
-  background: #2563eb;
-}
-.port-cell.st-peer .port-socket {
-  background: #7e22ce;
-}
-.port-cell.st-dad .port-socket {
-  background: #d97706;
-}
-.port-cell.st-stack .port-socket {
-  background: #059669;
-}
-.port-cell.st-mgmt .port-socket {
-  background: #64748b;
-}
-.socket-notch {
-  position: absolute;
-  top: 2px;
-  left: 5px;
-  right: 5px;
-  height: 2px;
-  background: rgba(15, 23, 42, 0.55);
-}
-.port-rate {
-  font-size: 8px;
-  color: #94a3b8;
-  font-family: var(--lt-font);
-}
-.port-detail-card {
-  background: #f8fafc;
-  border: 1px solid #cbd5e1;
-  border-radius: 6px;
-  padding: 8px 10px;
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-  font-size: 12px;
-}
-.detail-line {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-}
-.peer-desc {
-  color: #1e293b;
-}
-.peer-free-desc {
-  color: #64748b;
-}
-.detail-btns {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 6px;
-}
-.panel-loading,
-.panel-empty {
-  padding: 24px;
-  text-align: center;
-  color: #64748b;
-  font-size: 12px;
 }
 </style>
