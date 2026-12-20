@@ -5,7 +5,7 @@ import { defineComponent, h } from 'vue'
 import { NDialogProvider, NMessageProvider, NNotificationProvider } from 'naive-ui'
 import ProjectSettingsView from '@/views/workspace/ProjectSettingsView.vue'
 import GlobalTitleBlockModal from '@/components/common/GlobalTitleBlockModal.vue'
-import ExportCenterModal from '@/components/ExportCenterModal.vue'
+import ExportCenterView from '@/views/workspace/ExportCenterView.vue'
 import { useWorkspaceStore } from '@/stores/workspace'
 import { api } from '@/api/client'
 
@@ -86,7 +86,7 @@ function wrapWithProviders(comp: any, props: Record<string, any> = {}, listeners
   })
 }
 
-describe('M4 ProjectSettingsView, GlobalTitleBlockModal & ExportCenterModal', () => {
+describe('M4 ProjectSettingsView, GlobalTitleBlockModal & ExportCenterView', () => {
   beforeEach(() => {
     vi.clearAllMocks()
     setActivePinia(createPinia())
@@ -178,53 +178,90 @@ describe('M4 ProjectSettingsView, GlobalTitleBlockModal & ExportCenterModal', ()
     wrapper.unmount()
   })
 
-  it('ExportCenterModal supports direct .ltopo export and redirects title block setup to ProjectSettingsView', async () => {
+  it('ExportCenterView supports direct .ltopo export, reactive manifest, titleblock redirect and localized history', async () => {
+    vi.mocked(api.listExportHistory).mockResolvedValueOnce([
+      {
+        id: 'h1',
+        kind: 'delivery_zip',
+        filename: 'CoreNet_完整交付包.zip',
+        size_bytes: 2 * 1024 * 1024,
+        created_at: '2026-12-20 12:00:00',
+        summary: ''
+      }
+    ])
+    const store = useWorkspaceStore()
+    store.racks = [
+      { id: 'r1', region: '华北区', room: 'DC-A', name: 'A01', total_u: 42, max_power_w: 5000, max_weight_kg: 1000 } as any,
+      { id: 'r2', region: '华北区', room: 'DC-B', name: 'B01', total_u: 42, max_power_w: 5000, max_weight_kg: 1000 } as any
+    ]
     let redirected = false
+    let openedPortPanels = false
     const wrapper = mount(
       wrapWithProviders(
-        ExportCenterModal,
+        ExportCenterView,
         {
-          modelValue: true,
           capturePNG: vi.fn().mockResolvedValue(''),
           captureSVG: vi.fn().mockResolvedValue('')
         },
         {
           onGotoTitleblock: () => {
             redirected = true
+          },
+          onOpenPortPanelExport: () => {
+            openedPortPanels = true
           }
         }
       )
     )
     await flushPromises()
 
-    // Naive UI NModal teleports content to document.body
-    const ltopoBtn = Array.from(document.body.querySelectorAll('button')).find((b) =>
-      b.textContent?.includes('导出独立工程文件 (.ltopo)')
+    // Direct .ltopo export
+    const ltopoBtn = wrapper.findAll('button').find((b) =>
+      b.text().includes('导出独立工程文件 (.ltopo)')
     )
     expect(ltopoBtn).toBeDefined()
-    ltopoBtn!.click()
+    await ltopoBtn!.trigger('click')
     expect(api.downloadProjectFile).toHaveBeenCalledWith('proj_1')
 
-    // Ensure removed titleblock tab is not rendered
-    const tabsText = Array.from(document.body.querySelectorAll('.n-tabs-tab__label'))
-      .map((el) => el.textContent?.trim())
-      .join('|')
-    expect(tabsText).not.toContain('工程图签设置')
-
-    // Switch to drawings tab and click redirect button
-    const drawTab = Array.from(document.body.querySelectorAll('.n-tabs-tab')).find((el) =>
-      el.textContent?.includes('图纸与机柜独立出图')
-    ) as HTMLElement | undefined
-    expect(drawTab).toBeDefined()
-    drawTab!.click()
+    // Reactive manifest preview updates when unchecking cable labels sheet
+    expect(wrapper.text()).toContain('施工跳线标签打印专表 (.xlsx)')
+    const cableLabelCheckbox = wrapper.findAll('.n-checkbox').find((c) =>
+      c.text().includes('附加「10.跳线标签打印表」')
+    )
+    expect(cableLabelCheckbox).toBeDefined()
+    await cableLabelCheckbox!.trigger('click')
     await flushPromises()
+    expect(wrapper.text()).toContain('已取消勾选')
 
-    const gotoBtn = Array.from(document.body.querySelectorAll('button')).find((b) =>
-      b.textContent?.includes('前往项目设置配置图签')
+    // Redirect title block setup to ProjectSettingsView
+    const gotoBtn = wrapper.findAll('button').find((b) =>
+      b.text().includes('前往项目设置配置图签')
     )
     expect(gotoBtn).toBeDefined()
-    gotoBtn!.click()
+    await gotoBtn!.trigger('click')
     expect(redirected).toBe(true)
+
+    // Switch to drawings tab and verify local scope & port panel trigger
+    const pills = wrapper.findAll('.exp-pill')
+    expect(pills.length).toBe(3)
+    await pills[1]!.trigger('click')
+    await flushPromises()
+    expect(wrapper.text()).toContain('机房范围（仅作用于机柜立面图）')
+    expect(wrapper.text()).toContain('2 台机柜')
+
+    const portPanelBtn = wrapper.findAll('button').find((b) =>
+      b.text().includes('配置并批量导出端口面板图')
+    )
+    expect(portPanelBtn).toBeDefined()
+    await portPanelBtn!.trigger('click')
+    expect(openedPortPanels).toBe(true)
+
+    // Switch to history tab and verify localized kind tag & MB formatting
+    await pills[2]!.trigger('click')
+    await flushPromises()
+    expect(wrapper.text()).toContain('完整交付包')
+    expect(wrapper.text()).toContain('2.00 MB')
+    expect(wrapper.text()).not.toContain('delivery_zip')
 
     wrapper.unmount()
   })

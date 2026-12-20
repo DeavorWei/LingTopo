@@ -13,7 +13,7 @@ import BomCenterView from '@/views/workspace/BomCenterView.vue'
 import RackStudioView from '@/views/workspace/RackStudioView.vue'
 import DeviceCenterModal from '@/components/DeviceCenterModal.vue'
 import BackupRecycleModal from '@/components/BackupRecycleModal.vue'
-import ExportCenterModal from '@/components/ExportCenterModal.vue'
+import ExportCenterView from '@/views/workspace/ExportCenterView.vue'
 import { useNavigationStore } from '@/stores/navigation'
 import { useWorkspaceStore } from '@/stores/workspace'
 import type { ProjectCabinet, ProjectRegistry } from '@/types/models'
@@ -79,11 +79,15 @@ describe('navigation selection in workspace UI', () => {
   it.each([
     { component: LinkMatrixView, field: 'linkTab', selected: 'oob', label: 'OOB 管理矩阵', selector: '.sub-pill', first: 'links' },
     { component: ProjectSettingsView, field: 'settingsTab', selected: 'health', label: '自检', selector: '.st-pill', first: 'meta' },
-    { component: BomCenterView, field: 'bomTab', selected: 'cables', label: '线缆与跨机房统计', selector: '.bom-pill', first: 'procurement' }
+    { component: BomCenterView, field: 'bomTab', selected: 'cables', label: '线缆与跨机房统计', selector: '.bom-pill', first: 'procurement' },
+    { component: ExportCenterView, field: 'exportTab', selected: 'history', label: '导出记录档案', selector: '.exp-pill', first: 'package' }
   ] as const)('$field restores the selected tab and writes user changes back', async ({ component, field, selected, label, selector, first }) => {
     const navigation = useNavigationStore()
     navigation.$patch({ [field]: selected })
-    const wrapper = mountUI(component)
+    const wrapper = mountUI(
+      component,
+      component === ExportCenterView ? { capturePNG: async () => '', captureSVG: async () => '' } : {}
+    )
     await flushPromises()
     expect(wrapper.get(selector + '.active').text()).toContain(label)
 
@@ -95,17 +99,11 @@ describe('navigation selection in workspace UI', () => {
   })
 
   it.each([
-    { component: BackupRecycleModal, field: 'backupTab', selected: 'diff', next: 'backups' },
-    { component: ExportCenterModal, field: 'exportTab', selected: 'history', next: 'drawings' }
+    { component: BackupRecycleModal, field: 'backupTab', selected: 'diff', next: 'backups' }
   ] as const)('$field survives closing and reopening its modal', async ({ component, field, selected, next }) => {
     const navigation = useNavigationStore()
     navigation.$patch({ [field]: selected })
-    const wrapper = mountUI(component, {
-      modelValue: true,
-      ...(component === ExportCenterModal
-        ? { capturePNG: async () => '', captureSVG: async () => '' }
-        : {})
-    })
+    const wrapper = mountUI(component, { modelValue: true })
     await flushPromises()
     expect(wrapper.getComponent(NTabs).props('value')).toBe(selected)
 
@@ -138,7 +136,8 @@ describe('navigation selection in workspace UI', () => {
     expect(wrapper.getComponent(NTabs).props('value')).toBe('cards')
   })
 
-  it('replaces panels and ignores a delayed close from a replaced modal', async () => {
+  it('replaces panels and navigates to the dedicated export workspace view', async () => {
+    const store = useWorkspaceStore()
     const navigation = useNavigationStore()
     navigation.panel = 'backups'
     const wrapper = mountUI(WorkspaceShell)
@@ -152,28 +151,18 @@ describe('navigation selection in workspace UI', () => {
     await wrapper.findAll('button').find((button) => button.text() === '快照/回收站')!.trigger('click')
     const backup = wrapper.getComponent(BackupRecycleModal)
     expect(backup.props('modelValue')).toBe(true)
-    expect(wrapper.findComponent(ExportCenterModal).exists()).toBe(false)
+    expect(wrapper.findComponent(ExportCenterView).exists()).toBe(false)
 
     await wrapper.findAll('button').find((button) => button.text() === '交付与导出中心')!.trigger('click')
-    const exports = wrapper.getComponent(ExportCenterModal)
-    expect(navigation.panel).toBe('export')
-    expect(backup.props('modelValue')).toBe(false)
-    expect(exports.props('modelValue')).toBe(true)
-    backup.vm.$emit('update:modelValue', false)
-    expect(navigation.panel).toBe('export')
+    await flushPromises()
+    expect(store.activeView).toBe('export')
+    expect(wrapper.findComponent(ExportCenterView).exists()).toBe(true)
 
     await wrapper.findAll('button').find((button) => button.text() === '快照/回收站')!.trigger('click')
     expect(navigation.panel).toBe('backups')
-    exports.vm.$emit('update:modelValue', false)
-    expect(navigation.panel).toBe('backups')
     navigation.panel = 'catalog'
     backup.vm.$emit('update:modelValue', false)
-    exports.vm.$emit('update:modelValue', false)
     expect(navigation.panel).toBe('catalog')
-
-    navigation.panel = 'export'
-    exports.vm.$emit('update:modelValue', false)
-    expect(navigation.panel).toBe('')
   })
 
   it('keeps a deep-linked room while loading, then supports room changes and removal', async () => {

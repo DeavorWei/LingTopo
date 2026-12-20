@@ -73,7 +73,12 @@
         </n-dropdown>
         <input ref="excelInputRef" type="file" accept=".xlsx" style="display: none" @change="onExcelFileChosen" />
 
-        <n-button size="small" type="success" @click="exportCenterVisible = true">
+        <n-button
+          size="small"
+          type="success"
+          :secondary="store.activeView === 'export'"
+          @click="handleRailNav('export')"
+        >
           <template #icon><FileSpreadsheet :size="14" /></template>
           交付与导出中心
         </n-button>
@@ -163,7 +168,17 @@
         <!-- Independent Full-Viewport BOM Procurement Center View -->
         <BomCenterView
           v-if="store.activeView === 'bom'"
-          @open-export-center="exportCenterVisible = true"
+          @open-export-center="handleRailNav('export')"
+        />
+
+        <!-- Independent Full-Viewport Export & Delivery Center View -->
+        <ExportCenterView
+          v-if="store.activeView === 'export'"
+          ref="exportCenterViewRef"
+          :capture-p-n-g="captureCanvasPNG"
+          :capture-s-v-g="captureCanvasSVG"
+          @goto-titleblock="onExportGotoTitleBlock"
+          @open-port-panel-export="openPortPanelExportModal([])"
         />
 
         <!-- Independent Full-Viewport Project Settings & Title Block View -->
@@ -418,20 +433,11 @@
       v-model="changeTemplateVisible"
       :device="changeTemplateDevice"
     />
-    <ExportCenterModal
-      v-if="openedModals.exportCenter || exportCenterVisible"
-      ref="exportCenterModalRef"
-      v-model="exportCenterVisible"
-      :capture-p-n-g="captureCanvasPNG"
-      :capture-s-v-g="captureCanvasSVG"
-      @goto-titleblock="onExportGotoTitleBlock"
-      @open-port-panel-export="openPortPanelExportModal([])"
-    />
     <PortPanelExportModal
       v-if="openedModals.portPanelExport || portPanelExportVisible"
       v-model="portPanelExportVisible"
       :initial-selected-ids="portPanelExportInitialIds"
-      @exported="exportCenterModalRef?.loadHistory?.()"
+      @exported="exportCenterViewRef?.loadHistory?.()"
     />
   </div>
 </template>
@@ -493,7 +499,7 @@ import BackupRecycleModal from '@/components/BackupRecycleModal.vue'
 import BatchCreateDevicesModal from '@/components/BatchCreateDevicesModal.vue'
 import ExcelImportPreviewModal from '@/components/ExcelImportPreviewModal.vue'
 import ChangeDeviceTemplateModal from '@/components/ChangeDeviceTemplateModal.vue'
-import ExportCenterModal from '@/components/ExportCenterModal.vue'
+import ExportCenterView from '@/views/workspace/ExportCenterView.vue'
 import PortPanelExportModal from '@/components/PortPanelExportModal.vue'
 import { NODE_COLOR_PRESETS } from '@/utils/canvas_theme'
 import DeviceTagInput from '@/components/common/DeviceTagInput.vue'
@@ -517,7 +523,7 @@ const notification = useNotification()
 
 const topoStudioRef = ref<InstanceType<typeof TopologyStudioView> | null>(null)
 const inspectorPanelRef = ref<InstanceType<typeof DeviceInspectorPanel> | null>(null)
-const exportCenterModalRef = ref<InstanceType<typeof ExportCenterModal> | null>(null)
+const exportCenterViewRef = ref<InstanceType<typeof ExportCenterView> | null>(null)
 const excelInputRef = ref<HTMLInputElement | null>(null)
 
 const cmdPaletteVisible = ref(false)
@@ -529,13 +535,6 @@ const backupModalVisible = computed({
   }
 })
 const batchCreateVisible = ref(false)
-const exportCenterVisible = computed({
-  get: () => navigation.panel === 'export',
-  set: (visible: boolean) => {
-    if (visible) navigation.panel = 'export'
-    else if (navigation.panel === 'export') navigation.panel = ''
-  }
-})
 const offscreenCaptureActive = ref(false)
 
 const openedModals = reactive({
@@ -548,7 +547,6 @@ const openedModals = reactive({
   batchCreate: false,
   excelPreview: false,
   changeTemplate: false,
-  exportCenter: false,
   portPanelExport: false
 })
 
@@ -585,7 +583,8 @@ const railItems = computed(() => [
   { key: 'links' as WorkspaceViewKey, label: '连线端口', shortcut: 'Alt+3', icon: Cable, badge: store.links.length },
   { key: 'racks' as WorkspaceViewKey, label: '机柜排布', shortcut: 'Alt+4', icon: Server, badge: store.uConflictCount },
   { key: 'bom' as WorkspaceViewKey, label: '物料BOM', shortcut: 'Alt+5', icon: Package, badge: 0 },
-  { key: 'settings' as WorkspaceViewKey, label: '项目设置', shortcut: 'Alt+6', icon: SlidersHorizontal, badge: 0 }
+  { key: 'export' as WorkspaceViewKey, label: '交付出图', shortcut: 'Alt+6', icon: FileSpreadsheet, badge: 0 },
+  { key: 'settings' as WorkspaceViewKey, label: '项目设置', shortcut: 'Alt+7', icon: SlidersHorizontal, badge: 0 }
 ])
 
 function isRailActive(key: WorkspaceViewKey): boolean {
@@ -609,7 +608,7 @@ async function onPaletteNavigate(view: WorkspaceViewKey, payload?: any) {
     }
     return
   }
-  if (view === 'links' || view === 'racks' || view === 'bom' || view === 'settings') {
+  if (view === 'links' || view === 'racks' || view === 'bom' || view === 'export' || view === 'settings') {
     await store.navigateToView(view, payload)
     return
   }
@@ -683,6 +682,9 @@ function onShellKeyDown(ev: KeyboardEvent) {
       ev.preventDefault()
       void handleRailNav('bom')
     } else if (k === '6') {
+      ev.preventDefault()
+      void handleRailNav('export')
+    } else if (k === '7') {
       ev.preventDefault()
       void handleRailNav('settings')
     } else if (k === 'h') {
@@ -1091,7 +1093,6 @@ function openHealthRulesSettings() {
 }
 
 function onExportGotoTitleBlock() {
-  exportCenterVisible.value = false
   void store.navigateToView('settings', { settingsTab: 'meta' })
 }
 
@@ -1156,8 +1157,7 @@ watch(
     backupModalVisible,
     batchCreateVisible,
     excelPreviewVisible,
-    changeTemplateVisible,
-    exportCenterVisible
+    changeTemplateVisible
   ],
   ([
     createDev,
@@ -1168,8 +1168,7 @@ watch(
     backupModal,
     batchCreate,
     excelPreview,
-    changeTemplate,
-    exportCenter
+    changeTemplate
   ]) => {
     if (createDev) openedModals.createDev = true
     if (cmdPalette) openedModals.cmdPalette = true
@@ -1180,7 +1179,6 @@ watch(
     if (batchCreate) openedModals.batchCreate = true
     if (excelPreview) openedModals.excelPreview = true
     if (changeTemplate) openedModals.changeTemplate = true
-    if (exportCenter) openedModals.exportCenter = true
   },
   { flush: 'sync' }
 )

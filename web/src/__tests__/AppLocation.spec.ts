@@ -8,7 +8,7 @@ const decode = (path: string) => readLocation(router.resolve(path))
 const normalize = (path: string) => router.resolve(locationToRoute(decode(path))).fullPath
 
 describe('bookmarkable workspace locations', () => {
-  it.each(['topology', 'devices', 'links', 'racks', 'bom', 'settings'])('round-trips the %s workspace', view => {
+  it.each(['topology', 'devices', 'links', 'racks', 'bom', 'export', 'settings'])('round-trips the %s workspace', view => {
     const path = `/projects/prj_123/${view}`
     expect(normalize(path)).toBe(path)
     expect(decode(path)).toMatchObject({ projectId: 'prj_123', view })
@@ -18,7 +18,8 @@ describe('bookmarkable workspace locations', () => {
     ['links', 'links', ''], ['links', 'ports', '?tab=ports'], ['links', 'oob', '?tab=oob'],
     ['settings', 'space', ''], ['settings', 'meta', '?tab=meta'],
     ['settings', 'rules', '?tab=rules'], ['settings', 'health', '?tab=health'],
-    ['bom', 'procurement', ''], ['bom', 'optics', '?tab=optics'], ['bom', 'cables', '?tab=cables']
+    ['bom', 'procurement', ''], ['bom', 'optics', '?tab=optics'], ['bom', 'cables', '?tab=cables'],
+    ['export', 'package', ''], ['export', 'drawings', '?tab=drawings'], ['export', 'history', '?tab=history']
   ])('supports %s/%s and omits default query values', (view, tab, suffix) => {
     const path = `/projects/P/${view}`
     expect(normalize(`${path}?tab=${tab}`)).toBe(path + suffix)
@@ -26,12 +27,19 @@ describe('bookmarkable workspace locations', () => {
 
   it.each([
     ['catalog', 'fixed'], ['catalog', 'chassis'], ['catalog', 'cards'], ['catalog', 'specs'], ['catalog', 'media'], ['catalog', 'aliases'],
-    ['backups', 'recycle'], ['backups', 'backups'], ['backups', 'diff'],
-    ['export', 'package'], ['export', 'drawings'], ['export', 'history']
+    ['backups', 'recycle'], ['backups', 'backups'], ['backups', 'diff']
   ])('restores the %s panel at %s', (panel, panelTab) => {
     const decoded = decode(`/projects/P/devices?panel=${panel}&panelTab=${panelTab}`)
     expect(decoded).toMatchObject({ panel, panelTab })
     expect(readLocation(router.resolve(locationToRoute(decoded)))).toEqual(decoded)
+  })
+
+  it.each([
+    ['package', '/projects/P/export'],
+    ['drawings', '/projects/P/export?tab=drawings'],
+    ['history', '/projects/P/export?tab=history']
+  ])('normalizes legacy export panel URL (%s) to the dedicated export view', (panelTab, expected) => {
+    expect(normalize(`/projects/P/devices?panel=export&panelTab=${panelTab}`)).toBe(expected)
   })
 
   it('restores the global catalog from the project hub with fiber media selected', () => {

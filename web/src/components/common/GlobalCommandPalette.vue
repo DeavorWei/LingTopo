@@ -96,7 +96,8 @@ const viewShortcuts: { view: WorkspaceViewKey; title: string; subtitle: string }
   { view: 'links', title: '切换视图：3. 连线与端口', subtitle: 'Alt+3 · 物理端口连线矩阵与带外覆盖' },
   { view: 'racks', title: '打开视图：4. 机柜排布', subtitle: 'Alt+4 · 机柜 U 位立面布置' },
   { view: 'bom', title: '打开视图：5. 物料 BOM', subtitle: 'Alt+5 · 光模块、线缆与采购统计' },
-  { view: 'settings', title: '打开视图：6. 项目设置', subtitle: 'Alt+6 · 区域机房、默认机柜与自检规则' }
+  { view: 'export', title: '打开视图：6. 交付与出图中心', subtitle: 'Alt+6 · 一键交付包、LLD 台账、拓扑/机柜出图与历史归档' },
+  { view: 'settings', title: '打开视图：7. 项目设置', subtitle: 'Alt+7 · 区域机房、默认机柜与自检规则' }
 ]
 
 const results = computed<PaletteItem[]>(() => {

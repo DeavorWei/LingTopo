@@ -1,7 +1,7 @@
 import type { RouteLocationNormalized, RouteLocationRaw } from 'vue-router'
 import type { WorkspaceViewKey } from '@/stores/workspace'
 
-export type PanelKey = '' | 'catalog' | 'backups' | 'export'
+export type PanelKey = '' | 'catalog' | 'backups'
 export type LinkTab = 'links' | 'ports' | 'oob'
 export type SettingsTab = 'meta' | 'space' | 'catalog' | 'rules' | 'health'
 export type BomTab = 'procurement' | 'optics' | 'cables'
@@ -21,16 +21,16 @@ export interface AppLocation {
   health: boolean
 }
 
-export const workspaceViews: WorkspaceViewKey[] = ['topology', 'devices', 'links', 'racks', 'bom', 'settings']
+export const workspaceViews: WorkspaceViewKey[] = ['topology', 'devices', 'links', 'racks', 'bom', 'export', 'settings']
 export const pageTabs = {
   links: ['links', 'ports', 'oob'],
   settings: ['space', 'meta', 'catalog', 'rules', 'health'],
-  bom: ['procurement', 'optics', 'cables']
+  bom: ['procurement', 'optics', 'cables'],
+  export: ['package', 'drawings', 'history']
 } as const
 export const panelTabs = {
   catalog: ['fixed', 'chassis', 'cards', 'specs', 'media', 'aliases'],
-  backups: ['recycle', 'backups', 'diff'],
-  export: ['package', 'drawings', 'history']
+  backups: ['recycle', 'backups', 'diff']
 } as const
 
 function one(value: unknown): string {
@@ -64,7 +64,13 @@ export function readLocation(route: Pick<RouteLocationNormalized, 'params' | 'qu
     result.health = route.query.health === '1'
   }
   const panel = one(route.query.panel)
-  if (panel === 'catalog' || (result.projectId && (panel === 'backups' || panel === 'export'))) {
+  if (result.projectId && panel === 'export') {
+    result.view = 'export'
+    result.tab = member(one(route.query.panelTab), pageTabs.export)
+    result.room = ''
+    result.panel = ''
+    result.panelTab = ''
+  } else if (panel === 'catalog' || (result.projectId && panel === 'backups')) {
     result.panel = panel
     result.panelTab = member(one(route.query.panelTab), panelTabs[panel])
     if (panel === 'catalog' && result.panelTab === 'media') {

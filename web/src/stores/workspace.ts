@@ -22,7 +22,7 @@ import type {
   SystemInfo
 } from '@/types/models'
 
-export type WorkspaceViewKey = 'topology' | 'devices' | 'links' | 'racks' | 'bom' | 'settings'
+export type WorkspaceViewKey = 'topology' | 'devices' | 'links' | 'racks' | 'bom' | 'export' | 'settings'
 export type InspectorTabKey = 'info' | 'chassis'
 
 export interface WorkspaceNavigationDriver {
@@ -50,6 +50,7 @@ export interface WorkspaceViewIntent {
   openBatchLinkModal?: boolean
   rackRoom?: string
   highlightCabinetId?: string
+  exportTab?: 'package' | 'drawings' | 'history'
   settingsTab?: 'meta' | 'space' | 'catalog' | 'rules' | 'health'
 }
 

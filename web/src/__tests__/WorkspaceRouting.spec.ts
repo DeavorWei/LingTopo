@@ -67,16 +67,38 @@ afterEach(() => {
 
 describe('workspace URL restoration and navigation', () => {
   it('restores project, child tab and panel only after loading the project snapshot', async () => {
-    const { router, store, nav, controller } = await setup('/projects/P/links?tab=oob&panel=export&panelTab=history')
+    const { router, store, nav, controller } = await setup('/projects/P/links?tab=oob&panel=backups&panelTab=diff')
     await controller.retry()
     expect(controller.error.value).toBe('')
     expect(controller.initializing.value).toBe(false)
     expect(store.currentProject?.id).toBe('P')
     expect(store.activeView).toBe('links')
     expect(nav.linkTab).toBe('oob')
-    expect(nav.panel).toBe('export')
+    expect(nav.panel).toBe('backups')
+    expect(nav.backupTab).toBe('diff')
+    expect(router.currentRoute.value.fullPath).toBe('/projects/P/links?tab=oob&panel=backups&panelTab=diff')
+  })
+
+  it('restores the dedicated export view and its tab directly', async () => {
+    const { router, store, nav, controller } = await setup('/projects/P/export?tab=history')
+    await controller.retry()
+    expect(controller.error.value).toBe('')
+    expect(store.currentProject?.id).toBe('P')
+    expect(store.activeView).toBe('export')
     expect(nav.exportTab).toBe('history')
-    expect(router.currentRoute.value.fullPath).toBe('/projects/P/links?tab=oob&panel=export&panelTab=history')
+    expect(nav.panel).toBe('')
+    expect(router.currentRoute.value.fullPath).toBe('/projects/P/export?tab=history')
+  })
+
+  it('redirects legacy ?panel=export bookmarks to the dedicated export view', async () => {
+    const { router, store, nav, controller } = await setup('/projects/P/links?tab=oob&panel=export&panelTab=history')
+    await controller.retry()
+    expect(controller.error.value).toBe('')
+    expect(store.currentProject?.id).toBe('P')
+    expect(store.activeView).toBe('export')
+    expect(nav.exportTab).toBe('history')
+    expect(nav.panel).toBe('')
+    expect(router.currentRoute.value.fullPath).toBe('/projects/P/export?tab=history')
   })
 
   it('waits for global bootstrap while preserving the requested page', async () => {

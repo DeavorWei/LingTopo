@@ -28,10 +28,10 @@ export function startWorkspaceNavigation(
     const panel = nav.panel
     return {
       projectId: store.currentProject?.id || null, view,
-      tab: view === 'links' ? nav.linkTab : view === 'settings' ? nav.settingsTab : view === 'bom' ? nav.bomTab : '',
+      tab: view === 'links' ? nav.linkTab : view === 'settings' ? nav.settingsTab : view === 'bom' ? nav.bomTab : view === 'export' ? nav.exportTab : '',
       room: view === 'racks' ? nav.rackRoom : '',
       panel,
-      panelTab: panel === 'catalog' ? nav.catalogTab : panel === 'backups' ? nav.backupTab : panel === 'export' ? nav.exportTab : '',
+      panelTab: panel === 'catalog' ? nav.catalogTab : panel === 'backups' ? nav.backupTab : '',
       mediaTab: nav.catalogMediaTab, health: Boolean(store.currentProject && store.healthPanelOpen)
     }
   }
@@ -44,7 +44,7 @@ export function startWorkspaceNavigation(
     nav.catalogTab = target.panel === 'catalog' ? target.panelTab as CatalogTab : 'fixed'
     nav.catalogMediaTab = target.mediaTab
     nav.backupTab = target.panel === 'backups' ? target.panelTab as BackupTab : 'recycle'
-    nav.exportTab = target.panel === 'export' ? target.panelTab as ExportTab : 'package'
+    nav.exportTab = target.view === 'export' ? target.tab as ExportTab : 'package'
     nav.panel = target.panel
   }
 
@@ -136,6 +136,7 @@ export function startWorkspaceNavigation(
         health: intent?.openInspectorDeviceId || intent?.fromHealthCursor ? false : current.health
       }
       if (view === 'links' && intent?.linkSubTab) target.tab = intent.linkSubTab
+      if (view === 'export' && intent?.exportTab) target.tab = intent.exportTab
       if (view === 'settings' && intent?.settingsTab) target.tab = intent.settingsTab
       if (view === 'racks' && intent?.rackRoom !== undefined) target.room = intent.rackRoom
       if (view === 'racks' && intent?.highlightCabinetId && target.room) {
