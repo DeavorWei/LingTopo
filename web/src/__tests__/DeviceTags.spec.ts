@@ -15,14 +15,15 @@ afterEach(() => { wrappers.splice(0).forEach((wrapper) => wrapper.unmount()) })
 function keep<T extends VueWrapper>(wrapper: T): T { wrappers.push(wrapper); return wrapper }
 
 describe('shared device tag components', () => {
-  it('renders two colored badges plus overflow and tolerates old devices without tags', async () => {
+  it('renders three colored badges plus overflow by default and tolerates old devices without tags', async () => {
     const store = useWorkspaceStore()
     store.projectSettings.tag_colors = { LAN: '#f00' }
-    const wrapper = keep(mount(DeviceTagBadges, { props: { tags: ['LAN', 'WAN', 'MGMT'] } }))
+    const wrapper = keep(mount(DeviceTagBadges, { props: { tags: ['LAN', 'WAN', 'MGMT', 'CORE'] } }))
     expect(wrapper.text()).toContain('LAN')
     expect(wrapper.text()).toContain('WAN')
+    expect(wrapper.text()).toContain('MGMT')
     expect(wrapper.text()).toContain('+1')
-    expect(wrapper.findAllComponents(NTag)).toHaveLength(3)
+    expect(wrapper.findAllComponents(NTag)).toHaveLength(4)
     expect(wrapper.findComponent(NTag).props('color')?.textColor).toBe('#ff0000')
     await wrapper.setProps({ tags: undefined })
     expect(wrapper.text()).toBe('—')

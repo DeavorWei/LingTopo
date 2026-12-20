@@ -15,7 +15,7 @@ import { NTag, NTooltip } from 'naive-ui'
 import { useWorkspaceStore } from '@/stores/workspace'
 import { tagBadgeColors } from '@/utils/tag_palette'
 
-const props = withDefaults(defineProps<{ tags?: string[]; max?: number; useProjectColors?: boolean }>(), { max: 2, useProjectColors: true })
+const props = withDefaults(defineProps<{ tags?: string[]; max?: number; useProjectColors?: boolean }>(), { max: 3, useProjectColors: true })
 const store = useWorkspaceStore()
 const normalizedTags = computed(() => {
   const seen = new Set<string>()

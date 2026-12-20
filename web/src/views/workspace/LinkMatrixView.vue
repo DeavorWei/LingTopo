@@ -283,7 +283,7 @@
         size="small"
         striped
         :bordered="false"
-        :scroll-x="1840"
+        :scroll-x="linkTableScrollX"
         flex-height
         class="lm-table"
       >
@@ -301,7 +301,7 @@
         size="small"
         striped
         :bordered="false"
-        :scroll-x="1320"
+        :scroll-x="portTableScrollX"
         flex-height
         class="lm-table"
       >
@@ -319,7 +319,7 @@
         size="small"
         striped
         :bordered="false"
-        :scroll-x="980"
+        :scroll-x="oobTableScrollX"
         flex-height
         class="lm-table"
       >
@@ -448,9 +448,11 @@ import type {
 } from '@/types/models'
 import {
   applyTableColumnSettings,
+  computeAdaptiveColumnWidths,
   loadTableColumnSetting,
   normalizeTableColumnSetting,
   saveTableColumnSetting,
+  sumTableColumnWidths,
   tableColumnDefinitions,
   type TableColumnSetting
 } from '@/utils/table_column_settings'
@@ -929,7 +931,7 @@ const baseLinkColumns: DataTableColumns<ProjectLink> = [
     title: '链路标签',
     key: 'link_tags',
     width: 156,
-    render: (row) => h(DeviceTagBadges, { tags: row.tags || [], max: 2, useProjectColors: false })
+    render: (row) => h(DeviceTagBadges, { tags: row.tags || [], useProjectColors: false })
   },
   {
     title: '长度(m)',
@@ -979,14 +981,16 @@ const baseLinkColumns: DataTableColumns<ProjectLink> = [
       ])
   }
 ]
+const linkContentWidths = computed(() => computeAdaptiveColumnWidths(baseLinkColumns, store.links))
 const linkColumns = computed<DataTableColumns<ProjectLink>>(() => [
   linkSelectionColumn,
   ...linkHeaderFilter.enhanceColumns(
-    applyTableColumnSettings(baseLinkColumns, columnSettings.links),
+    applyTableColumnSettings(baseLinkColumns, columnSettings.links, linkContentWidths.value),
     columnSettings.links,
     linkQueryBlocked.value
   )
 ])
+const linkTableScrollX = computed(() => sumTableColumnWidths(linkColumns.value))
 
 async function quickSaveLength(row: ProjectLink, rawVal: string) {
   if (!store.currentProject) return
@@ -1691,8 +1695,9 @@ const basePortColumns: DataTableColumns<ProjectInterfaceRow> = [
           )
   }
 ]
+const portContentWidths = computed(() => computeAdaptiveColumnWidths(basePortColumns, portPage.value.items))
 const portColumns = computed<DataTableColumns<ProjectInterfaceRow>>(() =>
-  applyTableColumnSettings(basePortColumns, columnSettings.ports).map((col) => {
+  applyTableColumnSettings(basePortColumns, columnSettings.ports, portContentWidths.value).map((col) => {
     const raw = col as Record<string, any>
     const key = raw.key === undefined || raw.key === null ? '' : String(raw.key)
     const meta = key ? portColumnMeta[key] : undefined
@@ -1717,6 +1722,7 @@ const portColumns = computed<DataTableColumns<ProjectInterfaceRow>>(() =>
     })
   })
 )
+const portTableScrollX = computed(() => sumTableColumnWidths(portColumns.value))
 
 // ===================== Subview 3: OOB Management Matrix =====================
 interface OOBRow {
@@ -1951,13 +1957,15 @@ const baseOobColumns: DataTableColumns<OOBRow> = [
       )
   }
 ]
+const oobContentWidths = computed(() => computeAdaptiveColumnWidths(baseOobColumns, oobRows.value))
 const oobColumns = computed<DataTableColumns<OOBRow>>(() =>
   oobHeaderFilter.enhanceColumns(
-    applyTableColumnSettings(baseOobColumns, columnSettings.oob),
+    applyTableColumnSettings(baseOobColumns, columnSettings.oob, oobContentWidths.value),
     columnSettings.oob,
     oobQueryBlocked.value
   )
 )
+const oobTableScrollX = computed(() => sumTableColumnWidths(oobColumns.value))
 
 const activeHeaderFilterChips = computed(() => {
   if (activeSubTab.value === 'links') return linkHeaderFilter.activeFilterChips.value

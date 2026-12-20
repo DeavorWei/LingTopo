@@ -45,6 +45,9 @@ export function enhanceColumnWithHeader<T>(
     } else {
       const curMin = typeof raw.minWidth === 'number' && Number.isFinite(raw.minWidth) ? raw.minWidth : 0
       next.minWidth = Math.max(curMin, needed)
+      if (typeof raw.width === 'number' && Number.isFinite(raw.width)) {
+        next.width = Math.max(raw.width, needed)
+      }
     }
   }
   return next as DataTableColumns<T>[number]

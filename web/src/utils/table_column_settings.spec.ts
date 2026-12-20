@@ -1,10 +1,12 @@
 import { beforeEach, describe, expect, it } from 'vitest'
 import {
   applyTableColumnSettings,
+  computeAdaptiveColumnWidths,
   emptyTableColumnSetting,
   loadTableColumnSetting,
   readTableColumnSettingsMap,
   saveTableColumnSetting,
+  sumTableColumnWidths,
   TABLE_COLUMN_SETTINGS_STORAGE_KEY,
   tableColumnDefinitions,
   updateColumnVisibility,
@@ -73,5 +75,39 @@ describe('global table column settings', () => {
     expect(updateColumnVisibility(hidden, 'vendor', true)).toEqual({ widths: { hostname: 200 }, hidden: [] })
     expect(updateColumnWidth(base, 'vendor', 9999)).toEqual({ widths: { hostname: 200, vendor: 1200 }, hidden: [] })
     expect(updateColumnWidth(base, 'hostname', null)).toEqual({ widths: {}, hidden: [] })
+  })
+
+  it('adapts resolved widths to actual cell content and expands long columns', () => {
+    const dataColumns = [
+      { title: '设备名称', key: 'hostname', width: 175, fixed: 'left' as const },
+      { title: '厂商', key: 'vendor', width: 78 },
+      { title: 'U高', key: 'u_height', width: 52 },
+      { title: '机房 / 机柜 / U位', key: 'location', width: 195 }
+    ]
+    const rows = [
+      { hostname: 'SW-CORE-01', vendor: 'Huawei', u_height: 1, location: 'A栋3F核心机房 / C01机柜 · U10-U12 ⚠ 冲突' },
+      { hostname: 'SW-CORE-01-LEAF-ACCESS-0123456789', vendor: 'Huawei', u_height: 2, location: 'A栋3F核心机房 / C01机柜 · U13-U16 ⚠ 冲突' }
+    ]
+    const contentWidths = computeAdaptiveColumnWidths(dataColumns, rows)
+    expect(contentWidths.vendor).toBeLessThan(contentWidths.location)
+    expect(contentWidths.u_height).toBeLessThan(contentWidths.location)
+    expect(contentWidths.location).toBeGreaterThan(195)
+    expect(contentWidths.hostname).toBeGreaterThan(175)
+
+    const resolved = applyTableColumnSettings(dataColumns, emptyTableColumnSetting(), contentWidths)
+    const byKey = Object.fromEntries(resolved.map((column: any) => [column.key, column]))
+    expect(byKey.vendor.width).toBe(contentWidths.vendor)
+    expect(byKey.u_height.width).toBe(contentWidths.u_height)
+    expect(byKey.location.width).toBe(contentWidths.location)
+    expect(byKey.hostname.width).toBe(contentWidths.hostname)
+    expect(byKey.vendor.minWidth).toBeUndefined()
+    expect(sumTableColumnWidths(resolved)).toBe(
+      resolved.reduce((total: number, column: any) => total + column.width, 0)
+    )
+
+    const manual = applyTableColumnSettings(dataColumns, { widths: { vendor: 200 }, hidden: ['location'] }, contentWidths)
+    const manualByKey = Object.fromEntries(manual.map((column: any) => [column.key, column]))
+    expect(manualByKey.vendor.width).toBe(200)
+    expect(manualByKey.location).toBeUndefined()
   })
 })

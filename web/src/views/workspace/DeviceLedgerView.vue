@@ -192,7 +192,7 @@
         size="small"
         striped
         :bordered="true"
-        :scroll-x="1630"
+        :scroll-x="tableScrollX"
         flex-height
         style="height: 100%"
       />
@@ -518,9 +518,11 @@ import type {
 } from '@/types/models'
 import {
   applyTableColumnSettings,
+  computeAdaptiveColumnWidths,
   loadTableColumnSetting,
   normalizeTableColumnSetting,
   saveTableColumnSetting,
+  sumTableColumnWidths,
   tableColumnDefinitions,
   type TableColumnSetting
 } from '@/utils/table_column_settings'
@@ -1150,7 +1152,7 @@ const baseColumns: DataTableColumns<ProjectDevice> = [
   },
   { title: '厂商', key: 'vendor', width: 78, ellipsis: { tooltip: true } },
   { title: '设备型号', key: 'model', width: 145, ellipsis: { tooltip: true } },
-  { title: '标签', key: 'tags', width: 150, render: (row) => h(DeviceTagBadges, { tags: row.tags, max: 2 }) },
+  { title: '标签', key: 'tags', width: 150, render: (row) => h(DeviceTagBadges, { tags: row.tags }) },
   { title: '层级 / 角色', key: 'tier', width: 120, ellipsis: { tooltip: true }, render: (r) => [r.tier, r.role].filter(Boolean).join(' · ') || '-' },
   {
     title: '状态',
@@ -1241,14 +1243,16 @@ const selectionColumn: DataTableColumns<ProjectDevice>[number] & { disabled: () 
     })
 }
 const columnDefinitions = computed(() => tableColumnDefinitions(baseColumns))
+const deviceContentWidths = computed(() => computeAdaptiveColumnWidths(baseColumns, store.devices))
 const columns = computed<DataTableColumns<ProjectDevice>>(() => [
   selectionColumn,
   ...deviceHeaderFilter.enhanceColumns(
-    applyTableColumnSettings(baseColumns, columnSetting.value),
+    applyTableColumnSettings(baseColumns, columnSetting.value, deviceContentWidths.value),
     columnSetting.value,
     keywordBlocked.value
   )
 ])
+const tableScrollX = computed(() => sumTableColumnWidths(columns.value))
 
 // --- I/O Menu (Template / Import / Filtered Export) ---
 const ioMenuOptions = computed(() => [
