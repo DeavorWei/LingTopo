@@ -687,14 +687,46 @@ func (s *ExportCenterService) BuildDeliveryPackage(projectID string, opts model.
 	return zipBuf.Bytes(), zipName, exportMaintenanceWarning(maintenanceErr)
 }
 
+const MaxPortPanelZipFiles = 2000
+
+var pngMagicHeader = []byte{0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n'}
+
 type PortPanelZipFileEntry struct {
 	Filename      string `json:"filename"`
 	ContentBase64 string `json:"content_base64"`
 }
 
+type PortPanelZipBinaryEntry struct {
+	Filename string
+	Content  []byte
+}
+
 type PortPanelsZipRequest struct {
 	ZipName string                  `json:"zip_name,omitempty"`
 	Files   []PortPanelZipFileEntry `json:"files"`
+}
+
+func validatePortPanelPayload(stem, ext string, payload []byte) error {
+	if len(payload) == 0 {
+		return fmt.Errorf("文件 [%s%s] 内容为空", stem, ext)
+	}
+	switch ext {
+	case ".png":
+		if !bytes.HasPrefix(payload, pngMagicHeader) {
+			return fmt.Errorf("文件 [%s%s] 不是有效的 PNG 图像数据", stem, ext)
+		}
+	case ".svg":
+		sample := payload
+		if len(sample) > 4096 {
+			sample = sample[:4096]
+		}
+		trimmed := bytes.TrimSpace(bytes.TrimPrefix(sample, []byte{0xEF, 0xBB, 0xBF}))
+		lower := strings.ToLower(string(trimmed))
+		if !strings.Contains(lower, "<svg") {
+			return fmt.Errorf("文件 [%s%s] 不是有效的 SVG 矢量数据", stem, ext)
+		}
+	}
+	return nil
 }
 
 func sanitizePortPanelEntryName(raw string, fallbackIndex int) (string, string, error) {
@@ -715,11 +747,49 @@ func sanitizePortPanelEntryName(raw string, fallbackIndex int) (string, string, 
 	return stem, ext, nil
 }
 
-// BuildPortPanelsZip packages client-rendered port panel images (PNG/SVG) into a single ZIP
+// BuildPortPanelsZip packages client-rendered base64 port panel images (PNG/SVG) into a single ZIP
 // and records the exported archive in the project's export history.
 func (s *ExportCenterService) BuildPortPanelsZip(projectID string, req PortPanelsZipRequest) ([]byte, string, error) {
 	if len(req.Files) == 0 {
 		return nil, "", fmt.Errorf("没有可打包导出的端口面板图片")
+	}
+	if len(req.Files) > MaxPortPanelZipFiles {
+		return nil, "", fmt.Errorf("单次最多打包 %d 张端口面板图片（当前 %d 张）", MaxPortPanelZipFiles, len(req.Files))
+	}
+
+	entries := make([]PortPanelZipBinaryEntry, 0, len(req.Files))
+	for i, item := range req.Files {
+		stem, ext, err := sanitizePortPanelEntryName(item.Filename, i)
+		if err != nil {
+			return nil, "", err
+		}
+		rawB64 := strings.TrimSpace(item.ContentBase64)
+		if idx := strings.Index(rawB64, ","); idx >= 0 && strings.HasPrefix(strings.ToLower(rawB64[:idx]), "data:") {
+			rawB64 = rawB64[idx+1:]
+		}
+		if rawB64 == "" {
+			return nil, "", fmt.Errorf("文件 [%s%s] 内容为空", stem, ext)
+		}
+		payload, err := base64.StdEncoding.DecodeString(rawB64)
+		if err != nil {
+			return nil, "", fmt.Errorf("文件 [%s%s] Base64 解码失败: %w", stem, ext, err)
+		}
+		entries = append(entries, PortPanelZipBinaryEntry{
+			Filename: item.Filename,
+			Content:  payload,
+		})
+	}
+	return s.BuildPortPanelsZipFromEntries(projectID, req.ZipName, entries)
+}
+
+// BuildPortPanelsZipFromEntries packages raw binary PNG/SVG port panel files into a single ZIP
+// and records the exported archive in the project's export history.
+func (s *ExportCenterService) BuildPortPanelsZipFromEntries(projectID, customZipName string, entries []PortPanelZipBinaryEntry) ([]byte, string, error) {
+	if len(entries) == 0 {
+		return nil, "", fmt.Errorf("没有可打包导出的端口面板图片")
+	}
+	if len(entries) > MaxPortPanelZipFiles {
+		return nil, "", fmt.Errorf("单次最多打包 %d 张端口面板图片（当前 %d 张）", MaxPortPanelZipFiles, len(entries))
 	}
 	proj, err := s.projSvc.GetProject(projectID, false)
 	if err != nil {
@@ -728,30 +798,17 @@ func (s *ExportCenterService) BuildPortPanelsZip(projectID string, req PortPanel
 
 	var zipBuf bytes.Buffer
 	zw := zip.NewWriter(&zipBuf)
-	usedNames := make(map[string]int, len(req.Files))
+	usedNames := make(map[string]int, len(entries))
 
-	for i, item := range req.Files {
+	for i, item := range entries {
 		stem, ext, err := sanitizePortPanelEntryName(item.Filename, i)
 		if err != nil {
 			_ = zw.Close()
 			return nil, "", err
 		}
-		rawB64 := strings.TrimSpace(item.ContentBase64)
-		if idx := strings.Index(rawB64, ","); idx >= 0 && strings.HasPrefix(strings.ToLower(rawB64[:idx]), "data:") {
-			rawB64 = rawB64[idx+1:]
-		}
-		if rawB64 == "" {
+		if err := validatePortPanelPayload(stem, ext, item.Content); err != nil {
 			_ = zw.Close()
-			return nil, "", fmt.Errorf("文件 [%s%s] 内容为空", stem, ext)
-		}
-		payload, err := base64.StdEncoding.DecodeString(rawB64)
-		if err != nil {
-			_ = zw.Close()
-			return nil, "", fmt.Errorf("文件 [%s%s] Base64 解码失败: %w", stem, ext, err)
-		}
-		if len(payload) == 0 {
-			_ = zw.Close()
-			return nil, "", fmt.Errorf("文件 [%s%s] 内容为空", stem, ext)
+			return nil, "", err
 		}
 
 		finalName := stem + ext
@@ -785,7 +842,7 @@ func (s *ExportCenterService) BuildPortPanelsZip(projectID string, req PortPanel
 			_ = zw.Close()
 			return nil, "", fmt.Errorf("写入 ZIP 条目 [%s] 失败: %w", finalName, err)
 		}
-		if _, err := w.Write(payload); err != nil {
+		if _, err := w.Write(item.Content); err != nil {
 			_ = zw.Close()
 			return nil, "", fmt.Errorf("写入 ZIP 数据 [%s] 失败: %w", finalName, err)
 		}
@@ -799,7 +856,7 @@ func (s *ExportCenterService) BuildPortPanelsZip(projectID string, req PortPanel
 		safeProj = projectID
 	}
 	zipName := fmt.Sprintf("%s_设备端口面板图_%s.zip", safeProj, time.Now().Format("20060102_1504"))
-	if custom := sanitizeFilename(strings.TrimSuffix(strings.TrimSpace(req.ZipName), ".zip")); custom != "" {
+	if custom := sanitizeFilename(strings.TrimSuffix(strings.TrimSpace(customZipName), ".zip")); custom != "" {
 		zipName = custom + ".zip"
 	}
 
@@ -808,6 +865,6 @@ func (s *ExportCenterService) BuildPortPanelsZip(projectID string, req PortPanel
 		maintenanceErr = err
 		logger.Warn("export_center", "Record port panels zip history failed proj=%s: %v", projectID, err)
 	}
-	logger.Info("export_center", "Built port panels zip proj=%s files=%d file=%s size=%dB", projectID, len(req.Files), zipName, zipBuf.Len())
+	logger.Info("export_center", "Built port panels zip proj=%s files=%d file=%s size=%dB", projectID, len(entries), zipName, zipBuf.Len())
 	return zipBuf.Bytes(), zipName, exportMaintenanceWarning(maintenanceErr)
 }

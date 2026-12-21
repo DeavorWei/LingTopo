@@ -1,7 +1,7 @@
 import { describe, it, expect, beforeEach, vi } from 'vitest'
 import { mount, flushPromises } from '@vue/test-utils'
 import { createPinia, setActivePinia } from 'pinia'
-import { defineComponent, h } from 'vue'
+import { defineComponent, h, reactive } from 'vue'
 import { NMessageProvider } from 'naive-ui'
 import DeviceNamingBuilder from '@/components/common/DeviceNamingBuilder.vue'
 import PortPanelExportModal from '@/components/PortPanelExportModal.vue'
@@ -18,6 +18,24 @@ import {
   type NamingToken
 } from '@/utils/port_panel_naming'
 import { renderPortPanelSVG } from '@/utils/port_panel_svg'
+import { buildPortPanelScene } from '@/utils/port_panel_scene'
+import {
+  computeSafeCanvasScale,
+  drawPortPanelSceneToCanvas,
+  MAX_CANVAS_DIMENSION,
+  MAX_CANVAS_PIXELS,
+  type PortPanelCanvas2DContext
+} from '@/utils/port_panel_canvas'
+import {
+  buildPortPanelExportTasks,
+  renderPortPanelTasksBatch,
+  type PortPanelBatchProgress,
+  type PortPanelRenderWorker
+} from '@/utils/port_panel_batch_exporter'
+import type {
+  PortPanelWorkerRenderRequest,
+  PortPanelWorkerRenderResponse
+} from '@/workers/port_panel_render.worker'
 import type { DeviceInterface, ProjectDevice } from '@/types/models'
 
 function makeDevice(overrides: Partial<ProjectDevice> = {}): ProjectDevice {
@@ -292,5 +310,357 @@ describe('PortPanelExportModal.vue lazy mount loading', () => {
 
     spy.mockRestore()
     wrapper.unmount()
+  })
+
+  it('exports SVG batch via concurrent exporter and multipart binary API without Base64 JSON upload', async () => {
+    const store = useWorkspaceStore()
+    store.currentProject = {
+      id: 'proj_2',
+      name: 'Demo2',
+      db_filename: 'demo2.ltopo',
+      project_code: '',
+      customer: '',
+      author: '',
+      version: 'v1.0',
+      description: '',
+      device_count: 2,
+      link_count: 0,
+      last_opened_at: '',
+      created_at: '',
+      updated_at: ''
+    }
+    const dev1 = makeDevice({ id: 'dev_1', hostname: 'SW-A', total_ports: 2 })
+    const dev2 = makeDevice({ id: 'dev_2', hostname: 'SW-B', total_ports: 2 })
+    store.devices = [dev1, dev2]
+    savePortPanelExportConfig({
+      tokens: instantiateNamingPreset('hostname_only'),
+      format: 'svg',
+      oobMode: 'hide',
+      theme: 'light'
+    })
+
+    const listSpy = vi.spyOn(api, 'listAllDeviceInterfaces').mockResolvedValueOnce({
+      dev_1: [makePort({ id: 'p1', device_id: 'dev_1', port_name: 'GE0/0/1', port_index: 1 })],
+      dev_2: [makePort({ id: 'p2', device_id: 'dev_2', port_name: 'GE0/0/1', port_index: 1, occupied_link_id: 'lnk1' })]
+    })
+    const zipFilesSpy = vi.spyOn(api, 'exportPortPanelsZipFiles').mockResolvedValueOnce(undefined)
+    const oldJsonSpy = vi.spyOn(api, 'exportPortPanelsZip')
+
+    const onExported = vi.fn()
+    const Host = defineComponent({
+      setup() {
+        return () =>
+          h(NMessageProvider, null, {
+            default: () => h(PortPanelExportModal, { modelValue: true, onExported })
+          })
+      }
+    })
+    const wrapper = mount(Host, { attachTo: document.body })
+    await flushPromises()
+
+    const exportBtn = Array.from(document.body.querySelectorAll('.port-panel-export-modal button')).find((b) =>
+      (b.textContent || '').includes('打包导出 ZIP')
+    ) as HTMLButtonElement | undefined
+    expect(exportBtn).toBeDefined()
+    exportBtn!.click()
+    await flushPromises()
+    await new Promise((r) => setTimeout(r, 30))
+    await flushPromises()
+
+    expect(oldJsonSpy).not.toHaveBeenCalled()
+    expect(zipFilesSpy).toHaveBeenCalledTimes(1)
+    const [pid, uploadedFiles] = zipFilesSpy.mock.calls[0]
+    expect(pid).toBe('proj_2')
+    expect(uploadedFiles.map((f) => f.filename)).toEqual(['SW-A.svg', 'SW-B.svg'])
+    expect(uploadedFiles[0].blob).toBeInstanceOf(Blob)
+    expect(await uploadedFiles[0].blob.text()).toContain('<svg')
+    expect(onExported).toHaveBeenCalledTimes(1)
+
+    listSpy.mockRestore()
+    zipFilesSpy.mockRestore()
+    oldJsonSpy.mockRestore()
+    wrapper.unmount()
+  })
+})
+
+function createMockCanvas2DContext() {
+  const texts: Array<{ text: string; x: number; y: number; align: CanvasTextAlign; fill: string }> = []
+  const fills: string[] = []
+  const dashes: number[][] = []
+  const scales: Array<[number, number]> = []
+  const ctx: PortPanelCanvas2DContext = {
+    fillStyle: '',
+    strokeStyle: '',
+    lineWidth: 1,
+    font: '',
+    textAlign: 'left',
+    textBaseline: 'alphabetic',
+    save: vi.fn(),
+    restore: vi.fn(),
+    scale: vi.fn((x: number, y: number) => scales.push([x, y])),
+    beginPath: vi.fn(),
+    closePath: vi.fn(),
+    moveTo: vi.fn(),
+    lineTo: vi.fn(),
+    arcTo: vi.fn(),
+    fillRect: vi.fn(() => {
+      fills.push(String(ctx.fillStyle))
+    }),
+    fill: vi.fn(() => {
+      fills.push(String(ctx.fillStyle))
+    }),
+    stroke: vi.fn(),
+    setLineDash: vi.fn((seg: number[]) => dashes.push([...seg])),
+    fillText: vi.fn((text: string, x: number, y: number) => {
+      texts.push({ text, x, y, align: ctx.textAlign, fill: String(ctx.fillStyle) })
+    })
+  }
+  return { ctx, texts, fills, dashes, scales }
+}
+
+describe('port_panel_scene & port_panel_canvas', () => {
+  it('draws identical geometry, labels, dashed OOB divider, and strict grey/blue sockets in 2D canvas', () => {
+    const dev = makeDevice({ form_factor: 'fixed' })
+    const ports: DeviceInterface[] = [
+      makePort({ id: 'p1', port_name: 'GE0/0/1', port_index: 1, occupied_link_id: 'lnk1' }),
+      makePort({ id: 'p2', port_name: 'GE0/0/2', port_index: 2 }),
+      makePort({ id: 'm1', interface_spec_code: 'MGMT', port_name: 'ETH', port_index: 3, port_role: 'mgmt' })
+    ]
+    const layout = buildPortPanelLayout(dev, ports, 'with_oob_right')
+    const scene = buildPortPanelScene({
+      device: dev,
+      layout,
+      title: 'A1机房_SW-CORE-01',
+      theme: 'dark'
+    })
+
+    const mock = createMockCanvas2DContext()
+    drawPortPanelSceneToCanvas(mock.ctx, scene, 3)
+
+    expect(mock.scales).toEqual([[3, 3]])
+    expect(mock.texts.map((t) => t.text)).toContain('A1机房_SW-CORE-01')
+    expect(mock.texts.map((t) => t.text)).toContain('端口占用 1 / 3')
+    expect(mock.texts.map((t) => t.text)).toContain('未插线')
+    expect(mock.texts.map((t) => t.text)).toContain('已插线')
+    expect(mock.texts.map((t) => t.text)).toContain('管理/Console (1口)')
+    expect(mock.dashes).toContainEqual([3, 3])
+    expect(mock.fills).toContain('#2563eb')
+    expect(mock.fills).toContain('#334155')
+    expect(mock.fills).toContain('#0f172a')
+  })
+
+  it('clamps canvas DPR scale safely for ultra-wide panels to avoid browser dimension/area overflows', () => {
+    expect(computeSafeCanvasScale(1200, 300, 3)).toBe(3)
+    const clampedDim = computeSafeCanvasScale(10000, 300, 3)
+    expect(Math.round(10000 * clampedDim)).toBeLessThanOrEqual(MAX_CANVAS_DIMENSION)
+    const clampedArea = computeSafeCanvasScale(12000, 12000, 3)
+    expect(12000 * clampedArea * 12000 * clampedArea).toBeLessThanOrEqual(MAX_CANVAS_PIXELS + 1)
+  })
+})
+
+describe('port_panel_batch_exporter (Worker pool & fallback)', () => {
+  function makeBatchData(count: number) {
+    const devices: ProjectDevice[] = []
+    const portsByDevice: Record<string, DeviceInterface[]> = {}
+    for (let i = 0; i < count; i++) {
+      const id = `dev_${i + 1}`
+      // Deliberately wrap in Vue reactive() to ensure Proxy stripping prevents DataCloneError
+      devices.push(
+        reactive(
+          makeDevice({
+            id,
+            hostname: i < 2 ? 'DUP-SW' : `SW-${String(i + 1).padStart(2, '0')}`
+          })
+        )
+      )
+      portsByDevice[id] = reactive([
+        makePort({ id: `${id}_p1`, device_id: id, port_name: 'GE0/0/1', port_index: 1, occupied_link_id: 'lnk' }),
+        makePort({ id: `${id}_m1`, device_id: id, port_name: 'Console', port_index: 2, port_role: 'console', port_rate: 'Console' })
+      ])
+    }
+    return { devices, portsByDevice }
+  }
+
+  it('pre-assigns deterministic deduplicated filenames and strips Vue Proxies for structuredClone', () => {
+    const { devices, portsByDevice } = makeBatchData(3)
+    const tasks = buildPortPanelExportTasks({
+      devices,
+      portsByDevice,
+      tokens: instantiateNamingPreset('hostname_only'),
+      format: 'png2x',
+      oobMode: 'separate',
+      theme: 'light'
+    })
+    expect(tasks.map((t) => t.filename)).toEqual([
+      'DUP-SW.png',
+      'DUP-SW_管理口.png',
+      'DUP-SW_2.png',
+      'DUP-SW_2_管理口.png',
+      'SW-03.png',
+      'SW-03_管理口.png'
+    ])
+    // Must succeed under structuredClone (same algorithm as Worker postMessage)
+    expect(() => structuredClone(tasks)).not.toThrow()
+  })
+
+  it('executes across multiple workers concurrently, preserves order despite out-of-order completion, and terminates all workers', async () => {
+    const { devices, portsByDevice } = makeBatchData(6)
+    const tasks = buildPortPanelExportTasks({
+      devices,
+      portsByDevice,
+      tokens: instantiateNamingPreset('hostname_only'),
+      format: 'png2x',
+      oobMode: 'hide',
+      theme: 'light'
+    })
+
+    let inFlight = 0
+    let maxObservedInFlight = 0
+    const createdWorkers: Array<{ terminated: boolean }> = []
+
+    const workerFactory = (): PortPanelRenderWorker => {
+      const state = { terminated: false }
+      createdWorkers.push(state)
+      const worker: PortPanelRenderWorker = {
+        onmessage: null,
+        onerror: null,
+        onmessageerror: null,
+        postMessage(req: PortPanelWorkerRenderRequest) {
+          inFlight++
+          maxObservedInFlight = Math.max(maxObservedInFlight, inFlight)
+          // Deliberately finish later tasks earlier so order preservation is strictly verified
+          const delayMs = (tasks.length - req.taskId + 1) * 6
+          setTimeout(() => {
+            inFlight--
+            if (state.terminated || !worker.onmessage) return
+            const payload = new TextEncoder().encode(`\x89PNG\r\n\x1a\nTASK:${req.taskId}:${req.device.hostname}`)
+            const resp: PortPanelWorkerRenderResponse = {
+              type: 'result',
+              taskId: req.taskId,
+              mimeType: 'image/png',
+              buffer: payload.buffer
+            }
+            worker.onmessage({ data: resp } as MessageEvent<PortPanelWorkerRenderResponse>)
+          }, delayMs)
+        },
+        terminate() {
+          state.terminated = true
+        }
+      }
+      return worker
+    }
+
+    const progressEvents: PortPanelBatchProgress[] = []
+    const res = await renderPortPanelTasksBatch(tasks, {
+      concurrency: 3,
+      workerFactory,
+      onProgress: (p) => progressEvents.push(p)
+    })
+
+    expect(res.engine).toBe('worker-pool')
+    expect(res.concurrency).toBe(3)
+    expect(createdWorkers).toHaveLength(3)
+    expect(maxObservedInFlight).toBe(3)
+    expect(createdWorkers.every((w) => w.terminated)).toBe(true)
+    expect(res.files.map((f) => f.filename)).toEqual(tasks.map((t) => t.filename))
+    for (let i = 0; i < tasks.length; i++) {
+      const content = new TextDecoder().decode(await res.files[i].blob.arrayBuffer())
+      expect(content).toContain(`TASK:${tasks[i].taskId}:${tasks[i].device.hostname}`)
+    }
+    expect(progressEvents).toHaveLength(tasks.length)
+    expect(progressEvents.map((p) => p.completed)).toEqual([1, 2, 3, 4, 5, 6])
+  })
+
+  it('automatically falls back to main-thread pool when workers report OFFSCREEN_UNSUPPORTED', async () => {
+    const { devices, portsByDevice } = makeBatchData(3)
+    const tasks = buildPortPanelExportTasks({
+      devices,
+      portsByDevice,
+      tokens: instantiateNamingPreset('hostname_only'),
+      format: 'png2x',
+      oobMode: 'hide',
+      theme: 'light'
+    })
+
+    const terminatedFlags: boolean[] = []
+    const workerFactory = (): PortPanelRenderWorker => {
+      const idx = terminatedFlags.length
+      terminatedFlags.push(false)
+      const worker: PortPanelRenderWorker = {
+        onmessage: null,
+        onerror: null,
+        onmessageerror: null,
+        postMessage(req) {
+          setTimeout(() => {
+            if (terminatedFlags[idx] || !worker.onmessage) return
+            worker.onmessage({
+              data: {
+                type: 'error',
+                taskId: req.taskId,
+                code: 'OFFSCREEN_UNSUPPORTED',
+                error: 'no offscreen'
+              }
+            } as MessageEvent<PortPanelWorkerRenderResponse>)
+          }, 2)
+        },
+        terminate() {
+          terminatedFlags[idx] = true
+        }
+      }
+      return worker
+    }
+
+    const fallbackRenderer = vi.fn(async (task) => new Blob([`FALLBACK:${task.filename}`], { type: 'image/png' }))
+    const res = await renderPortPanelTasksBatch(tasks, {
+      concurrency: 2,
+      workerFactory,
+      mainThreadRenderer: fallbackRenderer
+    })
+
+    expect(res.engine).toBe('main-thread-pool')
+    expect(terminatedFlags.every(Boolean)).toBe(true)
+    expect(fallbackRenderer).toHaveBeenCalledTimes(3)
+    expect(res.files.map((f) => f.filename)).toEqual(['DUP-SW.png', 'DUP-SW_2.png', 'SW-03.png'])
+  })
+
+  it('immediately terminates all workers and rejects with AbortError when cancelled mid-flight', async () => {
+    const { devices, portsByDevice } = makeBatchData(4)
+    const tasks = buildPortPanelExportTasks({
+      devices,
+      portsByDevice,
+      tokens: instantiateNamingPreset('hostname_only'),
+      format: 'png2x',
+      oobMode: 'hide',
+      theme: 'light'
+    })
+
+    const controller = new AbortController()
+    const terminatedFlags: boolean[] = []
+    const workerFactory = (): PortPanelRenderWorker => {
+      const idx = terminatedFlags.length
+      terminatedFlags.push(false)
+      return {
+        onmessage: null,
+        onerror: null,
+        onmessageerror: null,
+        postMessage() {
+          // Never resolves so abort must clean it up
+        },
+        terminate() {
+          terminatedFlags[idx] = true
+        }
+      }
+    }
+
+    const promise = renderPortPanelTasksBatch(tasks, {
+      concurrency: 2,
+      signal: controller.signal,
+      workerFactory
+    })
+    controller.abort()
+
+    await expect(promise).rejects.toMatchObject({ name: 'AbortError' })
+    expect(terminatedFlags).toHaveLength(2)
+    expect(terminatedFlags.every(Boolean)).toBe(true)
   })
 })

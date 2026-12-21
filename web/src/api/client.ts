@@ -600,8 +600,27 @@ export const api = {
   ) =>
     downloadFile(`/projects/${pid}/export/port-panels/zip`, 'LingTopo_设备端口面板图.zip', {
       method: 'POST',
-      data: payload
+      data: payload,
+      timeout: 180000
     }),
+  exportPortPanelsZipFiles: (
+    pid: string,
+    files: { filename: string; blob: Blob }[],
+    zipName?: string,
+    signal?: AbortSignal
+  ) => {
+    const fd = new FormData()
+    if (zipName?.trim()) fd.append('zip_name', zipName.trim())
+    for (const item of files) {
+      fd.append('files', item.blob, item.filename)
+    }
+    return downloadFile(`/projects/${pid}/export/port-panels/zip`, 'LingTopo_设备端口面板图.zip', {
+      method: 'POST',
+      data: fd,
+      timeout: 180000,
+      signal
+    })
+  },
   listExportHistory: (pid: string) => http.get<any, ExportHistoryItem[]>(`/projects/${pid}/exports/history`),
   downloadExportHistory: (pid: string, hid: string, fallbackName = 'export.bin') =>
     downloadFile(`/projects/${pid}/exports/history/${encodeURIComponent(hid)}/download`, fallbackName),

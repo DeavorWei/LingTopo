@@ -119,6 +119,28 @@ func TestPortPanelBatchInterfacesAndZipExport(t *testing.T) {
 		t.Fatal("expected error for unsupported extension")
 	}
 
+	// Binary entries API: valid PNG + SVG with UTF-8 BOM, and spoofed payload rejection
+	binZip, binName, err := exportSvc.BuildPortPanelsZipFromEntries(proj.ID, "custom_panels", []PortPanelZipBinaryEntry{
+		{Filename: "../SW-A.png", Content: pngBytes},
+		{Filename: "SW-B.svg", Content: append([]byte{0xEF, 0xBB, 0xBF}, svgBytes...)},
+	})
+	if err != nil {
+		t.Fatalf("BuildPortPanelsZipFromEntries: %v", err)
+	}
+	if binName != "custom_panels.zip" || len(binZip) == 0 {
+		t.Fatalf("unexpected binary zip result name=%q size=%d", binName, len(binZip))
+	}
+	if _, _, err := exportSvc.BuildPortPanelsZipFromEntries(proj.ID, "", []PortPanelZipBinaryEntry{
+		{Filename: "spoof.png", Content: []byte("not-a-real-png")},
+	}); err == nil {
+		t.Fatal("expected error for invalid PNG magic header")
+	}
+	if _, _, err := exportSvc.BuildPortPanelsZipFromEntries(proj.ID, "", []PortPanelZipBinaryEntry{
+		{Filename: "spoof.svg", Content: []byte("<html>not svg</html>")},
+	}); err == nil {
+		t.Fatal("expected error for invalid SVG payload")
+	}
+
 	// Verify export history recorded port_panels_zip
 	history, err := exportSvc.ListExportHistory(proj.ID)
 	if err != nil {

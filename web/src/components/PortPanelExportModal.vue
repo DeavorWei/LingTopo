@@ -183,7 +183,7 @@
 </template>
 
 <script setup lang="ts">
-import { ref, reactive, computed, watch } from 'vue'
+import { ref, reactive, computed, watch, onBeforeUnmount } from 'vue'
 import {
   NModal,
   NRadioGroup,
@@ -201,13 +201,13 @@ import DeviceNamingBuilder from '@/components/common/DeviceNamingBuilder.vue'
 import type { DeviceInterface, ProjectDevice } from '@/types/models'
 import { buildPortPanelLayout, isManagementOrConsolePort } from '@/utils/port_panel_layout'
 import {
-  createFilenameDeduplicator,
   loadPortPanelExportConfig,
   renderDeviceNaming,
   savePortPanelExportConfig,
   type PortPanelExportConfig
 } from '@/utils/port_panel_naming'
-import { renderPortPanelSVG, svgToPngDataUrl, utf8ToBase64 } from '@/utils/port_panel_svg'
+import { renderPortPanelSVG } from '@/utils/port_panel_svg'
+import { buildPortPanelExportTasks, renderPortPanelTasksBatch } from '@/utils/port_panel_batch_exporter'
 
 const props = withDefaults(
   defineProps<{
@@ -259,6 +259,15 @@ const selectedIds = ref<Set<string>>(new Set())
 const previewDeviceId = ref<string>('')
 const previewSubMode = ref<'main' | 'oob'>('main')
 let loadSequence = 0
+let activeExportController: AbortController | null = null
+
+// Leave ~4MB headroom for multipart framing under backend MaxRequestBodyBytes (64MB).
+const MAX_PORT_PANEL_UPLOAD_BYTES = 60 * 1024 * 1024
+
+onBeforeUnmount(() => {
+  activeExportController?.abort()
+  activeExportController = null
+})
 
 function onUpdateShow(visible: boolean) {
   if (exporting.value && !visible) return
@@ -294,7 +303,12 @@ function computeDeviceImageInfo(dev: ProjectDevice) {
 watch(
   () => props.modelValue,
   async (open) => {
-    if (!open || !store.currentProject) return
+    if (!open) {
+      activeExportController?.abort()
+      activeExportController = null
+      return
+    }
+    if (!store.currentProject) return
     const saved = loadPortPanelExportConfig()
     exportConfig.tokens = saved.tokens
     exportConfig.format = saved.format
@@ -493,83 +507,59 @@ async function handleBatchExport() {
     return
   }
 
+  const tasks = buildPortPanelExportTasks({
+    devices: targets,
+    portsByDevice: portsByDevice.value,
+    tokens: exportConfig.tokens,
+    format: exportConfig.format,
+    oobMode: exportConfig.oobMode,
+    theme: exportConfig.theme
+  })
+  if (tasks.length === 0) {
+    message.warning('没有生成任何端口面板图片')
+    return
+  }
+
   exporting.value = true
-  const ext: 'png' | 'svg' = exportConfig.format === 'svg' ? 'svg' : 'png'
-  const pngScale = exportConfig.format === 'png3x' ? 3 : 2
-  const dedupe = createFilenameDeduplicator()
-  const files: { filename: string; content_base64: string }[] = []
+  const controller = new AbortController()
+  activeExportController = controller
+  exportProgressText.value = `正在准备并发渲染 ${tasks.length} 张端口面板图…`
 
   try {
-    const totalExpected = estimatedImageCount.value
-    let done = 0
-    for (const dev of targets) {
-      const ports = getDevicePorts(dev.id)
-      const mainMode = exportConfig.oobMode === 'append_right' ? 'with_oob_right' : 'business_only'
-      const mainLayout = buildPortPanelLayout(dev, ports, mainMode)
-      const mainNaming = renderDeviceNaming(exportConfig.tokens, dev, {
-        used: mainLayout.occupiedPorts,
-        total: mainLayout.totalPorts
-      })
-
-      let mainBaseStem = mainNaming.filenameStem
-      if (mainLayout.totalPorts > 0) {
-        done++
-        exportProgressText.value = `正在渲染第 ${done} / ${totalExpected} 张：${dev.hostname}`
-        const rendered = renderPortPanelSVG({
-          device: dev,
-          layout: mainLayout,
-          title: mainNaming.title,
-          theme: exportConfig.theme
-        })
-        const finalName = dedupe(mainNaming.filenameStem, ext)
-        mainBaseStem = finalName.replace(new RegExp(`\\.${ext}$`, 'i'), '')
-        const contentBase64 =
-          ext === 'svg'
-            ? utf8ToBase64(rendered.svg)
-            : await svgToPngDataUrl(rendered.svg, rendered.width, rendered.height, pngScale, exportConfig.theme)
-        files.push({ filename: finalName, content_base64: contentBase64 })
+    const rendered = await renderPortPanelTasksBatch(tasks, {
+      signal: controller.signal,
+      onProgress: (p) => {
+        const modeTag = p.engine === 'worker-pool' ? `${p.concurrency} 线程` : `并发 ×${p.concurrency}`
+        exportProgressText.value = `正在渲染 ${p.completed} / ${p.total} 张（${modeTag}）：${p.currentLabel}`
       }
+    })
 
-      if (exportConfig.oobMode === 'separate') {
-        const oobLayout = buildPortPanelLayout(dev, ports, 'oob_only')
-        if (oobLayout.totalPorts > 0) {
-          done++
-          exportProgressText.value = `正在渲染第 ${done} / ${totalExpected} 张：${dev.hostname}（管理口）`
-          const oobNaming = renderDeviceNaming(exportConfig.tokens, dev, {
-            used: oobLayout.occupiedPorts,
-            total: oobLayout.totalPorts
-          })
-          const rendered = renderPortPanelSVG({
-            device: dev,
-            layout: oobLayout,
-            title: `${oobNaming.title}（管理/Console口）`,
-            theme: exportConfig.theme
-          })
-          const oobName = dedupe(`${mainBaseStem}_管理口`, ext)
-          const contentBase64 =
-            ext === 'svg'
-              ? utf8ToBase64(rendered.svg)
-              : await svgToPngDataUrl(rendered.svg, rendered.width, rendered.height, pngScale, exportConfig.theme)
-          files.push({ filename: oobName, content_base64: contentBase64 })
-        }
-      }
-    }
+    if (controller.signal.aborted) return
 
-    if (files.length === 0) {
-      message.warning('没有生成任何端口面板图片')
+    if (rendered.totalBytes > MAX_PORT_PANEL_UPLOAD_BYTES) {
+      const sizeMb = (rendered.totalBytes / (1024 * 1024)).toFixed(1)
+      message.error(
+        `本次生成的 ${rendered.files.length} 张图片总计约 ${sizeMb} MB，超过单次打包上传上限（64 MB）。请减少单次设备数，或改用高清 PNG (2x) / 矢量 SVG。`
+      )
       return
     }
 
-    exportProgressText.value = `正在打包 ${files.length} 张图片为 ZIP…`
-    await api.exportPortPanelsZip(proj.id, { files })
+    exportProgressText.value = `正在打包 ${rendered.files.length} 张图片为 ZIP…`
+    await api.exportPortPanelsZipFiles(proj.id, rendered.files, undefined, controller.signal)
+    if (controller.signal.aborted) return
+
     const totalSkipped = store.devices.filter((d) => !computeDeviceImageInfo(d).exportable).length
     const skipNote = totalSkipped > 0 ? `（已自动跳过 ${totalSkipped} 台无端口设备）` : ''
-    message.success(`已打包导出 ${files.length} 张设备端口面板图 (.zip)${skipNote}`)
+    message.success(`已打包导出 ${rendered.files.length} 张设备端口面板图 (.zip)${skipNote}`)
     emit('exported')
     emit('update:modelValue', false)
   } catch (e: any) {
+    if (e?.name === 'AbortError' || controller.signal.aborted) return
     message.error(`导出端口面板图失败: ${e?.message || e}`)
   } finally {
+    if (activeExportController === controller) {
+      activeExportController = null
+    }
     exporting.value = false
     exportProgressText.value = ''
   }

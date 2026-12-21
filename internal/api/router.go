@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"mime"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -1846,12 +1847,77 @@ func NewRouter(deps *ServerDeps) *gin.Engine {
 					errResp(c, http.StatusInternalServerError, fmt.Errorf("导出中心服务未初始化"))
 					return
 				}
-				var req service.PortPanelsZipRequest
-				if err := c.ShouldBindJSON(&req); err != nil {
-					errResp(c, http.StatusBadRequest, err)
-					return
+				mediaType, _, _ := mime.ParseMediaType(c.GetHeader("Content-Type"))
+				var (
+					b      []byte
+					dlName string
+					err    error
+				)
+				if mediaType == "multipart/form-data" {
+					mr, mrErr := c.Request.MultipartReader()
+					if mrErr != nil {
+						errResp(c, http.StatusBadRequest, fmt.Errorf("解析多文件上传失败: %w", mrErr))
+						return
+					}
+					var (
+						zipName   string
+						entries   []service.PortPanelZipBinaryEntry
+						remaining = MaxRequestBodyBytes
+					)
+					for {
+						part, nextErr := mr.NextPart()
+						if errors.Is(nextErr, io.EOF) {
+							break
+						}
+						if nextErr != nil {
+							errResp(c, http.StatusBadRequest, fmt.Errorf("读取多文件上传分片失败: %w", nextErr))
+							return
+						}
+						field := part.FormName()
+						switch field {
+						case "zip_name":
+							rawName, readErr := readLimitedBody(part, 512)
+							_ = part.Close()
+							if readErr != nil {
+								errResp(c, http.StatusBadRequest, fmt.Errorf("压缩包文件名过长或读取失败: %w", readErr))
+								return
+							}
+							zipName = strings.TrimSpace(string(rawName))
+						case "files", "file":
+							if len(entries) >= service.MaxPortPanelZipFiles {
+								_ = part.Close()
+								errResp(c, http.StatusBadRequest, fmt.Errorf("单次最多打包 %d 张端口面板图片", service.MaxPortPanelZipFiles))
+								return
+							}
+							payload, readErr := readLimitedBody(part, remaining)
+							filename := part.FileName()
+							_ = part.Close()
+							if readErr != nil {
+								if errors.Is(readErr, errRequestTooLarge) {
+									errResp(c, http.StatusRequestEntityTooLarge, readErr)
+								} else {
+									errResp(c, http.StatusBadRequest, fmt.Errorf("读取端口面板图片 [%s] 失败: %w", filename, readErr))
+								}
+								return
+							}
+							remaining -= int64(len(payload))
+							entries = append(entries, service.PortPanelZipBinaryEntry{
+								Filename: filename,
+								Content:  payload,
+							})
+						default:
+							_ = part.Close()
+						}
+					}
+					b, dlName, err = deps.ExportCenterSvc.BuildPortPanelsZipFromEntries(c.Param("pid"), zipName, entries)
+				} else {
+					var req service.PortPanelsZipRequest
+					if bindErr := c.ShouldBindJSON(&req); bindErr != nil {
+						errResp(c, http.StatusBadRequest, bindErr)
+						return
+					}
+					b, dlName, err = deps.ExportCenterSvc.BuildPortPanelsZip(c.Param("pid"), req)
 				}
-				b, dlName, err := deps.ExportCenterSvc.BuildPortPanelsZip(c.Param("pid"), req)
 				if err != nil {
 					var warning *service.ExportMaintenanceWarning
 					if !errors.As(err, &warning) || len(b) == 0 || dlName == "" {
