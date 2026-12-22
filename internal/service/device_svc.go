@@ -143,6 +143,9 @@ type UpdateDeviceRequest struct {
 	PowerW      *float64 `json:"power_w,omitempty"`
 	WeightKg    *float64 `json:"weight_kg,omitempty"`
 	MgmtIP      string   `json:"mgmt_ip"`
+	STPMode     *string  `json:"stp_mode,omitempty"`
+	STPRole     *string  `json:"stp_role,omitempty"`
+	STPPriority *int     `json:"stp_priority,omitempty"`
 	OnCanvas    *bool    `json:"on_canvas"`
 	CanvasX     *float64 `json:"canvas_x"`
 	CanvasY     *float64 `json:"canvas_y"`
@@ -234,7 +237,7 @@ func (s *DeviceService) ListDevicesContext(ctx context.Context, projectID string
 	rows, err := pdb.QueryContext(ctx, `
 		SELECT d.id, d.hostname, d.template_id, d.template_snapshot_json, d.vendor, d.category,
 		       d.form_factor, d.model, d.role, d.tier, d.status, d.serial_no, d.region, d.room, d.cabinet, d.u_start, d.u_height, d.rack_slot,
-		       d.power_w, d.weight_kg, d.mgmt_ip, d.chassis_ready, d.on_canvas, d.canvas_x, d.canvas_y, d.canvas_color, d.remark,
+		       d.power_w, d.weight_kg, d.mgmt_ip, d.stp_mode, d.stp_role, d.stp_priority, d.chassis_ready, d.on_canvas, d.canvas_x, d.canvas_y, d.canvas_color, d.remark,
 		       d.tags_json, d.created_at, d.updated_at,
 		       (SELECT COUNT(*) FROM device_interfaces i WHERE i.device_id = d.id) AS total_ports,
 		       (SELECT COUNT(*) FROM device_interfaces i WHERE i.device_id = d.id AND i.occupied_link_id IS NOT NULL) AS used_ports
@@ -254,15 +257,20 @@ func (s *DeviceService) ListDevicesContext(ctx context.Context, projectID string
 		}
 		var d model.ProjectDevice
 		var uStart sql.NullInt64
+		var stpPriority sql.NullInt64
 		var tagsJSON string
 		var chassisReady, onCanvas int
 		if err := rows.Scan(
 			&d.ID, &d.Hostname, &d.TemplateID, &d.TemplateSnapshotJSON, &d.Vendor, &d.Category,
 			&d.FormFactor, &d.Model, &d.Role, &d.Tier, &d.Status, &d.SerialNo, &d.Region, &d.Room, &d.Cabinet, &uStart, &d.UHeight, &d.RackSlot,
-			&d.PowerW, &d.WeightKg, &d.MgmtIP, &chassisReady, &onCanvas, &d.CanvasX, &d.CanvasY, &d.CanvasColor, &d.Remark,
+			&d.PowerW, &d.WeightKg, &d.MgmtIP, &d.STPMode, &d.STPRole, &stpPriority, &chassisReady, &onCanvas, &d.CanvasX, &d.CanvasY, &d.CanvasColor, &d.Remark,
 			&tagsJSON, &d.CreatedAt, &d.UpdatedAt, &d.TotalPorts, &d.UsedPorts,
 		); err != nil {
 			return nil, err
+		}
+		if stpPriority.Valid {
+			v := int(stpPriority.Int64)
+			d.STPPriority = &v
 		}
 		d.RackSlot = model.NormalizeRackSlot(d.RackSlot)
 		d.Tags, err = model.DecodeDeviceTagsJSON(tagsJSON)
@@ -464,6 +472,11 @@ func (s *DeviceService) CreateDevice(projectID string, req CreateDeviceRequest) 
 
 	if err := insertExpandedInterfacesTx(tx, devID, expandedPorts); err != nil {
 		return nil, err
+	}
+	if mgmtIP != "" {
+		if err := syncDeviceMgmtIPToIPAMTx(tx, devID, req.Hostname, mgmtIP, now); err != nil {
+			return nil, err
+		}
 	}
 
 	if err := tx.Commit(); err != nil {
@@ -719,18 +732,23 @@ func (s *DeviceService) UpdateDevice(projectID, deviceID string, req UpdateDevic
 	var d model.ProjectDevice
 	var tagsJSON string
 	var uStartSQL sql.NullInt64
+	var stpPrioritySQL sql.NullInt64
 	var chassisReady, onCanvas int
 	err = tx.QueryRow(`SELECT hostname, form_factor, chassis_ready, on_canvas, canvas_x, canvas_y, canvas_color,
-		u_start, u_height, rack_slot, status, power_w, weight_kg, role, tier, serial_no, region, room, cabinet, mgmt_ip, remark, tags_json
+		u_start, u_height, rack_slot, status, power_w, weight_kg, role, tier, serial_no, region, room, cabinet, mgmt_ip, stp_mode, stp_role, stp_priority, remark, tags_json
 		FROM project_devices WHERE id = ?`, deviceID).Scan(
 		&d.Hostname, &d.FormFactor, &chassisReady, &onCanvas, &d.CanvasX, &d.CanvasY, &d.CanvasColor,
 		&uStartSQL, &d.UHeight, &d.RackSlot, &d.Status, &d.PowerW, &d.WeightKg, &d.Role, &d.Tier, &d.SerialNo,
-		&d.Region, &d.Room, &d.Cabinet, &d.MgmtIP, &d.Remark, &tagsJSON)
+		&d.Region, &d.Room, &d.Cabinet, &d.MgmtIP, &d.STPMode, &d.STPRole, &stpPrioritySQL, &d.Remark, &tagsJSON)
 	if err == sql.ErrNoRows {
 		return nil, fmt.Errorf("设备不存在")
 	}
 	if err != nil {
 		return nil, err
+	}
+	if stpPrioritySQL.Valid {
+		v := int(stpPrioritySQL.Int64)
+		d.STPPriority = &v
 	}
 	d.RackSlot = model.NormalizeRackSlot(d.RackSlot)
 	if uStartSQL.Valid {
@@ -852,13 +870,25 @@ func (s *DeviceService) UpdateDevice(projectID, deviceID string, req UpdateDevic
 		return nil, &ErrDeviceUConflict{Message: conflictMsg}
 	}
 
+	if req.STPMode != nil {
+		d.STPMode = strings.ToLower(strings.TrimSpace(*req.STPMode))
+	}
+	if req.STPRole != nil {
+		d.STPRole = strings.ToLower(strings.TrimSpace(*req.STPRole))
+	}
+	if req.hasField("stp_priority", req.STPPriority != nil) {
+		d.STPPriority = req.STPPriority
+	}
 	now := time.Now().Format("2006-01-02 15:04:05")
 	_, err = tx.Exec(`UPDATE project_devices SET
 		hostname=?, role=?, tier=?, status=?, serial_no=?, region=?, room=?, cabinet=?, u_start=?, u_height=?, rack_slot=?,
-		power_w=?, weight_kg=?, mgmt_ip=?, on_canvas=?, canvas_x=?, canvas_y=?, canvas_color=?, remark=?, tags_json=?, updated_at=?
+		power_w=?, weight_kg=?, mgmt_ip=?, stp_mode=?, stp_role=?, stp_priority=?, on_canvas=?, canvas_x=?, canvas_y=?, canvas_color=?, remark=?, tags_json=?, updated_at=?
 		WHERE id=?`, d.Hostname, d.Role, d.Tier, d.Status, d.SerialNo, d.Region, d.Room, d.Cabinet, d.UStart, d.UHeight, d.RackSlot,
-		d.PowerW, d.WeightKg, d.MgmtIP, boolToInt(d.OnCanvas), d.CanvasX, d.CanvasY, d.CanvasColor, d.Remark, tagsJSON, now, deviceID)
+		d.PowerW, d.WeightKg, d.MgmtIP, d.STPMode, d.STPRole, d.STPPriority, boolToInt(d.OnCanvas), d.CanvasX, d.CanvasY, d.CanvasColor, d.Remark, tagsJSON, now, deviceID)
 	if err != nil {
+		return nil, err
+	}
+	if err := syncDeviceMgmtIPToIPAMTx(tx, deviceID, d.Hostname, d.MgmtIP, now); err != nil {
 		return nil, err
 	}
 	warnings, err := RecalculateDeviceLinksSpaceTx(tx, deviceID)
@@ -2538,6 +2568,11 @@ func (s *DeviceService) BatchCreateDevices(projectID string, req model.BatchCrea
 		if err := insertExpandedInterfacesTx(tx, devID, expandedPorts); err != nil {
 			return nil, err
 		}
+		if mgmtIP != "" {
+			if err := syncDeviceMgmtIPToIPAMTx(tx, devID, host, mgmtIP, now); err != nil {
+				return nil, fmt.Errorf("同步设备 [%s] 管理 IP 失败: %w", host, err)
+			}
+		}
 		createdIDs = append(createdIDs, devID)
 	}
 
@@ -2924,6 +2959,9 @@ func (s *DeviceService) AllocateMgmtIPs(projectID string, req model.AllocateMgmt
 	now := time.Now().Format("2006-01-02 15:04:05")
 	for _, item := range assignments {
 		if _, err := tx.Exec(`UPDATE project_devices SET mgmt_ip = ?, updated_at = ? WHERE id = ?`, item.MgmtIP, now, item.DeviceID); err != nil {
+			return nil, err
+		}
+		if err := syncDeviceMgmtIPToIPAMTx(tx, item.DeviceID, item.Hostname, item.MgmtIP, now); err != nil {
 			return nil, err
 		}
 	}

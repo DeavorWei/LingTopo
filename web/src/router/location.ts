@@ -3,6 +3,7 @@ import type { WorkspaceViewKey } from '@/stores/workspace'
 
 export type PanelKey = '' | 'catalog' | 'backups'
 export type LinkTab = 'links' | 'ports' | 'oob'
+export type NetworkTab = 'vrfs' | 'vlans' | 'ipam' | 'interfaces'
 export type SettingsTab = 'meta' | 'space' | 'catalog' | 'rules' | 'health'
 export type BomTab = 'procurement' | 'optics' | 'cables'
 export type CatalogTab = 'fixed' | 'chassis' | 'cards' | 'specs' | 'media' | 'aliases'
@@ -21,9 +22,10 @@ export interface AppLocation {
   health: boolean
 }
 
-export const workspaceViews: WorkspaceViewKey[] = ['topology', 'devices', 'links', 'racks', 'bom', 'export', 'settings']
+export const workspaceViews: WorkspaceViewKey[] = ['topology', 'devices', 'links', 'network', 'racks', 'bom', 'export', 'settings']
 export const pageTabs = {
   links: ['links', 'ports', 'oob'],
+  network: ['vrfs', 'vlans', 'ipam', 'interfaces'],
   settings: ['space', 'meta', 'catalog', 'rules', 'health'],
   bom: ['procurement', 'optics', 'cables'],
   export: ['package', 'drawings', 'history']

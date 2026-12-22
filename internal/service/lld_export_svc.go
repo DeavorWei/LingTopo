@@ -23,8 +23,13 @@ type LLDExportService struct {
 	projSvc   *ProjectService
 	devSvc    *DeviceService
 	linkSvc   *LinkService
-	rackSvc   *RackService
-	devCenter *DeviceCenterService
+	rackSvc    *RackService
+	devCenter  *DeviceCenterService
+	networkSvc *NetworkService
+}
+
+func (s *LLDExportService) SetNetworkService(n *NetworkService) {
+	s.networkSvc = n
 }
 
 func NewLLDExportService(projSvc *ProjectService, devSvc *DeviceService, linkSvc *LinkService, rackSvc *RackService, devCenter *DeviceCenterService) *LLDExportService {
@@ -43,6 +48,7 @@ type LLDExportOptions struct {
 	IncludeHealthSheet      bool    `json:"include_health_sheet"`
 	IncludePortAllocSheet   bool    `json:"include_port_alloc_sheet"`
 	IncludeCableLabelsSheet bool    `json:"include_cable_labels_sheet"`
+	IncludeNetworkSheets    *bool   `json:"include_network_sheets,omitempty"`
 	OpticSpareRatio         float64 `json:"optic_spare_ratio"`
 	CableSpareRatio         float64 `json:"cable_spare_ratio"`
 }
@@ -266,6 +272,25 @@ func (s *LLDExportService) GenerateLLDWorkbook(projectID string, opts LLDExportO
 		s10 := "10.跳线标签打印表"
 		_, _ = f.NewSheet(s10)
 		s.buildSheet10CableLabels(f, s10, styles, links)
+	}
+	if s.networkSvc != nil {
+		if snap, nerr := s.networkSvc.GetProjectNetworkSnapshot(projectID); nerr == nil && snap != nil {
+			shouldInclude := snap.HasL2L3Data
+			if opts.IncludeNetworkSheets != nil {
+				shouldInclude = *opts.IncludeNetworkSheets
+			}
+			if shouldInclude {
+				s11 := "11.VRF与VLAN规划表"
+				_, _ = f.NewSheet(s11)
+				s.buildSheet11VRFAndVLAN(f, s11, styles, snap)
+				s12 := "12.IP网段与地址规划表"
+				_, _ = f.NewSheet(s12)
+				s.buildSheet12IPAM(f, s12, styles, snap)
+				s13 := "13.设备逻辑接口与二三层端口表"
+				_, _ = f.NewSheet(s13)
+				s.buildSheet13LogicalInterfaces(f, s13, styles, snap)
+			}
+		}
 	}
 
 	f.SetActiveSheet(0)

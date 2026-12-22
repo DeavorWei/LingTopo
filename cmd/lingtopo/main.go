@@ -76,9 +76,12 @@ func main() {
 	excelImpSvc := service.NewExcelImportService(projMgr, devCenter)
 	topoPlanSvc := service.NewTopologyPlanService(projMgr, devCenter)
 	topoPlanSvc.SetBackupService(backupSvc)
+	networkSvc := service.NewNetworkService(projMgr)
 	healthSvc := service.NewHealthService(projMgr, devCenter, projSvc, devSvc, linkSvc, rackSvc)
+	healthSvc.SetNetworkService(networkSvc)
 	canvasSvc := service.NewCanvasService(projMgr)
 	lldExpSvc := service.NewLLDExportService(projSvc, devSvc, linkSvc, rackSvc, devCenter)
+	lldExpSvc.SetNetworkService(networkSvc)
 	pdfExpSvc := service.NewPDFExportService(projSvc, cfg.ExportsDir)
 	pdfExpSvc.SetRackService(rackSvc)
 	exportCenterSvc := service.NewExportCenterService(cfg.ExportsDir, projSvc, lldExpSvc, pdfExpSvc, devSvc, linkSvc, rackSvc)
@@ -114,6 +117,7 @@ func main() {
 		ExportCenterSvc: exportCenterSvc,
 		StarterSvc:      starterSvc,
 		DiffSvc:         diffSvc,
+		NetworkSvc:      networkSvc,
 		WSHub:           wsHub,
 		Lifecycle:       lifecycle,
 		AllowedOrigins:  security.AllowedOrigins,

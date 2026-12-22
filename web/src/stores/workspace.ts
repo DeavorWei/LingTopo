@@ -1,13 +1,20 @@
 import { defineStore } from 'pinia'
 import { ref, computed } from 'vue'
 import { api, CLIENT_ID } from '@/api/client'
+import { networkApi } from '@/api/network'
 import { feLogger } from '@/utils/fe_logger'
 import type {
   BOMSummaryResponse,
   CanvasAnnotation,
   CanvasLayoutSummary,
+  CanvasViewMode,
+  DeviceL3Interface,
+  DeviceLAG,
+  DevicePortL2L3Config,
   DeviceTemplate,
   FiberTypeDict,
+  GatewayGroup,
+  HADomain,
   HealthCheckIssue,
   HealthCheckSummary,
   InterfaceTypeDict,
@@ -16,14 +23,19 @@ import type {
   PortAliasDict,
   ProjectCabinet,
   ProjectDevice,
+  ProjectIPAddress,
+  ProjectIPPrefix,
   ProjectLink,
+  ProjectNetworkSnapshot,
   ProjectRegistry,
   ProjectSettings,
+  ProjectVLAN,
+  ProjectVRF,
   SystemInfo
 } from '@/types/models'
 
-export type WorkspaceViewKey = 'topology' | 'devices' | 'links' | 'racks' | 'bom' | 'export' | 'settings'
-export type InspectorTabKey = 'info' | 'chassis'
+export type WorkspaceViewKey = 'topology' | 'devices' | 'links' | 'network' | 'racks' | 'bom' | 'export' | 'settings'
+export type InspectorTabKey = 'info' | 'chassis' | 'network'
 
 export interface WorkspaceNavigationDriver {
   openProject: (projectId: string) => Promise<boolean>
@@ -52,6 +64,12 @@ export interface WorkspaceViewIntent {
   highlightCabinetId?: string
   exportTab?: 'package' | 'drawings' | 'history'
   settingsTab?: 'meta' | 'space' | 'catalog' | 'rules' | 'health'
+  networkTab?: 'vrfs' | 'vlans' | 'ipam' | 'interfaces'
+  focusVlanId?: string
+  focusPrefixId?: string
+  focusVrfId?: string
+  canvasViewMode?: CanvasViewMode
+  traceVlanId?: string
 }
 
 function emptyBOM(): BOMSummaryResponse {
@@ -102,6 +120,17 @@ export const useWorkspaceStore = defineStore('workspace', () => {
   const canvasLayouts = ref<CanvasLayoutSummary[]>([])
   const activeCanvasLayoutId = ref<string>('')
   const healthReport = ref<HealthCheckSummary | null>(null)
+  // L2/L3 network planning state (Schema v11)
+  const vrfs = ref<ProjectVRF[]>([])
+  const vlans = ref<ProjectVLAN[]>([])
+  const ipPrefixes = ref<ProjectIPPrefix[]>([])
+  const ipAddresses = ref<ProjectIPAddress[]>([])
+  const deviceLags = ref<DeviceLAG[]>([])
+  const portL2L3Configs = ref<DevicePortL2L3Config[]>([])
+  const l3Interfaces = ref<DeviceL3Interface[]>([])
+  const gatewayGroups = ref<GatewayGroup[]>([])
+  const haDomains = ref<HADomain[]>([])
+  const hasL2L3Data = ref<boolean>(false)
   const projectSettings = ref<ProjectSettings>({
     regions: [],
     rooms: [],
@@ -552,7 +581,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
   let projectsSequence = 0
   let catalogSequence = 0
   const resourceSequences = new Map<string, number>()
-  const projectResources = ['project', 'devices', 'links', 'racks', 'bom', 'health', 'canvas']
+  const projectResources = ['project', 'devices', 'links', 'racks', 'bom', 'health', 'canvas', 'network']
   let canvasPersistence: {
     flush: (pid: string) => Promise<void>
     mergeDevices: (pid: string, rows: ProjectDevice[]) => ProjectDevice[]
@@ -694,6 +723,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
       portPanelVisible.value = false
       portPanelDeviceId.value = null
       applyProjectSnapshot(snap, proj, (resource) => previousId !== projectId || resourceSequences.get(resource) === versions.get(resource))
+      void refreshNetworkData(proj.id).catch(logBackgroundError)
       disconnectWebSocket()
       connectWebSocket()
       feLogger.info('workspace', `Entered project ${proj.name} (${proj.id})`)
@@ -736,6 +766,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
       links.value = []
       racks.value = []
       annotations.value = []
+      clearNetworkState()
       savedCanvasPrefs.value = null
       canvasLayouts.value = []
       activeCanvasLayoutId.value = ''
@@ -808,14 +839,58 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     const snap = await api.getProjectSnapshot(targetId)
     if (!isCurrent() || (snap.project && snap.project.id !== targetId)) return
     applyProjectSnapshot(snap, null, (resource) => guards.get(resource)!())
+    void refreshNetworkData(targetId).catch(logBackgroundError)
+  }
+
+  function clearNetworkState() {
+    vrfs.value = []
+    vlans.value = []
+    ipPrefixes.value = []
+    ipAddresses.value = []
+    deviceLags.value = []
+    portL2L3Configs.value = []
+    l3Interfaces.value = []
+    gatewayGroups.value = []
+    haDomains.value = []
+    hasL2L3Data.value = false
+  }
+
+  function applyNetworkSnapshot(snap: ProjectNetworkSnapshot | null | undefined) {
+    if (!snap) {
+      clearNetworkState()
+      return
+    }
+    vrfs.value = snap.vrfs || []
+    vlans.value = snap.vlans || []
+    ipPrefixes.value = snap.prefixes || []
+    ipAddresses.value = snap.ip_addresses || []
+    deviceLags.value = snap.lags || []
+    portL2L3Configs.value = snap.port_configs || []
+    l3Interfaces.value = snap.l3_interfaces || []
+    gatewayGroups.value = snap.gateway_groups || []
+    haDomains.value = snap.ha_domains || []
+    hasL2L3Data.value = Boolean(snap.has_l2l3_data)
+  }
+
+  async function refreshNetworkData(pid?: string) {
+    const targetId = pid || currentProject.value?.id
+    if (!targetId) return
+    const isCurrent = projectGuard(targetId, ['network'])
+    const snap = await networkApi.getSnapshot(targetId)
+    if (isCurrent()) applyNetworkSnapshot(snap)
   }
 
   async function reloadByScopes(pid: string, scopes: string[]) {
     if (pid !== currentProject.value?.id || loadingProject.value) return
     if (!scopes.length) return reloadProjectAll(pid)
-    const requested = new Set(scopes.filter((s) => projectResources.includes(s) || s === 'positions'))
+    const requested = new Set(scopes.filter((s) => projectResources.includes(s) || s === 'positions' || s === 'vrfs' || s === 'vlans' || s === 'ipam' || s === 'l2l3'))
     if (requested.has('positions')) requested.add('devices')
+    if (requested.has('vrfs') || requested.has('vlans') || requested.has('ipam') || requested.has('l2l3')) requested.add('network')
     requested.delete('positions')
+    requested.delete('vrfs')
+    requested.delete('vlans')
+    requested.delete('ipam')
+    requested.delete('l2l3')
     if (requested.size === 0) return reloadProjectAll(pid)
     const epoch = projectSequence
     if (requested.has('devices') || requested.has('canvas')) await canvasPersistence?.flush(pid)
@@ -838,6 +913,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
         case 'bom': { const value = await api.getBOMSummary(pid); if (isCurrent()) bom.value = value || emptyBOM(); break }
         case 'health': { const value = await api.runHealthCheck(pid); if (isCurrent()) healthReport.value = value || null; break }
         case 'canvas': { const value = await api.getCanvasState(pid); if (isCurrent()) applyCanvasState(pid, value); break }
+        case 'network': { const value = await networkApi.getSnapshot(pid); if (isCurrent()) applyNetworkSnapshot(value); break }
       }
     }))
   }
@@ -846,9 +922,24 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     feLogger.error('workspace', `Background refresh failed: ${String(error)}`)
   }
 
+  function normalizeProjectScopes(scopes: string[]): string[] {
+    const out: string[] = []
+    const seen = new Set<string>()
+    for (const s of scopes) {
+      let target = s
+      if (s === 'positions') target = 'devices'
+      else if (s === 'vrfs' || s === 'vlans' || s === 'ipam' || s === 'l2l3') target = 'network'
+      if (projectResources.includes(target) && !seen.has(target)) {
+        seen.add(target)
+        out.push(target)
+      }
+    }
+    return out
+  }
+
   function queueProjectScopes(pid: string, scopes: string[]) {
     const dirty = pendingProjectScopes.get(pid) || new Set<string>()
-    const known = scopes.filter((scope) => projectResources.includes(scope) || scope === 'positions')
+    const known = normalizeProjectScopes(scopes)
     for (const scope of known.length ? known : ['*']) dirty.add(scope)
     pendingProjectScopes.set(pid, dirty)
   }
@@ -927,14 +1018,14 @@ export const useWorkspaceStore = defineStore('workspace', () => {
       try { msg = JSON.parse(ev.data) } catch { return }
       if (msg.type !== 'EVENT_PROJECT_UPDATED') return
       const scopes: string[] = Array.isArray(msg.scope) ? msg.scope.filter((s: unknown): s is string => typeof s === 'string') : []
-      const globalProjectChange = msg.project_id === '' && scopes.some((scope) => projectResources.includes(scope) || scope === 'positions')
+      const globalProjectChange = msg.project_id === '' && normalizeProjectScopes(scopes).length > 0
       if (msg.source_client_id === CLIENT_ID && !globalProjectChange) return
       if (scopes.includes('device_center')) void refreshDeviceCenter().catch(logBackgroundError)
       if (scopes.includes('projects')) void refreshProjects().catch(logBackgroundError)
       const openedPid = openingProjectId.value || currentProject.value?.id
       const projectScoped = msg.project_id === pid && (pid === currentProject.value?.id || pid === openingProjectId.value)
       const globalProjectScopes = msg.project_id === ''
-        ? scopes.filter((scope) => projectResources.includes(scope) || scope === 'positions')
+        ? normalizeProjectScopes(scopes)
         : []
       const globalScoped = msg.project_id === '' && Boolean(openedPid) && globalProjectScopes.length > 0
       if (projectScoped || globalScoped) {
@@ -1052,6 +1143,19 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     navigateToView,
     registerNavigationDriver,
     applyNavigationTarget,
-    consumeViewIntent
+    consumeViewIntent,
+    // L2/L3 state & actions
+    vrfs,
+    vlans,
+    ipPrefixes,
+    ipAddresses,
+    deviceLags,
+    portL2L3Configs,
+    l3Interfaces,
+    gatewayGroups,
+    haDomains,
+    hasL2L3Data,
+    refreshNetworkData,
+    clearNetworkState
   }
 })

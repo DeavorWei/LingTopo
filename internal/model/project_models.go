@@ -110,6 +110,9 @@ type ProjectDevice struct {
 	PowerW               float64             `json:"power_w"`
 	WeightKg             float64             `json:"weight_kg"`
 	MgmtIP               string              `json:"mgmt_ip"`
+	STPMode              string              `json:"stp_mode"`
+	STPRole              string              `json:"stp_role"`
+	STPPriority          *int                `json:"stp_priority,omitempty"`
 	ChassisReady         bool                `json:"chassis_ready"`
 	OnCanvas             bool                `json:"on_canvas"`
 	CanvasX              float64             `json:"canvas_x"`
@@ -410,6 +413,9 @@ type ProjectSettings struct {
 	TemplateScopeRestricted bool                 `json:"template_scope_restricted"`
 	OpticScopeRestricted    bool                 `json:"optic_scope_restricted"`
 	MediaWarnings           []string             `json:"media_warnings,omitempty"`
+	DefaultGatewayPolicy    string               `json:"default_gateway_policy,omitempty"`
+	EnableVLANDomains       bool                 `json:"enable_vlan_domains,omitempty"`
+	VLANRanges              []VLANRangeRule      `json:"vlan_ranges,omitempty"`
 }
 
 // UpdateProjectSettingsRequest updates project-level regions/rooms/rack-U and cascades renames or batch rack U updates across devices, cabinets, and links.
@@ -436,6 +442,9 @@ type UpdateProjectSettingsRequest struct {
 	ResetTemplateScope   bool                  `json:"reset_template_scope,omitempty"`
 	ResetOpticScope      bool                  `json:"reset_optic_scope,omitempty"`
 	LinkColorRules       *LinkColorRulesConfig `json:"link_color_rules,omitempty"`
+	DefaultGatewayPolicy *string               `json:"default_gateway_policy,omitempty"`
+	EnableVLANDomains    *bool                 `json:"enable_vlan_domains,omitempty"`
+	VLANRanges           *[]VLANRangeRule      `json:"vlan_ranges,omitempty"`
 }
 
 // TopologyRestoreOptions configures how a link-matrix Excel restores links and canvas layout.

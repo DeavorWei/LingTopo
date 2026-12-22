@@ -153,6 +153,9 @@ export interface ProjectDevice {
   power_w?: number
   weight_kg?: number
   mgmt_ip: string
+  stp_mode?: string
+  stp_role?: string
+  stp_priority?: number | null
   chassis_ready: boolean
   on_canvas: boolean
   canvas_x: number
@@ -503,6 +506,9 @@ export interface ProjectSettings {
   health_disabled_rules?: string[]
   hostname_regex?: string
   mgmt_subnet_cidr?: string
+  default_gateway_policy?: 'first' | 'last'
+  enable_vlan_domains?: boolean
+  vlan_ranges?: VLANRangeRule[]
   auto_round_cable_length?: boolean
   standard_cable_lengths?: Record<string, number[]>
   title_block?: TitleBlockConfig
@@ -801,6 +807,7 @@ export interface LLDExportOptions {
   include_health_sheet?: boolean
   include_port_alloc_sheet?: boolean
   include_cable_labels_sheet?: boolean
+  include_network_sheets?: boolean
   optic_spare_ratio?: number
   cable_spare_ratio?: number
 }
@@ -1240,3 +1247,430 @@ export interface ChangeTemplateResult {
   deleted_links: number
   warnings: string[]
 }
+
+// ---------- L2 / L3 Network Planning (Schema v11) ----------
+
+export interface VLANRangeRule {
+  name: string
+  start: number
+  end: number
+  purpose: string
+  color?: string
+}
+
+export interface ProjectVRF {
+  id: string
+  name: string
+  display_name: string
+  rd: string
+  rt_import: string
+  rt_export: string
+  color: string
+  is_default: boolean
+  remark: string
+  device_ids: string[]
+  device_count: number
+  vlan_count: number
+  prefix_count: number
+  ip_count: number
+  created_at?: string
+  updated_at?: string
+}
+
+export interface ProjectVLAN {
+  id: string
+  vlan_domain: string
+  vlan_id: number
+  name: string
+  display_name: string
+  purpose: string
+  vrf_id: string
+  vrf_name?: string
+  vrf_color?: string
+  is_l2_only: boolean
+  status: string
+  color: string
+  tags: string[]
+  remark: string
+  prefix_count: number
+  primary_cidr?: string
+  gateway_ip?: string
+  gateway_mode?: string
+  device_count: number
+  link_count: number
+  created_at?: string
+  updated_at?: string
+}
+
+export interface BatchCreateVLANRequest {
+  vlan_domain?: string
+  start_id: number
+  end_id: number
+  step?: number
+  name_template?: string
+  display_template?: string
+  purpose?: string
+  vrf_id?: string
+  is_l2_only?: boolean
+  status?: string
+  remark?: string
+  parent_prefix_id?: string
+  subnet_prefix_len?: number
+  gateway_policy?: 'first' | 'last'
+}
+
+export interface BatchCreateVLANResult {
+  created_vlans: number
+  skipped_vlans: number
+  created_prefixes: number
+  vlans: ProjectVLAN[]
+}
+
+export interface VLANTraceLink {
+  link_id: string
+  src_device_id: string
+  dst_device_id: string
+  src_mode: string
+  dst_mode: string
+  src_allows: boolean
+  dst_allows: boolean
+  status: string
+  reason?: string
+}
+
+export interface VLANTraceGateway {
+  device_id: string
+  hostname: string
+  l3_interface_id: string
+  if_name: string
+  ip_addr: string
+  prefix_len: number
+  gateway_mode: string
+  member_role?: string
+  virtual_ip?: string
+  vrf_id: string
+}
+
+export interface VLANTraceResult {
+  vlan_ref_id: string
+  vlan_domain: string
+  vlan_id: number
+  vlan_name: string
+  vlan_color: string
+  device_ids: string[]
+  carrying_links: VLANTraceLink[]
+  fault_links: VLANTraceLink[]
+  gateways: VLANTraceGateway[]
+  island_count: number
+  islands: string[][]
+}
+
+export interface FreePrefixGap {
+  cidr: string
+  prefix_len: number
+  size: number
+  max_sub_24: number
+}
+
+export interface ProjectIPPrefix {
+  id: string
+  vrf_id: string
+  vrf_name?: string
+  vrf_color?: string
+  parent_id: string | null
+  cidr: string
+  ip_version: number
+  prefix_len: number
+  node_type: 'container' | 'subnet' | 'p2p_pool' | 'loopback_pool' | 'mgmt_pool'
+  status: 'active' | 'reserved' | 'deprecated'
+  name: string
+  vlan_id: string | null
+  vlan_number?: number
+  vlan_name?: string
+  gateway_ip: string
+  gateway_mode: 'single' | 'vrrp' | 'anycast' | 'none'
+  dhcp_mode: 'none' | 'local_pool' | 'relay'
+  dhcp_range: string
+  region: string
+  room: string
+  remark: string
+  usable_hosts: number
+  allocated_count: number
+  utilization: number
+  child_count: number
+  free_gaps?: FreePrefixGap[]
+  children?: ProjectIPPrefix[]
+  created_at?: string
+  updated_at?: string
+}
+
+export interface PrefixSplitDemandItem {
+  name: string
+  needed_hosts: number
+  node_type: string
+}
+
+export interface PrefixSplitRequest {
+  mode: 'equal' | 'vlsm'
+  target_prefix_len?: number
+  demands?: PrefixSplitDemandItem[]
+  name_prefix?: string
+}
+
+export interface PrefixSplitPlanItem {
+  cidr: string
+  prefix_len: number
+  name: string
+  node_type: string
+  usable_hosts: number
+  needed_hosts?: number
+}
+
+export interface PrefixSplitPreview {
+  parent_id: string
+  parent_cidr: string
+  items: PrefixSplitPlanItem[]
+  remaining: FreePrefixGap[]
+}
+
+export interface PrefixMergeRequest {
+  prefix_ids: string[]
+}
+
+export interface ProjectIPAddress {
+  id: string
+  vrf_id: string
+  vrf_name?: string
+  prefix_id: string | null
+  prefix_cidr?: string
+  ip_addr: string
+  prefix_len: number
+  ip_version: number
+  role: 'host' | 'gateway' | 'vip_vrrp' | 'anycast_gw' | 'loopback' | 'mgmt' | 'p2p' | 'reserved'
+  status: 'active' | 'reserved' | 'dhcp' | 'deprecated'
+  device_id: string | null
+  hostname?: string
+  l3_interface_id: string | null
+  l3_if_name?: string
+  gateway_group_id: string | null
+  owner_label: string
+  is_secondary: boolean
+  remark: string
+  created_at?: string
+  updated_at?: string
+}
+
+export interface AllocateNextIPRequest {
+  prefix_id: string
+  mode: 'single' | 'p2p_30' | 'p2p_31'
+  role?: string
+  status?: string
+  device_id?: string
+  owner_label?: string
+  remark?: string
+  gateway_policy?: 'first' | 'last'
+}
+
+export interface AllocateNextIPResult {
+  allocated_prefix?: ProjectIPPrefix
+  addresses: ProjectIPAddress[]
+}
+
+export interface DevicePortL2L3Config {
+  id?: string
+  device_id: string
+  hostname?: string
+  target_type: 'interface' | 'lag'
+  target_id: string
+  target_name?: string
+  port_mode: 'unconfigured' | 'l2_access' | 'l2_trunk' | 'l2_hybrid' | 'l3_routed' | 'l3_subif_parent' | 'peer_link' | 'dad' | 'stack' | 'oob_mgmt'
+  pvid_vlan_id?: number | null
+  vlan_domain: string
+  allowed_vlans_expr: string
+  untagged_vlans_expr: string
+  tagged_vlans_expr: string
+  stp_edge: boolean
+  mtu?: number | null
+  description: string
+  updated_at?: string
+}
+
+export interface DeviceLAG {
+  id: string
+  device_id: string
+  hostname?: string
+  lag_name: string
+  lag_mode: 'lacp_static' | 'manual' | 'lacp_dynamic'
+  mlag_id?: number | null
+  description: string
+  remark: string
+  member_ports: string[]
+  member_count: number
+  config?: DevicePortL2L3Config
+}
+
+export interface DeviceL3Interface {
+  id: string
+  device_id: string
+  hostname?: string
+  if_type: 'vlanif' | 'routed_port' | 'routed_lag' | 'sub_interface' | 'loopback' | 'mgmt'
+  if_name: string
+  vrf_id: string
+  vrf_name?: string
+  vrf_color?: string
+  vlan_ref_id: string | null
+  vlan_number?: number
+  dot1q_vlan_id?: number | null
+  physical_interface_id: string | null
+  physical_port_name?: string
+  lag_id: string | null
+  lag_name?: string
+  purpose: string
+  mtu?: number | null
+  description: string
+  ip_addresses: ProjectIPAddress[]
+  created_at?: string
+  updated_at?: string
+}
+
+export interface BatchLoopbackRequest {
+  prefix_id: string
+  device_ids: string[]
+  if_name?: string
+  purpose?: string
+}
+
+export interface GatewayGroupMember {
+  group_id?: string
+  device_id: string
+  hostname?: string
+  l3_interface_id: string
+  if_name?: string
+  member_role: 'master' | 'backup' | 'active_active'
+  priority?: number | null
+  preempt: boolean
+  ip_addr?: string
+}
+
+export interface GatewayGroup {
+  id: string
+  vlan_ref_id: string | null
+  vlan_number?: number
+  vlan_name?: string
+  prefix_id: string | null
+  prefix_cidr?: string
+  vrf_id: string
+  vrf_name?: string
+  mode: 'vrrp' | 'hsrp' | 'anycast'
+  vrid?: number | null
+  virtual_ip: string
+  remark: string
+  members: GatewayGroupMember[]
+  created_at?: string
+  updated_at?: string
+}
+
+export interface HADomainMember {
+  device_id: string
+  hostname?: string
+  role: 'primary' | 'secondary' | 'member'
+  priority?: number | null
+}
+
+export interface HADomain {
+  id: string
+  name: string
+  domain_type: 'mlag' | 'stack' | 'vrrp_pair'
+  domain_id_num?: number | null
+  members: HADomainMember[]
+  peer_link_group: string
+  dad_ip_info: string
+  virtual_mac: string
+  remark: string
+}
+
+export interface QuickLinkL2L3ConfigRequest {
+  template: 'l2_trunk' | 'l2_access' | 'l3_p2p' | 'l3_subif_trunk'
+  vlan_domain?: string
+  allowed_vlans_expr?: string
+  pvid_vlan_id?: number | null
+  access_vlan_id?: number | null
+  access_side?: 'src' | 'dst' | 'both'
+  assign_peer_ip?: boolean
+  vrf_id?: string
+  p2p_pool_id?: string
+  p2p_cidr?: string
+  p2p_mask_len?: number
+  src_ip?: string
+  dst_ip?: string
+  subif_side?: 'src' | 'dst'
+  stp_edge?: boolean
+  mtu?: number | null
+}
+
+export interface QuickLinkL2L3ConfigResult {
+  link_id: string
+  template: string
+  src_target: string
+  dst_target: string
+  allocated_cidr?: string
+  src_ip?: string
+  dst_ip?: string
+  created_sub_ifs?: number
+  summary_message: string
+}
+
+export interface BootstrapNetworkRequest {
+  sync_lags: boolean
+  sync_ha_domains: boolean
+  sync_mgmt_ips: boolean
+  loopback_pool_id?: string
+  loopback_tiers?: string[]
+}
+
+export interface BootstrapNetworkResult {
+  created_lags: number
+  created_ha_domains: number
+  created_prefixes: number
+  synced_mgmt_ips: number
+  created_loopbacks: number
+  messages: string[]
+}
+
+export interface NetworkExcelIssue {
+  sheet: string
+  row_no: number
+  level: 'error' | 'warning'
+  message: string
+}
+
+export interface NetworkExcelImportPreview {
+  can_import: boolean
+  vlan_rows: number
+  prefix_rows: number
+  issues: NetworkExcelIssue[]
+  summary_message: string
+}
+
+export interface NetworkExcelImportResult {
+  created_vlans: number
+  updated_vlans: number
+  created_prefixes: number
+  updated_prefixes: number
+  created_vrfs: number
+}
+
+export interface ProjectNetworkSnapshot {
+  vrfs: ProjectVRF[]
+  vlans: ProjectVLAN[]
+  prefixes: ProjectIPPrefix[]
+  ip_addresses: ProjectIPAddress[]
+  lags: DeviceLAG[]
+  port_configs: DevicePortL2L3Config[]
+  l3_interfaces: DeviceL3Interface[]
+  gateway_groups: GatewayGroup[]
+  ha_domains: HADomain[]
+  has_l2l3_data: boolean
+}
+
+export type CanvasViewMode = 'physical' | 'l2_vlan' | 'l3_ip'

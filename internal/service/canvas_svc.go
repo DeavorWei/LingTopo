@@ -200,6 +200,28 @@ func decodeCanvasPrefs(raw json.RawMessage) (*canvasFilterState, error) {
 			}
 		}
 	}
+	if value, exists := prefs["viewMode"]; exists {
+		var mode string
+		if err := json.Unmarshal(value, &mode); err != nil {
+			return nil, fmt.Errorf("画布 viewMode 无效")
+		}
+		switch mode {
+		case "", "physical", "l2_vlan", "l3_ip":
+		default:
+			return nil, fmt.Errorf("不支持的画布视角模式: %s", mode)
+		}
+	}
+	if value, exists := prefs["l3IpLabelMode"]; exists {
+		var mode string
+		if err := json.Unmarshal(value, &mode); err != nil {
+			return nil, fmt.Errorf("画布 l3IpLabelMode 无效")
+		}
+		switch mode {
+		case "", "short", "full":
+		default:
+			return nil, fmt.Errorf("不支持的 l3IpLabelMode: %s", mode)
+		}
+	}
 	return filter, nil
 }
 

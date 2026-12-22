@@ -274,7 +274,7 @@ describe('DeviceInspectorPanel.vue integration', () => {
     await flushPromises()
 
     const tabTexts = wrapper.findAll('.n-tabs-tab__label').map((el) => el.text().trim())
-    expect(tabTexts).toEqual(['设备详细信息'])
+    expect(tabTexts).toEqual(['设备详细信息', '二三层配置'])
     expect(wrapper.text()).not.toContain('属性与位置')
 
     const portPanelBtn = wrapper.find('.insp-port-panel-btn')

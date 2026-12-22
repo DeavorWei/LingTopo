@@ -670,6 +670,22 @@ func (s *ProjectService) readProjectSettingsDB(pdb projectSettingsReader) (*mode
 		HostnameRegex:        strings.TrimSpace(meta["settings_hostname_regex"]),
 		MgmtSubnetCIDR:       strings.TrimSpace(meta["settings_mgmt_subnet_cidr"]),
 		StandardCableLengths: DefaultStandardCableLengths(),
+		DefaultGatewayPolicy: strings.TrimSpace(meta["settings_default_gateway_policy"]),
+	}
+	if settings.DefaultGatewayPolicy != "last" {
+		settings.DefaultGatewayPolicy = "first"
+	}
+	if raw, exists := meta["settings_enable_vlan_domains"]; exists {
+		if parsed, parseErr := strconv.ParseBool(strings.TrimSpace(raw)); parseErr == nil {
+			settings.EnableVLANDomains = parsed
+		}
+	}
+	if raw, exists := meta["settings_vlan_ranges_json"]; exists {
+		var ranges []model.VLANRangeRule
+		if err := decodeProjectSettingsJSON("settings_vlan_ranges_json", raw, &ranges, '['); err != nil {
+			return nil, err
+		}
+		settings.VLANRanges = ranges
 	}
 	settings.LinkColorRules = model.DefaultLinkColorRulesConfig()
 	if raw, exists := meta["settings_link_color_rules_json"]; exists {
@@ -1107,6 +1123,23 @@ func (s *ProjectService) UpdateProjectSettings(projectID string, req model.Updat
 			return nil, fmt.Errorf("编码项目图签失败: %w", err)
 		}
 		pairs["settings_title_block_json"] = string(tbBytes)
+	}
+	if req.DefaultGatewayPolicy != nil {
+		policy := strings.ToLower(strings.TrimSpace(*req.DefaultGatewayPolicy))
+		if policy != "last" {
+			policy = "first"
+		}
+		pairs["settings_default_gateway_policy"] = policy
+	}
+	if req.EnableVLANDomains != nil {
+		pairs["settings_enable_vlan_domains"] = strconv.FormatBool(*req.EnableVLANDomains)
+	}
+	if req.VLANRanges != nil {
+		rangesBytes, err := json.Marshal(*req.VLANRanges)
+		if err != nil {
+			return nil, fmt.Errorf("编码 VLAN 号段规则失败: %w", err)
+		}
+		pairs["settings_vlan_ranges_json"] = string(rangesBytes)
 	}
 	for key, field := range map[string]string{
 		"settings_regions_json": "regions", "settings_rooms_json": "rooms",

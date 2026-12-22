@@ -441,7 +441,18 @@ const healthRuleCatalog = [
   { id: 'R-20', label: '未接入带外管理', severity: 'info', sevLabel: '提示' },
   { id: 'R-21', label: '成品线缆非标或超长', severity: 'info', sevLabel: '提示' },
   { id: 'R-22', label: '机柜功耗超容量', severity: 'error', sevLabel: '错误' },
-  { id: 'R-23', label: '机柜承重超限', severity: 'error', sevLabel: '错误' }
+  { id: 'R-23', label: '机柜承重超限', severity: 'error', sevLabel: '错误' },
+  { id: 'R-24', label: '同 VRF 内 IP 地址冲突', severity: 'error', sevLabel: '错误' },
+  { id: 'R-25', label: '同 VRF 网段 CIDR 重叠', severity: 'error', sevLabel: '错误' },
+  { id: 'R-26', label: '链路两端二三层模式不匹配', severity: 'error', sevLabel: '错误' },
+  { id: 'R-27', label: 'Trunk 放行 VLAN 或 PVID 不一致', severity: 'warning', sevLabel: '警告' },
+  { id: 'R-28', label: 'VLAN 二层路径断层', severity: 'warning', sevLabel: '警告' },
+  { id: 'R-29', label: '三层 P2P 两端网段或 VRF 不匹配', severity: 'error', sevLabel: '错误' },
+  { id: 'R-30', label: 'IP 游离于已规划网段外或误用边界地址', severity: 'warning', sevLabel: '警告' },
+  { id: 'R-31', label: '业务子网缺失网关或 VRRP 不完整', severity: 'warning', sevLabel: '警告' },
+  { id: 'R-32', label: '引用未登记的 VLAN', severity: 'warning', sevLabel: '警告' },
+  { id: 'R-33', label: 'VLAN 未引用或子网无已分配 IP', severity: 'info', sevLabel: '提示' },
+  { id: 'R-34', label: '设备管理 IP 与 IPAM 记录不一致', severity: 'warning', sevLabel: '警告' }
 ]
 
 const metaForm = reactive({

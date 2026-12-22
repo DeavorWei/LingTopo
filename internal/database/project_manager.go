@@ -162,6 +162,182 @@ CREATE TABLE IF NOT EXISTS canvas_layouts (
 CREATE INDEX IF NOT EXISTS idx_canvas_layouts_updated ON canvas_layouts(updated_at DESC);
 `
 
+const projectV11DDL = `
+CREATE TABLE IF NOT EXISTS project_vrfs (
+    id           TEXT PRIMARY KEY,
+    name         TEXT NOT NULL,
+    display_name TEXT NOT NULL DEFAULT '',
+    rd           TEXT NOT NULL DEFAULT '',
+    rt_import    TEXT NOT NULL DEFAULT '',
+    rt_export    TEXT NOT NULL DEFAULT '',
+    color        TEXT NOT NULL DEFAULT '#2563eb',
+    is_default   INTEGER NOT NULL DEFAULT 0,
+    remark       TEXT NOT NULL DEFAULT '',
+    created_at   TEXT NOT NULL DEFAULT '',
+    updated_at   TEXT NOT NULL DEFAULT ''
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_project_vrfs_norm_name ON project_vrfs(lingtopo_normalize_name(name));
+
+CREATE TABLE IF NOT EXISTS device_vrfs (
+    device_id    TEXT NOT NULL REFERENCES project_devices(id) ON DELETE CASCADE,
+    vrf_id       TEXT NOT NULL REFERENCES project_vrfs(id) ON DELETE CASCADE,
+    rd_override  TEXT NOT NULL DEFAULT '',
+    remark       TEXT NOT NULL DEFAULT '',
+    PRIMARY KEY (device_id, vrf_id)
+);
+
+CREATE TABLE IF NOT EXISTS project_vlans (
+    id           TEXT PRIMARY KEY,
+    vlan_domain  TEXT NOT NULL DEFAULT 'Global',
+    vlan_id      INTEGER NOT NULL CHECK (vlan_id >= 1 AND vlan_id <= 4094),
+    name         TEXT NOT NULL DEFAULT '',
+    display_name TEXT NOT NULL DEFAULT '',
+    purpose      TEXT NOT NULL DEFAULT 'service',
+    vrf_id       TEXT REFERENCES project_vrfs(id) ON DELETE SET NULL,
+    is_l2_only   INTEGER NOT NULL DEFAULT 0,
+    status       TEXT NOT NULL DEFAULT 'active',
+    color        TEXT NOT NULL DEFAULT '',
+    tags_json    TEXT NOT NULL DEFAULT '[]',
+    remark       TEXT NOT NULL DEFAULT '',
+    created_at   TEXT NOT NULL DEFAULT '',
+    updated_at   TEXT NOT NULL DEFAULT '',
+    UNIQUE(vlan_domain, vlan_id)
+);
+CREATE INDEX IF NOT EXISTS idx_project_vlans_vrf ON project_vlans(vrf_id);
+
+CREATE TABLE IF NOT EXISTS project_ip_prefixes (
+    id           TEXT PRIMARY KEY,
+    vrf_id       TEXT NOT NULL DEFAULT 'vrf_default' REFERENCES project_vrfs(id),
+    parent_id    TEXT REFERENCES project_ip_prefixes(id) ON DELETE SET NULL,
+    cidr         TEXT NOT NULL,
+    ip_version   INTEGER NOT NULL DEFAULT 4,
+    prefix_len   INTEGER NOT NULL,
+    node_type    TEXT NOT NULL DEFAULT 'subnet',
+    status       TEXT NOT NULL DEFAULT 'active',
+    name         TEXT NOT NULL DEFAULT '',
+    vlan_id      TEXT REFERENCES project_vlans(id) ON DELETE SET NULL,
+    gateway_ip   TEXT NOT NULL DEFAULT '',
+    gateway_mode TEXT NOT NULL DEFAULT 'single',
+    dhcp_mode    TEXT NOT NULL DEFAULT 'none',
+    dhcp_range   TEXT NOT NULL DEFAULT '',
+    region       TEXT NOT NULL DEFAULT '',
+    room         TEXT NOT NULL DEFAULT '',
+    remark       TEXT NOT NULL DEFAULT '',
+    created_at   TEXT NOT NULL DEFAULT '',
+    updated_at   TEXT NOT NULL DEFAULT '',
+    UNIQUE(vrf_id, cidr)
+);
+CREATE INDEX IF NOT EXISTS idx_ip_prefixes_vrf_ver ON project_ip_prefixes(vrf_id, ip_version, prefix_len);
+CREATE INDEX IF NOT EXISTS idx_ip_prefixes_vlan ON project_ip_prefixes(vlan_id);
+
+CREATE TABLE IF NOT EXISTS device_lags (
+    id          TEXT PRIMARY KEY,
+    device_id   TEXT NOT NULL REFERENCES project_devices(id) ON DELETE CASCADE,
+    lag_name    TEXT NOT NULL,
+    lag_mode    TEXT NOT NULL DEFAULT 'lacp_static',
+    mlag_id     INTEGER,
+    description TEXT NOT NULL DEFAULT '',
+    remark      TEXT NOT NULL DEFAULT '',
+    UNIQUE(device_id, lag_name)
+);
+
+CREATE TABLE IF NOT EXISTS device_port_l2l3_configs (
+    id                  TEXT PRIMARY KEY,
+    device_id           TEXT NOT NULL REFERENCES project_devices(id) ON DELETE CASCADE,
+    target_type         TEXT NOT NULL CHECK (target_type IN ('interface', 'lag')),
+    target_id           TEXT NOT NULL,
+    port_mode           TEXT NOT NULL DEFAULT 'unconfigured',
+    pvid_vlan_id        INTEGER,
+    vlan_domain         TEXT NOT NULL DEFAULT 'Global',
+    allowed_vlans_expr  TEXT NOT NULL DEFAULT '',
+    untagged_vlans_expr TEXT NOT NULL DEFAULT '',
+    tagged_vlans_expr   TEXT NOT NULL DEFAULT '',
+    stp_edge            INTEGER NOT NULL DEFAULT 0,
+    mtu                 INTEGER,
+    description         TEXT NOT NULL DEFAULT '',
+    updated_at          TEXT NOT NULL DEFAULT '',
+    UNIQUE(target_type, target_id)
+);
+CREATE INDEX IF NOT EXISTS idx_port_l2l3_dev ON device_port_l2l3_configs(device_id);
+
+CREATE TABLE IF NOT EXISTS device_l3_interfaces (
+    id                    TEXT PRIMARY KEY,
+    device_id             TEXT NOT NULL REFERENCES project_devices(id) ON DELETE CASCADE,
+    if_type               TEXT NOT NULL,
+    if_name               TEXT NOT NULL,
+    vrf_id                TEXT NOT NULL DEFAULT 'vrf_default' REFERENCES project_vrfs(id),
+    vlan_ref_id           TEXT REFERENCES project_vlans(id) ON DELETE SET NULL,
+    dot1q_vlan_id         INTEGER,
+    physical_interface_id TEXT REFERENCES device_interfaces(id) ON DELETE SET NULL,
+    lag_id                TEXT REFERENCES device_lags(id) ON DELETE SET NULL,
+    purpose               TEXT NOT NULL DEFAULT '',
+    mtu                   INTEGER,
+    description           TEXT NOT NULL DEFAULT '',
+    created_at            TEXT NOT NULL DEFAULT '',
+    updated_at            TEXT NOT NULL DEFAULT '',
+    UNIQUE(device_id, if_name)
+);
+CREATE INDEX IF NOT EXISTS idx_l3_if_dev_vrf ON device_l3_interfaces(device_id, vrf_id);
+CREATE INDEX IF NOT EXISTS idx_l3_if_vlan ON device_l3_interfaces(vlan_ref_id);
+
+CREATE TABLE IF NOT EXISTS project_gateway_groups (
+    id          TEXT PRIMARY KEY,
+    vlan_ref_id TEXT REFERENCES project_vlans(id) ON DELETE CASCADE,
+    prefix_id   TEXT REFERENCES project_ip_prefixes(id) ON DELETE SET NULL,
+    vrf_id      TEXT NOT NULL DEFAULT 'vrf_default' REFERENCES project_vrfs(id),
+    mode        TEXT NOT NULL DEFAULT 'vrrp',
+    vrid        INTEGER,
+    virtual_ip  TEXT NOT NULL,
+    remark      TEXT NOT NULL DEFAULT '',
+    created_at  TEXT NOT NULL DEFAULT '',
+    updated_at  TEXT NOT NULL DEFAULT ''
+);
+
+CREATE TABLE IF NOT EXISTS gateway_group_members (
+    group_id        TEXT NOT NULL REFERENCES project_gateway_groups(id) ON DELETE CASCADE,
+    device_id       TEXT NOT NULL REFERENCES project_devices(id) ON DELETE CASCADE,
+    l3_interface_id TEXT NOT NULL REFERENCES device_l3_interfaces(id) ON DELETE CASCADE,
+    member_role     TEXT NOT NULL DEFAULT 'master',
+    priority        INTEGER,
+    preempt         INTEGER NOT NULL DEFAULT 1,
+    PRIMARY KEY (group_id, l3_interface_id)
+);
+
+CREATE TABLE IF NOT EXISTS project_ip_addresses (
+    id               TEXT PRIMARY KEY,
+    vrf_id           TEXT NOT NULL DEFAULT 'vrf_default' REFERENCES project_vrfs(id),
+    prefix_id        TEXT REFERENCES project_ip_prefixes(id) ON DELETE SET NULL,
+    ip_addr          TEXT NOT NULL,
+    prefix_len       INTEGER NOT NULL DEFAULT 32,
+    ip_version       INTEGER NOT NULL DEFAULT 4,
+    role             TEXT NOT NULL DEFAULT 'host',
+    status           TEXT NOT NULL DEFAULT 'active',
+    device_id        TEXT REFERENCES project_devices(id) ON DELETE SET NULL,
+    l3_interface_id  TEXT REFERENCES device_l3_interfaces(id) ON DELETE CASCADE,
+    gateway_group_id TEXT REFERENCES project_gateway_groups(id) ON DELETE SET NULL,
+    owner_label      TEXT NOT NULL DEFAULT '',
+    is_secondary     INTEGER NOT NULL DEFAULT 0,
+    remark           TEXT NOT NULL DEFAULT '',
+    created_at       TEXT NOT NULL DEFAULT '',
+    updated_at       TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS idx_ip_addr_vrf_ip ON project_ip_addresses(vrf_id, ip_addr);
+CREATE INDEX IF NOT EXISTS idx_ip_addr_prefix ON project_ip_addresses(prefix_id);
+CREATE INDEX IF NOT EXISTS idx_ip_addr_device ON project_ip_addresses(device_id);
+
+CREATE TABLE IF NOT EXISTS project_ha_domains (
+    id                  TEXT PRIMARY KEY,
+    name                TEXT NOT NULL UNIQUE,
+    domain_type         TEXT NOT NULL,
+    domain_id_num       INTEGER,
+    member_devices_json TEXT NOT NULL DEFAULT '[]',
+    peer_link_group     TEXT NOT NULL DEFAULT '',
+    dad_ip_info         TEXT NOT NULL DEFAULT '',
+    virtual_mac         TEXT NOT NULL DEFAULT '',
+    remark              TEXT NOT NULL DEFAULT ''
+);
+`
+
 // ProjectDBManager manages isolated per-project SQLite connections in ./lingTopoData/projects/*.ltopo.
 type ProjectDBManager struct {
 	mu          sync.Mutex

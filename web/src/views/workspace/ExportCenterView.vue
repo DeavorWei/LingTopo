@@ -908,6 +908,7 @@ async function handleDeliveryZip() {
       include_health_sheet: lldForm.includeHealthSheet,
       include_port_alloc_sheet: lldForm.includePortAllocSheet,
       include_cable_labels_sheet: lldForm.includeCableLabelsSheet,
+      include_network_sheets: store.hasL2L3Data,
       optic_spare_ratio: (lldForm.opticSparePct || 0) / 100,
       cable_spare_ratio: (lldForm.cableSparePct || 0) / 100
     })
@@ -930,6 +931,7 @@ async function handleExportLLD() {
       include_health_sheet: lldForm.includeHealthSheet,
       include_port_alloc_sheet: lldForm.includePortAllocSheet,
       include_cable_labels_sheet: lldForm.includeCableLabelsSheet,
+      include_network_sheets: store.hasL2L3Data,
       optic_spare_ratio: (lldForm.opticSparePct || 0) / 100,
       cable_spare_ratio: (lldForm.cableSparePct || 0) / 100
     })

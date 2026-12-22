@@ -157,6 +157,15 @@
             <template #icon><Paintbrush :size="13" /></template>
             链路染色
           </n-button>
+          <div class="hud-sep"></div>
+          <CanvasL2L3Bar
+            :state="l2l3State"
+            :vlan-trace="l2l3VlanTrace"
+            @update:vlan-trace="(v) => (l2l3VlanTrace = v)"
+            @change="applyL2L3CanvasOverlay"
+            @pin-subnet="pinSubnetOnCanvas"
+            @clear-pins="clearPinnedSubnets"
+          />
 
           <div class="hud-sep"></div>
 
@@ -1185,6 +1194,15 @@ import { createCanvasHistoryOptions } from '@/utils/canvasHistory'
 import { feLogger } from '@/utils/fe_logger'
 const CanvasAnnotationModal = defineAsyncComponent(() => import('@/components/CanvasAnnotationModal.vue'))
 import CanvasArrangePopover from '@/components/CanvasArrangePopover.vue'
+import CanvasL2L3Bar from '@/components/network/CanvasL2L3Bar.vue'
+import {
+  DEFAULT_CANVAS_L2L3_PREFS,
+  buildSubnetBubbles,
+  computeEdgeL2L3Overlays,
+  computeNodeL2L3Overlays,
+  type CanvasL2L3Prefs
+} from '@/utils/canvas_l2l3_overlay'
+import type { VLANTraceResult } from '@/types/models'
 const LayoutTransferModal = defineAsyncComponent(() => import('@/components/LayoutTransferModal.vue'))
 const LinkColorRulesModal = defineAsyncComponent(() => import('@/components/LinkColorRulesModal.vue'))
 import type { TransferPlan, TransferOptions, LayoutTransferTemplate } from '@/utils/canvas_layout_transfer'
@@ -1421,6 +1439,137 @@ const searchSelectRef = ref<any>(null)
 
 let canvasProjectId = store.currentProject?.id || ''
 const prefs = reactive<CanvasPreferences>(structuredClone(DEFAULT_CANVAS_PREFS))
+const l2l3State = reactive<CanvasL2L3Prefs>(structuredClone(DEFAULT_CANVAS_L2L3_PREFS))
+const l2l3VlanTrace = ref<VLANTraceResult | null>(null)
+
+function clearVirtualSubnetCells() {
+  if (!graph) return
+  const stale = graph.getCells().filter((c) => Boolean(c.getData?.()?.isVirtualSubnetPin))
+  if (stale.length) graph.removeCells(stale)
+}
+
+function pinSubnetOnCanvas(prefixId: string) {
+  if (!graph) return
+  if (l2l3State.pinnedSubnets.some((p) => p.prefixId === prefixId)) return
+  const area = graph.getGraphArea()
+  const idx = l2l3State.pinnedSubnets.length
+  l2l3State.pinnedSubnets.push({
+    prefixId,
+    x: Math.round(area.x + 80 + (idx % 4) * 210),
+    y: Math.round(area.y + 80 + Math.floor(idx / 4) * 90)
+  })
+  applyL2L3CanvasOverlay()
+}
+
+function clearPinnedSubnets() {
+  l2l3State.pinnedSubnets = []
+  clearVirtualSubnetCells()
+}
+
+function applyL2L3CanvasOverlay() {
+  if (!graph) return
+  clearVirtualSubnetCells()
+  const mode = l2l3State.viewMode
+  if (mode === 'physical') {
+    for (const node of graph.getNodes()) {
+      if (node.getData?.()?.isVirtualSubnetPin) continue
+      node.setVisible(true)
+      node.attr('body/opacity', 1)
+    }
+    for (const edge of graph.getEdges()) {
+      if (edge.getData?.()?.isVirtualSubnetPin) continue
+      edge.attr('line/opacity', 1)
+    }
+    return
+  }
+
+  const nodeOverlays = computeNodeL2L3Overlays({
+    devices: store.devices,
+    vrfs: store.vrfs,
+    l3Interfaces: store.l3Interfaces,
+    gatewayGroups: store.gatewayGroups,
+    prefs: l2l3State,
+    vlanTrace: l2l3VlanTrace.value
+  })
+  const edgeOverlays = computeEdgeL2L3Overlays({
+    links: store.links,
+    lags: store.deviceLags,
+    portConfigs: store.portL2L3Configs,
+    l3Interfaces: store.l3Interfaces,
+    vrfs: store.vrfs,
+    prefs: l2l3State,
+    vlanTrace: l2l3VlanTrace.value
+  })
+
+  for (const node of graph.getNodes()) {
+    const devId = node.id
+    const ov = nodeOverlays.get(devId)
+    if (!ov) continue
+    const shouldHide =
+      (mode === 'l2_vlan' && l2l3State.l2OnlyRelated && ov.dimmed) ||
+      (mode === 'l3_ip' && l2l3State.l3HidePureL2 && ov.dimmed)
+    node.setVisible(!shouldHide)
+    node.attr('body/opacity', ov.dimmed ? 0.22 : 1)
+  }
+
+  for (const edge of graph.getEdges()) {
+    const linkIds: string[] = edge.getData?.()?.linkIds || [edge.id]
+    const primary = linkIds.map((id) => edgeOverlays.get(id)).find(Boolean)
+    if (!primary) continue
+    edge.attr('line/stroke', primary.color)
+    edge.attr('line/strokeWidth', primary.strokeWidth)
+    edge.attr('line/strokeDasharray', primary.dashed ? '6 4' : null)
+    edge.attr('line/opacity', primary.dimmed ? 0.16 : 1)
+    if (primary.centerLabel) {
+      edge.setLabels([{ attrs: { label: { text: primary.centerLabel, fill: primary.isFault ? '#dc2626' : '#0f172a', fontSize: 11, fontWeight: primary.isFault ? 700 : 500 }, rect: { fill: primary.isFault ? '#fee2e2' : '#ffffff', stroke: primary.color, strokeWidth: 1, rx: 4, ry: 4 } }, position: 0.5 }])
+    }
+  }
+
+  if (mode === 'l3_ip' && l2l3State.pinnedSubnets.length) {
+    const bubbles = buildSubnetBubbles({
+      pinned: l2l3State.pinnedSubnets,
+      prefixes: store.ipPrefixes,
+      vrfs: store.vrfs,
+      gatewayGroups: store.gatewayGroups,
+      l3Interfaces: store.l3Interfaces
+    })
+    for (const b of bubbles) {
+      graph.addNode({
+        id: b.id,
+        x: b.x,
+        y: b.y,
+        width: 190,
+        height: 54,
+        zIndex: 35,
+        data: { isVirtualSubnetPin: true, prefixId: b.prefixId },
+        attrs: {
+          body: { fill: '#ffffff', stroke: b.color, strokeWidth: 1.5, strokeDasharray: '5 3', rx: 10, ry: 10 },
+          label: { text: b.subLabel ? `${b.label}\n${b.subLabel}` : b.label, fill: '#0f172a', fontSize: 11, fontWeight: 600 }
+        }
+      })
+      for (const gwId of b.gatewayDeviceIds) {
+        if (!graph.getCellById(gwId)) continue
+        graph.addEdge({
+          id: `${b.id}->${gwId}`,
+          source: { cell: b.id },
+          target: { cell: gwId },
+          zIndex: 10,
+          data: { isVirtualSubnetPin: true },
+          attrs: { line: { stroke: b.color, strokeWidth: 1.2, strokeDasharray: '4 4', targetMarker: null } }
+        })
+      }
+    }
+  }
+}
+
+watch([() => store.vlans, () => store.vrfs, () => store.ipPrefixes, () => store.portL2L3Configs, () => store.l3Interfaces], () => {
+  if (l2l3State.viewMode !== 'physical') applyL2L3CanvasOverlay()
+})
+watch(() => store.currentProject?.id, () => {
+  Object.assign(l2l3State, structuredClone(DEFAULT_CANVAS_L2L3_PREFS))
+  l2l3VlanTrace.value = null
+  clearVirtualSubnetCells()
+})
 let prefsProjectId = ''
 let suppressPrefsSaveCount = 0
 let prefsRemoteSaveTimer: ReturnType<typeof setTimeout> | null = null

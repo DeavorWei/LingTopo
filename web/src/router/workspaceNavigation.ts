@@ -2,7 +2,7 @@ import { nextTick, ref, watch } from 'vue'
 import { isNavigationFailure, type RouteLocationNormalized, type Router } from 'vue-router'
 import { useWorkspaceStore, type WorkspaceViewIntent, type WorkspaceViewKey } from '@/stores/workspace'
 import { useNavigationStore } from '@/stores/navigation'
-import { defaultTab, hubLocation, locationToRoute, readLocation, type AppLocation, type BackupTab, type BomTab, type CatalogTab, type ExportTab, type LinkTab, type SettingsTab } from './location'
+import { defaultTab, hubLocation, locationToRoute, readLocation, type AppLocation, type BackupTab, type BomTab, type CatalogTab, type ExportTab, type LinkTab, type NetworkTab, type SettingsTab } from './location'
 
 type Notice = (kind: 'error' | 'warning', text: string) => void
 
@@ -28,7 +28,7 @@ export function startWorkspaceNavigation(
     const panel = nav.panel
     return {
       projectId: store.currentProject?.id || null, view,
-      tab: view === 'links' ? nav.linkTab : view === 'settings' ? nav.settingsTab : view === 'bom' ? nav.bomTab : view === 'export' ? nav.exportTab : '',
+      tab: view === 'links' ? nav.linkTab : view === 'network' ? nav.networkTab : view === 'settings' ? nav.settingsTab : view === 'bom' ? nav.bomTab : view === 'export' ? nav.exportTab : '',
       room: view === 'racks' ? nav.rackRoom : '',
       panel,
       panelTab: panel === 'catalog' ? nav.catalogTab : panel === 'backups' ? nav.backupTab : '',
@@ -38,6 +38,7 @@ export function startWorkspaceNavigation(
 
   function writeState(target: AppLocation) {
     nav.linkTab = target.view === 'links' ? target.tab as LinkTab : 'links'
+    nav.networkTab = target.view === 'network' ? target.tab as NetworkTab : 'vrfs'
     nav.settingsTab = target.view === 'settings' ? target.tab as SettingsTab : 'space'
     nav.bomTab = target.view === 'bom' ? target.tab as BomTab : 'procurement'
     nav.rackRoom = target.room
@@ -136,6 +137,7 @@ export function startWorkspaceNavigation(
         health: intent?.openInspectorDeviceId || intent?.fromHealthCursor ? false : current.health
       }
       if (view === 'links' && intent?.linkSubTab) target.tab = intent.linkSubTab
+      if (view === 'network' && intent?.networkTab) target.tab = intent.networkTab
       if (view === 'export' && intent?.exportTab) target.tab = intent.exportTab
       if (view === 'settings' && intent?.settingsTab) target.tab = intent.settingsTab
       if (view === 'racks' && intent?.rackRoom !== undefined) target.room = intent.rackRoom

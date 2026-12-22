@@ -58,10 +58,28 @@ func EnsureProjectDataInvariants(tx *sql.Tx) error {
 	if _, err := tx.Exec("CREATE UNIQUE INDEX IF NOT EXISTS idx_project_devices_normalized_hostname ON project_devices(lingtopo_normalize_name(hostname))"); err != nil {
 		return err
 	}
-	_, err := tx.Exec(`CREATE TABLE IF NOT EXISTS link_media_confirmations (
+	if _, err := tx.Exec(`CREATE TABLE IF NOT EXISTS link_media_confirmations (
 		link_id TEXT PRIMARY KEY REFERENCES project_links(id) ON DELETE CASCADE,
 		payload_json TEXT NOT NULL
-	)`)
+	)`); err != nil {
+		return err
+	}
+	return ensureProjectDefaultVRF(tx)
+}
+
+func ensureProjectDefaultVRF(tx *sql.Tx) error {
+	var exists int
+	if err := tx.QueryRow(`SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='project_vrfs'`).Scan(&exists); err != nil {
+		return err
+	}
+	if exists == 0 {
+		return nil
+	}
+	_, err := tx.Exec(`
+		INSERT INTO project_vrfs (id, name, display_name, color, is_default, remark, created_at, updated_at)
+		VALUES ('vrf_default', 'default', '全局路由表', '#2563eb', 1, '系统内置全局默认 VRF', datetime('now','localtime'), datetime('now','localtime'))
+		ON CONFLICT(id) DO UPDATE SET is_default = 1
+	`)
 	return err
 }
 

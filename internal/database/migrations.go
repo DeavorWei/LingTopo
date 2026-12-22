@@ -243,6 +243,20 @@ func MigrateProjectDB(db *sql.DB, dbPath string) error {
 		return err
 	}
 
+	// v11: L2/L3 planning tables (VRF, VLAN, IPAM, LAG, port configs, L3 interfaces, gateways, HA domains).
+	if _, err := tx.Exec(projectV11DDL); err != nil {
+		return fmt.Errorf("迁移工程表结构至 v11 失败: %w", err)
+	}
+	if err := addColumnIfMissing(tx, "project_devices", "stp_mode", "TEXT NOT NULL DEFAULT ''"); err != nil {
+		return err
+	}
+	if err := addColumnIfMissing(tx, "project_devices", "stp_role", "TEXT NOT NULL DEFAULT ''"); err != nil {
+		return err
+	}
+	if err := addColumnIfMissing(tx, "project_devices", "stp_priority", "INTEGER"); err != nil {
+		return err
+	}
+
 	// Keep the same invariants on normal open, direct migration, import and
 	// recovery paths, including databases already at the current schema version.
 	if err := EnsureProjectDataInvariants(tx); err != nil {

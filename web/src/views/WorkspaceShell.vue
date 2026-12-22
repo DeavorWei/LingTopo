@@ -162,6 +162,9 @@
           @restore-topology="topoRestoreVisible = true"
         />
 
+        <!-- Independent Full-Viewport L2/L3 Network Planning View -->
+        <NetworkPlanView v-if="store.activeView === 'network'" />
+
         <!-- Independent Full-Viewport Rack Elevation Studio View -->
         <RackStudioView v-if="store.activeView === 'racks'" />
 
@@ -477,6 +480,7 @@ import {
   Archive,
   LayoutGrid,
   Cable,
+  Layers,
   Package
 } from 'lucide-vue-next'
 import { useWorkspaceStore, type WorkspaceViewKey } from '@/stores/workspace'
@@ -485,6 +489,7 @@ import { api } from '@/api/client'
 import TopologyStudioView from '@/views/workspace/TopologyStudioView.vue'
 const DeviceLedgerView = defineAsyncComponent(() => import('@/views/workspace/DeviceLedgerView.vue'))
 const LinkMatrixView = defineAsyncComponent(() => import('@/views/workspace/LinkMatrixView.vue'))
+const NetworkPlanView = defineAsyncComponent(() => import('@/views/workspace/NetworkPlanView.vue'))
 const RackStudioView = defineAsyncComponent(() => import('@/views/workspace/RackStudioView.vue'))
 const BomCenterView = defineAsyncComponent(() => import('@/views/workspace/BomCenterView.vue'))
 const ProjectSettingsView = defineAsyncComponent(() => import('@/views/workspace/ProjectSettingsView.vue'))
@@ -581,10 +586,11 @@ const railItems = computed(() => [
   { key: 'topology' as WorkspaceViewKey, label: '拓扑画布', shortcut: 'Alt+1', icon: Network, badge: 0 },
   { key: 'devices' as WorkspaceViewKey, label: '设备管理', shortcut: 'Alt+2', icon: LayoutGrid, badge: store.devices.length },
   { key: 'links' as WorkspaceViewKey, label: '连线端口', shortcut: 'Alt+3', icon: Cable, badge: store.links.length },
-  { key: 'racks' as WorkspaceViewKey, label: '机柜排布', shortcut: 'Alt+4', icon: Server, badge: store.uConflictCount },
-  { key: 'bom' as WorkspaceViewKey, label: '物料BOM', shortcut: 'Alt+5', icon: Package, badge: 0 },
-  { key: 'export' as WorkspaceViewKey, label: '交付出图', shortcut: 'Alt+6', icon: FileSpreadsheet, badge: 0 },
-  { key: 'settings' as WorkspaceViewKey, label: '项目设置', shortcut: 'Alt+7', icon: SlidersHorizontal, badge: 0 }
+  { key: 'network' as WorkspaceViewKey, label: '网络规划', shortcut: 'Alt+4', icon: Layers, badge: store.vlans.length + store.ipPrefixes.length },
+  { key: 'racks' as WorkspaceViewKey, label: '机柜排布', shortcut: 'Alt+5', icon: Server, badge: store.uConflictCount },
+  { key: 'bom' as WorkspaceViewKey, label: '物料BOM', shortcut: 'Alt+6', icon: Package, badge: 0 },
+  { key: 'export' as WorkspaceViewKey, label: '交付出图', shortcut: 'Alt+7', icon: FileSpreadsheet, badge: 0 },
+  { key: 'settings' as WorkspaceViewKey, label: '项目设置', shortcut: 'Alt+8', icon: SlidersHorizontal, badge: 0 }
 ])
 
 function isRailActive(key: WorkspaceViewKey): boolean {
@@ -677,14 +683,17 @@ function onShellKeyDown(ev: KeyboardEvent) {
       void handleRailNav('links')
     } else if (k === '4') {
       ev.preventDefault()
-      void handleRailNav('racks')
+      void handleRailNav('network')
     } else if (k === '5') {
       ev.preventDefault()
-      void handleRailNav('bom')
+      void handleRailNav('racks')
     } else if (k === '6') {
       ev.preventDefault()
-      void handleRailNav('export')
+      void handleRailNav('bom')
     } else if (k === '7') {
+      ev.preventDefault()
+      void handleRailNav('export')
+    } else if (k === '8') {
       ev.preventDefault()
       void handleRailNav('settings')
     } else if (k === 'h') {
@@ -1271,6 +1280,23 @@ async function onLocateHealthIssue(issue: HealthCheckIssue) {
 
 async function dispatchHealthFix(issue: HealthCheckIssue, list: HealthCheckIssue[], index: number) {
   switch (issue.fix_action) {
+    case 'open_network_ipam':
+      store.closeHealthPanel()
+      await store.navigateToView('network', { networkTab: 'ipam', focusPrefixId: issue.object_id })
+      break
+    case 'open_network_vlans':
+      store.closeHealthPanel()
+      await store.navigateToView('network', { networkTab: 'vlans', focusVlanId: issue.object_id })
+      break
+    case 'open_network_interfaces':
+    case 'edit_link_l2l3':
+      store.closeHealthPanel()
+      await store.navigateToView('network', { networkTab: 'interfaces' })
+      break
+    case 'trace_vlan_canvas':
+      store.closeHealthPanel()
+      await store.navigateToView('topology', { canvasViewMode: 'l2_vlan', traceVlanId: issue.object_id })
+      break
     case 'open_racks':
       store.closeHealthPanel()
       await store.navigateToView('racks', {

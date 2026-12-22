@@ -271,6 +271,9 @@
               </n-button>
             </div>
           </n-tab-pane>
+          <n-tab-pane name="network" tab="二三层配置">
+            <DeviceNetworkInspectorTab :device="store.inspectorDevice" />
+          </n-tab-pane>
         </n-tabs>
       </div>
 
@@ -354,6 +357,7 @@ import { useWorkspaceStore, type InspectorTabKey } from '@/stores/workspace'
 import { api } from '@/api/client'
 import { NODE_COLOR_PRESETS } from '@/utils/canvas_theme'
 import DeviceTagInput from './DeviceTagInput.vue'
+import DeviceNetworkInspectorTab from '@/components/network/DeviceNetworkInspectorTab.vue'
 import { normalizeDeviceTags, projectTagOptions } from '@/utils/device_tags'
 import {
   INSPECTOR_FIELD_LABELS,

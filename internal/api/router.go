@@ -52,6 +52,7 @@ type ServerDeps struct {
 	ExportCenterSvc *service.ExportCenterService
 	StarterSvc      *service.StarterTemplateService
 	DiffSvc         *service.DesignDiffService
+	NetworkSvc      *service.NetworkService
 	WSHub           *WSHub
 	WebDistFS       fs.FS
 	ShutdownFn      func()
@@ -629,6 +630,7 @@ func NewRouter(deps *ServerDeps) *gin.Engine {
 
 		// 6. Per-Project Isolated Scope Endpoints (/api/v1/projects/:pid/...)
 		proj := v1.Group("/projects/:pid", projectResourceGuard(deps))
+		registerNetworkRoutes(proj, deps)
 		{
 			proj.GET("", func(c *gin.Context) {
 				p, err := deps.ProjectSvc.GetProject(c.Param("pid"), c.Query("open") == "1")

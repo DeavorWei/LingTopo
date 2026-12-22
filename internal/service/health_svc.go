@@ -17,8 +17,13 @@ type HealthService struct {
 	devCenter *DeviceCenterService
 	projSvc   *ProjectService
 	devSvc    *DeviceService
-	linkSvc   *LinkService
-	rackSvc   *RackService
+	linkSvc    *LinkService
+	rackSvc    *RackService
+	networkSvc *NetworkService
+}
+
+func (s *HealthService) SetNetworkService(n *NetworkService) {
+	s.networkSvc = n
 }
 
 func NewHealthService(
@@ -68,7 +73,22 @@ func (s *HealthService) RunHealthCheck(projectID string) (*model.HealthCheckSumm
 		}
 	}
 
-	return EvaluateHealthCheck(settings, devices, links, racks, opticMap, fiberMap), nil
+	summary := EvaluateHealthCheck(settings, devices, links, racks, opticMap, fiberMap)
+	if s.networkSvc != nil {
+		if snap, nerr := s.networkSvc.GetProjectNetworkSnapshot(projectID); nerr == nil && snap != nil && snap.HasL2L3Data {
+			var traces []*model.VLANTraceResult
+			for _, v := range snap.VLANs {
+				if v.DeviceCount > 1 {
+					if tr, terr := s.networkSvc.TraceVLAN(projectID, v.ID); terr == nil && tr != nil {
+						traces = append(traces, tr)
+					}
+				}
+			}
+			EvaluateNetworkHealth(summary, settings, devices, links, snap, traces)
+			summary.Passed = summary.ErrorCount == 0
+		}
+	}
+	return summary, nil
 }
 
 // EvaluateHealthCheck executes all A1 design rules on pre-loaded project entities (reused by LLD export for zero duplicate queries).
