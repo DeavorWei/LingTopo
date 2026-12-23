@@ -592,18 +592,18 @@ func (s *NetworkService) UpdateL3Interface(projectID, id string, req model.Devic
 
 // moveInterfaceIPsTx validates and rebinds every address before the transaction commits.
 func moveInterfaceIPsTx(tx sqlQuerier, interfaceID, vrfID string) error {
-	rows, err := tx.Query(`SELECT id, ip_addr, role, gateway_group_id FROM project_ip_addresses WHERE l3_interface_id = ?`, interfaceID)
+	rows, err := tx.Query(`SELECT id, ip_addr, role, gateway_group_id, status FROM project_ip_addresses WHERE l3_interface_id = ?`, interfaceID)
 	if err != nil {
 		return err
 	}
 	type address struct {
-		id, ip, role string
-		group        sql.NullString
+		id, ip, role, status string
+		group                sql.NullString
 	}
 	var addresses []address
 	for rows.Next() {
 		var a address
-		if err := rows.Scan(&a.id, &a.ip, &a.role, &a.group); err != nil {
+		if err := rows.Scan(&a.id, &a.ip, &a.role, &a.group, &a.status); err != nil {
 			_ = rows.Close()
 			return err
 		}
@@ -619,8 +619,10 @@ func moveInterfaceIPsTx(tx sqlQuerier, interfaceID, vrfID string) error {
 		if err != nil {
 			return err
 		}
-		if err := checkIPConflictTx(tx, vrfID, addr.String(), a.role, nullStringPtr(a.group), a.id); err != nil {
-			return err
+		if !strings.EqualFold(a.status, "deprecated") {
+			if err := checkIPConflictTx(tx, vrfID, addr.String(), a.role, nullStringPtr(a.group), a.id); err != nil {
+				return err
+			}
 		}
 		prefixID, _ := findLongestContainingPrefixTx(tx, vrfID, addr)
 		if _, err := tx.Exec(`UPDATE project_ip_addresses SET vrf_id = ?, prefix_id = ?, updated_at = ? WHERE id = ?`, vrfID, nullableStr(prefixID), nowTimestamp(), a.id); err != nil {
@@ -1156,9 +1158,12 @@ func (s *NetworkService) QuickConfigLink(projectID, linkID string, req model.Qui
 				srcIP, dstIP = uint32ToIPv4(base+1).String(), uint32ToIPv4(base+2).String()
 			}
 		} else if strings.TrimSpace(req.P2PPoolID) != "" {
-			var poolCIDR string
-			if err := tx.QueryRow(`SELECT vrf_id, cidr FROM project_ip_prefixes WHERE id = ?`, req.P2PPoolID).Scan(&vrfID, &poolCIDR); err != nil {
+			var poolCIDR, nodeType string
+			if err := tx.QueryRow(`SELECT vrf_id, cidr, node_type FROM project_ip_prefixes WHERE id = ?`, req.P2PPoolID).Scan(&vrfID, &poolCIDR, &nodeType); err != nil {
 				return nil, fmt.Errorf("P2P 地址池不存在")
+			}
+			if nodeType != "container" && nodeType != "p2p_pool" {
+				return nil, fmt.Errorf("仅允许在容器网段(container)或P2P地址池(p2p_pool)下分配互联子网")
 			}
 			pool, perr := netip.ParsePrefix(poolCIDR)
 			if perr != nil || !pool.Addr().Is4() {
@@ -1248,7 +1253,12 @@ func (s *NetworkService) QuickConfigLink(projectID, linkID string, req model.Qui
 				`, l3ID, side.did, ifType, side.tname, vrfID, nullableStr(physPtr), nullableStr(lagPtr), req.MTU, now, now); err != nil {
 					return nil, err
 				}
-			} else if oldVRF != vrfID {
+			}
+			// The old primary is replaced, not migrated; only retained addresses need validation.
+			if _, err := tx.Exec(`DELETE FROM project_ip_addresses WHERE l3_interface_id = ? AND is_secondary = 0`, l3ID); err != nil {
+				return nil, err
+			}
+			if lookupErr == nil && oldVRF != vrfID {
 				if err := moveInterfaceIPsTx(tx, l3ID, vrfID); err != nil {
 					return nil, err
 				}
@@ -1257,9 +1267,6 @@ func (s *NetworkService) QuickConfigLink(projectID, linkID string, req model.Qui
 				}
 			}
 			if _, err := tx.Exec(`INSERT OR IGNORE INTO device_vrfs (device_id, vrf_id) VALUES (?, ?)`, side.did, vrfID); err != nil {
-				return nil, err
-			}
-			if _, err := tx.Exec(`DELETE FROM project_ip_addresses WHERE l3_interface_id = ? AND is_secondary = 0`, l3ID); err != nil {
 				return nil, err
 			}
 			if err := checkIPConflictTx(tx, vrfID, side.ip, "p2p", nil, ""); err != nil {

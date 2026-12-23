@@ -163,7 +163,7 @@ func requestSecurity(deps *ServerDeps) gin.HandlerFunc {
 			c.Header("Strict-Transport-Security", "max-age=31536000")
 		}
 		if !strings.HasPrefix(r.URL.Path, "/api/") && r.URL.Path != "/ws" {
-			c.Header("Content-Security-Policy", "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self' ws: wss:; worker-src 'self' blob:; object-src 'none'; frame-ancestors 'none'; base-uri 'self'")
+			c.Header("Content-Security-Policy", "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self'; worker-src 'self' blob:; object-src 'none'; frame-ancestors 'none'; base-uri 'self'")
 		}
 		if !validRequestHost(r, deps) || !validOrigin(r, deps, false) {
 			c.AbortWithStatusJSON(http.StatusForbidden, gin.H{"code": -1, "message": "拒绝不可信的 Host 或 Origin"})

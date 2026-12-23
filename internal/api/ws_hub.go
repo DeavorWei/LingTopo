@@ -72,17 +72,18 @@ type WSHub struct {
 	mu      sync.RWMutex
 	clients map[*wsClient]struct{}
 	// slots includes in-flight upgrades, preventing concurrent quota bypasses.
-	slots          map[*wsClient]struct{}
-	closing        bool
-	workers        sync.WaitGroup
-	closed         chan struct{}
-	closeOnce      sync.Once
-	projectExists  func(string) bool
-	allowedOrigins []string
+	slots           map[*wsClient]struct{}
+	closing         bool
+	workers         sync.WaitGroup
+	closed          chan struct{}
+	closeOnce       sync.Once
+	projectExists   func(string) bool
+	allowedOrigins  []string
+	deletedProjects map[string]time.Time
 }
 
 func NewWSHub() *WSHub {
-	return &WSHub{clients: make(map[*wsClient]struct{}), slots: make(map[*wsClient]struct{}), closed: make(chan struct{})}
+	return &WSHub{clients: make(map[*wsClient]struct{}), slots: make(map[*wsClient]struct{}), closed: make(chan struct{}), deletedProjects: make(map[string]time.Time)}
 }
 
 func (h *WSHub) configure(projectExists func(string) bool, origins []string) {
@@ -99,6 +100,7 @@ func (h *WSHub) validProject(id string) bool {
 	h.mu.RLock()
 	exists, closing := h.projectExists, h.closing
 	h.mu.RUnlock()
+	// The callback may perform I/O; never invoke it while holding h.mu.
 	return !closing && exists != nil && exists(id)
 }
 
@@ -119,7 +121,7 @@ func (h *WSHub) HandleWS(c *gin.Context) {
 	if err != nil {
 		source = c.Request.RemoteAddr
 	}
-	cl := &wsClient{projectID: projectID, clientID: c.Query("clientId"), source: source,
+	cl := &wsClient{clientID: c.Query("clientId"), source: source,
 		done: make(chan struct{}), send: make(chan []byte, wsSendBuffer), closeReq: make(chan wsCloseRequest, 1), session: authSessionFromContext(c)}
 	h.mu.Lock()
 	sourceCount, sessionCount := 0, 0
@@ -149,12 +151,15 @@ func (h *WSHub) HandleWS(c *gin.Context) {
 	}
 	cl.conn = conn
 	h.mu.Lock()
-	if h.closing {
+	// Recheck deletion atomically with registration after the unlocked lookup.
+	_, deleted := h.deletedProjects[projectID]
+	if h.closing || deleted {
 		delete(h.slots, cl)
 		h.mu.Unlock()
 		cl.close()
 		return
 	}
+	cl.projectID = projectID
 	h.clients[cl] = struct{}{}
 	h.workers.Add(3)
 	h.mu.Unlock()
@@ -193,14 +198,13 @@ func (h *WSHub) readLoop(cl *wsClient) {
 		if json.Unmarshal(msg, &sub) != nil || sub.Action != "subscribe" {
 			continue
 		}
-		if !h.validProject(sub.ProjectID) {
+		valid := h.validProject(sub.ProjectID)
+		h.mu.Lock()
+		_, deleted := h.deletedProjects[sub.ProjectID]
+		if !valid || h.closing || deleted {
+			h.mu.Unlock()
 			cl.requestClose(websocket.ClosePolicyViolation, "订阅工程不存在")
 			<-cl.done
-			return
-		}
-		h.mu.Lock()
-		if h.closing {
-			h.mu.Unlock()
 			return
 		}
 		cl.projectID = sub.ProjectID
@@ -288,6 +292,15 @@ func (h *WSHub) Close(ctx context.Context) error {
 func (h *WSHub) DisconnectProject(projectID string) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
+	now := time.Now()
+	for id, deletedAt := range h.deletedProjects {
+		if now.Sub(deletedAt) > 10*time.Minute {
+			delete(h.deletedProjects, id)
+		}
+	}
+	// Project UUIDs are never reused. Reject registrations whose unlocked
+	// existence lookup raced with this deletion.
+	h.deletedProjects[projectID] = now
 	for cl := range h.clients {
 		if cl.projectID == projectID {
 			delete(h.clients, cl)

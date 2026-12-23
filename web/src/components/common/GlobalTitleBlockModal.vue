@@ -34,7 +34,7 @@
           <n-form-item-gi label="单位 Logo 图片（≤ 512KB PNG/JPG/WebP）">
             <div class="logo-row">
               <n-button size="small" secondary @click="logoInputRef?.click()">上传 Logo</n-button>
-              <n-button v-if="form.logo_data_url" size="small" text type="error" @click="form.logo_data_url = ''">
+              <n-button v-if="form.logo_data_url" size="small" text type="error" @click="removeLogo">
                 清除
               </n-button>
               <img v-if="form.logo_data_url" :src="form.logo_data_url" class="logo-preview" alt="logo" />
@@ -121,6 +121,11 @@ watch(
 )
 
 onBeforeUnmount(() => { ++loadSeq })
+
+function removeLogo() {
+  ++logoSeq
+  form.logo_data_url = ''
+}
 
 function onLogoFileChange(ev: Event) {
   const input = ev.target as HTMLInputElement

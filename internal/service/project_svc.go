@@ -836,6 +836,11 @@ func (s *ProjectService) readProjectSettingsSnapshot(pdb projectSettingsReader, 
 		if err := decodeProjectSettingsJSON("settings_title_block_json", raw, &settings.TitleBlock, '{'); err != nil {
 			return nil, err
 		}
+		cleaned, err := sanitizeTitleBlockConfig(settings.TitleBlock)
+		if err != nil {
+			return nil, fmt.Errorf("项目图签配置无效: %w", err)
+		}
+		settings.TitleBlock = cleaned
 	} else {
 		if global.titleErr != nil {
 			return nil, fmt.Errorf("继承全局默认图签失败: %w", global.titleErr)

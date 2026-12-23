@@ -259,6 +259,17 @@ func TestPDFRasterDataURLValidation(t *testing.T) {
 	}
 }
 
+func TestSanitizeSVGXMLDeclaration(t *testing.T) {
+	raw := `<?xml version="1.0" encoding="UTF-8"?><svg xmlns="http://www.w3.org/2000/svg"><rect width="10" height="10"/></svg>`
+	if got := sanitizeSVGMarkup(raw); !strings.Contains(got, "<svg") || !strings.Contains(got, "<rect") {
+		t.Fatalf("R-M01: XML declaration must preserve safe SVG content: %q", got)
+	}
+	raw = `<?xml-stylesheet type="text/xsl" href="evil.xsl"?><svg xmlns="http://www.w3.org/2000/svg"><rect width="10" height="10"/></svg>`
+	if got := sanitizeSVGMarkup(raw); got != "" {
+		t.Fatalf("R-M01: XML stylesheet processing instruction must be rejected: %q", got)
+	}
+}
+
 func TestPDFSVGWhitelist(t *testing.T) {
 	for _, raw := range []string{
 		`<svg/onload="alert(1)"></svg>`,

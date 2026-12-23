@@ -1486,15 +1486,13 @@ function applyL2L3CanvasOverlay() {
       ? buildIndividualLinkLabels(data.srcPortName, data.dstPortName, style.stroke, style.textColor, metrics.dotDist, metrics.portDist)
       : buildAggregatedEdgeLabel(data.edgeLabel, style.textColor, style.stroke))
   }
-  refreshVisualProjection()
+  refreshVisualProjection(mode === 'physical')
   refreshNodeHighlights(true)
   if (mode === 'physical') {
     for (const node of graph.getNodes()) {
       if (node.id === VIEW_HISTORY_ID || !node.isVisible()) continue
       node.attr('./opacity', 1)
     }
-    refreshVisualProjection()
-    refreshNodeHighlights(true)
     return
   }
 
@@ -4443,7 +4441,7 @@ function onGlobalKeyDown(ev: KeyboardEvent) {
   const ctrlOrMeta = ev.ctrlKey || ev.metaKey
   const modalBlocked = annModalVisible.value || bundleDialogVisible.value || layoutModalVisible.value ||
     batchTagModalVisible.value || tagManagerVisible.value || Boolean(document.querySelector('.n-modal-mask'))
-  if (modalBlocked && ((ctrlOrMeta && ['z', 'y', 'a', 'd'].includes(ev.key.toLowerCase())) || ev.key === 'Delete')) return
+  if (modalBlocked && ((ctrlOrMeta && ['z', 'y', 'a', 'd', 'f'].includes(ev.key.toLowerCase())) || ev.key === 'Delete')) return
   if (['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown'].includes(ev.key) &&
       !ctrlOrMeta && !ev.altKey && !spacePanActive.value && interactionMode.value !== 'connect' && interactionMode.value !== 'preview' &&
       !annModalVisible.value && !bundleDialogVisible.value && !layoutModalVisible.value &&
@@ -7989,7 +7987,7 @@ function resetVisualProjection() {
     isSyncingGraph = prev
   }
 }
-function refreshVisualProjection() {
+function refreshVisualProjection(forceRestyle = false) {
   if (!graph) return
   const previous = isSyncingGraph
   isSyncingGraph = true
@@ -8202,7 +8200,7 @@ function refreshVisualProjection() {
         const existing = graph!.getCellById(edge.id)
         if (existing?.isEdge()) {
           const prevData = existing.getData() || {}
-          if (prevData.title !== title || prevData.baseStrokeWidth !== edge.strokeWidth
+          if (forceRestyle || prevData.title !== title || prevData.baseStrokeWidth !== edge.strokeWidth
             || prevData.strokeColor !== color || prevData.textColor !== textColor
             || Boolean(prevData.isMixedColor) !== resolvedColor.mixed
             || (prevData.linkIds?.length || 0) !== edge.linkIds.length
@@ -8210,6 +8208,8 @@ function refreshVisualProjection() {
             existing.setData(data, { overwrite: true })
             existing.attr('line/stroke', color)
             existing.attr('line/strokeWidth', edge.strokeWidth)
+            existing.attr('line/strokeDasharray', '')
+            existing.attr('line/opacity', 1)
             existing.setLabels(labelText ? buildAggregatedEdgeLabel(labelText, textColor, color) : [])
             lastEdgeHighlightSig.delete(edge.id)
             changed = true

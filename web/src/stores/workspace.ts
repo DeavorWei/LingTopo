@@ -702,8 +702,41 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     const previousId = currentProject.value?.id
     loadingProject.value = true
     openingProjectId.value = projectId
+    let openingSocket: WebSocket | null = null
+    let subscriptionNeedsSync = false
     try {
       if (previousId) await canvasPersistence?.flush(previousId)
+      if (seq !== projectSequence || !isCurrent()) return false
+      // Subscribe before requesting the snapshot. Keep the previous connection
+      // alive for global events until the target project can be committed.
+      if (typeof window !== 'undefined') {
+        const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:'
+        openingSocket = new WebSocket(`${proto}//${window.location.host}/api/v1/ws?projectId=${encodeURIComponent(projectId)}&clientId=${encodeURIComponent(CLIENT_ID)}`)
+        openingSocket.onmessage = (ev) => {
+          if (seq !== projectSequence || openingProjectId.value !== projectId) return
+          let msg: any
+          try { msg = JSON.parse(ev.data) } catch { return }
+          if (msg.type !== 'EVENT_PROJECT_UPDATED') return
+          const scopes: string[] = Array.isArray(msg.scope) ? msg.scope.filter((s: unknown): s is string => typeof s === 'string') : []
+          const globalScopes = msg.project_id === '' ? normalizeProjectScopes(scopes) : []
+          if (msg.source_client_id === CLIENT_ID && !globalScopes.length) return
+          if (msg.project_id === projectId) queueProjectScopes(projectId, scopes)
+          else if (globalScopes.length) queueProjectScopes(projectId, globalScopes)
+        }
+        // Do not block opening on the handshake. If HTTP starts before the
+        // subscription is ready, even a quiet connection needs a recovery pull:
+        // changes before onopen cannot have been buffered by this client.
+        subscriptionNeedsSync = openingSocket.readyState !== WebSocket.OPEN
+        openingSocket.onopen = () => {
+          if (seq === projectSequence && openingProjectId.value === projectId && subscriptionNeedsSync) {
+            queueProjectScopes(projectId, [])
+          }
+        }
+        openingSocket.onclose = () => {
+          subscriptionNeedsSync = true
+          if (seq === projectSequence && openingProjectId.value === projectId) queueProjectScopes(projectId, [])
+        }
+      }
       if (seq !== projectSequence || !isCurrent()) return false
       const versions = new Map(resourceSequences)
       const [proj, snap] = await Promise.all([
@@ -731,7 +764,11 @@ export const useWorkspaceStore = defineStore('workspace', () => {
       applyProjectSnapshot(snap, proj, (resource) => previousId !== projectId || resourceSequences.get(resource) === versions.get(resource))
       void refreshNetworkData(proj.id).catch(logBackgroundError)
       disconnectWebSocket()
-      connectWebSocket(false)
+      const subscribed = openingSocket && (openingSocket.readyState === WebSocket.OPEN || openingSocket.readyState === WebSocket.CONNECTING)
+      // Adopt without another handshake. A late or interrupted subscription
+      // still needs recovery, even when it has not received any events.
+      connectWebSocket(!subscribed || subscriptionNeedsSync, subscribed ? openingSocket : null)
+      if (subscribed) openingSocket = null
       feLogger.info('workspace', `Entered project ${proj.name} (${proj.id})`)
       return true
     } catch (e) {
@@ -739,6 +776,13 @@ export const useWorkspaceStore = defineStore('workspace', () => {
       feLogger.error('workspace', `Open project ${projectId} failed: ${String(e)}`)
       throw e
     } finally {
+      if (openingSocket) {
+        openingSocket.onmessage = null
+        openingSocket.onopen = null
+        openingSocket.onerror = null
+        openingSocket.onclose = null
+        openingSocket.close()
+      }
       if (seq === projectSequence) {
         loadingProject.value = false
         openingProjectId.value = null
@@ -1001,14 +1045,14 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     if (socket) { socket.onclose = null; socket.onmessage = null; socket.onopen = null; socket.close() }
   }
 
-  function connectWebSocket(resuming = true) {
+  function connectWebSocket(resuming = true, subscribedSocket: WebSocket | null = null) {
     const pid = currentProject.value?.id
     if (typeof window === 'undefined' || !pid) return
     if (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)) return
     const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:'
     const epoch = projectSequence
     const connection = ++socketSequence
-    const socket = new WebSocket(`${proto}//${window.location.host}/api/v1/ws?projectId=${encodeURIComponent(pid)}&clientId=${encodeURIComponent(CLIENT_ID)}`)
+    const socket = subscribedSocket || new WebSocket(`${proto}//${window.location.host}/api/v1/ws?projectId=${encodeURIComponent(pid)}&clientId=${encodeURIComponent(CLIENT_ID)}`)
     ws = socket
     socketProjectEpoch = epoch
     let synchronized = false
@@ -1017,8 +1061,8 @@ export const useWorkspaceStore = defineStore('workspace', () => {
       if (synchronized || !ownsSocket() || epoch !== projectSequence || currentProject.value?.id !== pid) return
       synchronized = true
       reconnectDelay = 1000
-      // loadProject already fetched the initial snapshot; only recovery needs
-      // a full sync. Always drain events queued during project loading.
+      // Initial subscriptions buffered events before the snapshot request;
+      // only recovery needs a full sync. Drain buffered scopes after loading.
       if (resuming) queueProjectScopes(pid, [])
       void drainProjectUpdates(pid).catch(logBackgroundError)
     }

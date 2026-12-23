@@ -7,7 +7,7 @@ import (
 	"fmt"
 	"image"
 	_ "image/jpeg"
-	_ "image/png"
+	"image/png"
 	"math"
 	"regexp"
 	"strings"
@@ -438,7 +438,7 @@ func (s *LLDExportService) buildSheet1Overview(
 	imgBytes := decodeDataURLPNG(pngDataURL)
 	if len(imgBytes) > 0 {
 		scale := computeOverviewPNGScale(imgBytes)
-		_ = f.AddPictureFromBytes(sheet, "B13", &excelize.Picture{
+		if err := f.AddPictureFromBytes(sheet, "B13", &excelize.Picture{
 			Extension: ".png",
 			File:      imgBytes,
 			Format: &excelize.GraphicOptions{
@@ -446,7 +446,9 @@ func (s *LLDExportService) buildSheet1Overview(
 				ScaleY:          scale,
 				LockAspectRatio: true,
 			},
-		})
+		}); err != nil {
+			logger.Warn("lld_export", "Failed to embed topology PNG sheet=%s: %v", sheet, err)
+		}
 	} else {
 		_ = f.MergeCell(sheet, "B13", "G15")
 		_ = f.SetCellValue(sheet, "B13", "（提示：在拓扑工作台界面点击【导出 LLD】会自动将高清拓扑画布截图嵌入此处）")
@@ -1390,6 +1392,11 @@ func validatePNGImage(b []byte) error {
 	}
 	if cfg.Width <= 0 || cfg.Height <= 0 || cfg.Width > 16384 || cfg.Height > 16384 || int64(cfg.Width)*int64(cfg.Height) > 64_000_000 {
 		return fmt.Errorf("PNG 图像尺寸超限（最大宽高 16384，总像素 64000000）")
+	}
+	// Decode only after the allocation bounds check; valid IHDR dimensions
+	// alone do not establish that the pixel stream is complete and intact.
+	if _, err := png.Decode(bytes.NewReader(b)); err != nil {
+		return fmt.Errorf("PNG 图像数据损坏或不完整: %w", err)
 	}
 	return nil
 }

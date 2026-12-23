@@ -1251,8 +1251,8 @@ func (s *NetworkService) AllocateNextIP(projectID string, req model.AllocateNext
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	var vrfID, cidrStr, name string
-	if err := tx.QueryRow(`SELECT vrf_id, cidr, name FROM project_ip_prefixes WHERE id = ?`, req.PrefixID).Scan(&vrfID, &cidrStr, &name); err != nil {
+	var vrfID, cidrStr, name, nodeType string
+	if err := tx.QueryRow(`SELECT vrf_id, cidr, name, node_type FROM project_ip_prefixes WHERE id = ?`, req.PrefixID).Scan(&vrfID, &cidrStr, &name, &nodeType); err != nil {
 		return nil, fmt.Errorf("目标网段或地址池不存在")
 	}
 	pfx, err := netip.ParsePrefix(cidrStr)
@@ -1268,6 +1268,9 @@ func (s *NetworkService) AllocateNextIP(projectID string, req model.AllocateNext
 	res := &model.AllocateNextIPResult{Addresses: []model.ProjectIPAddress{}}
 
 	if mode == "p2p_30" || mode == "p2p_31" {
+		if nodeType != "container" && nodeType != "p2p_pool" {
+			return nil, fmt.Errorf("仅允许在容器网段(container)或P2P地址池(p2p_pool)下分配互联子网")
+		}
 		targetLen := 30
 		if mode == "p2p_31" {
 			targetLen = 31

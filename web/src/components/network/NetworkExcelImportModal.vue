@@ -89,16 +89,23 @@ async function commit() {
   if (!props.show || !context || !store.isProjectContextCurrent(context) || !selectedFile.value || !preview.value?.can_import) return
   const session = modalSession
   const isCurrent = () => session === modalSession && props.show && store.isProjectContextCurrent(context)
+  const file = selectedFile.value
+  ++previewRequest
+  preview.value = null
+  selectedFile.value = null
+  previewContext = null
   committing.value = true
+  let imported = false
   try {
-    const res = await networkApi.commitExcelImport(context.projectId, selectedFile.value)
+    const res = await networkApi.commitExcelImport(context.projectId, file)
+    imported = true
     if (!isCurrent()) return
     await store.refreshNetworkData(context.projectId)
     if (!isCurrent()) return
     message.success(`导入成功：新建 ${res.created_vlans} VLAN、${res.created_prefixes} 网段、${res.created_vrfs} VRF`)
     emit('update:show', false)
   } catch (e: any) {
-    if (isCurrent()) message.error(e?.message || '导入失败')
+    if (isCurrent()) message.error(imported ? '数据已导入，刷新视图失败，请手动刷新' : (e?.message || '导入失败，请重新预检后重试'))
   } finally {
     committing.value = false
   }

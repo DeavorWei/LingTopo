@@ -2924,19 +2924,31 @@ func (s *DeviceService) AllocateMgmtIPs(projectID string, req model.AllocateMgmt
 	}
 
 	usedIPs := make(map[string]bool)
+	reassignDevices := make(map[string]bool)
+	if req.Overwrite {
+		for _, d := range allDevs {
+			if d.status != "retired" && (len(targetSet) == 0 || targetSet[d.id]) {
+				reassignDevices[d.id] = true
+			}
+		}
+	}
 	reservedRows, err := tx.Query(`
-		SELECT ip_addr FROM project_ip_addresses WHERE status != 'deprecated'
+		SELECT ip_addr, role, device_id FROM project_ip_addresses WHERE status != 'deprecated'
 		UNION ALL
-		SELECT gateway_ip FROM project_ip_prefixes WHERE TRIM(gateway_ip) != ''
+		SELECT gateway_ip, '', NULL FROM project_ip_prefixes WHERE TRIM(gateway_ip) != ''
 	`)
 	if err != nil {
 		return nil, err
 	}
 	for reservedRows.Next() {
-		var raw string
-		if err := reservedRows.Scan(&raw); err != nil {
+		var raw, role string
+		var deviceID sql.NullString
+		if err := reservedRows.Scan(&raw, &role, &deviceID); err != nil {
 			reservedRows.Close()
 			return nil, err
+		}
+		if role == "mgmt" && deviceID.Valid && reassignDevices[deviceID.String] {
+			continue
 		}
 		if addr, err := netip.ParseAddr(stripCIDRSuffix(raw)); err == nil && addr.Is4() {
 			usedIPs[addr.String()] = true
@@ -3295,6 +3307,7 @@ func (s *DeviceService) ChangeDeviceTemplate(projectID, deviceID string, req mod
 	autoMatched, autoUnmatched := matchOldPortsToNewTemplate(remainingOcc, remainingTargets, aliases)
 	for _, m := range autoMatched {
 		chosenByOldIf[m.OldInterfaceID] = m.NewPortName
+		usedNewPorts[m.NewPortName] = true
 	}
 
 	if len(autoUnmatched) > 0 && !req.DeleteUnmatchedLinks {
@@ -3331,19 +3344,21 @@ func (s *DeviceService) ChangeDeviceTemplate(projectID, deviceID string, req mod
 		deletedCount++
 	}
 
-	// Capture old interface IDs before inserting new ones
-	oldIDRows, err := tx.Query(`SELECT id FROM device_interfaces WHERE device_id = ?`, deviceID)
+	// Capture original names before the temporary rename for same-name config migration.
+	oldIDRows, err := tx.Query(`SELECT id, port_name FROM device_interfaces WHERE device_id = ?`, deviceID)
 	if err != nil {
 		return nil, err
 	}
 	var oldIfIDs []string
+	oldPortNames := make(map[string]string)
 	for oldIDRows.Next() {
-		var oid string
-		if err := oldIDRows.Scan(&oid); err != nil {
+		var oid, portName string
+		if err := oldIDRows.Scan(&oid, &portName); err != nil {
 			oldIDRows.Close()
 			return nil, err
 		}
 		oldIfIDs = append(oldIfIDs, oid)
+		oldPortNames[oid] = portName
 	}
 	if err := oldIDRows.Err(); err != nil {
 		oldIDRows.Close()
@@ -3418,7 +3433,15 @@ func (s *DeviceService) ChangeDeviceTemplate(projectID, deviceID string, req mod
 
 	// Migrate mapped port configuration before deleting interfaces and triggering FK actions.
 	for _, oid := range oldIfIDs {
-		if targetName, mapped := chosenByOldIf[oid]; mapped {
+		targetName, mapped := chosenByOldIf[oid]
+		if !mapped {
+			oldPortName := oldPortNames[oid]
+			if newIfByPortName[oldPortName] != "" && !usedNewPorts[oldPortName] {
+				targetName, mapped = oldPortName, true
+				usedNewPorts[oldPortName] = true
+			}
+		}
+		if mapped {
 			newIfID := newIfByPortName[targetName]
 			if newIfID == "" {
 				return nil, fmt.Errorf("内部错误：未找到新接口 ID (%s)", targetName)

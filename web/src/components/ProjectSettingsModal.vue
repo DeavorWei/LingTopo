@@ -59,6 +59,7 @@
             <div v-for="(item, idx) in regionItems" :key="item.uid" class="region-row">
               <n-input
                 v-model:value="item.name"
+                :disabled="saving || loadingData"
                 size="small"
                 placeholder="区域名称"
                 style="flex: 1"
@@ -499,6 +500,7 @@ const roomColumns = computed<DataTableColumns<EditableRoom>>(() => [
     render: (row) =>
       h(NInput, {
         value: row.name,
+        disabled: saving.value || loadingData.value,
         size: 'small',
         placeholder: '机房名称',
         'onUpdate:value': (v: string) => {
@@ -837,7 +839,7 @@ async function saveSettings() {
     if (!isCurrent()) return
     for (const { item, name } of baseline) {
       item.originalName = name
-      item.prevName = item.name.trim()
+      if (item.name.trim() === name) item.prevName = name
     }
     if (!initMode && meta.name.trim()) {
       await api.updateProject(pid, meta)

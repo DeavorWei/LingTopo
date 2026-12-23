@@ -296,6 +296,26 @@ func (data *vlanTraceData) trace(v model.ProjectVLAN) *model.VLANTraceResult {
 	for did := range devSet {
 		participants[did] = true
 	}
+	// Expand only through HA edges, keeping disconnected HA groups isolated.
+	haAdj := make(map[string][]string)
+	for _, lr := range links {
+		if lr.usage == "peer-link" || lr.usage == "stack-link" {
+			haAdj[lr.sd] = append(haAdj[lr.sd], lr.dd)
+			haAdj[lr.dd] = append(haAdj[lr.dd], lr.sd)
+		}
+	}
+	queue := make([]string, 0, len(participants))
+	for did := range participants {
+		queue = append(queue, did)
+	}
+	for i := 0; i < len(queue); i++ {
+		for _, next := range haAdj[queue[i]] {
+			if !participants[next] {
+				participants[next] = true
+				queue = append(queue, next)
+			}
+		}
+	}
 
 	for _, lr := range links {
 		sCfg := resolveCfg(lr.sd, lr.si, lr.grp)

@@ -97,7 +97,7 @@
                 <n-form-item-gi label="单位 Logo 图片（≤ 512KB PNG/JPG/WebP）">
                   <div class="logo-row">
                     <n-button size="small" secondary @click="logoInputRef?.click()">上传 Logo</n-button>
-                    <n-button v-if="tbForm.logo_data_url" size="small" text type="error" @click="tbForm.logo_data_url = ''">
+                    <n-button v-if="tbForm.logo_data_url" size="small" text type="error" @click="removeLogo">
                       清除
                     </n-button>
                     <img v-if="tbForm.logo_data_url" :src="tbForm.logo_data_url" class="logo-preview" alt="logo" />
@@ -153,6 +153,7 @@
               <div v-for="(item, idx) in regionItems" :key="item.uid" class="region-row">
                 <n-input
                   v-model:value="item.name"
+                  :disabled="saving || loadingData"
                   size="small"
                   placeholder="区域名称"
                   style="flex: 1"
@@ -639,6 +640,7 @@ const roomColumns = computed<DataTableColumns<EditableRoom>>(() => [
     render: (row) =>
       h(NInput, {
         value: row.name,
+        disabled: saving.value || loadingData.value,
         size: 'small',
         placeholder: '机房名称',
         'onUpdate:value': (v: string) => {
@@ -709,6 +711,11 @@ const roomColumns = computed<DataTableColumns<EditableRoom>>(() => [
   }
 ])
 
+function removeLogo() {
+  ++logoSeq
+  tbForm.logo_data_url = ''
+}
+
 function onLogoFileChange(ev: Event) {
   const input = ev.target as HTMLInputElement
   const file = input.files?.[0]
@@ -743,6 +750,7 @@ function onLogoFileChange(ev: Event) {
 
 async function loadGlobalTitleBlock() {
   if (loadingData.value || saving.value || busyTb.value || !settingsReady.value) return
+  const logoRequest = ++logoSeq
   const pid = store.currentProject?.id
   const seq = loadSeq
   const isCurrent = () => pid === store.currentProject?.id && seq === loadSeq
@@ -757,7 +765,7 @@ async function loadGlobalTitleBlock() {
     tbForm.drawing_title = cfg.drawing_title || ''
     tbForm.drawing_no = cfg.drawing_no || ''
     tbForm.date = cfg.date || ''
-    tbForm.logo_data_url = cfg.logo_data_url || ''
+    if (logoRequest === logoSeq) tbForm.logo_data_url = cfg.logo_data_url || ''
     message.success('已载入全局默认工程图签')
   } catch (e: any) {
     if (isCurrent()) message.error(e?.message || '读取全局默认图签失败')
@@ -941,7 +949,7 @@ async function saveAllSettings() {
     if (!isCurrent()) return
     for (const { item, name } of [...regionBaseline, ...roomBaseline]) {
       item.originalName = name
-      item.prevName = item.name.trim()
+      if (item.name.trim() === name) item.prevName = name
     }
     await api.updateProject(pid, meta)
     if (!isCurrent()) return

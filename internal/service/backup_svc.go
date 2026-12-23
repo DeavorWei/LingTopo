@@ -215,10 +215,6 @@ func (s *BackupService) RestoreBackup(projectID, backupID string) error {
 	if err != nil {
 		return err
 	}
-	// Inspect the original read-only before any SQLite snapshot can process it.
-	if err := validateBackupSQLiteIntegrity(backupPath); err != nil {
-		return err
-	}
 	livePath, err := s.projMgr.ResolveProjectDBPath(projectID)
 	if err != nil {
 		return err
@@ -228,8 +224,46 @@ func (s *BackupService) RestoreBackup(projectID, backupID string) error {
 		return err
 	}
 	defer os.RemoveAll(stageDir)
+	// Pin the source inode before copying. Never reopen the caller-controlled
+	// backup path with SQLite after validation: it may have been replaced.
+	sourceInfo, err := os.Lstat(backupPath)
+	if err != nil {
+		return fmt.Errorf("读取待恢复备份状态失败: %w", err)
+	}
+	if !sourceInfo.Mode().IsRegular() {
+		return fmt.Errorf("待恢复备份必须为普通文件，不能为符号链接")
+	}
+	source, err := os.Open(backupPath)
+	if err != nil {
+		return fmt.Errorf("打开待恢复备份失败: %w", err)
+	}
+	defer source.Close()
+	openedInfo, err := source.Stat()
+	if err != nil {
+		return fmt.Errorf("读取待恢复备份句柄状态失败: %w", err)
+	}
+	currentInfo, err := os.Lstat(backupPath)
+	if err != nil {
+		return fmt.Errorf("复核待恢复备份状态失败: %w", err)
+	}
+	if !openedInfo.Mode().IsRegular() || !currentInfo.Mode().IsRegular() ||
+		!os.SameFile(sourceInfo, openedInfo) || !os.SameFile(currentInfo, openedInfo) {
+		return fmt.Errorf("待恢复备份已被替换或不是普通文件")
+	}
+	privatePath := filepath.Join(stageDir, "source.ltopo")
+	private, err := os.OpenFile(privatePath, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
+	if err != nil {
+		return fmt.Errorf("创建私有备份暂存文件失败: %w", err)
+	}
+	_, copyErr := io.Copy(private, source)
+	if err := errors.Join(copyErr, private.Close()); err != nil {
+		return fmt.Errorf("复制待恢复备份到私有暂存文件失败: %w", err)
+	}
+	if err := validateBackupSQLiteIntegrity(privatePath); err != nil {
+		return err
+	}
 	tmpPath := filepath.Join(stageDir, "staged.ltopo")
-	if err := database.SnapshotSQLiteFile(backupPath, tmpPath); err != nil {
+	if err := database.SnapshotSQLiteFile(privatePath, tmpPath); err != nil {
 		return fmt.Errorf("暂存待恢复备份文件失败: %w", err)
 	}
 	if err := validateBackupSQLiteIntegrity(tmpPath); err != nil {

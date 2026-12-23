@@ -68,6 +68,79 @@ func TestAuditFix_P2PPoolAllocationAndVLSMIntervalSkip(t *testing.T) {
 	}
 }
 
+func TestAuditFix_P2PAllocationRejectsLeafSubnet(t *testing.T) {
+	f := newBackupSafetyFixture(t)
+	ns := NewNetworkService(f.manager)
+	leaf, err := ns.CreatePrefix(f.project.ID, model.ProjectIPPrefix{
+		VRFId: model.DefaultVRFId, CIDR: "10.30.0.0/24", NodeType: "subnet", Name: "leaf",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result, err := ns.AllocateNextIP(f.project.ID, model.AllocateNextIPRequest{PrefixID: leaf.ID, Mode: "p2p_30"}); err == nil || result != nil {
+		t.Fatalf("R-H01: leaf subnet must reject P2P allocation: result=%+v, err=%v", result, err)
+	}
+	if count := safetyCount(t, f.db, `SELECT COUNT(*) FROM project_ip_prefixes`); count != 1 {
+		t.Fatalf("R-H01: rejected allocation created a child prefix: count=%d", count)
+	}
+	if count := safetyCount(t, f.db, `SELECT COUNT(*) FROM project_ip_addresses`); count != 0 {
+		t.Fatalf("R-H01: rejected allocation created addresses: count=%d", count)
+	}
+}
+
+func TestAuditFix_TraceVLANHAMultiHop(t *testing.T) {
+	for _, ha := range []struct{ usage, mode string }{{"stack-link", "stack"}, {"peer-link", "peer_link"}} {
+		t.Run(ha.usage, func(t *testing.T) {
+			f := newBackupSafetyFixture(t)
+			ns := NewNetworkService(f.manager)
+			vlan, err := ns.CreateVLAN(f.project.ID, model.ProjectVLAN{
+				VLANID: 100, Name: "target", VRFId: model.DefaultVRFId, Status: "active",
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			// Only A/C have business ports; B relays HA and D/E are disconnected.
+			mustSafetyExec(t, f.db, `UPDATE project_links SET link_usage=? WHERE id='link'`, ha.usage)
+			mustSafetyExec(t, f.db, `INSERT INTO project_devices (id, hostname, category, model)
+				VALUES ('c','C','Switch','test'), ('d','D','Switch','test'), ('e','E','Switch','test');
+				INSERT INTO device_interfaces (id, device_id, port_name, connector, port_rate)
+				VALUES ('c1','c','1','RJ45','1G'), ('c2','c','2','RJ45','1G'),
+				       ('d1','d','1','RJ45','1G'), ('e1','e','1','RJ45','1G');`)
+			mustSafetyExec(t, f.db, `INSERT INTO project_links
+				(id, src_device_id, src_interface_id, dst_device_id, dst_interface_id, part_category, link_usage)
+				VALUES ('ha-bc','b','b2','c','c1','rj45_cable',?),
+				       ('unrelated-ha','d','d1','e','e1','rj45_cable',?)`, ha.usage, ha.usage)
+			configs := []model.DevicePortL2L3Config{
+				{DeviceID: "a", TargetType: "interface", TargetID: "a2", PortMode: "l2_trunk", AllowedVLANsExpr: "100"},
+				{DeviceID: "c", TargetType: "interface", TargetID: "c2", PortMode: "l2_trunk", AllowedVLANsExpr: "100"},
+				{DeviceID: "b", TargetType: "interface", TargetID: "b2", PortMode: ha.mode},
+			}
+			for _, device := range []string{"a", "b", "c", "d", "e"} {
+				configs = append(configs, model.DevicePortL2L3Config{
+					DeviceID: device, TargetType: "interface", TargetID: device + "1", PortMode: ha.mode,
+				})
+			}
+			if err := ns.UpsertPortConfigs(f.project.ID, configs); err != nil {
+				t.Fatal(err)
+			}
+			trace, err := ns.TraceVLAN(f.project.ID, vlan.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if trace == nil || !reflect.DeepEqual(trace.DeviceIDs, []string{"a", "b", "c"}) || trace.IslandCount != 1 {
+				t.Fatalf("R-M09: expected connected A-B-C without independent D-E: %+v", trace)
+			}
+			links := make(map[string]string)
+			for _, link := range trace.CarryingLinks {
+				links[link.LinkID] = link.Status
+			}
+			if len(trace.CarryingLinks) != 2 || !reflect.DeepEqual(links, map[string]string{"link": "ha_carry", "ha-bc": "ha_carry"}) || len(trace.FaultLinks) != 0 {
+				t.Fatalf("R-M09: expected only the two relay HA links: %+v", trace)
+			}
+		})
+	}
+}
+
 func TestAuditFix_TraceVLANIsolatesUnrelatedHA(t *testing.T) {
 	for _, ha := range []struct{ usage, mode string }{{"stack-link", "stack"}, {"peer-link", "peer_link"}} {
 		t.Run(ha.usage, func(t *testing.T) {
@@ -157,6 +230,28 @@ func TestAuditFix_PNGBombAndFormulaNeutralization(t *testing.T) {
 		if got := neutralizeExcelFormula(tc.input); got != tc.want {
 			t.Errorf("M-08: neutralizeExcelFormula(%q) = %q, want %q", tc.input, got, tc.want)
 		}
+	}
+}
+
+func TestAuditFix_PNGRejectsMissingPixelData(t *testing.T) {
+	// Valid signature and IHDR, deliberately truncated before any IDAT chunk.
+	var header [33]byte
+	copy(header[:8], "\x89PNG\r\n\x1a\n")
+	binary.BigEndian.PutUint32(header[8:12], 13)
+	copy(header[12:16], "IHDR")
+	binary.BigEndian.PutUint32(header[16:20], 10)
+	binary.BigEndian.PutUint32(header[20:24], 10)
+	header[24], header[25] = 8, 2
+	binary.BigEndian.PutUint32(header[29:33], crc32.ChecksumIEEE(header[12:29]))
+	if cfg, err := png.DecodeConfig(bytes.NewReader(header[:])); err != nil || cfg.Width != 10 || cfg.Height != 10 {
+		t.Fatalf("invalid truncated PNG fixture: %+v, err=%v", cfg, err)
+	}
+	if err := validatePNGImage(header[:]); err == nil {
+		t.Fatal("R-M02: valid IHDR without pixel data must fail PNG validation")
+	}
+	dataURL := "data:image/png;base64," + base64.StdEncoding.EncodeToString(header[:])
+	if data, err := decodeDataURLPNGChecked(dataURL); err == nil || len(data) != 0 {
+		t.Fatalf("R-M02: truncated PNG must not return image bytes: bytes=%d, err=%v", len(data), err)
 	}
 }
 

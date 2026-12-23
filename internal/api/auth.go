@@ -24,6 +24,7 @@ const (
 	authMaxSessions       = 64
 	authAttemptWindow     = 5 * time.Minute
 	authMaxAttemptSources = 4096
+	maxLoginAttempts      = 8
 	authSessionContextKey = "lingtopo.auth.session"
 )
 
@@ -150,23 +151,29 @@ func (a *AuthManager) allowLogin(remote string) bool {
 	a.pruneLocked(now)
 	attempt, exists := a.attempts[ip]
 	if !exists {
-		// pruneLocked has already removed expired windows. Evict the oldest
-		// remaining source before inserting, without locking out other peers.
+		// pruneLocked has removed all expired windows. Never evict an active
+		// blocked source: new peers must not be able to erase its login limit.
 		if len(a.attempts) >= authMaxAttemptSources {
 			var oldestIP string
 			var oldest time.Time
 			first := true
 			for source, entry := range a.attempts {
+				if entry.count >= maxLoginAttempts {
+					continue
+				}
 				if first || entry.start.Before(oldest) {
 					oldestIP, oldest = source, entry.start
 					first = false
 				}
 			}
+			if first {
+				return false
+			}
 			delete(a.attempts, oldestIP)
 		}
 		attempt = authAttempts{start: now}
 	}
-	if attempt.count >= 8 {
+	if attempt.count >= maxLoginAttempts {
 		return false
 	}
 	attempt.count++

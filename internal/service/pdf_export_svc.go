@@ -166,10 +166,15 @@ func runPDFCommand(ctx context.Context, browserBin string, args ...string) ([]by
 		return out.Bytes(), err
 	}
 	err = cmd.Wait()
-	if reaper, ok := any(tree).(interface{ markReaped() }); ok {
-		reaper.markReaped()
+	var cleanupErr error
+	if reaper, ok := any(tree).(interface{ finish() error }); ok {
+		// Unix PGIDs are only safe to signal on the cancellation path, before
+		// reaping. WaitDelay bounds inherited pipes; do not kill a reused PGID.
+		cleanupErr = reaper.finish()
+	} else {
+		// Windows job objects remain valid handles after the leader exits.
+		cleanupErr = tree.terminate()
 	}
-	cleanupErr := tree.terminate()
 	if ctx.Err() != nil {
 		err = errors.Join(ctx.Err(), err)
 	}
@@ -638,7 +643,13 @@ func sanitizeSVGMarkup(raw string) string {
 			return ""
 		}
 		switch t := token.(type) {
-		case xml.Directive, xml.ProcInst:
+		case xml.ProcInst:
+			if !rootSeen && strings.EqualFold(t.Target, "xml") {
+				// The document declaration is metadata, not SVG content.
+				continue
+			}
+			return ""
+		case xml.Directive:
 			return ""
 		case xml.StartElement:
 			name := t.Name.Local

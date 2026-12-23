@@ -832,8 +832,8 @@ func NewRouter(deps *ServerDeps) *gin.Engine {
 					errResp(c, http.StatusBadRequest, err)
 					return
 				}
-				deps.WSHub.BroadcastGlobalUpdate(c.GetHeader("X-Client-ID"), "project_deleted", "projects")
 				deps.WSHub.DisconnectProject(c.Param("pid"))
+				deps.WSHub.BroadcastGlobalUpdate(c.GetHeader("X-Client-ID"), "project_deleted", "projects")
 				okResp(c, gin.H{"deleted": true})
 			})
 
