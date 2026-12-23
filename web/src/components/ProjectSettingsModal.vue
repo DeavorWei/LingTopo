@@ -289,12 +289,12 @@
     <template #footer>
       <div class="modal-footer-end">
         <template v-if="initMode">
-          <n-button :loading="saving" @click="skipInitSetup">跳过，稍后设置</n-button>
-          <n-button type="primary" :loading="saving" @click="saveSettings">保存并开始设计</n-button>
+          <n-button :loading="saving" :disabled="loadingData || saving || !settingsReady" @click="skipInitSetup">跳过，稍后设置</n-button>
+          <n-button type="primary" :loading="saving" :disabled="loadingData || saving || !settingsReady" @click="saveSettings">保存并开始设计</n-button>
         </template>
         <template v-else>
           <n-button @click="$emit('update:modelValue', false)">取消</n-button>
-          <n-button type="primary" :loading="saving" @click="saveSettings">保存项目设置</n-button>
+          <n-button type="primary" :loading="saving" :disabled="loadingData || saving || !settingsReady" @click="saveSettings">保存项目设置</n-button>
         </template>
       </div>
     </template>
@@ -302,7 +302,7 @@
 </template>
 
 <script setup lang="ts">
-import { ref, reactive, computed, watch, h } from 'vue'
+import { ref, reactive, computed, watch, onBeforeUnmount, h } from 'vue'
 import {
   NModal,
   NSpin,
@@ -325,17 +325,19 @@ import RackUHeightPicker from '@/components/RackUHeightPicker.vue'
 import ProjectCatalogSettingsPanel from '@/components/ProjectCatalogSettingsPanel.vue'
 import { useWorkspaceStore } from '@/stores/workspace'
 import { api } from '@/api/client'
-import type { ProjectSettings } from '@/types/models'
+import { healthRuleCatalog } from '@/utils/health_rules'
 
 interface EditableRegion {
   uid: number
   originalName: string
+  prevName: string
   name: string
 }
 
 interface EditableRoom {
   uid: number
   originalName: string
+  prevName: string
   name: string
   region: string | null
   remark: string
@@ -359,35 +361,12 @@ const message = useMessage()
 const activeTab = ref<'space' | 'meta' | 'catalog' | 'health'>('space')
 const loadingData = ref(false)
 const saving = ref(false)
+let loadSeq = 0
+const loadedPid = ref('')
 let uidSeq = 1
 let actionTakenInInit = false
 
 const regionPresets = ['生产核心区', '业务汇聚区', '办公接入区', 'DMZ区', '灾备区']
-const healthRuleCatalog = [
-  { id: 'R-01', label: 'U位重叠或越界', severity: 'error', sevLabel: '错误' },
-  { id: 'R-02', label: '框式设备未配板卡', severity: 'error', sevLabel: '错误' },
-  { id: 'R-03', label: '设备未落柜', severity: 'warning', sevLabel: '警告' },
-  { id: 'R-04', label: '机房/区域未在项目设置登记', severity: 'warning', sevLabel: '警告' },
-  { id: 'R-05', label: '线缆长度未填', severity: 'warning', sevLabel: '警告' },
-  { id: 'R-06', label: '空间分类待定', severity: 'warning', sevLabel: '警告' },
-  { id: 'R-07', label: '跨机房短距介质', severity: 'warning', sevLabel: '警告' },
-  { id: 'R-08', label: '模块/光纤/连接器不一致', severity: 'error', sevLabel: '错误' },
-  { id: 'R-09', label: '两端模块或速率不匹配', severity: 'error', sevLabel: '错误' },
-  { id: 'R-10', label: '光口链路未填模块型号', severity: 'warning', sevLabel: '警告' },
-  { id: 'R-11', label: 'M-LAG缺少双主检测(DAD)', severity: 'warning', sevLabel: '警告' },
-  { id: 'R-12', label: 'DAD孤立缺少peer-link', severity: 'warning', sevLabel: '警告' },
-  { id: 'R-13', label: '堆叠链路单链路无冗余', severity: 'warning', sevLabel: '警告' },
-  { id: 'R-14', label: '聚合组速率/对端一致性异常', severity: 'warning', sevLabel: '警告' },
-  { id: 'R-15', label: '孤立设备或单上联', severity: 'info', sevLabel: '提示' },
-  { id: 'R-16', label: '管理IP重复或跨出预设网段', severity: 'warning', sevLabel: '警告' },
-  { id: 'R-17', label: '设备未入画布', severity: 'info', sevLabel: '提示' },
-  { id: 'R-18', label: '命名不符合规范', severity: 'info', sevLabel: '提示' },
-  { id: 'R-19', label: '端口耗尽', severity: 'info', sevLabel: '提示' },
-  { id: 'R-20', label: '未接入带外管理', severity: 'info', sevLabel: '提示' },
-  { id: 'R-21', label: '成品线缆非标或超长', severity: 'info', sevLabel: '提示' },
-  { id: 'R-22', label: '机柜功耗超容量', severity: 'error', sevLabel: '错误' },
-  { id: 'R-23', label: '机柜承重超限', severity: 'error', sevLabel: '错误' }
-]
 const disabledHealthRules = ref<string[]>([])
 const hostnameRegex = ref('')
 const mgmtSubnetCIDR = ref('')
@@ -465,7 +444,6 @@ const defaultRoom = ref<string | null>(null)
 const defaultRackU = ref<number>(42)
 const loadedDefaultRackU = ref<number>(42)
 const applyRackUToAll = ref<boolean>(false)
-const loadedSnapshot = ref<ProjectSettings | null>(null)
 
 const newRegionInput = ref('')
 const newRoomName = ref('')
@@ -482,6 +460,7 @@ const metaForm = reactive({
 })
 
 const effectivePid = computed(() => props.targetProjectId || store.currentProject?.id || '')
+const settingsReady = computed(() => props.modelValue && !!loadedPid.value && loadedPid.value === effectivePid.value)
 
 const currentRegionNames = computed(() => {
   const seen = new Set<string>()
@@ -596,7 +575,7 @@ function hasRegion(name: string): boolean {
 
 function quickAddRegion(name: string) {
   if (hasRegion(name)) return
-  regionItems.value.push({ uid: uidSeq++, originalName: '', name })
+  regionItems.value.push({ uid: uidSeq++, originalName: '', prevName: name, name })
 }
 
 function addRegion() {
@@ -606,23 +585,24 @@ function addRegion() {
     message.warning(`区域 [${val}] 已存在`)
     return
   }
-  regionItems.value.push({ uid: uidSeq++, originalName: '', name: val })
+  regionItems.value.push({ uid: uidSeq++, originalName: '', prevName: val, name: val })
   newRegionInput.value = ''
 }
 
 function onRegionNameEdited(item: EditableRegion) {
   const trimmed = item.name.trim()
   if (!trimmed) return
-  if (item.originalName && item.originalName !== trimmed) {
+  if (item.prevName && item.prevName !== trimmed) {
     for (const rm of roomItems.value) {
-      if (rm.region === item.originalName) {
+      if (rm.region === item.prevName) {
         rm.region = trimmed
       }
     }
-    if (defaultRegion.value === item.originalName) {
+    if (defaultRegion.value === item.prevName) {
       defaultRegion.value = trimmed
     }
   }
+  item.prevName = trimmed
 }
 
 function removeRegion(idx: number) {
@@ -649,11 +629,12 @@ function addRoom() {
   }
   const reg = (newRoomRegion.value || '').trim()
   if (reg && !hasRegion(reg)) {
-    regionItems.value.push({ uid: uidSeq++, originalName: '', name: reg })
+    regionItems.value.push({ uid: uidSeq++, originalName: '', prevName: reg, name: reg })
   }
   roomItems.value.push({
     uid: uidSeq++,
     originalName: '',
+    prevName: name,
     name,
     region: reg || null,
     remark: newRoomRemark.value.trim()
@@ -674,84 +655,94 @@ function toggleDefaultRoom(name: string) {
   defaultRoom.value = defaultRoom.value === name ? null : name
 }
 
-watch(
-  () => props.modelValue,
-  async (visible) => {
-    if (!visible || !effectivePid.value) return
-    actionTakenInInit = false
-    activeTab.value = props.initMode ? 'space' : props.initialTab || 'space'
-    newRegionInput.value = ''
-    newRoomName.value = ''
-    newRoomRegion.value = null
-    newRoomRemark.value = ''
-    loadingData.value = true
-    try {
-      const pid = effectivePid.value
-      const [settings, proj] = await Promise.all([
-        api.getProjectSettings(pid),
-        props.initMode ? Promise.resolve(store.currentProject) : api.getProject(pid, false)
-      ])
-      loadedSnapshot.value = settings
-      regionItems.value = (settings.regions || []).map((r) => ({
-        uid: uidSeq++,
-        originalName: r,
-        name: r
-      }))
-      roomItems.value = (settings.rooms || []).map((rm) => ({
-        uid: uidSeq++,
-        originalName: rm.name,
-        name: rm.name,
-        region: rm.region || null,
-        remark: rm.remark || ''
-      }))
-      defaultRegion.value = settings.default_region || null
-      defaultRoom.value = settings.default_room || null
-      defaultRackU.value = settings.default_rack_u || 42
-      loadedDefaultRackU.value = defaultRackU.value
-      applyRackUToAll.value = false
-      disabledHealthRules.value = [...(settings.health_disabled_rules || [])]
-      hostnameRegex.value = settings.hostname_regex || ''
-      mgmtSubnetCIDR.value = settings.mgmt_subnet_cidr || ''
-      autoRoundCableLength.value = !!settings.auto_round_cable_length
-      templateScopeRestricted.value = Boolean(settings.template_scope_restricted)
-      opticScopeRestricted.value = Boolean(settings.optic_scope_restricted)
-      selectedTemplateIds.value = settings.allowed_template_ids?.length
-        ? [...settings.allowed_template_ids]
-        : settings.template_scope_restricted
-          ? []
-          : store.templates.filter((t) => t.is_builtin).map((t) => t.id)
-      selectedOpticModels.value = settings.allowed_optic_models?.length
-        ? [...settings.allowed_optic_models]
-        : settings.optic_scope_restricted
-          ? []
-          : store.opticModules.filter((om) => om.is_builtin).map((om) => om.model)
-      catalogTemplatesTouched.value = false
-      catalogOpticsTouched.value = false
-      resetTemplateScope.value = false
-      resetOpticScope.value = false
-      const std = settings.standard_cable_lengths || {}
-      stdLengthsText.dac = (std.dac?.length ? std.dac : [1, 2, 3, 5, 7]).join(',')
-      stdLengthsText.aoc = (std.aoc?.length ? std.aoc : [3, 5, 7, 10, 15, 20, 30]).join(',')
-      stdLengthsText.stack_cable = (std.stack_cable?.length ? std.stack_cable : [1, 2, 3, 5]).join(',')
-      stdLengthsText.fiber = (std.fiber?.length ? std.fiber : [1, 2, 3, 5, 7, 10, 15, 20, 30, 50, 80, 100]).join(',')
-      stdLengthsText.copper = (std.copper?.length ? std.copper : [1, 2, 3, 5, 10, 15, 20, 30, 50]).join(',')
+async function loadSettingsData() {
+  const pid = effectivePid.value
+  const seq = ++loadSeq
+  loadedPid.value = ''
+  loadingData.value = props.modelValue && !!pid
+  if (!props.modelValue || !pid) return
+  const isCurrent = () => props.modelValue && pid === effectivePid.value && seq === loadSeq
+  actionTakenInInit = false
+  activeTab.value = props.initMode ? 'space' : props.initialTab || 'space'
+  newRegionInput.value = ''
+  newRoomName.value = ''
+  newRoomRegion.value = null
+  newRoomRemark.value = ''
+  try {
+    const [settings, proj] = await Promise.all([
+      api.getProjectSettings(pid),
+      api.getProject(pid, false)
+    ])
+    if (!isCurrent()) return
+    regionItems.value = (settings.regions || []).map((r) => ({
+      uid: uidSeq++,
+      originalName: r,
+      prevName: r,
+      name: r
+    }))
+    roomItems.value = (settings.rooms || []).map((rm) => ({
+      uid: uidSeq++,
+      originalName: rm.name,
+      prevName: rm.name,
+      name: rm.name,
+      region: rm.region || null,
+      remark: rm.remark || ''
+    }))
+    defaultRegion.value = settings.default_region || null
+    defaultRoom.value = settings.default_room || null
+    defaultRackU.value = settings.default_rack_u || 42
+    loadedDefaultRackU.value = defaultRackU.value
+    applyRackUToAll.value = false
+    disabledHealthRules.value = [...(settings.health_disabled_rules || [])]
+    hostnameRegex.value = settings.hostname_regex || ''
+    mgmtSubnetCIDR.value = settings.mgmt_subnet_cidr || ''
+    autoRoundCableLength.value = !!settings.auto_round_cable_length
+    templateScopeRestricted.value = Boolean(settings.template_scope_restricted)
+    opticScopeRestricted.value = Boolean(settings.optic_scope_restricted)
+    selectedTemplateIds.value = settings.allowed_template_ids?.length
+      ? [...settings.allowed_template_ids]
+      : settings.template_scope_restricted
+        ? []
+        : store.templates.filter((t) => t.is_builtin).map((t) => t.id)
+    selectedOpticModels.value = settings.allowed_optic_models?.length
+      ? [...settings.allowed_optic_models]
+      : settings.optic_scope_restricted
+        ? []
+        : store.opticModules.filter((om) => om.is_builtin).map((om) => om.model)
+    catalogTemplatesTouched.value = false
+    catalogOpticsTouched.value = false
+    resetTemplateScope.value = false
+    resetOpticScope.value = false
+    const std = settings.standard_cable_lengths || {}
+    stdLengthsText.dac = (std.dac?.length ? std.dac : [1, 2, 3, 5, 7]).join(',')
+    stdLengthsText.aoc = (std.aoc?.length ? std.aoc : [3, 5, 7, 10, 15, 20, 30]).join(',')
+    stdLengthsText.stack_cable = (std.stack_cable?.length ? std.stack_cable : [1, 2, 3, 5]).join(',')
+    stdLengthsText.fiber = (std.fiber?.length ? std.fiber : [1, 2, 3, 5, 7, 10, 15, 20, 30, 50, 80, 100]).join(',')
+    stdLengthsText.copper = (std.copper?.length ? std.copper : [1, 2, 3, 5, 10, 15, 20, 30, 50]).join(',')
 
-      if (proj) {
-        metaForm.name = proj.name
-        metaForm.project_code = proj.project_code
-        metaForm.customer = proj.customer
-        metaForm.author = proj.author
-        metaForm.version = proj.version
-        metaForm.description = proj.description
-      }
-    } catch (e: any) {
-      message.error(`读取项目设置失败: ${e.message}`)
-    } finally {
-      loadingData.value = false
+    if (proj) {
+      metaForm.name = proj.name
+      metaForm.project_code = proj.project_code
+      metaForm.customer = proj.customer
+      metaForm.author = proj.author
+      metaForm.version = proj.version
+      metaForm.description = proj.description
     }
-  },
-  { immediate: true }
+    loadedPid.value = pid
+  } catch (e: any) {
+    if (isCurrent()) message.error(`读取项目设置失败: ${e.message}`)
+  } finally {
+    if (isCurrent()) loadingData.value = false
+  }
+}
+
+watch(
+  () => [props.modelValue, effectivePid.value] as const,
+  () => { void loadSettingsData() },
+  { immediate: true, flush: 'sync' }
 )
+
+onBeforeUnmount(() => { ++loadSeq })
 
 function buildRenames() {
   const regionRenames: Record<string, string> = {}
@@ -772,7 +763,11 @@ function buildRenames() {
 }
 
 async function saveSettings() {
-  if (!effectivePid.value) return
+  if (loadingData.value || saving.value) return
+  const pid = effectivePid.value
+  if (!pid || !settingsReady.value) return
+  const seq = loadSeq
+  const isCurrent = () => props.modelValue && pid === effectivePid.value && seq === loadSeq
   if (!props.initMode && activeTab.value === 'meta' && !metaForm.name.trim()) {
     message.warning('项目名称不能为空')
     return
@@ -800,10 +795,12 @@ async function saveSettings() {
     })
 
   const { regionRenames, roomRenames } = buildRenames()
+  const baseline = [...regionItems.value, ...roomItems.value].map((item) => ({ item, name: item.name.trim() }))
+  const meta = { ...metaForm }
+  const initMode = props.initMode
 
   saving.value = true
   try {
-    const pid = effectivePid.value
     const stdPayload: Record<string, number[]> = {
       dac: parseLengthNums(stdLengthsText.dac),
       aoc: parseLengthNums(stdLengthsText.aoc),
@@ -837,53 +834,45 @@ async function saveSettings() {
           ? { allowed_optic_models: [...selectedOpticModels.value] }
           : {})
     })
-    if (!props.initMode && metaForm.name.trim()) {
-      await api.updateProject(pid, {
-        name: metaForm.name,
-        project_code: metaForm.project_code,
-        customer: metaForm.customer,
-        author: metaForm.author,
-        version: metaForm.version,
-        description: metaForm.description
-      })
+    if (!isCurrent()) return
+    for (const { item, name } of baseline) {
+      item.originalName = name
+      item.prevName = item.name.trim()
     }
+    if (!initMode && meta.name.trim()) {
+      await api.updateProject(pid, meta)
+    }
+    if (!isCurrent()) return
     if (store.currentProject?.id === pid) {
       store.projectSettings = savedSettings
       await Promise.all([store.reloadProjectAll(pid), store.refreshCurrentProjectMeta()])
     } else {
       await store.refreshProjects()
     }
+    if (!isCurrent()) return
     actionTakenInInit = true
     emit('saved')
     emit('update:modelValue', false)
     message.success(props.initMode ? '项目区域与机房初始化完成' : '项目设置已保存并同步')
   } catch (e: any) {
-    message.error(e.message)
+    if (isCurrent()) message.error(e.message)
   } finally {
     saving.value = false
   }
 }
 
 async function skipInitSetup() {
-  if (!effectivePid.value) {
-    emit('update:modelValue', false)
-    return
-  }
+  if (loadingData.value || saving.value) return
+  const pid = effectivePid.value
+  if (!pid || !settingsReady.value) return
+  const seq = loadSeq
+  const isCurrent = () => props.modelValue && pid === effectivePid.value && seq === loadSeq
   saving.value = true
   try {
-    const pid = effectivePid.value
-    const base = loadedSnapshot.value || {
-      regions: [],
-      rooms: [],
-      default_region: '',
-      default_room: '',
-      default_rack_u: 42,
-      setup_completed: true
-    }
     const saved = await api.updateProjectSettings(pid, {
-      ...base,
       setup_completed: true
     })
+    if (!isCurrent()) return
     if (store.currentProject?.id === pid) {
       store.projectSettings = saved
     }
@@ -891,7 +880,7 @@ async function skipInitSetup() {
     emit('update:modelValue', false)
     message.info('已跳过初始化设置，可随时在顶部「项目设置」中配置区域与机房')
   } catch (e: any) {
-    message.error(e.message)
+    if (isCurrent()) message.error(e.message)
   } finally {
     saving.value = false
   }

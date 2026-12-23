@@ -25,7 +25,7 @@ func TestRuntimeAuditProjectResourceOwnership(t *testing.T) {
 	if code := env.doJSON("GET", fmt.Sprintf("/api/v1/projects/%s/devices/%s/interfaces", a.ID, device.ID), nil, &interfaces); code != 200 || len(interfaces) == 0 {
 		t.Fatalf("list owner interfaces: %d %+v", code, interfaces)
 	}
-	if code := env.doJSON("PATCH", fmt.Sprintf("/api/v1/projects/%s/interfaces/%s", b.ID, interfaces[0].ID), map[string]any{"port_rate": interfaces[0].PortRate}, nil); code != 400 {
+	if code := env.doJSON("PATCH", fmt.Sprintf("/api/v1/projects/%s/interfaces/%s", b.ID, interfaces[0].ID), map[string]any{"port_rate": interfaces[0].PortRate}, nil); code != http.StatusNotFound {
 		t.Fatalf("cross-project interface target status=%d", code)
 	}
 	var rack model.ProjectCabinet

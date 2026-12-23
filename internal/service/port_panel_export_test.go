@@ -4,6 +4,8 @@ import (
 	"archive/zip"
 	"bytes"
 	"encoding/base64"
+	"image"
+	"image/png"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -73,7 +75,11 @@ func TestPortPanelBatchInterfacesAndZipExport(t *testing.T) {
 		t.Fatalf("expected ports for both devices, got dev1=%d dev2=%d", len(grouped[dev1.ID]), len(grouped[dev2.ID]))
 	}
 
-	pngBytes := []byte("\x89PNG\r\n\x1a\nfakepngpayload")
+	var pngBuffer bytes.Buffer
+	if err := png.Encode(&pngBuffer, image.NewRGBA(image.Rect(0, 0, 1, 1))); err != nil {
+		t.Fatal(err)
+	}
+	pngBytes := pngBuffer.Bytes()
 	svgBytes := []byte(`<svg xmlns="http://www.w3.org/2000/svg"></svg>`)
 	zipBytes, zipName, err := exportSvc.BuildPortPanelsZip(proj.ID, PortPanelsZipRequest{
 		Files: []PortPanelZipFileEntry{
@@ -134,6 +140,11 @@ func TestPortPanelBatchInterfacesAndZipExport(t *testing.T) {
 		{Filename: "spoof.png", Content: []byte("not-a-real-png")},
 	}); err == nil {
 		t.Fatal("expected error for invalid PNG magic header")
+	}
+	if _, _, err := exportSvc.BuildPortPanelsZipFromEntries(proj.ID, "", []PortPanelZipBinaryEntry{
+		{Filename: "truncated.png", Content: []byte("\x89PNG\r\n\x1a\n")},
+	}); err == nil {
+		t.Fatal("expected error for truncated PNG structure")
 	}
 	if _, _, err := exportSvc.BuildPortPanelsZipFromEntries(proj.ID, "", []PortPanelZipBinaryEntry{
 		{Filename: "spoof.svg", Content: []byte("<html>not svg</html>")},

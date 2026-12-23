@@ -7,7 +7,7 @@
     :mask-closable="false"
     @update:show="$emit('update:modelValue', $event)"
   >
-    <n-spin :show="loading">
+    <n-spin :show="loadingData">
       <n-form :model="form" label-placement="top" size="small">
         <n-grid :cols="2" :x-gap="14">
           <n-form-item-gi label="承建/设计单位名称">
@@ -31,7 +31,7 @@
           <n-form-item-gi label="默认审核/批准人 (Approver)">
             <n-input v-model:value="form.approver" placeholder="姓名" />
           </n-form-item-gi>
-          <n-form-item-gi label="单位 Logo 图片（≤ 512KB PNG/JPG）">
+          <n-form-item-gi label="单位 Logo 图片（≤ 512KB PNG/JPG/WebP）">
             <div class="logo-row">
               <n-button size="small" secondary @click="logoInputRef?.click()">上传 Logo</n-button>
               <n-button v-if="form.logo_data_url" size="small" text type="error" @click="form.logo_data_url = ''">
@@ -43,7 +43,7 @@
                 type="file"
                 accept="image/png,image/jpeg,image/webp"
                 style="display: none"
-                @change="onLogoSelected"
+                @change="onLogoFileChange"
               />
             </div>
           </n-form-item-gi>
@@ -54,14 +54,14 @@
     <template #footer>
       <div class="modal-footer-end">
         <n-button @click="$emit('update:modelValue', false)">取消</n-button>
-        <n-button type="primary" :loading="saving" @click="saveGlobal">保存为全局默认图签</n-button>
+        <n-button type="primary" :loading="saving" :disabled="loadingData || saving || !dataReady" @click="saveGlobal">保存为全局默认图签</n-button>
       </div>
     </template>
   </n-modal>
 </template>
 
 <script setup lang="ts">
-import { ref, reactive, watch } from 'vue'
+import { ref, reactive, watch, onBeforeUnmount } from 'vue'
 import { NModal, NSpin, NForm, NFormItemGi, NGrid, NInput, NButton, useMessage } from 'naive-ui'
 import { api } from '@/api/client'
 import type { TitleBlockConfig } from '@/types/models'
@@ -73,8 +73,11 @@ const emit = defineEmits<{
 }>()
 
 const message = useMessage()
-const loading = ref(false)
+const loadingData = ref(false)
 const saving = ref(false)
+const dataReady = ref(false)
+let loadSeq = 0
+let logoSeq = 0
 const logoInputRef = ref<HTMLInputElement | null>(null)
 
 const form = reactive<TitleBlockConfig>({
@@ -91,10 +94,14 @@ const form = reactive<TitleBlockConfig>({
 watch(
   () => props.modelValue,
   async (open) => {
+    const seq = ++loadSeq
+    dataReady.value = false
+    loadingData.value = open
     if (!open) return
-    loading.value = true
+    const isCurrent = () => props.modelValue && seq === loadSeq
     try {
       const cfg = await api.getGlobalTitleBlock()
+      if (!isCurrent()) return
       form.company = cfg.company || ''
       form.designer = cfg.designer || ''
       form.reviewer = cfg.reviewer || ''
@@ -103,42 +110,63 @@ watch(
       form.drawing_no = cfg.drawing_no || ''
       form.date = cfg.date || ''
       form.logo_data_url = cfg.logo_data_url || ''
+      dataReady.value = true
     } catch (e: any) {
-      message.error(e?.message || '读取全局默认图签失败')
+      if (isCurrent()) message.error(e?.message || '读取全局默认图签失败')
     } finally {
-      loading.value = false
+      if (isCurrent()) loadingData.value = false
     }
   },
-  { immediate: true }
+  { immediate: true, flush: 'sync' }
 )
 
-function onLogoSelected(ev: Event) {
+onBeforeUnmount(() => { ++loadSeq })
+
+function onLogoFileChange(ev: Event) {
   const input = ev.target as HTMLInputElement
   const file = input.files?.[0]
   input.value = ''
-  if (!file) return
+  const seq = ++logoSeq
+  const session = loadSeq
+  if (!file || !props.modelValue || loadingData.value || !dataReady.value) return
+  const isCurrent = () => props.modelValue && session === loadSeq && seq === logoSeq
+  if (!['image/png', 'image/jpeg', 'image/webp'].includes(file.type)) {
+    message.warning('Logo 仅支持 PNG、JPG 或 WebP 图片')
+    return
+  }
   if (file.size > 512 * 1024) {
     message.warning('Logo 图片体积不能超过 512KB')
     return
   }
   const reader = new FileReader()
   reader.onload = () => {
-    if (typeof reader.result === 'string') {
-      form.logo_data_url = reader.result
+    if (!isCurrent()) return
+    if (typeof reader.result !== 'string' || !/^data:image\/(png|jpeg|webp);base64,/i.test(reader.result)) {
+      message.warning('Logo 图片格式无效')
+      return
     }
+    form.logo_data_url = reader.result
+  }
+  reader.onerror = () => {
+    if (isCurrent()) message.error('读取 Logo 图片失败，请重试')
   }
   reader.readAsDataURL(file)
 }
 
 async function saveGlobal() {
+  if (loadingData.value || saving.value) return
+  if (!props.modelValue || !dataReady.value) return
+  const seq = loadSeq
+  const isCurrent = () => props.modelValue && seq === loadSeq
   saving.value = true
   try {
     const saved = await api.saveGlobalTitleBlock({ ...form })
+    if (!isCurrent()) return
     emit('saved', saved)
     emit('update:modelValue', false)
     message.success('全局默认工程图签已保存（新建项目将自动继承）')
   } catch (e: any) {
-    message.error(e?.message || '保存全局默认图签失败')
+    if (isCurrent()) message.error(e?.message || '保存全局默认图签失败')
   } finally {
     saving.value = false
   }

@@ -136,7 +136,7 @@ func (s *StarterTemplateService) CreateProjectFromStarter(starterID string, req 
 	rollbackOnErr := true
 	defer func() {
 		if rollbackOnErr && proj != nil {
-			if cleanupErr := s.projSvc.DeleteProject(proj.ID); cleanupErr != nil {
+			if cleanupErr := s.projSvc.deleteProject(proj.ID, false); cleanupErr != nil {
 				resultErr = errors.Join(resultErr, fmt.Errorf("清理未完成示例工程 %s 失败，请保留工程并重试清理: %w", proj.ID, cleanupErr))
 			}
 		}

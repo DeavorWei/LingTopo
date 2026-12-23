@@ -380,6 +380,9 @@ func (s *DeviceService) CreateDevice(projectID string, req CreateDeviceRequest) 
 	if uHeight <= 0 {
 		uHeight = 1
 	}
+	if uHeight > 48 {
+		return nil, fmt.Errorf("占用 U 高需在 1 ~ 48U 之间")
+	}
 
 	// Enforce rule: modular chassis switches MUST configure linecards before entering topology canvas!
 	chassisReady := tpl.FormFactor != "chassis"
@@ -604,6 +607,9 @@ func configureChassisCardsTx(tx *sql.Tx, deviceID string, desired map[string]*mo
 				hostname, oldSlot, strings.Join(busyPorts, ", "))
 		}
 
+		if _, err := tx.Exec(`DELETE FROM device_port_l2l3_configs WHERE target_type = 'interface' AND target_id IN (SELECT id FROM device_interfaces WHERE device_id = ? AND slot_no = ?)`, deviceID, oldSlot); err != nil {
+			return "", 0, err
+		}
 		if _, err := tx.Exec(`DELETE FROM device_interfaces WHERE device_id = ? AND slot_no = ?`, deviceID, oldSlot); err != nil {
 			return "", 0, err
 		}
@@ -659,13 +665,19 @@ func (s *DeviceService) BatchConfigureChassisCards(projectID string, req model.B
 		return nil, err
 	}
 
-	// Verify all targets exist, are chassis, and share the same template_id before opening write tx
+	tx, err := pdb.Begin()
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	// Verify targets in the same transaction used to configure them.
 	placeholders := strings.TrimRight(strings.Repeat("?,", len(cleanIDs)), ",")
 	args := make([]any, len(cleanIDs))
 	for i, id := range cleanIDs {
 		args[i] = id
 	}
-	rows, err := pdb.Query(fmt.Sprintf(`SELECT id, hostname, form_factor, template_id FROM project_devices WHERE id IN (%s)`, placeholders), args...)
+	rows, err := tx.Query(fmt.Sprintf(`SELECT id, hostname, form_factor, template_id FROM project_devices WHERE id IN (%s)`, placeholders), args...)
 	if err != nil {
 		return nil, err
 	}
@@ -689,16 +701,14 @@ func (s *DeviceService) BatchConfigureChassisCards(projectID string, req model.B
 			return nil, fmt.Errorf("所选框式设备包含不同型号模板，请筛选同型号框式设备后再批量配卡")
 		}
 	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return nil, err
+	}
 	rows.Close()
 	if foundCount != len(cleanIDs) {
 		return nil, fmt.Errorf("部分选中设备不存在或已被删除")
 	}
-
-	tx, err := pdb.Begin()
-	if err != nil {
-		return nil, err
-	}
-	defer func() { _ = tx.Rollback() }()
 
 	for _, id := range cleanIDs {
 		if _, _, err := configureChassisCardsTx(tx, id, desired); err != nil {
@@ -1113,6 +1123,9 @@ func (s *DeviceService) DeleteDeviceDetailed(projectID, deviceID string) (*model
 	if err := pruneDeletedDeviceCanvasReferencesTx(tx, []string{deviceID}, []string{recID}); err != nil {
 		return nil, err
 	}
+	if _, err := tx.Exec(`DELETE FROM project_ip_addresses WHERE role = 'mgmt' AND device_id = ?`, deviceID); err != nil {
+		return nil, err
+	}
 	if _, err := tx.Exec(`DELETE FROM project_devices WHERE id = ?`, deviceID); err != nil {
 		return nil, err
 	}
@@ -1297,6 +1310,17 @@ func (s *DeviceService) BatchDeleteDevices(projectID string, deviceIDs []string)
 	defer func() { _ = tx.Rollback() }()
 
 	batchID := "batch_" + strings.ReplaceAll(uuid.NewString()[:12], "-", "")
+	// A backup may have taken time: recheck every selected existing device under
+	// the deletion transaction before taking snapshots or modifying relations.
+	for _, id := range validIDs {
+		var exists int
+		if err := tx.QueryRow(`SELECT COUNT(*) FROM project_devices WHERE id = ?`, id).Scan(&exists); err != nil {
+			return nil, err
+		}
+		if exists != 1 {
+			return nil, fmt.Errorf("设备 [%s] 已被删除，请刷新后重试", id)
+		}
+	}
 
 	// Step 1: Snapshot every device BEFORE deleting any links so attached links are captured intact on each snapshot
 	recycleIDs := make([]string, 0, len(validIDs))
@@ -1336,6 +1360,9 @@ func (s *DeviceService) BatchDeleteDevices(projectID string, deviceIDs []string)
 		return nil, err
 	}
 	if err := pruneDeletedDeviceCanvasReferencesTx(tx, validIDs, recycleIDs); err != nil {
+		return nil, err
+	}
+	if _, err := tx.Exec(fmt.Sprintf(`DELETE FROM project_ip_addresses WHERE role = 'mgmt' AND device_id IN (%s)`, vp), vArgs...); err != nil {
 		return nil, err
 	}
 	if _, err := tx.Exec(fmt.Sprintf(`DELETE FROM project_devices WHERE id IN (%s)`, vp), vArgs...); err != nil {
@@ -2266,6 +2293,13 @@ func (s *DeviceService) PreviewBatchCreateDevices(projectID string, req model.Ba
 	if err != nil {
 		return nil, err
 	}
+	scope, err := LoadProjectCatalogScopeWithDevCenter(pdb, s.devCenter)
+	if err != nil {
+		return nil, err
+	}
+	if err := scope.ValidateTemplateIDAllowed(tpl.ID, tpl.Model); err != nil {
+		return nil, err
+	}
 
 	type cabKey struct{ region, room, cabinet string }
 	type occSpan struct {
@@ -2342,6 +2376,12 @@ func (s *DeviceService) PreviewBatchCreateDevices(projectID string, req model.Ba
 		}
 
 		var issues []string
+		if uH > 48 {
+			issues = append(issues, "占用 U 高需在 1 ~ 48U 之间")
+		}
+		if it.UStart != nil && *it.UStart < 1 {
+			issues = append(issues, "起始 U 位必须大于等于 1")
+		}
 		tags, tagErr := batchCreateTags(defaultTags, it.Tags)
 		if tagErr != nil {
 			issues = append(issues, tagErr.Error())
@@ -2524,6 +2564,9 @@ func (s *DeviceService) BatchCreateDevices(projectID string, req model.BatchCrea
 		if uHeight <= 0 {
 			uHeight = 1
 		}
+		if uHeight > 48 {
+			return nil, fmt.Errorf("第 %d 条占用 U 高需在 1 ~ 48U 之间", idx+1)
+		}
 
 		reg := strings.TrimSpace(it.Region)
 		rm := strings.TrimSpace(it.Room)
@@ -2588,6 +2631,7 @@ func (s *DeviceService) BatchCreateDevices(projectID string, req model.BatchCrea
 // BatchUpdateDevices updates location/role/tier/status/u_height/power_w/weight_kg/canvas_color/rack-clear attributes
 // for selected devices atomically and recalculates link spaces.
 func (s *DeviceService) BatchUpdateDevices(projectID string, req model.BatchUpdateDevicesRequest) (*model.BatchUpdateDevicesResult, error) {
+	req.DeviceIDs = dedupNonEmptyIDs(req.DeviceIDs)
 	requestedTags, err := model.NormalizeDeviceTags(req.Tags)
 	if err != nil {
 		return nil, err
@@ -2738,12 +2782,14 @@ func (s *DeviceService) BatchUpdateDevices(projectID string, req model.BatchUpda
 		if curRm != "" && curCab != "" {
 			if (locChanged || req.UHeight != nil || slotChanged) && finalUStart != nil {
 				hasConflict, conflictMsg, uErr := EnsureCabinetAndValidateUTx(tx, id, curReg, curRm, curCab, finalUStart, curUH, curRackSlot)
-				if uErr != nil {
+				clearOnMove := locChanged && req.ClearUStartOnMove
+				if uErr != nil && !(clearOnMove && strings.HasPrefix(uErr.Error(), "U位越界：")) {
 					return nil, uErr
 				}
-				if hasConflict {
-					if locChanged && req.ClearUStartOnMove {
+				if hasConflict || uErr != nil {
+					if clearOnMove {
 						finalUStart = nil
+						curRackSlot = model.RackSlotFull
 					} else {
 						return nil, &ErrDeviceUConflict{Message: fmt.Sprintf("设备 [%s] 批量变更失败：%s", hostname, conflictMsg)}
 					}
@@ -2794,10 +2840,17 @@ func (s *DeviceService) AllocateMgmtIPs(projectID string, req model.AllocateMgmt
 	if err != nil {
 		return nil, err
 	}
+	tx, err := pdb.Begin()
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = tx.Rollback() }()
 
 	cidrStr := strings.TrimSpace(req.CIDR)
 	if cidrStr == "" {
-		_ = pdb.QueryRow(`SELECT value FROM project_meta WHERE key = 'settings_mgmt_subnet_cidr'`).Scan(&cidrStr)
+		if err := tx.QueryRow(`SELECT value FROM project_meta WHERE key = 'settings_mgmt_subnet_cidr'`).Scan(&cidrStr); err != nil && err != sql.ErrNoRows {
+			return nil, err
+		}
 		cidrStr = strings.TrimSpace(cidrStr)
 	}
 	if cidrStr == "" {
@@ -2809,19 +2862,16 @@ func (s *DeviceService) AllocateMgmtIPs(projectID string, req model.AllocateMgmt
 	}
 	pfx = pfx.Masked()
 	bits := pfx.Bits()
-	if bits > 30 {
-		return nil, fmt.Errorf("管理网段掩码 /%d 过小，至少需要 /30 及以上网段", bits)
-	}
-
 	baseBytes := pfx.Addr().As4()
-	netInt := binary.BigEndian.Uint32(baseBytes[:])
-	hostBits := 32 - bits
-	if hostBits > 20 {
-		hostBits = 20
+	// Use uint64 so /0 and a /32 ending at 255.255.255.255 cannot wrap.
+	netInt := uint64(binary.BigEndian.Uint32(baseBytes[:]))
+	bcastInt := netInt + (uint64(1) << (32 - bits)) - 1
+	startInt, endInt := netInt, bcastInt
+	// RFC 3021 /31 links and /32 hosts have no excluded boundary addresses.
+	if bits < 31 {
+		startInt++
+		endInt--
 	}
-	bcastInt := netInt + (uint32(1) << hostBits) - 1
-	startInt := netInt + 1
-	endInt := bcastInt - 1
 
 	if strings.TrimSpace(req.StartIP) != "" {
 		stAddr, sErr := netip.ParseAddr(strings.TrimSpace(req.StartIP))
@@ -2829,13 +2879,18 @@ func (s *DeviceService) AllocateMgmtIPs(projectID string, req model.AllocateMgmt
 			return nil, fmt.Errorf("起始 IP [%s] 无效或不在网段 %s 内", req.StartIP, pfx.String())
 		}
 		sb := stAddr.As4()
-		v := binary.BigEndian.Uint32(sb[:])
-		if v > startInt && v <= endInt {
-			startInt = v
+		v := uint64(binary.BigEndian.Uint32(sb[:]))
+		if v < startInt || v > endInt {
+			return nil, fmt.Errorf("起始 IP [%s] 必须位于网段 %s 的有效主机范围内，不能使用网络地址或广播地址", req.StartIP, pfx.String())
 		}
+		startInt = v
+	}
+	// Bound work relative to the requested start, never by truncating the subnet.
+	if endInt-startInt+1 > 1<<20 {
+		endInt = startInt + (1 << 20) - 1
 	}
 
-	rows, err := pdb.Query(`
+	rows, err := tx.Query(`
 		SELECT id, hostname, tier, role, region, room, cabinet, mgmt_ip, status
 		FROM project_devices
 		ORDER BY tier ASC, role ASC, region ASC, room ASC, cabinet ASC, hostname ASC
@@ -2855,6 +2910,10 @@ func (s *DeviceService) AllocateMgmtIPs(projectID string, req model.AllocateMgmt
 		}
 		allDevs = append(allDevs, d)
 	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return nil, err
+	}
 	rows.Close()
 
 	targetSet := make(map[string]bool, len(req.DeviceIDs))
@@ -2865,6 +2924,29 @@ func (s *DeviceService) AllocateMgmtIPs(projectID string, req model.AllocateMgmt
 	}
 
 	usedIPs := make(map[string]bool)
+	reservedRows, err := tx.Query(`
+		SELECT ip_addr FROM project_ip_addresses WHERE status != 'deprecated'
+		UNION ALL
+		SELECT gateway_ip FROM project_ip_prefixes WHERE TRIM(gateway_ip) != ''
+	`)
+	if err != nil {
+		return nil, err
+	}
+	for reservedRows.Next() {
+		var raw string
+		if err := reservedRows.Scan(&raw); err != nil {
+			reservedRows.Close()
+			return nil, err
+		}
+		if addr, err := netip.ParseAddr(stripCIDRSuffix(raw)); err == nil && addr.Is4() {
+			usedIPs[addr.String()] = true
+		}
+	}
+	if err := reservedRows.Err(); err != nil {
+		reservedRows.Close()
+		return nil, err
+	}
+	reservedRows.Close()
 	var queue []devRow
 	var skippedItems []model.AllocateMgmtIPItem
 	skipped := 0
@@ -2914,7 +2996,7 @@ func (s *DeviceService) AllocateMgmtIPs(projectID string, req model.AllocateMgmt
 		assigned := ""
 		for cursor <= endInt {
 			var b [4]byte
-			binary.BigEndian.PutUint32(b[:], cursor)
+			binary.BigEndian.PutUint32(b[:], uint32(cursor))
 			cursor++
 			cand := netip.AddrFrom4(b).String()
 			if !usedIPs[cand] {
@@ -2924,7 +3006,7 @@ func (s *DeviceService) AllocateMgmtIPs(projectID string, req model.AllocateMgmt
 			}
 		}
 		if assigned == "" {
-			return nil, fmt.Errorf("网段 %s 可用主机 IP 地址不足，无法继续分配（已分配 %d 台，剩余 %d 台）",
+			return nil, fmt.Errorf("网段 %s 可用主机 IP 地址不足或已达到从起始 IP 向后最多 1048576 个地址的扫描上限（已分配 %d 台，剩余 %d 台）",
 				pfx.String(), len(assignments), len(queue)-len(assignments))
 		}
 		assignments = append(assignments, model.AllocateMgmtIPItem{
@@ -2949,12 +3031,6 @@ func (s *DeviceService) AllocateMgmtIPs(projectID string, req model.AllocateMgmt
 			Items:         allItems,
 		}, nil
 	}
-
-	tx, err := pdb.Begin()
-	if err != nil {
-		return nil, err
-	}
-	defer func() { _ = tx.Rollback() }()
 
 	now := time.Now().Format("2006-01-02 15:04:05")
 	for _, item := range assignments {
@@ -3340,7 +3416,25 @@ func (s *DeviceService) ChangeDeviceTemplate(projectID, deviceID string, req mod
 		migratedLinkIDs[occ.linkID] = true
 	}
 
-	// Delete old interface rows cleanly
+	// Migrate mapped port configuration before deleting interfaces and triggering FK actions.
+	for _, oid := range oldIfIDs {
+		if targetName, mapped := chosenByOldIf[oid]; mapped {
+			newIfID := newIfByPortName[targetName]
+			if newIfID == "" {
+				return nil, fmt.Errorf("内部错误：未找到新接口 ID (%s)", targetName)
+			}
+			if _, err := tx.Exec(`UPDATE device_port_l2l3_configs SET target_id = ? WHERE target_type = 'interface' AND target_id = ?`, newIfID, oid); err != nil {
+				return nil, err
+			}
+			if _, err := tx.Exec(`UPDATE device_l3_interfaces SET physical_interface_id = ? WHERE physical_interface_id = ?`, newIfID, oid); err != nil {
+				return nil, err
+			}
+		} else if _, err := tx.Exec(`DELETE FROM device_port_l2l3_configs WHERE target_type = 'interface' AND target_id = ?`, oid); err != nil {
+			return nil, err
+		}
+	}
+
+	// Delete old interface rows cleanly, including polymorphic targets without FKs.
 	for _, oid := range oldIfIDs {
 		if _, err := tx.Exec(`DELETE FROM device_interfaces WHERE id = ?`, oid); err != nil {
 			return nil, err
@@ -3407,6 +3501,7 @@ func validateDeviceTemplateLinksTx(tx *sql.Tx, deviceID string, optics map[strin
 		}
 		applyProposed := func(info *inspectedInterface, interfaceID string) {
 			if port, ok := proposed[interfaceID]; ok {
+				info.specCode = port.InterfaceSpecCode
 				info.portName, info.connector, info.portRate = port.PortName, port.Connector, port.PortRate
 				info.supportedRates, info.portRole = port.SupportedRates, port.PortRole
 			}
@@ -3421,9 +3516,11 @@ func validateDeviceTemplateLinksTx(tx *sql.Tx, deviceID string, optics map[strin
 		}
 		validation := ValidateLinkMedia(LinkMediaContext{
 			SrcHostname: src.hostname, SrcPortName: src.portName, SrcConnector: src.connector,
-			SrcPortRate: effSrc, SrcSupportedRates: src.supportedRates, SrcPortRole: src.portRole,
+			SrcInterfaceSpecCode: src.specCode,
+			SrcPortRate:          effSrc, SrcSupportedRates: src.supportedRates, SrcPortRole: src.portRole,
 			DstHostname: dst.hostname, DstPortName: dst.portName, DstConnector: dst.connector,
-			DstPortRate: effDst, DstSupportedRates: dst.supportedRates, DstPortRole: dst.portRole,
+			DstInterfaceSpecCode: dst.specCode,
+			DstPortRate:          effDst, DstSupportedRates: dst.supportedRates, DstPortRole: dst.portRole,
 			PartCategory: link.PartCategory, SrcOpticType: link.SrcOpticType, DstOpticType: link.DstOpticType,
 			FiberType: link.FiberType, SpaceType: link.SpaceType,
 		}, optics, fibers)
@@ -3445,6 +3542,9 @@ func validateDeviceTemplateLinksTx(tx *sql.Tx, deviceID string, optics map[strin
 		}
 		warnings = append(warnings, validation.Warnings...)
 		if proposed == nil {
+			if err := StoreLinkMediaConfirmationTx(tx, link.ID, nil); err != nil {
+				return nil, err
+			}
 			if _, err := tx.Exec(`UPDATE project_links SET updated_at=? WHERE id=?`, time.Now().Format("2006-01-02 15:04:05"), link.ID); err != nil {
 				return nil, err
 			}

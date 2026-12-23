@@ -71,6 +71,8 @@
         <span class="preview-summary">
           共生成 <strong>{{ previewRows.length }}</strong> 台预览，
           <span v-if="previewLoading" style="color: #64748b">正在校验目标机柜 U 位...</span>
+          <span v-else-if="previewError" class="warn-txt">{{ previewError }}</span>
+          <span v-else-if="!serverPreview" class="warn-txt">等待服务端预检通过</span>
           <span v-else-if="conflictCount > 0" class="warn-txt">存在 {{ conflictCount }} 项名称冲突或 U 越界提示</span>
           <span v-else class="ok-txt">未检测到重名或冲突</span>
         </span>
@@ -94,7 +96,7 @@
         <n-button
           type="primary"
           :loading="saving"
-          :disabled="!cfg.prefix.trim() || previewRows.length === 0 || conflictCount > 0 || previewLoading"
+          :disabled="!cfg.prefix.trim() || previewRows.length === 0 || conflictCount > 0 || previewLoading || !!previewError || !serverPreview"
           @click="submitBatch"
         >
           确认批量创建 {{ previewRows.length }} 台设备
@@ -136,6 +138,7 @@ const message = useMessage()
 const saving = ref(false)
 const previewLoading = ref(false)
 const serverPreview = ref<BatchCreateDevicesPreview | null>(null)
+const previewError = ref('')
 let previewTimer: ReturnType<typeof setTimeout> | null = null
 let previewSeq = 0
 let batchSession = 0
@@ -198,6 +201,7 @@ watch(
     saving.value = false
     previewLoading.value = false
     serverPreview.value = null
+    previewError.value = ''
     cfg.tags = []
   },
   { flush: 'sync' }
@@ -316,6 +320,7 @@ async function refreshServerPreview() {
   const seq = ++previewSeq
   const isCurrent = () => seq === previewSeq && owner === batchSession && props.modelValue && store.isProjectContextCurrent(context)
   previewLoading.value = true
+  previewError.value = ''
   try {
     const res = await api.previewBatchCreateDevices(context.projectId, {
       tags: normalizeDeviceTags(cfg.tags),
@@ -329,9 +334,10 @@ async function refreshServerPreview() {
     if (isCurrent()) {
       serverPreview.value = res
     }
-  } catch {
+  } catch (e: any) {
     if (isCurrent()) {
       serverPreview.value = null
+      previewError.value = `服务端预检失败：${e?.message || '请稍后重试，暂不可提交'}`
     }
   } finally {
     if (isCurrent()) {
@@ -346,6 +352,8 @@ watch(
     if (previewTimer) clearTimeout(previewTimer)
     previewSeq++
     previewLoading.value = false
+    serverPreview.value = null
+    previewError.value = ''
     if (!open || store.loadingProject) {
       serverPreview.value = null
       return
@@ -354,7 +362,7 @@ watch(
       void refreshServerPreview()
     }, 200)
   },
-  { immediate: true }
+  { immediate: true, flush: 'sync' }
 )
 
 onBeforeUnmount(() => {
@@ -385,7 +393,9 @@ const previewColumns: DataTableColumns<PreviewRow> = [
     width: 110,
     align: 'center',
     render: (r) =>
-      r.issue
+      previewError.value || !serverPreview.value
+        ? h(NTag, { type: 'warning', size: 'small', bordered: false }, { default: () => previewError.value ? '预检失败' : '待预检' })
+        : r.issue
         ? h(NTag, { type: 'error', size: 'small', bordered: false }, { default: () => r.issue })
         : h(NTag, { type: 'success', size: 'small', bordered: false }, { default: () => '就绪' })
   }
@@ -396,6 +406,10 @@ async function submitBatch() {
   const owner = batchSession
   const isCurrent = () => Boolean(context && owner === batchSession && props.modelValue && store.isProjectContextCurrent(context))
   if (!context || !props.modelValue || saving.value) return
+  if (previewLoading.value || previewError.value || !serverPreview.value || conflictCount.value > 0) {
+    message.warning(previewError.value || '请等待服务端预检通过并处理冲突后再提交')
+    return
+  }
   if (!cfg.template_id) {
     message.warning('请选择设备型号模板')
     return

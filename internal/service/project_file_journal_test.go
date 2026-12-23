@@ -52,10 +52,24 @@ func openJournalDiskFixture(t *testing.T, root string) *journalDiskFixture {
 	return &journalDiskFixture{cfg, global, mgr, projects, backups}
 }
 
-func journalOperationRow(t *testing.T, db *sql.DB) projectFileOperation {
+func journalOperationRow(t *testing.T, f *journalDiskFixture) projectFileOperation {
 	t.Helper()
 	var op projectFileOperation
-	if err := db.QueryRow("SELECT id,project_id,kind,state,live_path,evidence_dir,old_sha256,new_sha256 FROM project_file_operations").Scan(&op.id, &op.projectID, &op.kind, &op.state, &op.livePath, &op.evidenceDir, &op.oldHash, &op.newHash); err != nil {
+	if err := f.global.QueryRow("SELECT id,project_id,kind,state,live_path,evidence_dir,old_sha256,new_sha256 FROM project_file_operations").Scan(&op.id, &op.projectID, &op.kind, &op.state, &op.livePath, &op.evidenceDir, &op.oldHash, &op.newHash); err != nil {
+		t.Fatal(err)
+	}
+	// The journal stores portable basenames, not paths relative to the test's
+	// working directory. Check that contract before resolving filesystem paths.
+	if op.livePath != filepath.Base(op.livePath) || op.evidenceDir != filepath.Base(op.evidenceDir) {
+		t.Fatalf("journal persisted non-basename paths: live=%q evidence=%q", op.livePath, op.evidenceDir)
+	}
+	var err error
+	op.livePath, err = resolveProjectJournalPath(f.cfg.ProjectsDir, op.livePath, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	op.evidenceDir, err = resolveProjectJournalPath(f.cfg.ProjectsDir, op.evidenceDir, true)
+	if err != nil {
 		t.Fatal(err)
 	}
 	return op
@@ -247,7 +261,7 @@ func TestProjectFileJournalActualLifecycleProcessInterruptions(t *testing.T) {
 				root := t.TempDir()
 				f, p, backupID := prepareJournalLifecycle(t, root, method)
 				crashJournalLifecycle(t, root, method, stage, p.ID, backupID)
-				op := journalOperationRow(t, f.global)
+				op := journalOperationRow(t, f)
 				committed := stage == "committed"
 				wantState := "prepared"
 				if committed {
@@ -269,7 +283,7 @@ func TestProjectFileJournalActualLifecycleProcessInterruptions(t *testing.T) {
 				if method == "restore" && name != map[bool]string{false: "live", true: "old"}[committed] {
 					t.Fatalf("registry did not share decision: %q", name)
 				}
-				if _, err := f.manager.GetProjectDB(op.projectID); err == nil || !strings.Contains(err.Error(), op.evidenceDir) {
+				if _, err := f.manager.GetProjectDB(op.projectID); err == nil || !strings.Contains(err.Error(), filepath.Base(op.evidenceDir)) {
 					t.Fatalf("pending operation was accessible or lost path: %v", err)
 				}
 				if err := f.projects.RecoverPendingProjectFileOperations(); err != nil {
@@ -294,7 +308,7 @@ func TestProjectFileJournalInjectedFailuresChooseDurableDecision(t *testing.T) {
 				var captured projectFileOperation
 				hook := func(at string) error {
 					if at == "prepared" {
-						captured = journalOperationRow(t, f.global)
+						captured = journalOperationRow(t, f)
 					}
 					if at == stage {
 						return injected
@@ -321,7 +335,7 @@ func TestProjectFileJournalMissingEvidenceIsRetainedAndRetryable(t *testing.T) {
 			root := t.TempDir()
 			f, p, backupID := prepareJournalLifecycle(t, root, "restore")
 			crashJournalLifecycle(t, root, "restore", stage, p.ID, backupID)
-			op := journalOperationRow(t, f.global)
+			op := journalOperationRow(t, f)
 			wanted := filepath.Join(op.evidenceDir, "old.ltopo")
 			if stage == "committed" {
 				wanted = filepath.Join(op.evidenceDir, "new.ltopo")
@@ -354,5 +368,54 @@ func TestProjectFileJournalMissingEvidenceIsRetainedAndRetryable(t *testing.T) {
 			}
 			assertRecoveredLifecycle(t, f, op, "restore", stage == "committed")
 		})
+	}
+}
+
+func TestProjectFileJournalRecoveryAfterDirectoryMove(t *testing.T) {
+	for _, paths := range []string{"basenames", "legacy_absolute", "windows_upper_drive", "windows_lower_drive"} {
+		for _, stage := range []string{"live_removed", "committed"} {
+			t.Run(paths+"/"+stage, func(t *testing.T) {
+				root := t.TempDir()
+				f, p, backupID := prepareJournalLifecycle(t, root, "restore")
+				crashJournalLifecycle(t, root, "restore", stage, p.ID, backupID)
+				op := journalOperationRow(t, f)
+				live, evidence := filepath.Base(op.livePath), filepath.Base(op.evidenceDir)
+				switch paths {
+				case "legacy_absolute":
+					live, evidence = op.livePath, op.evidenceDir
+				case "windows_upper_drive":
+					live, evidence = `C:\old\projects\`+live, `C:\old\projects\`+evidence
+				case "windows_lower_drive":
+					live, evidence = `c:\old\projects\`+live, `c:\old\projects\`+evidence
+				}
+				mustSafetyExec(t, f.global, "UPDATE project_file_operations SET live_path=?,evidence_dir=? WHERE id=?", live, evidence, op.id)
+				if err := f.manager.CloseAll(); err != nil {
+					t.Fatal(err)
+				}
+				moved := filepath.Join(root, "moved-projects")
+				if err := os.Rename(f.cfg.ProjectsDir, moved); err != nil {
+					t.Fatal(err)
+				}
+				mgr := database.NewProjectDBManager(f.global, moved)
+				t.Cleanup(func() { _ = mgr.CloseAll() })
+				projects := NewProjectService(f.global, mgr, nil, moved)
+				op.livePath = filepath.Join(moved, filepath.Base(op.livePath))
+				op.evidenceDir = filepath.Join(moved, filepath.Base(op.evidenceDir))
+				// Force committed recovery to use new.ltopo rather than accepting
+				// the already-installed live file in its relocated directory.
+				if stage == "committed" {
+					if err := os.Remove(op.livePath); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if err := projects.RecoverPendingProjectFileOperations(); err != nil {
+					t.Fatal(err)
+				}
+				assertRecoveredLifecycle(t, f, op, "restore", stage == "committed")
+				if err := projects.RecoverPendingProjectFileOperations(); err != nil {
+					t.Fatalf("relocated recovery not idempotent: %v", err)
+				}
+			})
+		}
 	}
 }

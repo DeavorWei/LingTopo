@@ -32,6 +32,7 @@ func (s *LLDExportService) buildSheet11VRFAndVLAN(f *excelize.File, sheet string
 		}
 		vals := []any{v.Name, v.DisplayName, v.RD, v.RTImport, v.RTExport, v.Color, defText, v.DeviceCount, v.VLANCount, v.PrefixCount, v.Remark}
 		for c, val := range vals {
+			val = neutralizeExcelValue(val)
 			cell, _ := excelize.CoordinatesToCellName(c+1, r)
 			_ = f.SetCellValue(sheet, cell, val)
 			_ = f.SetCellStyle(sheet, cell, cell, st.tdNormal)
@@ -59,6 +60,7 @@ func (s *LLDExportService) buildSheet11VRFAndVLAN(f *excelize.File, sheet string
 		}
 		vals := []any{v.VLANDomain, v.VLANID, v.Name, v.DisplayName, v.Purpose, v.VRFName, l2Text, v.PrimaryCIDR, v.GatewayIP, v.DeviceCount, v.Remark}
 		for c, val := range vals {
+			val = neutralizeExcelValue(val)
 			cell, _ := excelize.CoordinatesToCellName(c+1, r)
 			_ = f.SetCellValue(sheet, cell, val)
 			_ = f.SetCellStyle(sheet, cell, cell, st.tdNormal)
@@ -95,6 +97,7 @@ func (s *LLDExportService) buildSheet12IPAM(f *excelize.File, sheet string, st l
 		}
 		vals := []any{p.VRFName, p.CIDR, p.NodeType, p.Name, vlanText, p.UsableHosts, p.AllocatedCount, p.Utilization, p.GatewayIP, p.GatewayMode, dhcp, p.Remark}
 		for c, val := range vals {
+			val = neutralizeExcelValue(val)
 			cell, _ := excelize.CoordinatesToCellName(c+1, r)
 			_ = f.SetCellValue(sheet, cell, val)
 			_ = f.SetCellStyle(sheet, cell, cell, st.tdNormal)
@@ -122,6 +125,7 @@ func (s *LLDExportService) buildSheet12IPAM(f *excelize.File, sheet string, st l
 		}
 		vals := []any{ip.VRFName, ip.PrefixCIDR, ip.IPAddr, fmt.Sprintf("/%d", ip.PrefixLen), ip.Role, ip.Status, ip.Hostname, ip.L3IfName, ip.OwnerLabel, sec, ip.Remark}
 		for c, val := range vals {
+			val = neutralizeExcelValue(val)
 			cell, _ := excelize.CoordinatesToCellName(c+1, r)
 			_ = f.SetCellValue(sheet, cell, val)
 			_ = f.SetCellStyle(sheet, cell, cell, st.tdNormal)
@@ -164,6 +168,7 @@ func (s *LLDExportService) buildSheet13LogicalInterfaces(f *excelize.File, sheet
 		}
 		vals := []any{l3.Hostname, l3.IfName, l3.IfType, l3.VRFName, vlanStr, strings.Join(ipStrs, ", "), l3.Purpose, mtuStr, l3.Description}
 		for c, val := range vals {
+			val = neutralizeExcelValue(val)
 			cell, _ := excelize.CoordinatesToCellName(c+1, r)
 			_ = f.SetCellValue(sheet, cell, val)
 			_ = f.SetCellStyle(sheet, cell, cell, st.tdNormal)
@@ -199,6 +204,7 @@ func (s *LLDExportService) buildSheet13LogicalInterfaces(f *excelize.File, sheet
 		}
 		vals := []any{c.Hostname, c.TargetType, c.TargetName, c.PortMode, c.VLANDomain, pvid, c.AllowedVLANsExpr, edge, mtu, c.Description}
 		for ci, val := range vals {
+			val = neutralizeExcelValue(val)
 			cell, _ := excelize.CoordinatesToCellName(ci+1, r)
 			_ = f.SetCellValue(sheet, cell, val)
 			_ = f.SetCellStyle(sheet, cell, cell, st.tdNormal)

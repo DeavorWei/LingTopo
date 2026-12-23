@@ -122,6 +122,7 @@ func NormalizePortGroupSpec(g *PortGroupDef, specs map[string]InterfaceTypeDict)
 		return fmt.Errorf("接口组 [%s] 缺省速率 %q 不在支持速率中", g.GroupName, g.DefaultRate)
 	}
 	g.DefaultRate = canonical
+	g.PortRole = strings.TrimSpace(g.PortRole)
 	if g.PortRole == "" {
 		g.PortRole = sp.PortRole
 	}

@@ -64,6 +64,12 @@ const demands = ref<PrefixSplitDemandItem[]>([
 const preview = ref<PrefixSplitPreview | null>(null)
 const previewing = ref(false)
 const committing = ref(false)
+let requestSeq = 0
+
+watch([mode, targetLen, namePrefix, demands, () => props.show, () => props.projectId, () => props.prefix], () => {
+  preview.value = null
+  requestSeq++
+}, { deep: true, flush: 'sync' })
 
 const typeOpts = [
   { label: '业务子网', value: 'subnet' },
@@ -86,31 +92,43 @@ watch(() => props.prefix, (p) => {
 function buildReq() {
   return mode.value === 'equal'
     ? { mode: 'equal' as const, target_prefix_len: targetLen.value, name_prefix: namePrefix.value }
-    : { mode: 'vlsm' as const, demands: demands.value }
+    : { mode: 'vlsm' as const, demands: demands.value.map((d) => ({ ...d })) }
 }
 
 async function doPreview() {
-  if (!props.prefix) return
+  if (!props.show || !props.projectId || !props.prefix || previewing.value || committing.value) return
+  const seq = ++requestSeq
+  const pid = props.projectId
+  const prefixId = props.prefix.id
+  const isCurrent = () => seq === requestSeq && props.show && props.projectId === pid && props.prefix?.id === prefixId
+  preview.value = null
   previewing.value = true
   try {
-    preview.value = await networkApi.previewSplitPrefix(props.projectId, props.prefix.id, buildReq())
+    const result = await networkApi.previewSplitPrefix(pid, prefixId, buildReq())
+    if (isCurrent()) preview.value = result
   } catch (e: any) {
-    message.error(e?.message || '预览失败')
+    if (isCurrent()) message.error(e?.message || '预览失败')
   } finally {
     previewing.value = false
   }
 }
 
 async function doCommit() {
-  if (!props.prefix) return
+  if (!props.show || !props.projectId || !props.prefix || !preview.value?.items.length || committing.value || previewing.value) return
+  const seq = ++requestSeq
+  const pid = props.projectId
+  const prefixId = props.prefix.id
+  const isCurrent = () => seq === requestSeq && props.show && props.projectId === pid && props.prefix?.id === prefixId
   committing.value = true
   try {
-    await networkApi.commitSplitPrefix(props.projectId, props.prefix.id, buildReq())
+    await networkApi.commitSplitPrefix(pid, prefixId, buildReq())
+    if (!isCurrent()) return
+    preview.value = null
     message.success('网段拆分完成')
     emit('done')
     emit('update:show', false)
   } catch (e: any) {
-    message.error(e?.message || '拆分失败')
+    if (isCurrent()) message.error(e?.message || '拆分失败')
   } finally {
     committing.value = false
   }

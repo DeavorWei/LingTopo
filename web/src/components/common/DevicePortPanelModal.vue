@@ -313,7 +313,7 @@ watch(
 )
 
 watch(
-  () => store.links.length,
+  () => store.links,
   () => {
     if (store.portPanelVisible && store.portPanelDevice && !store.loadingProject) {
       void loadPorts()

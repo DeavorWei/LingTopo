@@ -303,7 +303,12 @@ func (s *NetworkService) CreateVRF(projectID string, req model.ProjectVRF) (*mod
 	id := "vrf_" + uuid.NewString()[:12]
 	now := nowTimestamp()
 	color := validateHexColorOrDefault(req.Color, defaultVRFPalette[int(time.Now().UnixNano()%int64(len(defaultVRFPalette)))])
-	_, err = pdb.Exec(`
+	tx, err := pdb.Begin()
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = tx.Rollback() }()
+	_, err = tx.Exec(`
 		INSERT INTO project_vrfs (id, name, display_name, rd, rt_import, rt_export, color, is_default, remark, created_at, updated_at)
 		VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?)
 	`, id, name, strings.TrimSpace(req.DisplayName), strings.TrimSpace(req.RD), strings.TrimSpace(req.RTImport), strings.TrimSpace(req.RTExport), color, strings.TrimSpace(req.Remark), now, now)
@@ -313,10 +318,15 @@ func (s *NetworkService) CreateVRF(projectID string, req model.ProjectVRF) (*mod
 		}
 		return nil, err
 	}
-	if len(req.DeviceIDs) > 0 {
-		if err := s.SetVRFDevices(projectID, id, req.DeviceIDs); err != nil {
-			return nil, fmt.Errorf("VRF 已创建，但绑定设备失败: %w", err)
+	for _, raw := range req.DeviceIDs {
+		if did := strings.TrimSpace(raw); did != "" {
+			if _, err := tx.Exec(`INSERT OR IGNORE INTO device_vrfs (device_id, vrf_id) VALUES (?, ?)`, did, id); err != nil {
+				return nil, err
+			}
 		}
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, err
 	}
 	return s.getVRFByID(pdb, id)
 }
@@ -769,7 +779,10 @@ func (s *NetworkService) BatchCreateVLANs(projectID string, req model.BatchCreat
 		if p, perr := netip.ParsePrefix(cidrStr); perr == nil && p.Addr().Is4() && subLen > p.Bits() && subLen <= 31 {
 			parentPfx = p.Masked()
 			canAutoSub = true
-			pRows, err := tx.Query(`SELECT cidr FROM project_ip_prefixes WHERE vrf_id = ? AND ip_version = 4 AND node_type != 'container'`, vrfID)
+			pRows, err := tx.Query(`SELECT cidr FROM project_ip_prefixes WHERE vrf_id = ? AND ip_version = 4 AND node_type NOT IN ('container', 'p2p_pool') AND id != ?`, vrfID, req.ParentPrefixID)
+			if err != nil {
+				return nil, err
+			}
 			if err == nil {
 				for pRows.Next() {
 					var c string

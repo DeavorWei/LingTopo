@@ -94,10 +94,11 @@ const viewShortcuts: { view: WorkspaceViewKey; title: string; subtitle: string }
   { view: 'topology', title: '切换视图：1. 拓扑画布', subtitle: 'Alt+1 · 物理拓扑编排与预览' },
   { view: 'devices', title: '切换视图：2. 设备管理台账', subtitle: 'Alt+2 · 全视口设备清单、筛选与六大批量操作' },
   { view: 'links', title: '切换视图：3. 连线与端口', subtitle: 'Alt+3 · 物理端口连线矩阵与带外覆盖' },
-  { view: 'racks', title: '打开视图：4. 机柜排布', subtitle: 'Alt+4 · 机柜 U 位立面布置' },
-  { view: 'bom', title: '打开视图：5. 物料 BOM', subtitle: 'Alt+5 · 光模块、线缆与采购统计' },
-  { view: 'export', title: '打开视图：6. 交付与出图中心', subtitle: 'Alt+6 · 一键交付包、LLD 台账、拓扑/机柜出图与历史归档' },
-  { view: 'settings', title: '打开视图：7. 项目设置', subtitle: 'Alt+7 · 区域机房、默认机柜与自检规则' }
+  { view: 'network', title: '打开视图：4. 网络规划', subtitle: 'Alt+4 · VLAN、IPAM 与二三层网络规划' },
+  { view: 'racks', title: '打开视图：5. 机柜排布', subtitle: 'Alt+5 · 机柜 U 位立面布置' },
+  { view: 'bom', title: '打开视图：6. 物料 BOM', subtitle: 'Alt+6 · 光模块、线缆与采购统计' },
+  { view: 'export', title: '打开视图：7. 交付与出图中心', subtitle: 'Alt+7 · 一键交付包、LLD 台账、拓扑/机柜出图与历史归档' },
+  { view: 'settings', title: '打开视图：8. 项目设置', subtitle: 'Alt+8 · 区域机房、默认机柜与自检规则' }
 ]
 
 const results = computed<PaletteItem[]>(() => {
@@ -227,7 +228,6 @@ async function executeItem(item: PaletteItem) {
         inspectorTab: 'info',
         focusDeviceId: item.device.id
       })
-      emit('navigate', targetView, { focusDeviceId: item.device.id })
     } else {
       await store.openInspector(item.device.id, 'info')
       if (targetView === 'topology') emit('navigate', 'topology', { focusDeviceId: item.device.id })

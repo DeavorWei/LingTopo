@@ -6,6 +6,8 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"image"
+	"image/png"
 	"io"
 	"mime/multipart"
 	"net/http"
@@ -25,7 +27,11 @@ func TestPortPanelZipExportMultipartAndJSONCompatibility(t *testing.T) {
 		t.Fatalf("create project: %d", status)
 	}
 
-	pngBytes := []byte("\x89PNG\r\n\x1a\nport-panel-binary-payload")
+	var pngBuffer bytes.Buffer
+	if err := png.Encode(&pngBuffer, image.NewRGBA(image.Rect(0, 0, 1, 1))); err != nil {
+		t.Fatal(err)
+	}
+	pngBytes := pngBuffer.Bytes()
 	svgBytes := []byte(`<svg xmlns="http://www.w3.org/2000/svg" width="640" height="200"></svg>`)
 
 	t.Run("multipart binary upload preserves order, deduplicates names, sanitizes traversal, and records history", func(t *testing.T) {
@@ -127,6 +133,7 @@ func TestPortPanelZipExportMultipartAndJSONCompatibility(t *testing.T) {
 			data     []byte
 		}{
 			{name: "spoofed png", filename: "fake.png", data: []byte("plain text not png")},
+			{name: "truncated png", filename: "truncated.png", data: []byte("\x89PNG\r\n\x1a\n")},
 			{name: "unsupported ext", filename: "bad.exe", data: pngBytes},
 		}
 		for _, tc := range cases {

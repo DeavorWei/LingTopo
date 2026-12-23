@@ -861,15 +861,20 @@ onMounted(() => {
 })
 
 watch(
-  () => store.currentProject?.id,
-  (pid) => {
+  [() => store.currentProject?.id, () => store.projectEpoch],
+  () => {
+    ++historyRequest
     historyLoadedOnce.value = false
-    if (pid) {
+    rackRoom.value = ''
+    historyList.value = []
+    loadingHistory.value = false
+    if (store.currentProject) {
       void loadHistory()
     } else {
       historyList.value = []
     }
-  }
+  },
+  { flush: 'sync' }
 )
 
 watch(activeTab, (tab) => {
@@ -878,29 +883,41 @@ watch(activeTab, (tab) => {
   }
 })
 
+let historyRequest = 0
 async function loadHistory() {
-  if (!store.currentProject) {
+  const request = ++historyRequest
+  const context = store.captureProjectContext()
+  if (!context) {
     historyList.value = []
+    loadingHistory.value = false
     return
   }
+  const isCurrent = () => request === historyRequest && store.isProjectContextCurrent(context)
   loadingHistory.value = true
   try {
-    historyList.value = (await api.listExportHistory(store.currentProject.id)) || []
+    const history = await api.listExportHistory(context.projectId)
+    if (!isCurrent()) return
+    historyList.value = history || []
     historyLoadedOnce.value = true
-  } catch {
+  } catch (e: any) {
+    if (!isCurrent()) return
     historyList.value = []
+    message.error(e?.message || '加载导出历史失败')
   } finally {
-    loadingHistory.value = false
+    if (isCurrent()) loadingHistory.value = false
   }
 }
 
 async function handleDeliveryZip() {
-  if (!store.currentProject) return
+  const context = store.captureProjectContext()
+  if (!context) return
   busy.value = 'zip'
   try {
     const png = await props.capturePNG(2)
+    if (!store.isProjectContextCurrent(context)) return
     const svg = await props.captureSVG()
-    await api.exportDeliveryPackage(store.currentProject.id, {
+    if (!store.isProjectContextCurrent(context)) return
+    await api.exportDeliveryPackage(context.projectId, {
       topology_png_data_url: png,
       topology_svg_markup: svg,
       paper_size: paperSize.value,
@@ -912,21 +929,24 @@ async function handleDeliveryZip() {
       optic_spare_ratio: (lldForm.opticSparePct || 0) / 100,
       cable_spare_ratio: (lldForm.cableSparePct || 0) / 100
     })
+    if (!store.isProjectContextCurrent(context)) return
     message.success('完整交付压缩包 (.zip) 已生成并开始下载')
     await loadHistory()
   } catch (e: any) {
-    message.error(e?.message || '打包交付包失败')
+    if (store.isProjectContextCurrent(context)) message.error(e?.message || '打包交付包失败')
   } finally {
     busy.value = ''
   }
 }
 
 async function handleExportLLD() {
-  if (!store.currentProject) return
+  const context = store.captureProjectContext()
+  if (!context) return
   busy.value = 'lld'
   try {
     const png = await props.capturePNG(2)
-    await api.exportLLDWorkbook(store.currentProject.id, {
+    if (!store.isProjectContextCurrent(context)) return
+    await api.exportLLDWorkbook(context.projectId, {
       topology_png_data_url: png,
       include_health_sheet: lldForm.includeHealthSheet,
       include_port_alloc_sheet: lldForm.includePortAllocSheet,
@@ -935,10 +955,11 @@ async function handleExportLLD() {
       optic_spare_ratio: (lldForm.opticSparePct || 0) / 100,
       cable_spare_ratio: (lldForm.cableSparePct || 0) / 100
     })
+    if (!store.isProjectContextCurrent(context)) return
     message.success('LLD Excel 台账导出成功')
     await loadHistory()
   } catch (e: any) {
-    message.error(e?.message || '导出 LLD 台账失败')
+    if (store.isProjectContextCurrent(context)) message.error(e?.message || '导出 LLD 台账失败')
   } finally {
     busy.value = ''
   }
@@ -986,63 +1007,73 @@ async function handleExportLtopo() {
 }
 
 async function handleTopoPDF() {
-  if (!store.currentProject) return
+  const context = store.captureProjectContext()
+  if (!context) return
   busy.value = 'topo_pdf'
   try {
     const svg = await props.captureSVG()
+    if (!store.isProjectContextCurrent(context)) return
     const png = await props.capturePNG(2)
+    if (!store.isProjectContextCurrent(context)) return
     if (!svg && !png) {
       message.warning('当前拓扑画布为空')
       return
     }
-    await api.exportTopologyPDF(store.currentProject.id, {
+    await api.exportTopologyPDF(context.projectId, {
       svg_markup: svg,
       image_data_url: png,
       paper_size: paperSize.value
     })
+    if (!store.isProjectContextCurrent(context)) return
     message.success(`${paperSize.value} 工程图框拓扑 PDF 已导出`)
     await loadHistory()
   } catch (e: any) {
-    message.error(e?.message || '导出拓扑 PDF 失败')
+    if (store.isProjectContextCurrent(context)) message.error(e?.message || '导出拓扑 PDF 失败')
   } finally {
     busy.value = ''
   }
 }
 
 async function handleTopoSVG() {
-  if (!store.currentProject) return
+  const context = store.captureProjectContext()
+  if (!context) return
+  const projectName = store.currentProject?.name || ''
   busy.value = 'topo_svg'
   try {
     const svg = await props.captureSVG()
+    if (!store.isProjectContextCurrent(context)) return
     if (!svg) {
       message.warning('当前拓扑画布为空')
       return
     }
     const blob = new Blob([svg], { type: 'image/svg+xml;charset=utf-8' })
     const url = URL.createObjectURL(blob)
-    triggerUri(url, `${store.currentProject.name}_物理拓扑矢量图.svg`)
+    triggerUri(url, `${projectName}_物理拓扑矢量图.svg`)
     setTimeout(() => URL.revokeObjectURL(url), 2000)
     message.success('矢量 SVG 拓扑图已开始下载')
   } catch (e: any) {
-    message.error(e?.message || '导出矢量 SVG 失败')
+    if (store.isProjectContextCurrent(context)) message.error(e?.message || '导出矢量 SVG 失败')
   } finally {
     busy.value = ''
   }
 }
 
 async function handleTopoPNG(scale: number) {
-  if (!store.currentProject) return
+  const context = store.captureProjectContext()
+  if (!context) return
+  const projectName = store.currentProject?.name || ''
   busy.value = `topo_png_${scale}`
   try {
     const uri = await props.capturePNG(scale)
+    if (!store.isProjectContextCurrent(context)) return
     if (!uri) {
       message.warning('当前拓扑画布为空')
       return
     }
-    triggerUri(uri, `${store.currentProject.name}_物理拓扑图_${scale}x.png`)
+    triggerUri(uri, `${projectName}_物理拓扑图_${scale}x.png`)
     message.success(`${scale}x PNG 拓扑图已开始下载`)
   } catch (e: any) {
-    message.error(e?.message || `导出 ${scale}x PNG 失败`)
+    if (store.isProjectContextCurrent(context)) message.error(e?.message || `导出 ${scale}x PNG 失败`)
   } finally {
     busy.value = ''
   }
@@ -1132,7 +1163,15 @@ const historyColumns: DataTableColumns<ExportHistoryItem> = [
             text: true,
             size: 'small',
             type: 'primary',
-            onClick: () => store.currentProject && api.downloadExportHistory(store.currentProject.id, r.id, r.filename)
+            onClick: async () => {
+              const context = store.captureProjectContext()
+              if (!context) return
+              try {
+                await api.downloadExportHistory(context.projectId, r.id, r.filename)
+              } catch (e: any) {
+                if (store.isProjectContextCurrent(context)) message.error(e?.message || '下载历史导出文件失败')
+              }
+            }
           },
           { icon: () => h(Download, { size: 13 }), default: () => '下载' }
         ),

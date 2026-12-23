@@ -98,7 +98,7 @@ func InitDataDirs(dataRoot string, host string, port int, noBrowser bool, logMax
 	}
 
 	for _, dir := range []string{cfg.DataRoot, cfg.LogsDir, cfg.DBDir, cfg.ProjectsDir, cfg.ExportsDir, cfg.BackupsDir} {
-		if err := os.MkdirAll(dir, 0755); err != nil {
+		if err := os.MkdirAll(dir, 0700); err != nil {
 			return nil, fmt.Errorf("create runtime directory %s: %w", dir, err)
 		}
 	}

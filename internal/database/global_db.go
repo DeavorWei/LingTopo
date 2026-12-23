@@ -8,11 +8,6 @@ import (
 )
 
 const globalSchemaDDL = `
-PRAGMA journal_mode = WAL;
-PRAGMA synchronous = NORMAL;
-PRAGMA foreign_keys = ON;
-PRAGMA busy_timeout = 5000;
-
 CREATE TABLE IF NOT EXISTS projects_registry (
     id              TEXT PRIMARY KEY,
     name            TEXT NOT NULL,
@@ -25,6 +20,14 @@ CREATE TABLE IF NOT EXISTS projects_registry (
     last_opened_at  TEXT NOT NULL DEFAULT '',
     created_at      TEXT NOT NULL DEFAULT '',
     updated_at      TEXT NOT NULL DEFAULT ''
+);
+
+CREATE TABLE IF NOT EXISTS project_file_operations (
+    id TEXT PRIMARY KEY, project_id TEXT NOT NULL UNIQUE,
+    kind TEXT NOT NULL CHECK(kind IN ('register','replace','delete')),
+    state TEXT NOT NULL CHECK(state IN ('prepared','committed')),
+    live_path TEXT NOT NULL, evidence_dir TEXT NOT NULL,
+    old_sha256 TEXT NOT NULL, new_sha256 TEXT NOT NULL
 );
 
 CREATE TABLE IF NOT EXISTS interface_type_dict (
@@ -112,7 +115,11 @@ CREATE TABLE IF NOT EXISTS global_meta (
 
 // OpenGlobalDB opens and migrates ./lingTopoData/db/global.db, seeding standard builtin data.
 func OpenGlobalDB(dbPath string) (*sql.DB, error) {
-	db, err := sql.Open("sqlite", dbPath)
+	dsn, err := sqliteDSN(dbPath, "")
+	if err != nil {
+		return nil, err
+	}
+	db, err := sql.Open("sqlite", dsn)
 	if err != nil {
 		return nil, fmt.Errorf("open global.db: %w", err)
 	}

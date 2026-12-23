@@ -76,7 +76,7 @@
 </template>
 
 <script setup lang="ts">
-import { ref, reactive, computed } from 'vue'
+import { ref, reactive, computed, watch } from 'vue'
 import { NModal, NTabs, NTabPane, NForm, NGrid, NFormItemGi, NInput, NInputNumber, NSelect, NCheckbox, NButton, useMessage } from 'naive-ui'
 import { useWorkspaceStore } from '@/stores/workspace'
 import { networkApi } from '@/api/network'
@@ -103,6 +103,17 @@ const form = reactive({
   dst_ip: '',
   subif_side: 'dst' as 'src' | 'dst'
 })
+let contextSeq = 0
+watch([() => props.link, () => props.show, () => store.currentProject?.id], () => {
+  contextSeq++
+  template.value = 'l2_trunk'
+  Object.assign(form, {
+    allowed_vlans_expr: 'all', pvid_vlan_id: 1, access_vlan_id: 100,
+    access_side: 'src', stp_edge: true, vrf_id: 'vrf_default',
+    p2p_pool_id: null, p2p_cidr: '', p2p_mask_len: 30,
+    src_ip: '', dst_ip: '', subif_side: 'dst'
+  })
+}, { flush: 'sync' })
 
 const vrfOptions = computed(() => store.vrfs.map((v) => ({ label: v.name, value: v.id })))
 const p2pPoolOptions = computed(() =>
@@ -111,7 +122,10 @@ const p2pPoolOptions = computed(() =>
 
 async function apply() {
   const pid = store.currentProject?.id
-  if (!pid || !props.link) return
+  if (!pid || !props.link || !props.show || saving.value) return
+  const seq = contextSeq
+  const linkId = props.link.id
+  const isCurrent = () => seq === contextSeq && props.show && store.currentProject?.id === pid && props.link?.id === linkId
   saving.value = true
   try {
     const res = await networkApi.quickConfigLink(pid, props.link.id, {
@@ -129,12 +143,14 @@ async function apply() {
       dst_ip: form.dst_ip || undefined,
       subif_side: form.subif_side
     })
+    if (!isCurrent()) return
     await store.refreshNetworkData(pid)
+    if (!isCurrent()) return
     message.success(res.summary_message)
     emit('done')
     emit('update:show', false)
   } catch (e: any) {
-    message.error(e?.message || '配置失败')
+    if (isCurrent()) message.error(e?.message || '配置失败')
   } finally {
     saving.value = false
   }

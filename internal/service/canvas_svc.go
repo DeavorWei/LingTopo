@@ -388,6 +388,8 @@ var canvasViewScopedPrefKeys = map[string]bool{
 	"filter":             true,
 	"frameGroupMode":     true,
 	"collapsedFrameKeys": true,
+	"viewMode":           true,
+	"l3IpLabelMode":      true,
 }
 
 // stripGlobalCanvasPrefs drops global canvas style/display preferences so saved
@@ -436,7 +438,7 @@ func mergeAppliedLayoutPrefs(currentMeta, layoutPrefs json.RawMessage) (json.Raw
 	_, layoutHasFrameGroup := layoutFields["frameGroupMode"]
 	result := make(map[string]json.RawMessage, len(currentFields)+len(canvasViewScopedPrefKeys))
 	for key, val := range currentFields {
-		if key == "filter" || key == "collapsedFrameKeys" {
+		if canvasViewScopedPrefKeys[key] && key != "frameGroupMode" {
 			continue
 		}
 		if key == "frameGroupMode" && layoutHasFrameGroup {
@@ -594,7 +596,7 @@ func (s *CanvasService) SaveCanvasLayout(projectID string, req *model.SaveCanvas
 			}
 			existing.Name = newName
 		}
-		if desc := strings.TrimSpace(req.Description); desc != "" || newName != "" {
+		if desc := strings.TrimSpace(req.Description); desc != "" {
 			existing.Description = desc
 		}
 
@@ -700,7 +702,7 @@ func (s *CanvasService) UpdateCanvasLayout(projectID, layoutID string, req *mode
 		FROM canvas_layouts WHERE id = ?
 	`, layoutID).Scan(&cur.ID, &cur.Name, &cur.Description, &cur.DeviceCount, &payloadJSON, &cur.CreatedAt, &cur.UpdatedAt, &cur.SortOrder)
 	if err == sql.ErrNoRows {
-		return nil, fmt.Errorf("拓扑视图不存在")
+		return nil, ErrCanvasLayoutNotFound
 	}
 	if err != nil {
 		return nil, err
@@ -944,7 +946,7 @@ func (s *CanvasService) ApplyCanvasLayout(projectID, layoutID string) (*model.Ap
 		FROM canvas_layouts WHERE id = ?
 	`, layoutID).Scan(&summary.ID, &summary.Name, &summary.Description, &summary.DeviceCount, &payloadJSON, &summary.CreatedAt, &summary.UpdatedAt, &summary.SortOrder)
 	if err == sql.ErrNoRows {
-		return nil, fmt.Errorf("拓扑视图不存在")
+		return nil, ErrCanvasLayoutNotFound
 	}
 	if err != nil {
 		return nil, err
@@ -1098,7 +1100,7 @@ func (s *CanvasService) DeleteCanvasLayout(projectID, layoutID string) error {
 		return err
 	}
 	if rows == 0 {
-		return fmt.Errorf("拓扑视图不存在")
+		return ErrCanvasLayoutNotFound
 	}
 	if _, err := tx.Exec(`DELETE FROM project_meta WHERE key = 'active_canvas_layout_id' AND value = ?`, layoutID); err != nil {
 		return err

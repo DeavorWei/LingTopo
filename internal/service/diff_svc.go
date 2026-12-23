@@ -33,22 +33,23 @@ func NewDesignDiffService(projMgr *database.ProjectDBManager, projSvc *ProjectSe
 }
 
 type diffDeviceSnap struct {
-	Hostname string
-	Model    string
-	Role     string
-	Tier     string
-	Status   string
-	Region   string
-	Room     string
-	Cabinet  string
-	URange   string
-	MgmtIP   string
-	SerialNo string
-	PowerW   string
-	WeightKg string
-	Remark   string
-	Tags     string
-	TagsJSON string
+	Hostname     string
+	Model        string
+	Role         string
+	Tier         string
+	Status       string
+	Region       string
+	Room         string
+	Cabinet      string
+	URange       string
+	MgmtIP       string
+	SerialNo     string
+	PowerW       string
+	WeightKg     string
+	Remark       string
+	Tags         string
+	TagsJSON     string
+	CardsSummary string
 }
 
 type diffLinkSnap struct {
@@ -211,7 +212,10 @@ func loadSnapshotState(dbPath string) (map[string]diffDeviceSnap, map[string]dif
 			uPtr = &v
 		}
 		d.URange = model.FormatURangeWithSlot(uPtr, uH, rackSlot)
-		d.PowerW = fmt.Sprintf("%.0fW", pw)
+		if uPtr == nil {
+			d.URange = fmt.Sprintf("%dU", uH)
+		}
+		d.PowerW = fmt.Sprintf("%gW", pw)
 		d.WeightKg = fmt.Sprintf("%.1fkg", wk)
 		devs[d.Hostname] = d
 	}
@@ -220,6 +224,61 @@ func loadSnapshotState(dbPath string) (map[string]diffDeviceSnap, map[string]dif
 		return nil, nil, err
 	}
 	dRows.Close()
+
+	// Old snapshots may predate chassis cards. Compare stable configuration,
+	// not generated row IDs, and canonicalize JSON to ignore formatting changes.
+	var hasCards bool
+	if err := tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'device_chassis_cards')`).Scan(&hasCards); err != nil {
+		return nil, nil, err
+	}
+	if hasCards {
+		cardRows, err := tx.Query(`SELECT d.hostname, c.slot_no, c.card_template_id, c.card_model, c.port_groups_json
+			FROM device_chassis_cards c JOIN project_devices d ON d.id = c.device_id
+			ORDER BY d.hostname, CAST(c.slot_no AS INTEGER), c.slot_no`)
+		if err != nil {
+			return nil, nil, fmt.Errorf("读取快照板卡表失败: %w", err)
+		}
+		type cardSummary struct {
+			Slot     string          `json:"slot"`
+			Template string          `json:"template"`
+			Model    string          `json:"model"`
+			Ports    json.RawMessage `json:"ports"`
+		}
+		cards := make(map[string][]cardSummary)
+		for cardRows.Next() {
+			var host, ports string
+			var card cardSummary
+			if err := cardRows.Scan(&host, &card.Slot, &card.Template, &card.Model, &ports); err != nil {
+				cardRows.Close()
+				return nil, nil, err
+			}
+			var portGroups any
+			if err := json.Unmarshal([]byte(ports), &portGroups); err != nil {
+				cardRows.Close()
+				return nil, nil, fmt.Errorf("读取快照设备 [%s] 板卡配置失败: %w", host, err)
+			}
+			card.Ports, err = json.Marshal(portGroups)
+			if err != nil {
+				cardRows.Close()
+				return nil, nil, err
+			}
+			cards[host] = append(cards[host], card)
+		}
+		if err := cardRows.Err(); err != nil {
+			cardRows.Close()
+			return nil, nil, err
+		}
+		cardRows.Close()
+		for host, configured := range cards {
+			summary, err := json.Marshal(configured)
+			if err != nil {
+				return nil, nil, err
+			}
+			d := devs[host]
+			d.CardsSummary = string(summary)
+			devs[host] = d
+		}
+	}
 
 	linkTagsExpr := "'[]'"
 	if hasLinkTags {
@@ -274,7 +333,7 @@ func loadSnapshotState(dbPath string) (map[string]diffDeviceSnap, map[string]dif
 		}
 		links[normKey] = diffLinkSnap{
 			Key:          normKey,
-			Display:      fmt.Sprintf("%s:%s <-> %s:%s", sh, sp, dh, dp),
+			Display:      normKey,
 			PartCategory: part,
 			SrcOpticType: optA,
 			DstOpticType: optB,
@@ -378,6 +437,7 @@ func (s *DesignDiffService) CompareSnapshots(projectID, baseID, targetID string)
 			}
 		}
 		addField("model", "型号", b.Model, t.Model)
+		addField("chassis_cards", "机框板卡", b.CardsSummary, t.CardsSummary)
 		addField("role", "角色", b.Role, t.Role)
 		addField("tier", "层级", b.Tier, t.Tier)
 		addField("status", "利旧状态", b.Status, t.Status)

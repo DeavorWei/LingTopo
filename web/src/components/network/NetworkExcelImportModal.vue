@@ -24,13 +24,13 @@
 </template>
 
 <script setup lang="ts">
-import { ref } from 'vue'
+import { ref, watch } from 'vue'
 import { NModal, NButton, NTag, useMessage } from 'naive-ui'
 import { useWorkspaceStore } from '@/stores/workspace'
 import { networkApi } from '@/api/network'
 import type { NetworkExcelImportPreview } from '@/types/models'
 
-defineProps<{ show: boolean }>()
+const props = defineProps<{ show: boolean }>()
 const emit = defineEmits<{ (e: 'update:show', v: boolean): void }>()
 const store = useWorkspaceStore()
 const message = useMessage()
@@ -39,6 +39,18 @@ const fileRef = ref<HTMLInputElement | null>(null)
 const selectedFile = ref<File | null>(null)
 const preview = ref<NetworkExcelImportPreview | null>(null)
 const committing = ref(false)
+let previewRequest = 0
+let modalSession = 0
+let previewContext: ReturnType<typeof store.captureProjectContext> = null
+
+watch([() => props.show, () => store.currentProject?.id, () => store.projectEpoch], () => {
+  ++modalSession
+  ++previewRequest
+  selectedFile.value = null
+  preview.value = null
+  previewContext = null
+  if (fileRef.value) fileRef.value.value = ''
+}, { flush: 'sync' })
 
 async function downloadTpl() {
   const pid = store.currentProject?.id
@@ -47,28 +59,46 @@ async function downloadTpl() {
 }
 
 async function onFile(ev: Event) {
-  const pid = store.currentProject?.id
-  const f = (ev.target as HTMLInputElement).files?.[0]
-  if (!pid || !f) return
-  selectedFile.value = f
+  const input = ev.target as HTMLInputElement
+  const f = input.files?.[0]
+  input.value = ''
+  preview.value = null
+  selectedFile.value = null
+  previewContext = null
+  const request = ++previewRequest
+  const context = store.captureProjectContext()
+  if (!props.show || !context || !f) return
+  const isCurrent = () => request === previewRequest && props.show && store.isProjectContextCurrent(context)
   try {
-    preview.value = await networkApi.previewExcelImport(pid, f)
+    const result = await networkApi.previewExcelImport(context.projectId, f)
+    if (!isCurrent()) return
+    preview.value = result
+    selectedFile.value = f
+    previewContext = context
   } catch (e: any) {
+    if (!isCurrent()) return
+    preview.value = null
+    selectedFile.value = null
     message.error(e?.message || '预检失败')
   }
 }
 
 async function commit() {
-  const pid = store.currentProject?.id
-  if (!pid || !selectedFile.value) return
+  if (committing.value) return
+  const context = previewContext
+  if (!props.show || !context || !store.isProjectContextCurrent(context) || !selectedFile.value || !preview.value?.can_import) return
+  const session = modalSession
+  const isCurrent = () => session === modalSession && props.show && store.isProjectContextCurrent(context)
   committing.value = true
   try {
-    const res = await networkApi.commitExcelImport(pid, selectedFile.value)
-    await store.refreshNetworkData(pid)
+    const res = await networkApi.commitExcelImport(context.projectId, selectedFile.value)
+    if (!isCurrent()) return
+    await store.refreshNetworkData(context.projectId)
+    if (!isCurrent()) return
     message.success(`导入成功：新建 ${res.created_vlans} VLAN、${res.created_prefixes} 网段、${res.created_vrfs} VRF`)
     emit('update:show', false)
   } catch (e: any) {
-    message.error(e?.message || '导入失败')
+    if (isCurrent()) message.error(e?.message || '导入失败')
   } finally {
     committing.value = false
   }

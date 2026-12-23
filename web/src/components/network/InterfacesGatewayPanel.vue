@@ -8,10 +8,10 @@
         <n-tab-pane name="gateways" tab="网关高可用 (VRRP)" />
       </n-tabs>
       <div class="bar-right">
-        <n-button v-if="subTab === 'lags'" size="small" secondary @click="syncLags">从链路同步聚合口</n-button>
-        <n-button v-if="subTab === 'l3if'" size="small" secondary @click="lbModalVisible = true">批量生成 LoopBack0</n-button>
-        <n-button v-if="subTab === 'l3if'" size="small" type="primary" @click="l3ModalVisible = true">+ 新增三层接口</n-button>
-        <n-button v-if="subTab === 'gateways'" size="small" type="primary" @click="gwModalVisible = true">+ 新增网关冗余组</n-button>
+        <n-button v-if="subTab === 'lags'" size="small" secondary :loading="syncingLags" @click="syncLags">从链路同步聚合口</n-button>
+        <n-button v-if="subTab === 'l3if'" size="small" secondary @click="openLoopback">批量生成 LoopBack0</n-button>
+        <n-button v-if="subTab === 'l3if'" size="small" type="primary" @click="openL3If">+ 新增三层接口</n-button>
+        <n-button v-if="subTab === 'gateways'" size="small" type="primary" @click="openGw">+ 新增网关冗余组</n-button>
       </div>
     </div>
 
@@ -31,7 +31,7 @@
       <template #footer>
         <div class="modal-end">
           <n-button @click="lbModalVisible = false">取消</n-button>
-          <n-button type="primary" @click="doBatchLoopback">生成</n-button>
+          <n-button type="primary" :loading="creatingLoopbacks" @click="doBatchLoopback">生成</n-button>
         </div>
       </template>
     </n-modal>
@@ -51,7 +51,7 @@
       <template #footer>
         <div class="modal-end">
           <n-button @click="l3ModalVisible = false">取消</n-button>
-          <n-button type="primary" @click="saveL3If">保存</n-button>
+          <n-button type="primary" :loading="savingL3If" @click="saveL3If">保存</n-button>
         </div>
       </template>
     </n-modal>
@@ -70,7 +70,7 @@
       <template #footer>
         <div class="modal-end">
           <n-button @click="gwModalVisible = false">取消</n-button>
-          <n-button type="primary" @click="saveGw">保存</n-button>
+          <n-button type="primary" :loading="savingGw" @click="saveGw">保存</n-button>
         </div>
       </template>
     </n-modal>
@@ -79,7 +79,7 @@
 
 <script setup lang="ts">
 import { ref, reactive, computed, h } from 'vue'
-import { NTabs, NTabPane, NButton, NDataTable, NTag, NModal, NForm, NFormItem, NGrid, NFormItemGi, NInput, NInputNumber, NSelect, useMessage } from 'naive-ui'
+import { NTabs, NTabPane, NButton, NDataTable, NTag, NModal, NForm, NFormItem, NGrid, NFormItemGi, NInput, NInputNumber, NSelect, useMessage, useDialog } from 'naive-ui'
 import { useWorkspaceStore } from '@/stores/workspace'
 import { networkApi } from '@/api/network'
 import LinkL2L3QuickModal from './LinkL2L3QuickModal.vue'
@@ -87,6 +87,13 @@ import type { DeviceL3Interface, DeviceLAG, GatewayGroup, ProjectLink } from '@/
 
 const store = useWorkspaceStore()
 const message = useMessage()
+const dialog = useDialog()
+const syncingLags = ref(false)
+const creatingLoopbacks = ref(false)
+const savingL3If = ref(false)
+const savingGw = ref(false)
+const deletingL3If = ref(false)
+const deletingGw = ref(false)
 
 const subTab = ref<'symmetry' | 'l3if' | 'lags' | 'gateways'>('symmetry')
 const quickVisible = ref(false)
@@ -111,6 +118,22 @@ const ifTypeOptions = [
 const lbForm = reactive({ prefix_id: null as string | null, device_ids: [] as string[] })
 const l3Form = reactive({ device_id: null as string | null, if_type: 'vlanif', if_name: '', vrf_id: 'vrf_default', vlan_ref_id: null as string | null, ip_addr: '' })
 const gwForm = reactive({ mode: 'vrrp' as 'vrrp' | 'hsrp' | 'anycast', vrid: 1 as number | null, virtual_ip: '', vrf_id: 'vrf_default', vlan_ref_id: null as string | null })
+
+function openLoopback() {
+  if (creatingLoopbacks.value) return
+  Object.assign(lbForm, { prefix_id: null, device_ids: [] })
+  lbModalVisible.value = true
+}
+function openL3If() {
+  if (savingL3If.value) return
+  Object.assign(l3Form, { device_id: null, if_type: 'vlanif', if_name: '', vrf_id: 'vrf_default', vlan_ref_id: null, ip_addr: '' })
+  l3ModalVisible.value = true
+}
+function openGw() {
+  if (savingGw.value) return
+  Object.assign(gwForm, { mode: 'vrrp', vrid: 1, virtual_ip: '', vrf_id: 'vrf_default', vlan_ref_id: null })
+  gwModalVisible.value = true
+}
 
 const cfgByTarget = computed(() => {
   const m = new Map<string, any>()
@@ -148,7 +171,13 @@ const symCols = [
   { title: '聚合组', key: 'grp', width: 110 },
   {
     title: '状态', key: 'status', width: 85,
-    render: (r: any) => r.mismatch ? h(NTag, { size: 'tiny', type: 'error', bordered: false }, { default: () => '不匹配' }) : h(NTag, { size: 'tiny', type: r.sText === '未配置' ? 'default' : 'success', bordered: false }, { default: () => r.sText === '未配置' ? '待配置' : '正常' })
+    render: (r: any) => {
+      const srcMissing = r.sText === '未配置'
+      const dstMissing = r.dText === '未配置'
+      const type = srcMissing && dstMissing ? 'default' : srcMissing || dstMissing ? 'warning' : r.mismatch ? 'error' : 'success'
+      const text = srcMissing && dstMissing ? '未配置' : srcMissing || dstMissing ? '单端未配置' : r.mismatch ? '不匹配' : '正常'
+      return h(NTag, { size: 'tiny', type, bordered: false }, { default: () => text })
+    }
   },
   {
     title: '操作', key: 'actions', width: 110,
@@ -191,19 +220,23 @@ const gwCols = [
 
 async function syncLags() {
   const pid = store.currentProject?.id
-  if (!pid) return
+  if (!pid || syncingLags.value) return
+  syncingLags.value = true
   try {
     const res = await networkApi.syncLAGsFromLinks(pid)
     await store.refreshNetworkData(pid)
     message.success(`已同步新增 ${res.created} 个聚合口`)
   } catch (e: any) {
     message.error(e?.message || '同步失败')
+  } finally {
+    syncingLags.value = false
   }
 }
 
 async function doBatchLoopback() {
   const pid = store.currentProject?.id
-  if (!pid || !lbForm.prefix_id) return
+  if (!pid || !lbForm.prefix_id || creatingLoopbacks.value) return
+  creatingLoopbacks.value = true
   try {
     const res = await networkApi.batchCreateLoopbacks(pid, { prefix_id: lbForm.prefix_id, device_ids: lbForm.device_ids })
     await store.refreshNetworkData(pid)
@@ -211,12 +244,15 @@ async function doBatchLoopback() {
     message.success(`已生成 ${res.created} 个 LoopBack0`)
   } catch (e: any) {
     message.error(e?.message || '生成失败')
+  } finally {
+    creatingLoopbacks.value = false
   }
 }
 
 async function saveL3If() {
   const pid = store.currentProject?.id
-  if (!pid || !l3Form.device_id || !l3Form.if_name) return
+  if (!pid || !l3Form.device_id || !l3Form.if_name || savingL3If.value) return
+  savingL3If.value = true
   try {
     await networkApi.createL3Interface(pid, {
       device_id: l3Form.device_id,
@@ -231,19 +267,37 @@ async function saveL3If() {
     message.success('三层接口已创建')
   } catch (e: any) {
     message.error(e?.message || '创建失败')
+  } finally {
+    savingL3If.value = false
   }
 }
 
-async function delL3If(id: string) {
+function delL3If(id: string) {
   const pid = store.currentProject?.id
-  if (!pid) return
-  await networkApi.deleteL3Interface(pid, id)
-  await store.refreshNetworkData(pid)
+  if (!pid || deletingL3If.value) return
+  dialog.warning({
+    title: '删除三层接口', content: '确定删除该三层逻辑接口吗？', positiveText: '删除', negativeText: '取消',
+    onPositiveClick: async () => {
+      if (deletingL3If.value || store.currentProject?.id !== pid) return false
+      deletingL3If.value = true
+      try {
+        await networkApi.deleteL3Interface(pid, id)
+        await store.refreshNetworkData(pid)
+        message.success('三层接口已删除')
+      } catch (e: any) {
+        message.error(e?.message || '删除失败')
+        return false
+      } finally {
+        deletingL3If.value = false
+      }
+    }
+  })
 }
 
 async function saveGw() {
   const pid = store.currentProject?.id
-  if (!pid || !gwForm.virtual_ip) return
+  if (!pid || !gwForm.virtual_ip || savingGw.value) return
+  savingGw.value = true
   try {
     await networkApi.saveGatewayGroup(pid, { ...gwForm, members: [] })
     await store.refreshNetworkData(pid)
@@ -251,14 +305,31 @@ async function saveGw() {
     message.success('网关冗余组已保存')
   } catch (e: any) {
     message.error(e?.message || '保存失败')
+  } finally {
+    savingGw.value = false
   }
 }
 
-async function delGw(id: string) {
+function delGw(id: string) {
   const pid = store.currentProject?.id
-  if (!pid) return
-  await networkApi.deleteGatewayGroup(pid, id)
-  await store.refreshNetworkData(pid)
+  if (!pid || deletingGw.value) return
+  dialog.warning({
+    title: '删除网关冗余组', content: '确定删除该网关冗余组吗？', positiveText: '删除', negativeText: '取消',
+    onPositiveClick: async () => {
+      if (deletingGw.value || store.currentProject?.id !== pid) return false
+      deletingGw.value = true
+      try {
+        await networkApi.deleteGatewayGroup(pid, id)
+        await store.refreshNetworkData(pid)
+        message.success('网关冗余组已删除')
+      } catch (e: any) {
+        message.error(e?.message || '删除失败')
+        return false
+      } finally {
+        deletingGw.value = false
+      }
+    }
+  })
 }
 </script>
 

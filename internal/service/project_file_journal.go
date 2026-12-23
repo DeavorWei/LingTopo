@@ -104,12 +104,18 @@ func runProjectFileOperation(db *sql.DB, projectID, kind, livePath, stagedPath s
 	if err != nil {
 		return err
 	}
+	if _, err := resolveProjectJournalPath(filepath.Dir(livePath), filepath.Base(livePath), false); err != nil {
+		return err
+	}
 	if _, err := db.Exec(projectFileJournalDDL); err != nil {
 		return fmt.Errorf("初始化工程文件日志失败: %w", err)
 	}
 	evidenceDir, err := os.MkdirTemp(filepath.Dir(livePath), ".project-operation-*")
 	if err != nil {
 		return err
+	}
+	if _, err := resolveProjectJournalPath(filepath.Dir(livePath), filepath.Base(evidenceDir), true); err != nil {
+		return errors.Join(err, os.RemoveAll(evidenceDir))
 	}
 	op := projectFileOperation{id: uuid.NewString(), projectID: projectID, kind: kind, state: "prepared", livePath: livePath, evidenceDir: evidenceDir}
 	prepared := false
@@ -140,7 +146,7 @@ func runProjectFileOperation(db *sql.DB, projectID, kind, livePath, stagedPath s
 	}
 	if err := withDurableGlobalConnection(db, func(conn *sql.Conn) error {
 		return commitProjectFileTx(conn, func(tx *sql.Tx) error {
-			_, err := tx.Exec("INSERT INTO project_file_operations(id,project_id,kind,state,live_path,evidence_dir,old_sha256,new_sha256) VALUES(?,?,?,?,?,?,?,?)", op.id, op.projectID, op.kind, op.state, op.livePath, op.evidenceDir, op.oldHash, op.newHash)
+			_, err := tx.Exec("INSERT INTO project_file_operations(id,project_id,kind,state,live_path,evidence_dir,old_sha256,new_sha256) VALUES(?,?,?,?,?,?,?,?)", op.id, op.projectID, op.kind, op.state, filepath.Base(op.livePath), filepath.Base(op.evidenceDir), op.oldHash, op.newHash)
 			return err
 		})
 	}); err != nil {
@@ -285,6 +291,44 @@ func (s *ProjectService) registerStagedProject(meta *model.ProjectRegistry, file
 	return count, err
 }
 
+// resolveProjectJournalPath anchors names to the current portable data directory.
+// Legacy absolute paths are used only for their basename, never for their old
+// drive or parent directory. Reject traversal even in legacy records.
+func resolveProjectJournalPath(root, raw string, evidence bool) (string, error) {
+	normalized := strings.ReplaceAll(raw, `\`, "/")
+	for _, part := range strings.Split(normalized, "/") {
+		if part == "." || part == ".." {
+			return "", fmt.Errorf("工程文件日志路径包含穿越: %q", raw)
+		}
+	}
+	legacyAbsolute := filepath.IsAbs(raw) || strings.HasPrefix(normalized, "/") ||
+		(len(normalized) >= 3 && normalized[1] == ':' && normalized[2] == '/')
+	name := normalized
+	if legacyAbsolute {
+		name = normalized[strings.LastIndex(normalized, "/")+1:]
+	}
+	if name == "" || strings.TrimSpace(name) != name || strings.ContainsAny(name, `/\:*?"<>|`+"\x00") || strings.HasSuffix(name, ".") {
+		return "", fmt.Errorf("工程文件日志基名无效: %q", raw)
+	}
+	if evidence {
+		if !strings.HasPrefix(name, ".project-operation-") || name == ".project-operation-" {
+			return "", fmt.Errorf("工程文件日志证据目录无效: %q", raw)
+		}
+	} else if !strings.EqualFold(filepath.Ext(name), ".ltopo") {
+		return "", fmt.Errorf("工程文件日志文件名无效: %q", raw)
+	}
+	resolved := filepath.Join(root, name)
+	// Do not follow a replaced live file/evidence directory outside projectsDir.
+	if info, err := os.Lstat(resolved); err == nil {
+		if info.Mode()&os.ModeSymlink != 0 || info.IsDir() != evidence {
+			return "", fmt.Errorf("工程文件日志路径类型无效: %q", resolved)
+		}
+	} else if !os.IsNotExist(err) {
+		return "", err
+	}
+	return resolved, nil
+}
+
 // RecoverPendingProjectFileOperations must finish before accepting project
 // traffic. prepared restores the old state; committed finishes the new state.
 // Unrecoverable evidence is retained with its absolute path in the error.
@@ -315,10 +359,13 @@ func (s *ProjectService) RecoverPendingProjectFileOperations() error {
 		}
 		var errs []error
 		for _, op := range ops {
-			if filepath.Dir(op.livePath) != root || filepath.Dir(op.evidenceDir) != root || !strings.HasPrefix(filepath.Base(op.evidenceDir), ".project-operation-") || filepath.Base(op.livePath) == "." {
-				errs = append(errs, fmt.Errorf("工程文件日志路径无效，请保留记录 %s: live=%s、证据=%s", op.id, op.livePath, op.evidenceDir))
+			live, liveErr := resolveProjectJournalPath(root, op.livePath, false)
+			evidence, evidenceErr := resolveProjectJournalPath(root, op.evidenceDir, true)
+			if pathErr := errors.Join(liveErr, evidenceErr); pathErr != nil {
+				errs = append(errs, fmt.Errorf("工程文件日志路径无效，请保留记录 %s: %w", op.id, pathErr))
 				continue
 			}
+			op.livePath, op.evidenceDir = live, evidence
 			if err := recoverProjectFileOperation(s.globalDB, op); err != nil {
 				errs = append(errs, err)
 			}

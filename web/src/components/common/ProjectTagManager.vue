@@ -38,7 +38,7 @@ const session = shallowRef<{ sequence: number; context: NonNullable<ReturnType<t
 function resetDrafts() {
   names.value = Object.fromEntries(options.value.map((option) => [option.value, option.value]))
 }
-watch(() => [props.show, store.currentProject?.id, store.loadingProject] as const, () => {
+watch([() => props.show, () => store.currentProject?.id, () => store.loadingProject], () => {
   const context = props.show ? store.captureProjectContext() : null
   session.value = context ? { sequence: ++sequence, context } : null
   busy.value = false

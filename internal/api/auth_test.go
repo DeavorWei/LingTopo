@@ -133,7 +133,11 @@ func TestAuthHTTPIdentityOriginAndCSRFMatrix(t *testing.T) {
 		{name: "identity cannot replace host", method: "GET", cookie: true, host: "attacker.test:18080", origin: "https://attacker.test:18080", want: 403},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			req := httptest.NewRequest(tt.method, "https://127.0.0.1:18080/api/v1/probe", strings.NewReader("{}"))
+			var body io.Reader
+			if tt.method == http.MethodPost {
+				body = strings.NewReader("{}")
+			}
+			req := httptest.NewRequest(tt.method, "https://127.0.0.1:18080/api/v1/probe", body)
 			req.Header.Set("Content-Type", "application/json")
 			req.Header.Set("X-LingTopo-Client", "1")
 			if tt.cookie {
@@ -310,21 +314,43 @@ func TestAuthSessionTTLDoesNotRefreshAndExpiredCapacityRecovers(t *testing.T) {
 	}
 }
 
-func TestAuthLoginGlobalLimitAndPeerAddresses(t *testing.T) {
+func TestAuthLoginSourceLimitsAndPeerAddresses(t *testing.T) {
 	a := newTestAuth(t, true)
 	now := time.Now()
 	a.now = func() time.Time { return now }
 	for i := 0; i < 128; i++ {
 		peer := net.JoinHostPort("192.0.2."+strconv.Itoa(i+1), "12345")
 		if !a.allowLogin(peer) {
-			t.Fatalf("global limit too early at %d", i)
+			t.Fatalf("independent peer limited at %d", i)
 		}
 	}
-	if a.allowLogin("198.51.100.1:12345") || len(a.attempts) > 128 {
-		t.Fatal("global login limit or map bounds bypassed")
+	if !a.allowLogin("198.51.100.1:12345") {
+		t.Fatal("other peers exhausted a global login budget")
+	}
+	for i := 1; i < 8; i++ {
+		if !a.allowLogin("198.51.100.1:54321") {
+			t.Fatal("per-IP limit reached too early")
+		}
+	}
+	if a.allowLogin("198.51.100.1:23456") {
+		t.Fatal("changing source port bypassed per-IP limit")
+	}
+	for i := 0; i < 8; i++ {
+		if !a.allowLogin(net.JoinHostPort("2001:db8:1:2::"+strconv.Itoa(i+1), "12345")) {
+			t.Fatal("IPv6 /64 limit reached too early")
+		}
+	}
+	if a.allowLogin("[2001:db8:1:2::99]:12345") || !a.allowLogin("[2001:db8:1:3::1]:12345") {
+		t.Fatal("IPv6 /64 sources were not isolated")
+	}
+	for i := 0; i <= authMaxAttemptSources; i++ {
+		peer := net.JoinHostPort("198.18."+strconv.Itoa(i/256)+"."+strconv.Itoa(i%256), "12345")
+		if !a.allowLogin(peer) || len(a.attempts) > authMaxAttemptSources {
+			t.Fatalf("source capacity locked out a new peer or exceeded bounds at %d", i)
+		}
 	}
 	now = now.Add(authAttemptWindow)
-	if !a.allowLogin("198.51.100.1:12345") {
+	if !a.allowLogin("198.51.100.1:12345") || len(a.attempts) != 1 {
 		t.Fatal("login window did not recover")
 	}
 	b := newTestAuth(t, true)

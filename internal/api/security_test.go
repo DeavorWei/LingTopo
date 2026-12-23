@@ -210,19 +210,24 @@ func (repeatingReader) Read(p []byte) (int, error) {
 func TestBodyLimitRejectsCompleteChunkedBodyBeforeMutation(t *testing.T) {
 	for _, tt := range []struct {
 		name                string
+		method, path        string
 		size, contentLength int64
 		want                int
 	}{
-		{"declared", MaxRequestBodyBytes + 1, MaxRequestBodyBytes + 1, 413},
-		{"chunked trailing data", MaxRequestBodyBytes + 1, -1, 413},
-		{"exact limit", MaxRequestBodyBytes, -1, 200},
+		{"declared", "POST", "/api/v1/projects/import", MaxRequestBodyBytes + 1, MaxRequestBodyBytes + 1, 413},
+		{"chunked trailing data", "POST", "/api/v1/projects/import", MaxRequestBodyBytes + 1, -1, 413},
+		{"exact limit", "POST", "/api/v1/projects/import", MaxRequestBodyBytes, -1, 200},
+		{"ordinary API exact limit", "POST", "/api/v1/probe", 4 << 20, -1, 200},
+		{"ordinary API oversized", "POST", "/api/v1/probe", (4 << 20) + 1, -1, 413},
+		{"GET body rejected", "GET", "/api/v1/probe", 2, -1, 413},
+		{"non API body rejected", "POST", "/", 2, -1, 413},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			called := false
 			r := gin.New()
 			r.Use(requestBodyLimit())
-			r.POST("/", func(c *gin.Context) { called = true; c.Status(200) })
-			req := httptest.NewRequest("POST", "http://localhost/", io.MultiReader(strings.NewReader("{}"), io.LimitReader(repeatingReader{}, tt.size-2)))
+			r.Handle(tt.method, tt.path, func(c *gin.Context) { called = true; c.Status(200) })
+			req := httptest.NewRequest(tt.method, "http://localhost"+tt.path, io.MultiReader(strings.NewReader("{}"), io.LimitReader(repeatingReader{}, tt.size-2)))
 			req.ContentLength = tt.contentLength
 			w := httptest.NewRecorder()
 			r.ServeHTTP(w, req)

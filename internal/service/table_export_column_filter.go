@@ -500,8 +500,13 @@ func sortOOBDevicesByColumn(devices []model.ProjectDevice, links []model.Project
 				}
 			}
 		default:
-			va := strings.TrimSpace(oobColumnValues(a, peerMap[a.ID], sortBy)[0])
-			vb := strings.TrimSpace(oobColumnValues(b, peerMap[b.ID], sortBy)[0])
+			var va, vb string
+			if values := oobColumnValues(a, peerMap[a.ID], sortBy); len(values) > 0 {
+				va = strings.TrimSpace(values[0])
+			}
+			if values := oobColumnValues(b, peerMap[b.ID], sortBy); len(values) > 0 {
+				vb = strings.TrimSpace(values[0])
+			}
 			aEmpty, bEmpty = va == "", vb == ""
 			cmp = filter.NaturalCompare(va, vb)
 		}

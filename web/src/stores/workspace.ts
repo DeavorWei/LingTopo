@@ -1,6 +1,7 @@
 import { defineStore } from 'pinia'
 import { ref, computed } from 'vue'
-import { api, CLIENT_ID } from '@/api/client'
+import { api, auth, CLIENT_ID } from '@/api/client'
+import { canSendSessionRequest } from '@/api/auth_session'
 import { networkApi } from '@/api/network'
 import { feLogger } from '@/utils/fe_logger'
 import type {
@@ -193,6 +194,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
 
   let ws: WebSocket | null = null
   let reconnectTimer: ReturnType<typeof setTimeout> | null = null
+  let reconnectDelay = 1000
 
   const selectedDevice = computed(() =>
     devices.value.find((d) => d.id === selectedDeviceId.value) || null
@@ -713,6 +715,10 @@ export const useWorkspaceStore = defineStore('workspace', () => {
       // Save any edits made during that request before replacing its graph/state.
       if (previousId) await canvasPersistence?.flush(previousId)
       if (seq !== projectSequence || openingProjectId.value !== projectId || !isCurrent()) return false
+      clearNetworkState()
+      clearHealthCursor()
+      closeHealthPanel()
+      aggregateLinksMode.value = false
       selectedDeviceId.value = null
       selectedDeviceIds.value = []
       activeView.value = 'topology'
@@ -725,7 +731,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
       applyProjectSnapshot(snap, proj, (resource) => previousId !== projectId || resourceSequences.get(resource) === versions.get(resource))
       void refreshNetworkData(proj.id).catch(logBackgroundError)
       disconnectWebSocket()
-      connectWebSocket()
+      connectWebSocket(false)
       feLogger.info('workspace', `Entered project ${proj.name} (${proj.id})`)
       return true
     } catch (e) {
@@ -767,6 +773,8 @@ export const useWorkspaceStore = defineStore('workspace', () => {
       racks.value = []
       annotations.value = []
       clearNetworkState()
+      clearHealthCursor()
+      closeHealthPanel()
       savedCanvasPrefs.value = null
       canvasLayouts.value = []
       activeCanvasLayoutId.value = ''
@@ -985,6 +993,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
 
   function disconnectWebSocket() {
     ++socketSequence
+    reconnectDelay = 1000
     if (reconnectTimer) clearTimeout(reconnectTimer)
     reconnectTimer = null
     const socket = ws
@@ -992,7 +1001,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     if (socket) { socket.onclose = null; socket.onmessage = null; socket.onopen = null; socket.close() }
   }
 
-  function connectWebSocket() {
+  function connectWebSocket(resuming = true) {
     const pid = currentProject.value?.id
     if (typeof window === 'undefined' || !pid) return
     if (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)) return
@@ -1007,9 +1016,10 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     socket.onopen = () => {
       if (synchronized || !ownsSocket() || epoch !== projectSequence || currentProject.value?.id !== pid) return
       synchronized = true
-      // The subscription now exists: compensate for changes between the initial
-      // snapshot and this handshake, and for every disconnected interval.
-      queueProjectScopes(pid, [])
+      reconnectDelay = 1000
+      // loadProject already fetched the initial snapshot; only recovery needs
+      // a full sync. Always drain events queued during project loading.
+      if (resuming) queueProjectScopes(pid, [])
       void drainProjectUpdates(pid).catch(logBackgroundError)
     }
     socket.onmessage = (ev) => {
@@ -1034,11 +1044,16 @@ export const useWorkspaceStore = defineStore('workspace', () => {
         void drainProjectUpdates(targetPid).catch(logBackgroundError)
       }
     }
-    socket.onclose = () => {
+    socket.onclose = (ev) => {
       if (!ownsSocket()) return
       ws = null
+      if (ev.code === 1008 || !canSendSessionRequest()) {
+        void auth.session().catch(logBackgroundError)
+        return
+      }
       if (currentProject.value?.id && !reconnectTimer) {
-        reconnectTimer = setTimeout(() => { reconnectTimer = null; connectWebSocket() }, 2500)
+        reconnectTimer = setTimeout(() => { reconnectTimer = null; connectWebSocket() }, reconnectDelay)
+        reconnectDelay = Math.min(reconnectDelay * 2, 30000)
       }
     }
   }

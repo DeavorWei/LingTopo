@@ -6,12 +6,16 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"time"
 )
 
-const maxFrontendMsgLen = 8192
+const (
+	maxFrontendMsgLen = 8192
+	maxLogArchives    = 20
+)
 
 type logFile interface {
 	Write([]byte) (int, error)
@@ -41,7 +45,7 @@ var (
 
 // NewRotateLogger initializes a RotateLogger and executes On-Startup rotation if log.log is non-empty.
 func NewRotateLogger(logsDir string, maxBytes int64, echoStdout bool) (*RotateLogger, error) {
-	if err := os.MkdirAll(logsDir, 0755); err != nil {
+	if err := os.MkdirAll(logsDir, 0700); err != nil {
 		return nil, fmt.Errorf("mkdir logs dir: %w", err)
 	}
 	if maxBytes <= 0 {
@@ -77,6 +81,9 @@ func NewRotateLogger(logsDir string, maxBytes int64, echoStdout bool) (*RotateLo
 		}
 	}
 
+	if err := l.pruneArchivesLocked(); err != nil {
+		return fail(err)
+	}
 	if err := l.openFreshLocked(); err != nil {
 		return fail(err)
 	}
@@ -88,7 +95,9 @@ func InitGlobal(logsDir string, maxBytes int64, echoStdout bool) (*RotateLogger,
 	defaultMu.Lock()
 	defer defaultMu.Unlock()
 	if defaultLogger != nil {
-		if err := defaultLogger.Close(); err != nil {
+		err := defaultLogger.Close()
+		defaultLogger = nil
+		if err != nil {
 			return nil, fmt.Errorf("close existing global logger: %w", err)
 		}
 	}
@@ -123,7 +132,7 @@ func (l *RotateLogger) nextArchivePath(now time.Time) string {
 }
 
 func (l *RotateLogger) openFreshLocked() error {
-	f, err := os.OpenFile(l.activePath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0644)
+	f, err := os.OpenFile(l.activePath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0600)
 	if err != nil {
 		return fmt.Errorf("open fresh log.log: %w", err)
 	}
@@ -133,7 +142,7 @@ func (l *RotateLogger) openFreshLocked() error {
 }
 
 func (l *RotateLogger) openAppendLocked() error {
-	f, err := os.OpenFile(l.activePath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0644)
+	f, err := os.OpenFile(l.activePath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0600)
 	if err != nil {
 		return fmt.Errorf("reopen active log: %w", err)
 	}
@@ -175,7 +184,41 @@ func (l *RotateLogger) rotateLocked() error {
 		}
 		return errors.Join(fmt.Errorf("open fresh log after rotation: %w", err), rollbackErr)
 	}
-	return nil
+	return l.pruneArchivesLocked()
+}
+
+// pruneArchivesLocked retains the newest archives by modification time.
+func (l *RotateLogger) pruneArchivesLocked() error {
+	entries, err := os.ReadDir(l.logsDir)
+	if err != nil {
+		return fmt.Errorf("read log archives: %w", err)
+	}
+	var archives []os.FileInfo
+	for _, entry := range entries {
+		if !strings.HasPrefix(entry.Name(), "log_") || !strings.HasSuffix(entry.Name(), ".log") {
+			continue
+		}
+		info, err := entry.Info()
+		if err != nil {
+			return fmt.Errorf("stat log archive %s: %w", entry.Name(), err)
+		}
+		if info.Mode().IsRegular() {
+			archives = append(archives, info)
+		}
+	}
+	sort.Slice(archives, func(i, j int) bool {
+		if archives[i].ModTime().Equal(archives[j].ModTime()) {
+			return archives[i].Name() < archives[j].Name()
+		}
+		return archives[i].ModTime().Before(archives[j].ModTime())
+	})
+	var errs []error
+	for i := 0; i < len(archives)-maxLogArchives; i++ {
+		if err := os.Remove(filepath.Join(l.logsDir, archives[i].Name())); err != nil {
+			errs = append(errs, fmt.Errorf("remove old log archive %s: %w", archives[i].Name(), err))
+		}
+	}
+	return errors.Join(errs...)
 }
 
 // WriteEntry writes a formatted single-line log record under exclusive mutex protection.
@@ -273,7 +316,7 @@ func (l *RotateLogger) WriteFrontendErr(level, module, message, clientTime strin
 		return fmt.Errorf("frontend log writer is not initialized")
 	}
 	if len(message) > maxFrontendMsgLen {
-		message = message[:maxFrontendMsgLen] + "...(truncated)"
+		message = truncateUTF8(message, maxFrontendMsgLen) + "...(truncated)"
 	}
 	if clientTime != "" {
 		message = fmt.Sprintf("(client_ts=%s) %s", sanitizeToken(clientTime, ""), message)
@@ -332,15 +375,19 @@ func normalizeLevel(lvl string) string {
 }
 
 func sanitizeToken(s, fallback string) string {
+	s = strings.Map(func(r rune) rune {
+		if isLogControl(r) {
+			return -1
+		}
+		return r
+	}, s)
 	s = strings.TrimSpace(s)
-	s = strings.ReplaceAll(s, "\r", "")
-	s = strings.ReplaceAll(s, "\n", "")
 	s = strings.ReplaceAll(s, "]", "_")
 	if s == "" {
 		return fallback
 	}
 	if len(s) > 64 {
-		return s[:64]
+		return truncateUTF8(s, 64)
 	}
 	return s
 }
@@ -349,5 +396,26 @@ func sanitizeMessage(s string) string {
 	s = strings.ReplaceAll(s, "\r\n", " | ")
 	s = strings.ReplaceAll(s, "\n", " | ")
 	s = strings.ReplaceAll(s, "\r", " | ")
+	s = strings.Map(func(r rune) rune {
+		if isLogControl(r) {
+			return ' '
+		}
+		return r
+	}, s)
 	return strings.TrimSpace(s)
+}
+
+func isLogControl(r rune) bool {
+	return r <= '\u001f' || (r >= '\u007f' && r <= '\u009f') || r == '\u2028' || r == '\u2029'
+}
+
+// truncateUTF8 enforces a byte limit without splitting a UTF-8 rune.
+func truncateUTF8(s string, maxBytes int) string {
+	s = strings.ToValidUTF8(s, "\ufffd")
+	for i, r := range s {
+		if i+len(string(r)) > maxBytes {
+			return s[:i]
+		}
+	}
+	return s
 }

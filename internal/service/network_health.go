@@ -70,7 +70,7 @@ func EvaluateNetworkHealth(
 		}
 		ent := pfxEntry{p: p, pfx: parsed.Masked()}
 		allByVRF[p.VRFId] = append(allByVRF[p.VRFId], ent)
-		if p.NodeType != "container" {
+		if p.NodeType != "container" && p.NodeType != "p2p_pool" {
 			leafByVRF[p.VRFId] = append(leafByVRF[p.VRFId], ent)
 		}
 	}
@@ -244,7 +244,8 @@ func EvaluateNetworkHealth(
 			vlanHasL3[*l3.VLANRefID] = true
 		}
 		if l3.Dot1QVLANID != nil && *l3.Dot1QVLANID > 0 {
-			checkVLANRef("Global", *l3.Dot1QVLANID, "device", l3.DeviceID, l3.Hostname+":"+l3.IfName)
+			dom := l3VLANDomain(*l3, snap.VLANs, cfgByTarget)
+			checkVLANRef(dom, *l3.Dot1QVLANID, "device", l3.DeviceID, l3.Hostname+":"+l3.IfName)
 		}
 		if l3.PhysicalInterfaceID != nil && *l3.PhysicalInterfaceID != "" {
 			l3ByPhys[*l3.PhysicalInterfaceID] = l3

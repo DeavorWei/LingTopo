@@ -536,6 +536,14 @@ func (s *ExportCenterService) BuildDeliveryPackage(projectID string, opts model.
 	incPorts := opts.IncludePortAllocSheet == nil || *opts.IncludePortAllocSheet
 	incLabels := opts.IncludeCableLabelsSheet == nil || *opts.IncludeCableLabelsSheet
 
+	// A topology image is optional: validate it before passing it to strict exporters.
+	var omissions []string
+	pngBytes, pngErr := decodeDataURLPNGChecked(opts.TopologyPNGDataURL)
+	if pngErr != nil {
+		omissions = append(omissions, "高清拓扑架构图 PNG：图像数据无效")
+		opts.TopologyPNGDataURL = ""
+	}
+
 	lldBytes, lldName, err := s.lldSvc.GenerateLLDWorkbook(projectID, LLDExportOptions{
 		TopologyPNGDataURL:      opts.TopologyPNGDataURL,
 		IncludeHealthSheet:      incHealth,
@@ -566,12 +574,9 @@ func (s *ExportCenterService) BuildDeliveryPackage(projectID string, opts model.
 		entries = append(entries, deliveryArchiveEntry{"02_" + labelsName, labelsBytes, "施工跳线标签打印专表", true})
 	}
 
-	var omissions []string
-	if pngBytes := decodeDataURLPNG(opts.TopologyPNGDataURL); len(pngBytes) > 0 {
+	if len(pngBytes) > 0 {
 		pngFile := fmt.Sprintf("03_%s_物理拓扑图.png", sanitizeFilename(proj.Name))
 		entries = append(entries, deliveryArchiveEntry{pngFile, pngBytes, "高清拓扑架构图", true})
-	} else if strings.TrimSpace(opts.TopologyPNGDataURL) != "" {
-		omissions = append(omissions, "高清拓扑架构图 PNG：图像数据无效")
 	}
 	if strings.TrimSpace(opts.TopologySVGMarkup) != "" {
 		svgBytes, svgErr := deliverySVGBytes(opts.TopologySVGMarkup)
@@ -712,21 +717,28 @@ func validatePortPanelPayload(stem, ext string, payload []byte) error {
 	}
 	switch ext {
 	case ".png":
-		if !bytes.HasPrefix(payload, pngMagicHeader) {
-			return fmt.Errorf("文件 [%s%s] 不是有效的 PNG 图像数据", stem, ext)
+		if err := validatePNGImage(payload); err != nil {
+			return fmt.Errorf("文件 [%s%s]: %w", stem, ext, err)
 		}
 	case ".svg":
-		sample := payload
-		if len(sample) > 4096 {
-			sample = sample[:4096]
-		}
-		trimmed := bytes.TrimSpace(bytes.TrimPrefix(sample, []byte{0xEF, 0xBB, 0xBF}))
-		lower := strings.ToLower(string(trimmed))
-		if !strings.Contains(lower, "<svg") {
+		if _, err := sanitizePortPanelSVG(payload); err != nil {
 			return fmt.Errorf("文件 [%s%s] 不是有效的 SVG 矢量数据", stem, ext)
 		}
 	}
 	return nil
+}
+
+func sanitizePortPanelSVG(payload []byte) ([]byte, error) {
+	raw := string(bytes.TrimPrefix(payload, []byte{0xEF, 0xBB, 0xBF}))
+	lower := strings.ToLower(raw)
+	if strings.Contains(lower, "<!doctype") || strings.Contains(lower, "<!entity") {
+		return nil, fmt.Errorf("SVG 不允许 DOCTYPE 或 ENTITY 声明")
+	}
+	cleaned := sanitizeSVGMarkup(raw)
+	if strings.TrimSpace(cleaned) == "" || !strings.Contains(cleaned, "<svg") {
+		return nil, fmt.Errorf("SVG 矢量数据无效")
+	}
+	return []byte(cleaned), nil
 }
 
 func sanitizePortPanelEntryName(raw string, fallbackIndex int) (string, string, error) {
@@ -806,9 +818,15 @@ func (s *ExportCenterService) BuildPortPanelsZipFromEntries(projectID, customZip
 			_ = zw.Close()
 			return nil, "", err
 		}
-		if err := validatePortPanelPayload(stem, ext, item.Content); err != nil {
+		payload := item.Content
+		if ext == ".svg" {
+			payload, err = sanitizePortPanelSVG(payload)
+		} else {
+			err = validatePortPanelPayload(stem, ext, payload)
+		}
+		if err != nil {
 			_ = zw.Close()
-			return nil, "", err
+			return nil, "", fmt.Errorf("文件 [%s%s]: %w", stem, ext, err)
 		}
 
 		finalName := stem + ext
@@ -842,7 +860,7 @@ func (s *ExportCenterService) BuildPortPanelsZipFromEntries(projectID, customZip
 			_ = zw.Close()
 			return nil, "", fmt.Errorf("写入 ZIP 条目 [%s] 失败: %w", finalName, err)
 		}
-		if _, err := w.Write(item.Content); err != nil {
+		if _, err := w.Write(payload); err != nil {
 			_ = zw.Close()
 			return nil, "", fmt.Errorf("写入 ZIP 数据 [%s] 失败: %w", finalName, err)
 		}

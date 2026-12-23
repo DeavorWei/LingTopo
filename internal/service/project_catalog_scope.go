@@ -212,6 +212,11 @@ func (s *ProjectCatalogScope) isOpticAllowed(raw string, opticMap map[string]mod
 	if s.allowedOpticExact[clean] || s.allowedOpticLower[strings.ToLower(clean)] {
 		return true
 	}
+	// Only a shorthand may use the base-name whitelist; an explicitly disabled
+	// full variant must not inherit another variant's permission.
+	if !strings.Contains(clean, "(") && s.allowedOpticBaseName[strings.ToLower(clean)] {
+		return true
+	}
 	if om, ok := lookupOpticDict(opticMap, clean); ok {
 		if s.allowedOpticExact[om.Model] || s.allowedOpticLower[strings.ToLower(om.Model)] {
 			return true
@@ -277,6 +282,8 @@ func (s *ProjectCatalogScope) ValidateLinkMediaAllowed(
 		if dstClean != "" && !s.isOpticAllowed(dstClean, opticMap) {
 			return fmt.Errorf("目的端模块 [%s] 未在当前项目允许的光模块范围内，请先在「项目设置 → 设备与光模块」中启用", dstClean)
 		}
+	default:
+		return fmt.Errorf("未知或为空的链路介质类别 [%s]，无法校验项目光模块范围", partCat)
 	}
 
 	return nil

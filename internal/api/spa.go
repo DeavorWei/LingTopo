@@ -21,6 +21,12 @@ func embeddedSPAFallback(dist fs.FS) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		r := c.Request
 		requestPath := r.URL.Path
+		for _, segment := range strings.Split(requestPath, "/") {
+			if strings.HasPrefix(segment, ".") {
+				c.Status(http.StatusNotFound)
+				return
+			}
+		}
 		if requestPath == "/api" || strings.HasPrefix(requestPath, "/api/") {
 			c.JSON(http.StatusNotFound, gin.H{"code": -1, "message": "API 路径不存在"})
 			return

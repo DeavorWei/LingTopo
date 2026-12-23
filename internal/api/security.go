@@ -10,10 +10,12 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 
 	"github.com/gin-gonic/gin"
+	"lingtopo/internal/logger"
 )
 
 // MaxRequestBodyBytes includes JSON images and multipart framing. Bodies are
@@ -157,18 +159,32 @@ func validOrigin(r *http.Request, deps *ServerDeps, required bool) bool {
 func requestSecurity(deps *ServerDeps) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		r := c.Request
+		if r.TLS != nil {
+			c.Header("Strict-Transport-Security", "max-age=31536000")
+		}
+		if !strings.HasPrefix(r.URL.Path, "/api/") && r.URL.Path != "/ws" {
+			c.Header("Content-Security-Policy", "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self' ws: wss:; worker-src 'self' blob:; object-src 'none'; frame-ancestors 'none'; base-uri 'self'")
+		}
 		if !validRequestHost(r, deps) || !validOrigin(r, deps, false) {
 			c.AbortWithStatusJSON(http.StatusForbidden, gin.H{"code": -1, "message": "拒绝不可信的 Host 或 Origin"})
 			return
 		}
 		devOrigin := deps.Auth == nil && allowedDevelopmentOrigin(r.Header.Get("Origin"), r, deps.AllowedOrigins)
-		site := r.Header.Get("Sec-Fetch-Site")
+		sites, referers := r.Header.Values("Sec-Fetch-Site"), r.Header.Values("Referer")
+		if len(sites) > 1 || len(referers) > 1 {
+			c.AbortWithStatusJSON(http.StatusForbidden, gin.H{"code": -1, "message": "拒绝重复的请求来源头"})
+			return
+		}
+		site := ""
+		if len(sites) == 1 {
+			site = sites[0]
+		}
 		if site != "" && site != "same-origin" && site != "none" && !devOrigin {
 			c.AbortWithStatusJSON(http.StatusForbidden, gin.H{"code": -1, "message": "拒绝跨站请求"})
 			return
 		}
-		if referer := r.Header.Get("Referer"); referer != "" {
-			u, err := url.Parse(referer)
+		if len(referers) == 1 && referers[0] != "" {
+			u, err := url.Parse(referers[0])
 			if err != nil || u.User != nil || !(sameOrigin(u.Scheme+"://"+u.Host, r) || (deps.Auth == nil && allowedDevelopmentOrigin(u.Scheme+"://"+u.Host, r, deps.AllowedOrigins))) {
 				c.AbortWithStatusJSON(http.StatusForbidden, gin.H{"code": -1, "message": "拒绝跨站 Referer"})
 				return
@@ -201,6 +217,18 @@ func developmentCORS(c *gin.Context) bool {
 	method := r.Method
 	preflight := method == http.MethodOptions && len(r.Header.Values("Access-Control-Request-Method")) > 0
 	if preflight {
+		// Preflight returns before the body-limit middleware, so enforce its
+		// zero-byte limit here too, including unknown-length/chunked bodies.
+		if r.ContentLength > 0 {
+			abortBodyError(c, errRequestTooLarge)
+			return false
+		}
+		if r.Body != nil {
+			if _, err := readLimitedBody(r.Body, 0); err != nil {
+				abortBodyError(c, err)
+				return false
+			}
+		}
 		methods := r.Header.Values("Access-Control-Request-Method")
 		if len(methods) != 1 {
 			c.AbortWithStatus(http.StatusForbidden)
@@ -251,12 +279,25 @@ func readLimitedBody(r io.Reader, limit int64) ([]byte, error) {
 	return raw, nil
 }
 
-func requestBodyLimit() gin.HandlerFunc {
+func requestBodyLimit(dependencies ...*ServerDeps) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		r := c.Request
-		limit := MaxRequestBodyBytes
-		if r.URL.Path == "/api/v1/auth/login" {
+		limit := int64(4 << 20)
+		switch {
+		case r.Method == http.MethodGet || r.Method == http.MethodHead || r.Method == http.MethodOptions || !strings.HasPrefix(r.URL.Path, "/api/"):
+			limit = 0
+		case r.URL.Path == "/api/v1/auth/login":
 			limit = 4096
+		case r.URL.Path == "/api/v1/logs":
+			limit = 512 << 10
+		default:
+			for _, segment := range strings.Split(r.URL.Path, "/") {
+				for _, category := range []string{"import", "restore", "export", "backup", "port-panels", "batch", "canvas", "topology", "excel", "pack", "media", "templates", "linecards", "upload", "layout", "snapshot", "cards"} {
+					if segment == category || strings.HasPrefix(segment, category+"-") {
+						limit = MaxRequestBodyBytes
+					}
+				}
+			}
 		}
 		if r.ContentLength > limit {
 			c.AbortWithStatusJSON(http.StatusRequestEntityTooLarge, gin.H{"code": -1, "message": errRequestTooLarge.Error()})
@@ -279,20 +320,34 @@ func requestBodyLimit() gin.HandlerFunc {
 		if len(prefix) <= 1<<20 {
 			r.Body = io.NopCloser(bytes.NewReader(prefix))
 		} else {
-			f, err := os.CreateTemp("", "lingtopo-request-*")
+			tmpDir := ""
+			if len(dependencies) > 0 && dependencies[0] != nil && dependencies[0].Config != nil && dependencies[0].Config.DataRoot != "" {
+				tmpDir = filepath.Join(dependencies[0].Config.DataRoot, ".tmp")
+				if err := os.MkdirAll(tmpDir, 0700); err != nil {
+					abortTempStorageError(c, err)
+					return
+				}
+			}
+			f, err := os.CreateTemp(tmpDir, "lingtopo-request-*")
 			if err != nil {
-				abortBodyError(c, err)
+				abortTempStorageError(c, err)
 				return
 			}
 			defer func() { _ = f.Close(); _ = os.Remove(f.Name()) }()
-			if _, err = f.Write(prefix); err == nil {
-				_, err = io.Copy(f, limited)
-			}
-			if err == nil {
-				_, err = f.Seek(0, io.SeekStart)
+			writer := requestTempWriter{f}
+			if _, err = writer.Write(prefix); err == nil {
+				_, err = io.Copy(writer, limited)
 			}
 			if err != nil {
-				abortBodyError(c, err)
+				if errors.Is(err, errTempStorage) {
+					abortTempStorageError(c, err)
+				} else {
+					abortBodyError(c, err)
+				}
+				return
+			}
+			if _, err = f.Seek(0, io.SeekStart); err != nil {
+				abortTempStorageError(c, err)
 				return
 			}
 			r.Body = f
@@ -306,11 +361,35 @@ func requestBodyLimit() gin.HandlerFunc {
 	}
 }
 
+var errTempStorage = errors.New("服务器临时存储异常")
+
+type requestTempWriter struct{ io.Writer }
+
+func (w requestTempWriter) Write(p []byte) (int, error) {
+	n, err := w.Writer.Write(p)
+	if err == nil && n != len(p) {
+		err = io.ErrShortWrite
+	}
+	if err != nil {
+		return n, fmt.Errorf("%w: %v", errTempStorage, err)
+	}
+	return n, nil
+}
+
+func abortTempStorageError(c *gin.Context, err error) {
+	logger.Error("http_temp_storage", "%v", err)
+	c.AbortWithStatusJSON(http.StatusInternalServerError, gin.H{"code": -1, "message": errTempStorage.Error()})
+}
+
 func abortBodyError(c *gin.Context, err error) {
 	status := http.StatusBadRequest
 	var maxErr *http.MaxBytesError
 	if errors.As(err, &maxErr) || errors.Is(err, errRequestTooLarge) {
 		status = http.StatusRequestEntityTooLarge
 	}
-	c.AbortWithStatusJSON(status, gin.H{"code": -1, "message": err.Error()})
+	message := "请求体读取失败"
+	if status == http.StatusRequestEntityTooLarge {
+		message = errRequestTooLarge.Error()
+	}
+	c.AbortWithStatusJSON(status, gin.H{"code": -1, "message": message})
 }

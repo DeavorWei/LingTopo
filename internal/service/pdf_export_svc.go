@@ -3,9 +3,15 @@ package service
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
+	"encoding/xml"
 	"errors"
 	"fmt"
 	"html"
+	"image"
+	_ "image/jpeg"
+	_ "image/png"
+	"io"
 	"net/url"
 	"os"
 	"os/exec"
@@ -129,10 +135,19 @@ func (o *pdfCommandOutput) Bytes() []byte {
 }
 
 // runPDFCommand bounds both process exit and inherited output pipes. The platform
-// helper contains descendants before execution and also cleans up an exited
-// browser's remaining children, which CommandContext alone cannot do.
+// helper contains descendants before execution. Windows job handles also permit
+// cleanup after exit; Unix numeric PGIDs must not be signalled after reaping.
 func runPDFCommand(ctx context.Context, browserBin string, args ...string) ([]byte, error) {
 	cmd := exec.CommandContext(ctx, browserBin, args...)
+	for _, entry := range os.Environ() {
+		key, _, _ := strings.Cut(entry, "=")
+		if !strings.EqualFold(key, "LINGTOPO_AUTH_TOKEN") {
+			cmd.Env = append(cmd.Env, entry)
+		}
+	}
+	if cmd.Env == nil {
+		cmd.Env = []string{}
+	}
 	cmd.WaitDelay = 2 * time.Second
 	tree, err := newPDFProcessTree(cmd)
 	if err != nil {
@@ -151,6 +166,9 @@ func runPDFCommand(ctx context.Context, browserBin string, args ...string) ([]by
 		return out.Bytes(), err
 	}
 	err = cmd.Wait()
+	if reaper, ok := any(tree).(interface{ markReaped() }); ok {
+		reaper.markReaped()
+	}
 	cleanupErr := tree.terminate()
 	if ctx.Err() != nil {
 		err = errors.Join(ctx.Err(), err)
@@ -206,6 +224,7 @@ func (s *PDFExportService) RenderTopologyPDF(projectID string, req PDFExportRequ
 	out, err := runPDFCommand(ctx, browserBin,
 		"--headless",
 		"--disable-gpu",
+		"--host-resolver-rules=MAP * ~NOTFOUND",
 		"--no-sandbox",
 		"--no-pdf-header-footer",
 		"--print-to-pdf="+pdfPath,
@@ -318,6 +337,7 @@ func (s *PDFExportService) RenderRackElevationPDF(projectID, roomFilter, paperSi
 	out, err := runPDFCommand(ctx, browserBin,
 		"--headless",
 		"--disable-gpu",
+		"--host-resolver-rules=MAP * ~NOTFOUND",
 		"--no-sandbox",
 		"--no-pdf-header-footer",
 		"--print-to-pdf="+pdfPath,
@@ -519,89 +539,190 @@ func BuildRackElevationSVG(proj *model.ProjectRegistry, tb *model.TitleBlockConf
 	return b.String()
 }
 
-var (
-	reSVGScriptBlock = regexp.MustCompile(`(?is)<\s*script\b[^>]*>.*?<\s*/\s*script\s*>|<\s*script\b[^>]*\/?>`)
-	reSVGIframeBlock = regexp.MustCompile(`(?is)<\s*(?:iframe|object|embed|meta|link)\b[^>]*>.*?<\s*/\s*(?:iframe|object|embed|meta|link)\s*>|<\s*(?:iframe|object|embed|meta|link)\b[^>]*\/?>`)
-	reSVGEventAttr   = regexp.MustCompile(`(?is)\s+on[a-z0-9_-]+\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)`)
-	// RE2 has no backreferences, so quoted/unquoted values are captured via separate branches.
-	reSVGAnyHref  = regexp.MustCompile(`(?is)((?:xlink:)?(?:href|src)\s*=\s*)(?:"([^"]*)"|'([^']*)'|([^\s>]+))`)
-	reSVGStyleURL = regexp.MustCompile(`(?i)url\(\s*(?:"([^"]*)"|'([^']*)'|([^)'"]*))\s*\)`)
-)
+// The logo helper checks MIME prefixes only. Rendering additionally requires a
+// decodable raster header, matching MIME type and bounded dimensions.
+func isSafePDFRasterDataURL(raw string) bool {
+	s := strings.TrimSpace(raw)
+	if !isSafeRasterLogoDataURL(s) {
+		return false
+	}
+	header, payload, ok := strings.Cut(s, ",")
+	format := strings.TrimSuffix(strings.TrimPrefix(strings.ToLower(header), "data:image/"), ";base64")
+	if !ok || (format != "png" && format != "jpeg" && format != "webp") {
+		return false
+	}
+	data, err := base64.StdEncoding.Strict().DecodeString(payload)
+	if err != nil {
+		return false
+	}
+	cfg, decodedFormat, err := image.DecodeConfig(bytes.NewReader(data))
+	return err == nil && decodedFormat == format && cfg.Width > 0 && cfg.Height > 0 &&
+		cfg.Width <= 16384 && cfg.Height <= 16384 && int64(cfg.Width)*int64(cfg.Height) <= 64_000_000
+}
 
-// unsafeSVGURI reports whether a URI value (href/src/url()) is dangerous after decoding HTML
-// entities, so `&#106;avascript:` and similar encodings cannot smuggle a scheme past the filter.
+func normalizeSVGValue(raw string) string {
+	return strings.TrimSpace(strings.Map(func(r rune) rune {
+		if r <= 0x1f || r == 0x7f {
+			return -1
+		}
+		return r
+	}, html.UnescapeString(raw)))
+}
+
+var pdfSVGAnchor = regexp.MustCompile(`^#[A-Za-z_][A-Za-z0-9_.:-]*$`)
+var pdfSVGStyleURL = regexp.MustCompile(`(?i)url\s*\(\s*(?:"([^"()]*)"|'([^'()]*)'|([^()'"]*))\s*\)`)
+var pdfSVGCSSFunction = regexp.MustCompile(`[A-Za-z_-][A-Za-z0-9_-]*\s*\(`)
+
 func unsafeSVGURI(raw string) bool {
-	t := strings.TrimSpace(strings.ToLower(html.UnescapeString(raw)))
-	if strings.HasPrefix(t, "javascript:") || strings.HasPrefix(t, "vbscript:") || strings.HasPrefix(t, "file:") {
-		return true
-	}
-	if strings.HasPrefix(t, "data:") && !strings.HasPrefix(t, "data:image/") {
-		return true
-	}
-	return false
+	s := normalizeSVGValue(raw)
+	return !pdfSVGAnchor.MatchString(s) && !isSafePDFRasterDataURL(s)
 }
 
-// firstNonEmptyGroup returns the first non-empty capture starting at idx.
-func firstNonEmptyGroup(sub []string, idx int) string {
-	for i := idx; i < len(sub); i++ {
-		if sub[i] != "" {
-			return sub[i]
-		}
+// CSS escapes/comments and at-rules are deliberately unsupported. This makes
+// URL recognition unambiguous instead of trying to blacklist CSS obfuscations.
+func safePDFSVGStyle(raw string) (string, bool) {
+	s := normalizeSVGValue(raw)
+	if strings.ContainsAny(s, "\\@<>") || strings.Contains(s, "/*") || strings.Contains(strings.ToLower(s), "expression") {
+		return "", false
 	}
-	return ""
-}
-
-// sanitizeSVGMarkupOnce performs a single sanitization pass over uploaded SVG before headless
-// rendering. foreignObject blocks are intentionally PRESERVED (draw.io/Inkscape text labels live
-// inside them): their inner scripts, event handlers, iframe/object/embed/meta/link tags and
-// dangerous URIs are stripped by the generic rules below just like any other SVG content.
-func sanitizeSVGMarkupOnce(raw string) string {
-	s := reSVGScriptBlock.ReplaceAllString(raw, "")
-	s = reSVGIframeBlock.ReplaceAllString(s, "")
-	s = reSVGEventAttr.ReplaceAllString(s, "")
-	s = reSVGAnyHref.ReplaceAllStringFunc(s, func(m string) string {
-		sub := reSVGAnyHref.FindStringSubmatch(m)
-		if len(sub) == 5 {
-			val := firstNonEmptyGroup(sub, 2)
-			if unsafeSVGURI(val) {
-				return sub[1] + `"#"`
-			}
+	safe := true
+	remainder := pdfSVGStyleURL.ReplaceAllStringFunc(s, func(m string) string {
+		parts := pdfSVGStyleURL.FindStringSubmatch(m)
+		value := parts[1] + parts[2] + parts[3]
+		if unsafeSVGURI(value) {
+			safe = false
 		}
-		return m
+		return ""
 	})
-	s = reSVGStyleURL.ReplaceAllStringFunc(s, func(m string) string {
-		sub := reSVGStyleURL.FindStringSubmatch(m)
-		if len(sub) == 4 {
-			val := firstNonEmptyGroup(sub, 1)
-			if unsafeSVGURI(val) {
-				return "url(#)"
-			}
+	if strings.Contains(strings.ToLower(remainder), "url") {
+		safe = false
+	}
+	for _, function := range pdfSVGCSSFunction.FindAllString(remainder, -1) {
+		name := strings.ToLower(strings.TrimSpace(strings.TrimSuffix(function, "(")))
+		if !pdfSVGListed(" rgb rgba hsl hsla calc min max clamp translate translatex translatey scale scalex scaley rotate skew skewx skewy matrix ", name) {
+			// In particular, image-set()/image()/var()/attr() can bypass a
+			// filter concerned only with url() and introduce other fetches.
+			safe = false
 		}
-		return m
-	})
-	return s
+	}
+	return s, safe
 }
 
-// sanitizeSVGMarkup sanitizes repeatedly until the output is stable (defence in depth against
-// decomposed / nested payloads that only surface after earlier strips).
+// Explicit vocabularies prevent namespace tricks and HTML parser integration
+// points from turning unknown elements/attributes into executable content.
+const pdfSVGTags = " svg g defs symbol switch use a path rect circle ellipse line polyline polygon text tspan textPath title desc image clipPath mask pattern marker linearGradient radialGradient stop filter feGaussianBlur feOffset feBlend feColorMatrix feComposite feFlood feMerge feMergeNode feDropShadow feComponentTransfer feFuncR feFuncG feFuncB feFuncA feConvolveMatrix feDiffuseLighting feSpecularLighting feDistantLight fePointLight feSpotLight feDisplacementMap feMorphology feTile feTurbulence feImage foreignObject "
+const pdfHTMLTextTags = " div span p br b i strong em "
+const pdfSVGAttrs = " id class x y x1 y1 x2 y2 cx cy r rx ry dx dy width height viewBox preserveAspectRatio d points transform fill fill-opacity fill-rule stroke stroke-width stroke-opacity stroke-dasharray stroke-dashoffset stroke-linecap stroke-linejoin stroke-miterlimit opacity font-family font-size font-weight font-style text-anchor dominant-baseline alignment-baseline textLength lengthAdjust letter-spacing word-spacing clip-path clip-rule clipPathUnits mask maskUnits maskContentUnits filter filterUnits primitiveUnits marker-start marker-mid marker-end markerWidth markerHeight markerUnits refX refY orient offset stop-color stop-opacity gradientUnits gradientTransform spreadMethod patternUnits patternContentUnits patternTransform color vector-effect shape-rendering text-rendering overflow display visibility style href src in in2 result stdDeviation mode type values operator flood-color flood-opacity slope intercept amplitude exponent tableValues k1 k2 k3 k4 order kernelMatrix divisor bias targetX targetY edgeMode kernelUnitLength preserveAlpha surfaceScale diffuseConstant specularConstant specularExponent limitingConeAngle azimuth elevation pointsAtX pointsAtY pointsAtZ z scale xChannelSelector yChannelSelector radius baseFrequency numOctaves seed stitchTiles "
+
+func pdfSVGListed(list, name string) bool { return strings.Contains(list, " "+name+" ") }
+
 func sanitizeSVGMarkup(raw string) string {
-	s := raw
-	for i := 0; i < 5; i++ {
-		next := sanitizeSVGMarkupOnce(s)
-		if next == s {
-			return s
-		}
-		s = next
+	d := xml.NewDecoder(strings.NewReader(raw))
+	var out strings.Builder
+	type frame struct {
+		name string
+		html bool
+		skip bool
 	}
-	return s
+	var stack []frame
+	rootSeen := false
+	for {
+		token, err := d.Token()
+		if err == io.EOF {
+			if len(stack) != 0 || !rootSeen {
+				return ""
+			}
+			return out.String()
+		}
+		if err != nil {
+			return ""
+		}
+		switch t := token.(type) {
+		case xml.Directive, xml.ProcInst:
+			return ""
+		case xml.StartElement:
+			name := t.Name.Local
+			inHTML, skip := false, false
+			if len(stack) == 0 {
+				if rootSeen || name != "svg" {
+					return ""
+				}
+				rootSeen = true
+			} else {
+				parent := stack[len(stack)-1]
+				inHTML, skip = parent.html || parent.name == "foreignObject", parent.skip
+			}
+			allowed := pdfSVGListed(pdfSVGTags, name)
+			if inHTML {
+				allowed = pdfSVGListed(pdfHTMLTextTags, name)
+			}
+			if t.Name.Space != "" && t.Name.Space != "http://www.w3.org/2000/svg" && !(inHTML && t.Name.Space == "http://www.w3.org/1999/xhtml") {
+				allowed = false
+			}
+			skip = skip || !allowed
+			stack = append(stack, frame{name, inHTML, skip})
+			if skip {
+				continue
+			}
+			out.WriteString("<" + name)
+			seenAttrs := make(map[string]bool)
+			for _, a := range t.Attr {
+				key := a.Name.Local
+				if a.Name.Space == "xmlns" || key == "xmlns" {
+					if a.Name.Space == "" && (a.Value == "http://www.w3.org/2000/svg" || a.Value == "http://www.w3.org/1999/xhtml") {
+						fmt.Fprintf(&out, ` xmlns="%s"`, a.Value)
+					}
+					continue
+				}
+				if a.Name.Space != "" && !(a.Name.Space == "http://www.w3.org/1999/xlink" && key == "href") {
+					// Some existing exports omit the xlink declaration; normalize it.
+					if a.Name.Space != "xlink" || key != "href" {
+						continue
+					}
+				}
+				if strings.HasPrefix(strings.ToLower(key), "on") || !pdfSVGListed(pdfSVGAttrs, key) || seenAttrs[key] {
+					continue
+				}
+				value := normalizeSVGValue(a.Value)
+				if key == "href" || key == "src" {
+					if unsafeSVGURI(value) {
+						continue
+					}
+				} else if cleaned, ok := safePDFSVGStyle(value); ok {
+					value = cleaned
+				} else {
+					continue
+				}
+				seenAttrs[key] = true
+				fmt.Fprintf(&out, ` %s="%s"`, key, html.EscapeString(value))
+			}
+			out.WriteString(">")
+		case xml.EndElement:
+			if len(stack) == 0 {
+				return ""
+			}
+			f := stack[len(stack)-1]
+			stack = stack[:len(stack)-1]
+			if !f.skip {
+				out.WriteString("</" + f.name + ">")
+			}
+		case xml.CharData:
+			if len(stack) > 0 && !stack[len(stack)-1].skip {
+				out.WriteString(html.EscapeString(string(t)))
+			} else if len(stack) == 0 && strings.TrimSpace(string(t)) != "" {
+				return ""
+			}
+			// All comments are discarded, including conditional HTML comments.
+		}
+	}
 }
 
 func buildEngineeringFrameHTML(proj *model.ProjectRegistry, tb *model.TitleBlockConfig, paperCSS, defaultTitle, svgMarkup, imageDataURL string) string {
 	var bodyGraphic string
-	if strings.TrimSpace(svgMarkup) != "" && strings.Contains(svgMarkup, "<svg") {
-		bodyGraphic = sanitizeSVGMarkup(svgMarkup)
-	} else {
-		bodyGraphic = fmt.Sprintf(`<img src="%s" style="max-width:100%%;max-height:100%%;object-fit:contain;" />`, html.EscapeString(imageDataURL))
+	if cleaned := sanitizeSVGMarkup(svgMarkup); strings.Contains(cleaned, "<svg") {
+		bodyGraphic = cleaned
+	} else if isSafePDFRasterDataURL(imageDataURL) {
+		bodyGraphic = fmt.Sprintf(`<img src="%s" style="max-width:100%%;max-height:100%%;object-fit:contain;" />`, html.EscapeString(strings.TrimSpace(imageDataURL)))
 	}
 
 	company := ""
@@ -617,7 +738,7 @@ func buildEngineeringFrameHTML(proj *model.ProjectRegistry, tb *model.TitleBlock
 		if strings.TrimSpace(tb.Company) != "" {
 			company = tb.Company
 		}
-		if isSafeRasterLogoDataURL(tb.LogoDataURL) {
+		if isSafePDFRasterDataURL(tb.LogoDataURL) {
 			logoURL = strings.TrimSpace(tb.LogoDataURL)
 		}
 		if strings.TrimSpace(tb.DrawingTitle) != "" {
@@ -656,6 +777,7 @@ func buildEngineeringFrameHTML(proj *model.ProjectRegistry, tb *model.TitleBlock
 <html lang="zh-CN">
 <head>
 <meta charset="UTF-8" />
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src data:; style-src 'unsafe-inline'; font-src data:;">
 <style>
   @page { size: %s; margin: 10mm; }
   * { box-sizing: border-box; margin: 0; padding: 0; font-family: "Microsoft YaHei", sans-serif; }

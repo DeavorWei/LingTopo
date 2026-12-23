@@ -41,6 +41,31 @@ type ExcelImportReport struct {
 	RowErrors       []string `json:"row_errors"`
 }
 
+// Iterate rather than GetRows so oversized sheets are rejected before materialization.
+func readImportSheetRows(f *excelize.File, sheet string) ([][]string, error) {
+	const maxRows = 100000
+	iter, err := f.Rows(sheet)
+	if err != nil {
+		return nil, err
+	}
+	defer iter.Close()
+	var rows [][]string
+	for iter.Next() {
+		if len(rows) >= maxRows {
+			return nil, fmt.Errorf("工作表 [%s] 超过 %d 行上限", sheet, maxRows)
+		}
+		row, err := iter.Columns()
+		if err != nil {
+			return nil, err
+		}
+		rows = append(rows, row)
+	}
+	if err := iter.Error(); err != nil {
+		return nil, err
+	}
+	return rows, nil
+}
+
 // GenerateDeviceImportTemplate creates a styled .xlsx template populated with live Device Center models dropdown.
 func (s *ExcelImportService) GenerateDeviceImportTemplate() ([]byte, error) {
 	templates, err := s.devCenter.ListTemplates("", "", "")
@@ -273,7 +298,7 @@ func (s *ExcelImportService) importDevicesExcel(projectID string, fileBytes []by
 	if err := validateExcelFileSize(fileBytes); err != nil {
 		return nil, err
 	}
-	f, err := excelize.OpenReader(bytes.NewReader(fileBytes))
+	f, err := excelize.OpenReader(bytes.NewReader(fileBytes), excelize.Options{UnzipSizeLimit: 128 << 20, UnzipXMLSizeLimit: 64 << 20})
 	if err != nil {
 		return nil, fmt.Errorf("解析 Excel 文件失败: %w", err)
 	}
@@ -302,7 +327,7 @@ func (s *ExcelImportService) importDevicesExcel(projectID string, fileBytes []by
 		sheetName = sheets[0]
 	}
 
-	rows, err := f.GetRows(sheetName)
+	rows, err := readImportSheetRows(f, sheetName)
 	if err != nil {
 		return nil, err
 	}
@@ -527,6 +552,10 @@ func (s *ExcelImportService) importDevicesExcel(projectID string, fileBytes []by
 					report.RowErrors = append(report.RowErrors, fmt.Sprintf("第 %d 行 [%s] 更新失败: %v", excelRowNo, hostname, err))
 					return
 				}
+				if err := syncDeviceMgmtIPToIPAMTx(tx, existingID, hostname, mgmtIP, now); err != nil {
+					report.RowErrors = append(report.RowErrors, fmt.Sprintf("第 %d 行 [%s] 同步管理 IP 失败: %v", excelRowNo, hostname, err))
+					return
+				}
 				warns, err := RecalculateDeviceLinksSpaceTx(tx, existingID)
 				if err != nil {
 					report.RowErrors = append(report.RowErrors, fmt.Sprintf("第 %d 行 [%s] 重算连线位置失败: %v", excelRowNo, hostname, err))
@@ -615,6 +644,10 @@ func (s *ExcelImportService) importDevicesExcel(projectID string, fileBytes []by
 				cx, cy, string(tagsJSON), remark, now, now)
 			if err != nil {
 				report.RowErrors = append(report.RowErrors, fmt.Sprintf("第 %d 行 [%s] 入库失败: %v", excelRowNo, hostname, err))
+				return
+			}
+			if err := syncDeviceMgmtIPToIPAMTx(tx, devID, hostname, mgmtIP, now); err != nil {
+				report.RowErrors = append(report.RowErrors, fmt.Sprintf("第 %d 行 [%s] 同步管理 IP 失败: %v", excelRowNo, hostname, err))
 				return
 			}
 			if err := insertExpandedInterfacesTx(tx, devID, expanded); err != nil {

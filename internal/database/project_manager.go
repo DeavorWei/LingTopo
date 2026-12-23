@@ -399,7 +399,11 @@ func (m *ProjectDBManager) GetProjectDB(projectID string) (*sql.DB, error) {
 
 // OpenAndMigrateProjectFile opens any .ltopo file and ensures the schema is applied.
 func OpenAndMigrateProjectFile(filePath string) (*sql.DB, error) {
-	db, err := sql.Open("sqlite", filePath)
+	dsn, err := sqliteDSN(filePath, "")
+	if err != nil {
+		return nil, err
+	}
+	db, err := sql.Open("sqlite", dsn)
 	if err != nil {
 		return nil, fmt.Errorf("open project db %s: %w", filePath, err)
 	}
@@ -442,16 +446,11 @@ func (m *ProjectDBManager) ResolveProjectDBPath(projectID string) (string, error
 // needs recovery, including cached opens. The caller holds the manager lock when
 // opening or swapping; startup recovery bypasses this guard under that lock.
 func (m *ProjectDBManager) ensureProjectFileReady(projectID string) error {
-	var exists int
-	if err := m.globalDB.QueryRow("SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='project_file_operations'").Scan(&exists); err != nil {
-		return err
-	}
-	if exists == 0 {
-		return nil
-	}
 	var live, evidence string
 	err := m.globalDB.QueryRow("SELECT live_path,evidence_dir FROM project_file_operations WHERE project_id=?", projectID).Scan(&live, &evidence)
-	if err == sql.ErrNoRows {
+	// Legacy/minimal global databases without the journal table cannot contain
+	// pending recovery records. Other query errors must still fail closed.
+	if err == sql.ErrNoRows || (err != nil && strings.Contains(err.Error(), "no such table: project_file_operations")) {
 		return nil
 	}
 	if err != nil {
@@ -558,21 +557,15 @@ func CheckpointDB(db *sql.DB) error {
 // OpenExistingSQLite opens a file without CREATE, preventing stat/open races.
 // Read-only consumers cannot modify the source or create a missing database.
 func OpenExistingSQLite(filePath string, readOnly bool) (*sql.DB, error) {
-	abs, err := filepath.Abs(filePath)
+	mode := "rw"
+	if readOnly {
+		mode = "ro"
+	}
+	dsn, err := sqliteDSN(filePath, mode)
 	if err != nil {
 		return nil, err
 	}
-	path := filepath.ToSlash(abs)
-	if !strings.HasPrefix(path, "/") {
-		path = "/" + path
-	}
-	uri := url.URL{Scheme: "file", Path: path}
-	q := url.Values{"mode": {"rw"}, "_pragma": {"busy_timeout(5000)", "foreign_keys(1)"}}
-	if readOnly {
-		q.Set("mode", "ro")
-	}
-	uri.RawQuery = q.Encode()
-	db, err := sql.Open("sqlite", uri.String())
+	db, err := sql.Open("sqlite", dsn)
 	if err != nil {
 		return nil, err
 	}
@@ -582,6 +575,60 @@ func OpenExistingSQLite(filePath string, readOnly bool) (*sql.DB, error) {
 		return nil, fmt.Errorf("打开已有 SQLite 文件 %s 失败: %w", filePath, err)
 	}
 	return db, nil
+}
+
+// sqliteDSN applies connection-local settings to every replacement connection.
+// URL encoding keeps path characters such as #, ? and % out of URI parameters.
+func sqliteDSN(filePath, mode string) (string, error) {
+	var uri url.URL
+	if strings.HasPrefix(filePath, "file:") {
+		parsed, err := url.Parse(filePath)
+		if err != nil {
+			return "", err
+		}
+		uri = *parsed
+	} else if filePath == ":memory:" {
+		uri = url.URL{Scheme: "file", Opaque: ":memory:"}
+	} else {
+		abs, err := filepath.Abs(filePath)
+		if err != nil {
+			return "", err
+		}
+		path := filepath.ToSlash(abs)
+		if !strings.HasPrefix(path, "/") {
+			path = "/" + path
+		}
+		uri = url.URL{Scheme: "file", Path: path}
+	}
+	q, err := url.ParseQuery(uri.RawQuery)
+	if err != nil {
+		return "", err
+	}
+	if mode != "" {
+		q.Set("mode", mode)
+	}
+	q.Add("_pragma", "busy_timeout(5000)")
+	q.Add("_pragma", "foreign_keys(1)")
+	q.Add("_pragma", "synchronous(NORMAL)")
+	uri.RawQuery = q.Encode()
+	return uri.String(), nil
+}
+
+// ReadProjectSummary uses a short-lived read-only connection, never the cache.
+func (m *ProjectDBManager) ReadProjectSummary(projectID string) (deviceCount, linkCount int, err error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	path, err := m.ResolveProjectDBPath(projectID)
+	if err != nil {
+		return 0, 0, err
+	}
+	db, err := OpenExistingSQLite(path, true)
+	if err != nil {
+		return 0, 0, err
+	}
+	defer func() { err = errors.Join(err, db.Close()) }()
+	err = db.QueryRow(`SELECT (SELECT COUNT(*) FROM project_devices), (SELECT COUNT(*) FROM project_links)`).Scan(&deviceCount, &linkCount)
+	return
 }
 
 // SnapshotSQLite produces a consistent, synced single-file snapshot, even if

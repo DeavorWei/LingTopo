@@ -206,7 +206,7 @@ func normalizeLinkConditionTags(raw []string) ([]string, error) {
 		if linkColorTextHasControl(value) {
 			return nil, fmt.Errorf("标签条件不能包含控制字符")
 		}
-		tag := strings.TrimSpace(value)
+		tag := strings.TrimFunc(value, func(r rune) bool { return unicode.IsSpace(r) || r == '\uFEFF' })
 		if tag == "" {
 			continue
 		}
@@ -299,6 +299,9 @@ func NormalizeLinkColorRulesConfig(cfg LinkColorRulesConfig) (LinkColorRulesConf
 			return cfg, fmt.Errorf("染色规则 #%d 的 id 重复: %s", idx, rule.ID)
 		}
 		ids[rule.ID] = true
+		if !utf8.ValidString(rule.Name) || linkColorTextHasControl(rule.Name) {
+			return cfg, fmt.Errorf("染色规则 #%d 的名称必须为有效 UTF-8 文本且不能包含控制字符", idx)
+		}
 		rule.Name = strings.TrimSpace(rule.Name)
 		if rule.Name == "" || utf8.RuneCountInString(rule.Name) > 60 {
 			return cfg, fmt.Errorf("染色规则 #%d 的名称必须为 1-60 个字符", idx)
@@ -346,6 +349,9 @@ func SanitizeLegacyLinkColorRulesConfig(cfg LinkColorRulesConfig) LinkColorRules
 		}
 		rule.ID = strings.TrimSpace(rule.ID)
 		if !isLinkColorRuleID(rule.ID) || ids[rule.ID] {
+			continue
+		}
+		if !utf8.ValidString(rule.Name) || linkColorTextHasControl(rule.Name) {
 			continue
 		}
 		rule.Name = strings.TrimSpace(rule.Name)

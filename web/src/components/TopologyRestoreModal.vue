@@ -296,6 +296,9 @@ const isDraggingFile = ref(false)
 const loadingPreview = ref(false)
 const restoring = ref(false)
 const preview = ref<TopologyPlanPreviewResponse | null>(null)
+let preflightRequest = 0
+let modalSession = 0
+let previewContext: ReturnType<typeof store.captureProjectContext> = null
 
 const options = reactive<TopologyRestoreOptions>({
   layout_mode: 'smart_hierarchy',
@@ -451,13 +454,19 @@ const previewLinkColumns: DataTableColumns<LinkPlanPreviewItem> = [
 ]
 
 watch(
-  () => props.modelValue,
-  (visible) => {
-    if (visible && selectedFile.value) {
-      void runPreflight()
-    }
+  [() => props.modelValue, () => store.currentProject?.id, () => store.projectEpoch],
+  () => {
+    ++modalSession
+    ++preflightRequest
+    selectedFile.value = null
+    preview.value = null
+    previewContext = null
+    loadingPreview.value = false
+    isDraggingFile.value = false
+    options.replace_existing_links = false
+    if (fileInputRef.value) fileInputRef.value.value = ''
   },
-  { immediate: true }
+  { immediate: true, flush: 'sync' }
 )
 
 // Automatically re-run preflight if user imports devices or configures chassis cards while modal is open
@@ -509,30 +518,45 @@ async function downloadTemplate() {
 }
 
 async function runPreflight() {
-  if (!store.currentProject || !selectedFile.value) return
+  const request = ++preflightRequest
+  const context = store.captureProjectContext()
+  preview.value = null
+  previewContext = null
+  if (!props.modelValue || !context || !selectedFile.value) return
+  const isCurrent = () => request === preflightRequest && props.modelValue && store.isProjectContextCurrent(context)
   loadingPreview.value = true
   try {
-    preview.value = await api.previewTopologyPlan(store.currentProject.id, selectedFile.value, {
+    const result = await api.previewTopologyPlan(context.projectId, selectedFile.value, {
       layout_mode: options.layout_mode,
       replace_existing_links: options.replace_existing_links
     })
+    if (!isCurrent()) return
+    preview.value = result
+    previewContext = context
   } catch (e: any) {
+    if (!isCurrent()) return
     preview.value = null
     message.error(e.message)
   } finally {
-    loadingPreview.value = false
+    if (isCurrent()) loadingPreview.value = false
   }
 }
 
 async function executeRestore() {
-  if (!store.currentProject || !selectedFile.value || !preview.value?.can_restore) return
+  if (restoring.value) return
+  const context = previewContext
+  if (!props.modelValue || loadingPreview.value || !context || !store.isProjectContextCurrent(context) || !selectedFile.value || !preview.value?.can_restore) return
+  const session = modalSession
+  const isCurrent = () => session === modalSession && props.modelValue && store.isProjectContextCurrent(context)
   restoring.value = true
   try {
-    const res = await api.restoreTopologyPlan(store.currentProject.id, selectedFile.value, {
+    const res = await api.restoreTopologyPlan(context.projectId, selectedFile.value, {
       layout_mode: options.layout_mode,
       replace_existing_links: options.replace_existing_links
     })
-    await store.reloadProjectAll()
+    if (!isCurrent()) return
+    await store.reloadProjectAll(context.projectId)
+    if (!isCurrent()) return
     notification.success({
       title: '基于连线表还原拓扑成功',
       content: res.summary_message,
@@ -541,6 +565,7 @@ async function executeRestore() {
     emit('restored')
     emit('update:modelValue', false)
   } catch (e: any) {
+    if (!isCurrent()) return
     message.error(e.message)
     await runPreflight()
   } finally {

@@ -40,8 +40,12 @@ func applyDeviceTagOperation(current, requested []string, op string) ([]string, 
 		combined := append(append([]string{}, current...), requested...)
 		return model.NormalizeDeviceTags(combined)
 	case "remove":
+		normalized, err := model.NormalizeDeviceTags(requested)
+		if err != nil {
+			return nil, err
+		}
 		remove := make(map[string]bool, len(requested))
-		for _, tag := range requested {
+		for _, tag := range normalized {
 			remove[model.DeviceTagKey(tag)] = true
 		}
 		out := []string{}
@@ -100,7 +104,8 @@ func decodeDeviceTagColors(raw string) (map[string]string, error) {
 
 // projectInterfaceTagsSQL returns only JSON membership predicates. Keys use the
 // same Unicode lowercasing as JS and never substring/LIKE matching. Untagged is
-// an OR branch for any/all; exclude always retains untagged devices.
+// an OR branch for any/all; alone it selects only untagged devices in every
+// mode. Excluding ordinary tags retains untagged devices.
 func projectInterfaceTagsSQL(filter model.ProjectInterfacesFilter) (string, []any, error) {
 	raw := filter.Tags
 	if raw == nil && strings.TrimSpace(filter.Tag) != "" {
@@ -135,9 +140,6 @@ func projectInterfaceTagsSQL(filter model.ProjectInterfacesFilter) (string, []an
 		return "json_array_length(d.tags_json) = 0", nil, nil
 	}
 	if mode == "exclude" {
-		if len(clauses) == 0 {
-			return "", nil, nil
-		}
 		return "NOT (" + strings.Join(clauses, " OR ") + ")", args, nil
 	}
 	join := " OR "

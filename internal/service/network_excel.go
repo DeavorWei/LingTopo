@@ -56,11 +56,30 @@ type parsedNetworkImport struct {
 }
 
 func parseNetworkImportExcel(r io.Reader) (*parsedNetworkImport, error) {
-	f, err := excelize.OpenReader(r)
+	const maxUploadBytes = 32 << 20
+	data, err := io.ReadAll(io.LimitReader(r, maxUploadBytes+1))
+	if err != nil {
+		return nil, fmt.Errorf("读取 Excel 文件失败: %w", err)
+	}
+	if len(data) > maxUploadBytes {
+		return nil, fmt.Errorf("Excel 文件不能超过 32 MiB")
+	}
+	f, err := excelize.OpenReader(bytes.NewReader(data), excelize.Options{UnzipSizeLimit: 128 << 20, UnzipXMLSizeLimit: 64 << 20})
 	if err != nil {
 		return nil, fmt.Errorf("无法解析 Excel 文件: %w", err)
 	}
 	defer func() { _ = f.Close() }()
+	sheetRows := make(map[string][][]string)
+	for _, name := range f.GetSheetList() {
+		if name != "VLAN规划表" && name != "IP网段规划表" {
+			continue
+		}
+		rows, err := readImportSheetRows(f, name)
+		if err != nil {
+			return nil, fmt.Errorf("读取工作表 [%s] 失败: %w", name, err)
+		}
+		sheetRows[name] = rows
+	}
 
 	out := &parsedNetworkImport{
 		vrfNames: make(map[string]string),
@@ -79,7 +98,7 @@ func parseNetworkImportExcel(r io.Reader) (*parsedNetworkImport, error) {
 		return ""
 	}
 
-	if rows, err := f.GetRows("VLAN规划表"); err == nil && len(rows) > 1 {
+	if rows := sheetRows["VLAN规划表"]; len(rows) > 1 {
 		seen := make(map[string]int)
 		for i := 1; i < len(rows); i++ {
 			row := rows[i]
@@ -99,9 +118,14 @@ func parseNetworkImportExcel(r io.Reader) (*parsedNetworkImport, error) {
 				continue
 			}
 			seen[dk] = i + 1
-			vrfName := emptyFallback(cellVal(row, 5), "default")
-			out.vrfNames[strings.ToLower(vrfName)] = vrfName
 			l2Only := cellVal(row, 6) == "是" || strings.EqualFold(cellVal(row, 6), "true") || cellVal(row, 6) == "1"
+			vrfName := cellVal(row, 5)
+			if !l2Only {
+				vrfName = emptyFallback(vrfName, "default")
+			}
+			if vrfName != "" {
+				out.vrfNames[strings.ToLower(vrfName)] = vrfName
+			}
 			out.vlans = append(out.vlans, model.ProjectVLAN{
 				VLANDomain:  dom,
 				VLANID:      vid,
@@ -116,7 +140,7 @@ func parseNetworkImportExcel(r io.Reader) (*parsedNetworkImport, error) {
 		}
 	}
 
-	if rows, err := f.GetRows("IP网段规划表"); err == nil && len(rows) > 1 {
+	if rows := sheetRows["IP网段规划表"]; len(rows) > 1 {
 		seen := make(map[string]int)
 		for i := 1; i < len(rows); i++ {
 			row := rows[i]
@@ -242,26 +266,35 @@ func (s *NetworkService) CommitNetworkExcelImport(projectID string, r io.Reader)
 
 	vlanIDByKey := make(map[string]string)
 	for _, v := range parsed.vlans {
-		vrfID, err := ensureVRFByName(v.VRFName)
-		if err != nil {
-			return nil, err
-		}
-		var existingID string
-		qErr := tx.QueryRow(`SELECT id FROM project_vlans WHERE vlan_domain = ? AND vlan_id = ?`, v.VLANDomain, v.VLANID).Scan(&existingID)
-		if qErr == nil && existingID != "" {
-			if _, err := tx.Exec(`UPDATE project_vlans SET name=?, display_name=?, purpose=?, vrf_id=?, is_l2_only=?, status=?, remark=?, updated_at=? WHERE id=?`,
-				v.Name, v.DisplayName, v.Purpose, vrfID, boolToInt(v.IsL2Only), v.Status, v.Remark, now, existingID); err != nil {
+		var vrfRef sql.NullString
+		if v.VRFName != "" {
+			vrfID, err := ensureVRFByName(v.VRFName)
+			if err != nil {
 				return nil, err
 			}
-			vlanIDByKey[fmt.Sprintf("Global::%d", v.VLANID)] = existingID
+			vrfRef = sql.NullString{String: vrfID, Valid: true}
+		}
+		domain := normalizeVLANDomain(v.VLANDomain)
+		key := fmt.Sprintf("%s::%d", domain, v.VLANID)
+		var existingID string
+		qErr := tx.QueryRow(`SELECT id FROM project_vlans WHERE vlan_domain = ? AND vlan_id = ?`, domain, v.VLANID).Scan(&existingID)
+		if qErr != nil && qErr != sql.ErrNoRows {
+			return nil, qErr
+		}
+		if qErr == nil && existingID != "" {
+			if _, err := tx.Exec(`UPDATE project_vlans SET name=?, display_name=?, purpose=?, vrf_id=?, is_l2_only=?, status=?, remark=?, updated_at=? WHERE id=?`,
+				v.Name, v.DisplayName, v.Purpose, vrfRef, boolToInt(v.IsL2Only), v.Status, v.Remark, now, existingID); err != nil {
+				return nil, err
+			}
+			vlanIDByKey[key] = existingID
 			res.UpdatedVLANs++
 		} else {
 			vid := "vlan_" + uuid.NewString()[:12]
 			if _, err := tx.Exec(`INSERT INTO project_vlans (id, vlan_domain, vlan_id, name, display_name, purpose, vrf_id, is_l2_only, status, color, tags_json, remark, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, '', '[]', ?, ?, ?)`,
-				vid, v.VLANDomain, v.VLANID, v.Name, v.DisplayName, v.Purpose, vrfID, boolToInt(v.IsL2Only), v.Status, v.Remark, now, now); err != nil {
+				vid, domain, v.VLANID, v.Name, v.DisplayName, v.Purpose, vrfRef, boolToInt(v.IsL2Only), v.Status, v.Remark, now, now); err != nil {
 				return nil, err
 			}
-			vlanIDByKey[fmt.Sprintf("Global::%d", v.VLANID)] = vid
+			vlanIDByKey[key] = vid
 			res.CreatedVLANs++
 		}
 	}
@@ -274,14 +307,49 @@ func (s *NetworkService) CommitNetworkExcelImport(projectID string, r io.Reader)
 		touchedVRFs[vrfID] = true
 		var vlanRef sql.NullString
 		if p.VLANNumber > 0 {
-			if id, ok := vlanIDByKey[fmt.Sprintf("Global::%d", p.VLANNumber)]; ok {
+			// The template has no domain column for prefixes. Only resolve an
+			// unambiguous VLAN in this VRF (or an unbound L2 VLAN).
+			rows, err := tx.Query(`SELECT id, vlan_domain FROM project_vlans WHERE vlan_id = ? AND (vrf_id = ? OR vrf_id IS NULL OR vrf_id = '')`, p.VLANNumber, vrfID)
+			if err != nil {
+				return nil, err
+			}
+			for rows.Next() {
+				var id, domain string
+				if err := rows.Scan(&id, &domain); err != nil {
+					_ = rows.Close()
+					return nil, err
+				}
+				if vlanRef.Valid {
+					_ = rows.Close()
+					return nil, fmt.Errorf("网段 %s 关联 VLAN %d 存在多个作用域，无法确定唯一 VLAN", p.CIDR, p.VLANNumber)
+				}
+				key := fmt.Sprintf("%s::%d", normalizeVLANDomain(domain), p.VLANNumber)
+				if importedID, ok := vlanIDByKey[key]; ok {
+					id = importedID
+				}
 				vlanRef = sql.NullString{String: id, Valid: true}
-			} else {
-				_ = tx.QueryRow(`SELECT id FROM project_vlans WHERE vlan_id = ? LIMIT 1`, p.VLANNumber).Scan(&vlanRef)
+			}
+			rowErr := rows.Err()
+			closeErr := rows.Close()
+			if rowErr != nil {
+				return nil, rowErr
+			}
+			if closeErr != nil {
+				return nil, closeErr
 			}
 		}
 		var existingID string
 		qErr := tx.QueryRow(`SELECT id FROM project_ip_prefixes WHERE vrf_id = ? AND cidr = ?`, vrfID, p.CIDR).Scan(&existingID)
+		if qErr != nil && qErr != sql.ErrNoRows {
+			return nil, qErr
+		}
+		pfx, err := netip.ParsePrefix(p.CIDR)
+		if err != nil {
+			return nil, err
+		}
+		if err := validateLeafOverlapTx(tx, vrfID, existingID, p.NodeType, pfx); err != nil {
+			return nil, err
+		}
 		if qErr == nil && existingID != "" {
 			if _, err := tx.Exec(`UPDATE project_ip_prefixes SET node_type=?, status=?, name=?, vlan_id=?, gateway_ip=?, gateway_mode=?, dhcp_mode=?, dhcp_range=?, region=?, room=?, remark=?, updated_at=? WHERE id=?`,
 				p.NodeType, p.Status, p.Name, nullableStr(nullStringPtr(vlanRef)), p.GatewayIP, p.GatewayMode, p.DHCPMode, p.DHCPRange, p.Region, p.Room, p.Remark, now, existingID); err != nil {

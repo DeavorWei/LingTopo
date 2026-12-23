@@ -1,6 +1,7 @@
 package api
 
 import (
+	"bytes"
 	"fmt"
 	"net/http"
 
@@ -585,7 +586,7 @@ func registerNetworkRoutes(proj *gin.RouterGroup, deps *ServerDeps) {
 			errResp(c, http.StatusInternalServerError, err)
 			return
 		}
-		c.Header("Content-Disposition", fmt.Sprintf(`attachment; filename="%s"`, filename))
+		c.Header("Content-Disposition", "attachment; filename*=UTF-8''"+urlEncodeFilename(filename))
 		c.Data(http.StatusOK, "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", data)
 	})
 	g.POST("/excel/preview", func(c *gin.Context) {
@@ -600,7 +601,12 @@ func registerNetworkRoutes(proj *gin.RouterGroup, deps *ServerDeps) {
 			return
 		}
 		defer func() { _ = f.Close() }()
-		preview, err := deps.NetworkSvc.PreviewNetworkExcelImport(f)
+		data, err := readLimitedBody(f, 32<<20)
+		if err != nil {
+			errResp(c, http.StatusBadRequest, err)
+			return
+		}
+		preview, err := deps.NetworkSvc.PreviewNetworkExcelImport(bytes.NewReader(data))
 		if err != nil {
 			errResp(c, http.StatusBadRequest, err)
 			return
@@ -619,7 +625,12 @@ func registerNetworkRoutes(proj *gin.RouterGroup, deps *ServerDeps) {
 			return
 		}
 		defer func() { _ = f.Close() }()
-		res, err := deps.NetworkSvc.CommitNetworkExcelImport(c.Param("pid"), f)
+		data, err := readLimitedBody(f, 32<<20)
+		if err != nil {
+			errResp(c, http.StatusBadRequest, err)
+			return
+		}
+		res, err := deps.NetworkSvc.CommitNetworkExcelImport(c.Param("pid"), bytes.NewReader(data))
 		if err != nil {
 			errResp(c, http.StatusBadRequest, err)
 			return

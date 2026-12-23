@@ -42,7 +42,10 @@ function applySession(next: AuthStatus) {
   clearTimeout(expiryTimer)
   if (!next.enabled || next.authenticated) feLogger.initGlobalHandlers()
   if (next.authenticated && next.expires_at) {
-    expiryTimer = setTimeout(expired, Math.max(0, Date.parse(next.expires_at) - Date.now()))
+    const expiresAt = Date.parse(next.expires_at)
+    if (Number.isFinite(expiresAt)) {
+      expiryTimer = setTimeout(expired, Math.max(0, expiresAt - Date.now()))
+    }
   }
 }
 

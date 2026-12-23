@@ -343,7 +343,7 @@ export function resolveCanvasTheme(preset: CanvasThemePreset, customBgColor: str
   if (preset !== 'custom') {
     return CANVAS_THEMES[preset] || CANVAS_THEMES.light_grid
   }
-  const bg = /^#[0-9a-fA-F]{3,6}$/.test(customBgColor) ? customBgColor : '#f8fafc'
+  const bg = /^#(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{6})$/.test(customBgColor) ? customBgColor : '#f8fafc'
   const light = isLightHex(bg)
   return {
     id: 'custom',

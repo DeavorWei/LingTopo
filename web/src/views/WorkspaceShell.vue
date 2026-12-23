@@ -574,6 +574,24 @@ const excelPreviewVisible = ref(false)
 const excelPreviewData = ref<ExcelImportPreviewResponse | null>(null)
 const pendingExcelFile = ref<File | null>(null)
 const committingExcelImport = ref(false)
+let excelPreviewRequest = 0
+let excelPreviewContext: ReturnType<typeof store.captureProjectContext> = null
+let fitViewTimer: ReturnType<typeof setTimeout> | undefined
+
+function clearFitViewTimer() {
+  if (fitViewTimer !== undefined) clearTimeout(fitViewTimer)
+  fitViewTimer = undefined
+}
+
+function scheduleFitView(delay: number) {
+  clearFitViewTimer()
+  const context = store.captureProjectContext()
+  if (!context) return
+  fitViewTimer = setTimeout(() => {
+    fitViewTimer = undefined
+    if (store.isProjectContextCurrent(context)) topoStudioRef.value?.fitView()
+  }, delay)
+}
 
 const projectOptions = computed(() => store.projects.map((p) => ({ label: p.name, value: p.id })))
 const projMetaBadge = computed(() => {
@@ -810,7 +828,29 @@ watch(
   [() => store.currentProject?.id, () => store.projectEpoch],
   () => {
     ++createDeviceRequest
+    ++excelPreviewRequest
+    clearFitViewTimer()
     createDevModalVisible.value = false
+    excelPreviewVisible.value = false
+    topoRestoreVisible.value = false
+    linkModalVisible.value = false
+    changeTemplateVisible.value = false
+    portPanelExportVisible.value = false
+    batchCreateVisible.value = false
+    projectSettingsVisible.value = false
+    backupModalVisible.value = false
+    cmdPaletteVisible.value = false
+    pendingExcelFile.value = null
+    excelPreviewData.value = null
+    excelPreviewContext = null
+    changeTemplateDevice.value = null
+    editingLink.value = null
+    linkSrcDevId.value = ''
+    linkSrcIfId.value = ''
+    linkDstDevId.value = ''
+    linkDstIfId.value = ''
+    portPanelExportInitialIds.value = []
+    if (excelInputRef.value) excelInputRef.value.value = ''
     creatingDevice.value = false
     createForm.tags = []
   },
@@ -819,6 +859,8 @@ watch(
 onBeforeUnmount(() => {
   ++createDeviceSession
   ++createDeviceRequest
+  ++excelPreviewRequest
+  clearFitViewTimer()
 })
 
 watch(
@@ -1009,26 +1051,32 @@ async function placeExistingDeviceSmart(dev: ProjectDevice) {
 }
 
 async function placeExistingDeviceToCanvas(deviceId: string, x: number, y: number) {
-  if (!store.currentProject) return
+  const context = store.captureProjectContext()
+  if (!context) return
   try {
-    await api.patchPositions(store.currentProject.id, [{ id: deviceId, on_canvas: true, canvas_x: x, canvas_y: y }])
-    await store.reloadProjectAll()
-    setTimeout(() => topoStudioRef.value?.fitView(), 80)
+    await api.patchPositions(context.projectId, [{ id: deviceId, on_canvas: true, canvas_x: x, canvas_y: y }])
+    if (!store.isProjectContextCurrent(context)) return
+    await store.reloadProjectAll(context.projectId)
+    if (!store.isProjectContextCurrent(context)) return
+    scheduleFitView(80)
     message.success('设备已放入拓扑画布')
   } catch (e: any) {
-    message.error(e.message)
+    if (store.isProjectContextCurrent(context)) message.error(e.message)
   }
 }
 
 async function removeSingleFromCanvas(dev: ProjectDevice) {
-  const pid = store.currentProject?.id
-  if (!pid) return
+  const context = store.captureProjectContext()
+  if (!context) return
+  const pid = context.projectId
   const undoPatch = { id: dev.id, on_canvas: true, canvas_x: dev.canvas_x, canvas_y: dev.canvas_y }
   try {
     await api.patchPositions(pid, [{ id: dev.id, on_canvas: false, canvas_x: dev.canvas_x, canvas_y: dev.canvas_y }])
-    await store.reloadProjectAll()
+    if (!store.isProjectContextCurrent(context)) return
+    await store.reloadProjectAll(pid)
+    if (!store.isProjectContextCurrent(context)) return
   } catch (e: any) {
-    message.error(e.message)
+    if (store.isProjectContextCurrent(context)) message.error(e.message)
     return
   }
   const notif = notification.info({
@@ -1044,12 +1092,15 @@ async function removeSingleFromCanvas(dev: ProjectDevice) {
           type: 'primary',
           onClick: async () => {
             notif.destroy()
+            if (!store.isProjectContextCurrent(context)) return
             try {
               await api.patchPositions(pid, [undoPatch])
-              await store.reloadProjectAll()
+              if (!store.isProjectContextCurrent(context)) return
+              await store.reloadProjectAll(pid)
+              if (!store.isProjectContextCurrent(context)) return
               message.success(`已撤销移出 [${dev.hostname}]`)
             } catch (e: any) {
-              message.error(e.message)
+              if (store.isProjectContextCurrent(context)) message.error(e.message)
             }
           }
         },
@@ -1193,7 +1244,7 @@ watch(
 )
 
 function onTopologyRestored() {
-  setTimeout(() => topoStudioRef.value?.fitView(), 120)
+  scheduleFitView(120)
 }
 
 const quickImportOptions = [
@@ -1206,7 +1257,11 @@ const quickImportOptions = [
 async function handleQuickImport(cmd: string) {
   if (!store.currentProject) return
   if (cmd === 'excel_tpl') {
-    await api.downloadExcelTemplate(store.currentProject.id)
+    try {
+      await api.downloadExcelTemplate(store.currentProject.id)
+    } catch (e: any) {
+      message.error(e?.message || '模板下载失败')
+    }
   } else if (cmd === 'excel_import') {
     excelInputRef.value?.click()
   } else if (cmd === 'topo_restore') {
@@ -1218,26 +1273,44 @@ async function onExcelFileChosen(ev: Event) {
   const input = ev.target as HTMLInputElement
   const file = input.files?.[0]
   input.value = ''
-  if (!file || !store.currentProject) return
+  if (committingExcelImport.value) return
+  const request = ++excelPreviewRequest
+  const context = store.captureProjectContext()
+  pendingExcelFile.value = null
+  excelPreviewData.value = null
+  excelPreviewContext = null
+  excelPreviewVisible.value = false
+  if (!file || !context) return
+  const isCurrent = () => request === excelPreviewRequest && store.isProjectContextCurrent(context)
   try {
-    const prev = await api.previewDevicesExcel(store.currentProject.id, file)
+    const prev = await api.previewDevicesExcel(context.projectId, file)
+    if (!isCurrent()) return
     excelPreviewData.value = prev
     pendingExcelFile.value = file
+    excelPreviewContext = context
     excelPreviewVisible.value = true
   } catch (e: any) {
-    message.error(e.message)
+    if (isCurrent()) message.error(e.message)
   }
 }
 
 async function confirmCommitExcelImport() {
-  if (!pendingExcelFile.value || !store.currentProject) return
+  if (committingExcelImport.value) return
+  const context = excelPreviewContext
+  if (!excelPreviewVisible.value || !pendingExcelFile.value || !excelPreviewData.value || !context || !store.isProjectContextCurrent(context)) return
+  const request = excelPreviewRequest
+  const isCurrent = () => request === excelPreviewRequest && store.isProjectContextCurrent(context)
   committingExcelImport.value = true
   try {
-    const rep = await api.importDevicesExcel(store.currentProject.id, pendingExcelFile.value)
+    const rep = await api.importDevicesExcel(context.projectId, pendingExcelFile.value)
+    if (!isCurrent()) return
     excelPreviewVisible.value = false
     pendingExcelFile.value = null
-    await store.reloadProjectAll()
-    setTimeout(() => topoStudioRef.value?.fitView(), 120)
+    excelPreviewData.value = null
+    excelPreviewContext = null
+    await store.reloadProjectAll(context.projectId)
+    if (!isCurrent()) return
+    scheduleFitView(120)
     const msgLines = [
       `新增设备 ${rep.created_count} 台（已自动入画布 ${rep.auto_placed_count ?? rep.created_count} 台），增量更新 ${rep.updated_count} 台。`,
       rep.u_conflict_count > 0 ? `检测到 ${rep.u_conflict_count} 台设备存在机柜 U 位冲突。` : '',
@@ -1251,7 +1324,7 @@ async function confirmCommitExcelImport() {
       duration: hasWarn ? 9000 : 6000
     })
   } catch (e: any) {
-    message.error(e.message)
+    if (isCurrent()) message.error(e.message)
   } finally {
     committingExcelImport.value = false
   }

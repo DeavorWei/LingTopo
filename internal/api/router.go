@@ -8,11 +8,14 @@ import (
 	"io"
 	"io/fs"
 	"mime"
+	"net"
 	"net/http"
 	"os"
 	"path/filepath"
+	"runtime/debug"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/gin-gonic/gin"
@@ -80,7 +83,59 @@ func errResp(c *gin.Context, status int, err error) {
 	if err != nil {
 		msg = err.Error()
 	}
+	if status >= http.StatusInternalServerError {
+		logger.Error("http_error", "%s %s: %v", c.Request.Method, c.Request.URL.Path, err)
+		msg = "服务器内部错误"
+	}
 	c.JSON(status, gin.H{"code": -1, "message": msg})
+}
+
+// Limit by the actual peer IP, never by untrusted forwarding headers.
+func frontendLogRateLimit() gin.HandlerFunc {
+	type bucket struct {
+		tokens float64
+		last   time.Time
+	}
+	var mu sync.Mutex
+	buckets := make(map[string]bucket)
+	lastCleanup := time.Now()
+	return func(c *gin.Context) {
+		ip, _, err := net.SplitHostPort(c.Request.RemoteAddr)
+		if err != nil {
+			ip = c.Request.RemoteAddr
+		}
+		now := time.Now()
+		mu.Lock()
+		if now.Sub(lastCleanup) >= time.Minute {
+			for key, b := range buckets {
+				if now.Sub(b.last) >= time.Minute {
+					delete(buckets, key)
+				}
+			}
+			lastCleanup = now
+		}
+		b, exists := buckets[ip]
+		if !exists {
+			b = bucket{tokens: 60, last: now}
+		}
+		b.tokens += now.Sub(b.last).Seconds() * 30
+		if b.tokens > 60 {
+			b.tokens = 60
+		}
+		b.last = now
+		allowed := b.tokens >= 1
+		if allowed {
+			b.tokens--
+		}
+		buckets[ip] = b
+		mu.Unlock()
+		if !allowed {
+			c.Header("Retry-After", "1")
+			c.AbortWithStatusJSON(http.StatusTooManyRequests, gin.H{"code": -1, "message": "日志请求过于频繁"})
+			return
+		}
+		c.Next()
+	}
 }
 
 // NewRouter builds the Gin HTTP engine with unified error recovery, API v1 routes, and embedded SPA hosting.
@@ -94,33 +149,38 @@ func NewRouter(deps *ServerDeps) *gin.Engine {
 	if deps.WSHub == nil {
 		deps.WSHub = NewWSHub()
 	}
+	origins := deps.AllowedOrigins
+	if deps.Auth != nil {
+		origins = nil
+	}
 	deps.WSHub.configure(func(id string) bool {
 		if deps.ProjectSvc == nil {
 			return false
 		}
 		_, err := deps.ProjectSvc.GetProject(id, false)
 		return err == nil
-	}, deps.AllowedOrigins)
-	r.Use(deps.Lifecycle.Middleware(), requestSecurity(deps), requestAuthentication(deps), requestBodyLimit())
+	}, origins)
+	r.Use(deps.Lifecycle.Middleware())
 
 	r.Use(func(c *gin.Context) {
 		defer func() {
 			if rec := recover(); rec != nil {
-				logger.Error("http_panic", "Recovered panic on %s %s: %v", c.Request.Method, c.Request.URL.Path, rec)
+				logger.Error("http_panic", "Recovered panic on %s %s: %v\n%s", c.Request.Method, c.Request.URL.Path, rec, debug.Stack())
 				c.AbortWithStatusJSON(http.StatusInternalServerError, gin.H{
 					"code":    -1,
-					"message": fmt.Sprintf("服务器内部异常: %v", rec),
+					"message": "服务器内部错误",
 				})
 			}
 		}()
 		c.Next()
 	})
+	r.Use(requestSecurity(deps), requestAuthentication(deps), requestBodyLimit(deps))
 
 	registerAuthRoutes(r, deps)
 	v1 := r.Group("/api/v1")
 	{
 		// 1. Unified Frontend-to-Backend Single-Writer Log Ingestion Endpoint
-		v1.POST("/logs", func(c *gin.Context) {
+		v1.POST("/logs", frontendLogRateLimit(), func(c *gin.Context) {
 			raw, err := readLimitedBody(c.Request.Body, 512*1024)
 			if err != nil {
 				errResp(c, http.StatusBadRequest, err)
@@ -139,7 +199,8 @@ func NewRouter(deps *ServerDeps) *gin.Engine {
 				}
 				if err := deps.RotateLog.WriteFrontendErr(it.Level, it.Module, it.Message, it.ClientTime); err != nil {
 					// Count only confirmed successes; the failing record may have a partial write.
-					c.JSON(http.StatusInternalServerError, gin.H{"code": -1, "message": fmt.Sprintf("写入日志失败: %v", err), "data": gin.H{"written": written}})
+					logger.Error("frontend_logs", "写入日志失败: %v", err)
+					c.JSON(http.StatusInternalServerError, gin.H{"code": -1, "message": "写入日志失败", "data": gin.H{"written": written}})
 					return
 				}
 				written++
@@ -150,16 +211,23 @@ func NewRouter(deps *ServerDeps) *gin.Engine {
 		// 2. System Info & Safe Shutdown
 		v1.GET("/system/info", func(c *gin.Context) {
 			browserPath, hasPDF := service.DetectHeadlessBrowser()
+			cfg := config.AppConfig{}
+			if deps.Config != nil {
+				cfg = *deps.Config
+			}
+			if deps.Auth != nil {
+				cfg.DataRoot, cfg.LogsDir, cfg.ProjectsDir, cfg.BackupsDir = "", "", "", ""
+			}
 			okResp(c, gin.H{
 				"version":          config.AppVersion,
-				"data_root":        deps.Config.DataRoot,
-				"logs_dir":         deps.Config.LogsDir,
-				"projects_dir":     deps.Config.ProjectsDir,
-				"backups_dir":      deps.Config.BackupsDir,
+				"data_root":        cfg.DataRoot,
+				"logs_dir":         cfg.LogsDir,
+				"projects_dir":     cfg.ProjectsDir,
+				"backups_dir":      cfg.BackupsDir,
 				"headless_pdf":     hasPDF,
 				"headless_browser": filepath.Base(browserPath),
-				"listen_host":      deps.Config.Host,
-				"is_non_loopback":  !config.IsLoopbackHost(deps.Config.Host),
+				"listen_host":      cfg.Host,
+				"is_non_loopback":  !config.IsLoopbackHost(cfg.Host),
 			})
 		})
 
@@ -265,6 +333,10 @@ func NewRouter(deps *ServerDeps) *gin.Engine {
 		})
 
 		v1.POST("/projects/import-file", func(c *gin.Context) {
+			if deps.Config == nil {
+				errResp(c, http.StatusInternalServerError, errors.New("工程导入配置未初始化"))
+				return
+			}
 			fh, err := c.FormFile("file")
 			if err != nil {
 				errResp(c, http.StatusBadRequest, fmt.Errorf("请上传 .ltopo 工程文件"))
@@ -760,6 +832,8 @@ func NewRouter(deps *ServerDeps) *gin.Engine {
 					errResp(c, http.StatusBadRequest, err)
 					return
 				}
+				deps.WSHub.BroadcastGlobalUpdate(c.GetHeader("X-Client-ID"), "project_deleted", "projects")
+				deps.WSHub.DisconnectProject(c.Param("pid"))
 				okResp(c, gin.H{"deleted": true})
 			})
 

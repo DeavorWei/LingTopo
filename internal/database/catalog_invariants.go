@@ -67,6 +67,71 @@ func EnsureProjectDataInvariants(tx *sql.Tx) error {
 	return ensureProjectDefaultVRF(tx)
 }
 
+// projectDataNeedsRepair is read-only: take a safety snapshot only when the
+// same-version open will actually repair persisted data or missing invariants.
+func projectDataNeedsRepair(db *sql.DB) (bool, error) {
+	tx, err := db.Begin()
+	if err != nil {
+		return false, err
+	}
+	defer func() { _ = tx.Rollback() }()
+	for _, item := range []struct{ table, column string }{
+		{"project_devices", "tags_json"}, {"project_devices", "rack_slot"},
+		{"project_devices", "stp_mode"}, {"project_devices", "stp_role"},
+		{"project_devices", "stp_priority"}, {"project_links", "tags_json"},
+	} {
+		exists, err := columnExists(tx, item.table, item.column)
+		if err != nil || !exists {
+			return !exists, err
+		}
+	}
+	for _, item := range []struct{ kind, name string }{
+		{"index", "idx_project_devices_normalized_hostname"},
+		{"table", "link_media_confirmations"}, {"table", "project_vrfs"},
+	} {
+		var count int
+		if err := tx.QueryRow(`SELECT COUNT(*) FROM sqlite_master WHERE type=? AND name=?`, item.kind, item.name).Scan(&count); err != nil {
+			return false, err
+		}
+		if count == 0 {
+			return true, nil
+		}
+	}
+	var defaults int
+	if err := tx.QueryRow(`SELECT COUNT(*) FROM project_vrfs WHERE id='vrf_default' AND is_default=1`).Scan(&defaults); err != nil {
+		return false, err
+	}
+	if defaults == 0 {
+		return true, nil
+	}
+	rows, err := tx.Query(`SELECT id, hostname, tags_json, rack_slot FROM project_devices ORDER BY id`)
+	if err != nil {
+		return false, err
+	}
+	defer rows.Close()
+	seen := make(map[string]bool)
+	for rows.Next() {
+		var id, name, rawTags, slot string
+		if err := rows.Scan(&id, &name, &rawTags, &slot); err != nil {
+			return false, err
+		}
+		tags, err := model.DecodeDeviceTagsJSON(rawTags)
+		if err != nil {
+			return false, fmt.Errorf("设备 [%s] tags_json 无效: %w", id, err)
+		}
+		canonical, err := json.Marshal(tags)
+		if err != nil {
+			return false, err
+		}
+		key := NormalizeName(name)
+		if key == "" || seen[key] || name != strings.TrimSpace(name) || rawTags != string(canonical) || slot != model.NormalizeRackSlot(slot) {
+			return true, nil
+		}
+		seen[key] = true
+	}
+	return false, rows.Err()
+}
+
 func ensureProjectDefaultVRF(tx *sql.Tx) error {
 	var exists int
 	if err := tx.QueryRow(`SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='project_vrfs'`).Scan(&exists); err != nil {
@@ -163,7 +228,11 @@ func ensureProjectDeviceRackSlots(tx *sql.Tx) error {
 // EnsureGlobalAliasInvariants preserves every ambiguous legacy alias under a
 // deterministic recovered name and records its original spelling in the note.
 func EnsureGlobalAliasInvariants(tx *sql.Tx) error {
-	if err := repairNormalizedNames(tx, "port_alias_dict", "alias", "rowid", "is_builtin DESC, alias ASC", "别名"); err != nil {
+	reserved := make(map[string]string)
+	for _, alias := range builtinPortAliases() {
+		reserved[NormalizeName(alias.Alias)] = alias.Alias
+	}
+	if err := repairNormalizedNamesWithReserved(tx, "port_alias_dict", "alias", "rowid", "is_builtin DESC, alias ASC", "别名", reserved); err != nil {
 		return err
 	}
 	_, err := tx.Exec("CREATE UNIQUE INDEX IF NOT EXISTS idx_port_alias_normalized_alias ON port_alias_dict(lingtopo_normalize_name(alias))")
@@ -171,20 +240,32 @@ func EnsureGlobalAliasInvariants(tx *sql.Tx) error {
 }
 
 func repairNormalizedNames(tx *sql.Tx, table, column, key, order, label string) error {
+	return repairNormalizedNamesWithReserved(tx, table, column, key, order, label, nil)
+}
+
+func repairNormalizedNamesWithReserved(tx *sql.Tx, table, column, key, order, label string, reserved map[string]string) error {
 	// All identifiers are constants chosen above, never user input.
-	rows, err := tx.Query("SELECT " + key + ", " + column + " FROM " + table + " ORDER BY " + order)
+	builtinExpr := "0"
+	if table == "port_alias_dict" {
+		builtinExpr = "is_builtin"
+	}
+	rows, err := tx.Query("SELECT " + key + ", " + column + ", " + builtinExpr + " FROM " + table + " ORDER BY " + order)
 	if err != nil {
 		return err
 	}
 	type entry struct {
 		key                  any
 		original, name, note string
+		builtin              bool
 	}
 	var entries []entry
 	used := make(map[string]bool)
+	for name := range reserved {
+		used[name] = true
+	}
 	for rows.Next() {
 		var it entry
-		if err := rows.Scan(&it.key, &it.original); err != nil {
+		if err := rows.Scan(&it.key, &it.original, &it.builtin); err != nil {
 			rows.Close()
 			return err
 		}
@@ -203,7 +284,9 @@ func repairNormalizedNames(tx *sql.Tx, table, column, key, order, label string) 
 	for _, it := range entries {
 		it.name = strings.TrimSpace(it.original)
 		normalized := NormalizeName(it.name)
-		if normalized == "" || winners[normalized] {
+		builtinName, isReserved := reserved[normalized]
+		conflictsWithBuiltin := isReserved && (!it.builtin || it.original != builtinName)
+		if normalized == "" || winners[normalized] || conflictsWithBuiltin {
 			base := it.name
 			if base == "" {
 				base = "Recovered"
@@ -246,35 +329,89 @@ func repairNormalizedNames(tx *sql.Tx, table, column, key, order, label string) 
 // templateModelsNeedRepair detects same-version repairs before migrations mutate rows.
 // A missing index or a changed/reserved builtin name requires a rollback snapshot.
 func templateModelsNeedRepair(db *sql.DB, builtins []model.DeviceTemplate) (bool, error) {
-	var indexCount int
-	if err := db.QueryRow("SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND name='idx_device_templates_normalized_model'").Scan(&indexCount); err != nil {
+	var indexSQL string
+	if err := db.QueryRow("SELECT COALESCE(sql,'') FROM sqlite_master WHERE type='index' AND name='idx_device_templates_normalized_model'").Scan(&indexSQL); err == sql.ErrNoRows {
+		return true, nil
+	} else if err != nil {
 		return false, err
 	}
-	if indexCount == 0 {
+	if !strings.Contains(strings.ToLower(indexSQL), "lingtopo_normalize_name(model)") {
 		return true, nil
 	}
 	names := make(map[string]string, len(builtins))
 	owners := make(map[string]string, len(builtins))
 	for _, tpl := range builtins {
 		names[tpl.ID] = tpl.Model
-		owners[strings.ToLower(strings.TrimSpace(tpl.Model))] = tpl.ID
+		owners[NormalizeName(tpl.Model)] = tpl.ID
 	}
 	rows, err := db.Query("SELECT id, model FROM device_templates")
 	if err != nil {
 		return false, err
 	}
-	defer rows.Close()
+	seen := make(map[string]bool)
 	for rows.Next() {
 		var id, name string
 		if err := rows.Scan(&id, &name); err != nil {
+			rows.Close()
 			return false, err
 		}
 		if desired, builtin := names[id]; builtin && desired != name {
+			rows.Close()
 			return true, nil
 		}
-		if owner, reserved := owners[strings.ToLower(strings.TrimSpace(name))]; reserved && owner != id {
+		key := NormalizeName(name)
+		if seen[key] {
+			rows.Close()
 			return true, nil
 		}
+		seen[key] = true
+		if owner, reserved := owners[key]; reserved && owner != id {
+			rows.Close()
+			return true, nil
+		}
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return false, err
+	}
+	if err := rows.Close(); err != nil {
+		return false, err
+	}
+	return aliasesNeedRepair(db)
+}
+
+func aliasesNeedRepair(db *sql.DB) (bool, error) {
+	var count int
+	if err := db.QueryRow(`SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND name='idx_port_alias_normalized_alias'`).Scan(&count); err != nil {
+		return false, err
+	}
+	if count == 0 {
+		return true, nil
+	}
+	reserved := make(map[string]string)
+	for _, alias := range builtinPortAliases() {
+		reserved[NormalizeName(alias.Alias)] = alias.Alias
+	}
+	rows, err := db.Query(`SELECT alias, is_builtin FROM port_alias_dict`)
+	if err != nil {
+		return false, err
+	}
+	defer rows.Close()
+	seen := make(map[string]bool)
+	for rows.Next() {
+		var name string
+		var builtin bool
+		if err := rows.Scan(&name, &builtin); err != nil {
+			return false, err
+		}
+		key := NormalizeName(name)
+		if key == "" || seen[key] || name != strings.TrimSpace(name) {
+			return true, nil
+		}
+		if desired, exists := reserved[key]; exists && (!builtin || name != desired) {
+			return true, nil
+		}
+		seen[key] = true
 	}
 	return false, rows.Err()
 }
@@ -286,7 +423,7 @@ func ensureUniqueTemplateModels(tx *sql.Tx, builtins []model.DeviceTemplate) err
 	winners := make(map[string]string)
 	builtinNames := make(map[string]string, len(builtins))
 	for _, tpl := range builtins {
-		key := strings.ToLower(strings.TrimSpace(tpl.Model))
+		key := NormalizeName(tpl.Model)
 		if id, exists := winners[key]; exists && id != tpl.ID {
 			return fmt.Errorf("内置机型重名: %s", tpl.Model)
 		}
@@ -310,7 +447,7 @@ func ensureUniqueTemplateModels(tx *sql.Tx, builtins []model.DeviceTemplate) err
 			return err
 		}
 		items = append(items, it)
-		used[strings.ToLower(strings.TrimSpace(it.name))] = true
+		used[NormalizeName(it.name)] = true
 	}
 	if err := rows.Err(); err != nil {
 		_ = rows.Close()
@@ -330,7 +467,7 @@ func ensureUniqueTemplateModels(tx *sql.Tx, builtins []model.DeviceTemplate) err
 			}
 			continue
 		}
-		key := strings.ToLower(strings.TrimSpace(it.name))
+		key := NormalizeName(it.name)
 		winner, exists := winners[key]
 		if !exists {
 			winners[key] = it.id
@@ -341,25 +478,31 @@ func ensureUniqueTemplateModels(tx *sql.Tx, builtins []model.DeviceTemplate) err
 		}
 		base := strings.TrimSpace(it.name) + "-Recovered-" + it.id
 		name := base
-		for n := 2; used[strings.ToLower(name)]; n++ {
+		for n := 2; used[NormalizeName(name)]; n++ {
 			name = fmt.Sprintf("%s-%d", base, n)
 		}
 		changes = append(changes, rename{id: it.id, name: name, note: "\n[型号消歧] 原型号: " + it.name})
-		used[strings.ToLower(name)] = true
-		winners[strings.ToLower(name)] = it.id
+		used[NormalizeName(name)] = true
+		winners[NormalizeName(name)] = it.id
 	}
-	if len(changes) > 0 {
-		// Rebuild transactionally so builtin model swaps cannot hit the old unique
-		// index halfway through applying the final names.
+	var indexSQL string
+	err = tx.QueryRow(`SELECT COALESCE(sql,'') FROM sqlite_master WHERE type='index' AND name='idx_device_templates_normalized_model'`).Scan(&indexSQL)
+	if err != nil && err != sql.ErrNoRows {
+		return err
+	}
+	// Rebuild old LOWER/TRIM indexes, but leave a healthy index untouched.
+	if len(changes) > 0 || !strings.Contains(strings.ToLower(indexSQL), "lingtopo_normalize_name(model)") {
 		if _, err := tx.Exec("DROP INDEX IF EXISTS idx_device_templates_normalized_model"); err != nil {
 			return err
 		}
+	}
+	if len(changes) > 0 {
 		for _, change := range changes {
 			if _, err := tx.Exec("UPDATE device_templates SET model=?, remark=remark || ? WHERE id=?", change.name, change.note, change.id); err != nil {
 				return err
 			}
 		}
 	}
-	_, err = tx.Exec("CREATE UNIQUE INDEX IF NOT EXISTS idx_device_templates_normalized_model ON device_templates(LOWER(TRIM(model)))")
+	_, err = tx.Exec("CREATE UNIQUE INDEX IF NOT EXISTS idx_device_templates_normalized_model ON device_templates(lingtopo_normalize_name(model))")
 	return err
 }

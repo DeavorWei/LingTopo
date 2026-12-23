@@ -15,8 +15,8 @@
       </div>
 
       <div class="st-actions">
-        <n-button size="small" secondary @click="loadSettingsData">刷新同步</n-button>
-        <n-button size="small" type="primary" :loading="saving" @click="saveAllSettings">
+        <n-button size="small" secondary :disabled="saving" @click="loadSettingsData">刷新同步</n-button>
+        <n-button size="small" type="primary" :loading="saving" :disabled="loadingData || saving || !settingsReady" @click="saveAllSettings">
           保存本项目配置
         </n-button>
       </div>
@@ -59,13 +59,13 @@
             <div class="cfg-head">
               <strong>工程出图图签与单位 Logo（自动应用至拓扑图及机柜立面 PDF/SVG）</strong>
               <div class="tb-quick-btns">
-                <n-button size="tiny" secondary :loading="busyTb === 'load'" @click="loadGlobalTitleBlock">
+                <n-button size="tiny" secondary :loading="busyTb === 'load'" :disabled="loadingData || saving || !!busyTb || !settingsReady" @click="loadGlobalTitleBlock">
                   载入全局默认
                 </n-button>
-                <n-button size="tiny" secondary :loading="busyTb === 'save_global'" @click="saveAsGlobalTitleBlock">
+                <n-button size="tiny" secondary :loading="busyTb === 'save_global'" :disabled="loadingData || saving || !!busyTb || !settingsReady" @click="saveAsGlobalTitleBlock">
                   存为全局默认
                 </n-button>
-                <n-button size="tiny" type="primary" :loading="saving" @click="saveAllSettings">
+                <n-button size="tiny" type="primary" :loading="saving" :disabled="loadingData || saving || !settingsReady" @click="saveAllSettings">
                   保存本项目配置
                 </n-button>
               </div>
@@ -94,7 +94,7 @@
                 <n-form-item-gi label="审核/批准人 (Approver)">
                   <n-input v-model:value="tbForm.approver" placeholder="姓名" />
                 </n-form-item-gi>
-                <n-form-item-gi label="单位 Logo 图片（≤ 512KB PNG/JPG）">
+                <n-form-item-gi label="单位 Logo 图片（≤ 512KB PNG/JPG/WebP）">
                   <div class="logo-row">
                     <n-button size="small" secondary @click="logoInputRef?.click()">上传 Logo</n-button>
                     <n-button v-if="tbForm.logo_data_url" size="small" text type="error" @click="tbForm.logo_data_url = ''">
@@ -106,7 +106,7 @@
                       type="file"
                       accept="image/png,image/jpeg,image/webp"
                       style="display: none"
-                      @change="onLogoSelected"
+                      @change="onLogoFileChange"
                     />
                   </div>
                 </n-form-item-gi>
@@ -336,7 +336,7 @@
         <div v-else class="st-stack">
           <section class="cfg-card">
             <div class="cfg-head">
-              <strong>设计合规自检规则开关（21 项交付体检）</strong>
+              <strong>设计合规自检规则开关（{{ healthRuleCatalog.length }} 项交付体检）</strong>
               <n-button size="tiny" secondary type="primary" @click="void store.openHealthPanel()">
                 打开右侧自检侧栏 (Alt+H) →
               </n-button>
@@ -362,7 +362,7 @@
 </template>
 
 <script setup lang="ts">
-import { ref, reactive, computed, watch, onMounted, h } from 'vue'
+import { ref, reactive, computed, watch, onMounted, onBeforeUnmount, h } from 'vue'
 import {
   NSpin,
   NButton,
@@ -384,16 +384,19 @@ import { useWorkspaceStore } from '@/stores/workspace'
 import { useNavigationStore } from '@/stores/navigation'
 import { api } from '@/api/client'
 import type { TitleBlockConfig } from '@/types/models'
+import { healthRuleCatalog } from '@/utils/health_rules'
 
 interface EditableRegion {
   uid: number
   originalName: string
+  prevName: string
   name: string
 }
 
 interface EditableRoom {
   uid: number
   originalName: string
+  prevName: string
   name: string
   region: string | null
   remark: string
@@ -413,47 +416,15 @@ const { settingsTab: activeTab } = storeToRefs(useNavigationStore())
 
 const loadingData = ref(false)
 const saving = ref(false)
+let loadSeq = 0
+let logoSeq = 0
+const loadedPid = ref('')
+const settingsReady = computed(() => !!loadedPid.value && loadedPid.value === store.currentProject?.id)
 const busyTb = ref('')
 const logoInputRef = ref<HTMLInputElement | null>(null)
 let uidSeq = 1
 
 const regionPresets = ['生产核心区', '业务汇聚区', '办公接入区', 'DMZ区', '灾备区']
-const healthRuleCatalog = [
-  { id: 'R-01', label: 'U位重叠或越界', severity: 'error', sevLabel: '错误' },
-  { id: 'R-02', label: '框式设备未配板卡', severity: 'error', sevLabel: '错误' },
-  { id: 'R-03', label: '设备未落柜', severity: 'warning', sevLabel: '警告' },
-  { id: 'R-04', label: '机房/区域未在项目设置登记', severity: 'warning', sevLabel: '警告' },
-  { id: 'R-05', label: '线缆长度未填', severity: 'warning', sevLabel: '警告' },
-  { id: 'R-06', label: '空间分类待定', severity: 'warning', sevLabel: '警告' },
-  { id: 'R-07', label: '跨机房短距介质', severity: 'warning', sevLabel: '警告' },
-  { id: 'R-08', label: '模块/光纤/连接器不一致', severity: 'error', sevLabel: '错误' },
-  { id: 'R-09', label: '两端模块或速率不匹配', severity: 'error', sevLabel: '错误' },
-  { id: 'R-10', label: '光口链路未填模块型号', severity: 'warning', sevLabel: '警告' },
-  { id: 'R-11', label: 'M-LAG缺少双主检测(DAD)', severity: 'warning', sevLabel: '警告' },
-  { id: 'R-12', label: 'DAD孤立缺少peer-link', severity: 'warning', sevLabel: '警告' },
-  { id: 'R-13', label: '堆叠链路单链路无冗余', severity: 'warning', sevLabel: '警告' },
-  { id: 'R-14', label: '聚合组速率/对端一致性异常', severity: 'warning', sevLabel: '警告' },
-  { id: 'R-15', label: '孤立设备或单上联', severity: 'info', sevLabel: '提示' },
-  { id: 'R-16', label: '管理IP重复或跨出预设网段', severity: 'warning', sevLabel: '警告' },
-  { id: 'R-17', label: '设备未入画布', severity: 'info', sevLabel: '提示' },
-  { id: 'R-18', label: '命名不符合规范', severity: 'info', sevLabel: '提示' },
-  { id: 'R-19', label: '端口耗尽', severity: 'info', sevLabel: '提示' },
-  { id: 'R-20', label: '未接入带外管理', severity: 'info', sevLabel: '提示' },
-  { id: 'R-21', label: '成品线缆非标或超长', severity: 'info', sevLabel: '提示' },
-  { id: 'R-22', label: '机柜功耗超容量', severity: 'error', sevLabel: '错误' },
-  { id: 'R-23', label: '机柜承重超限', severity: 'error', sevLabel: '错误' },
-  { id: 'R-24', label: '同 VRF 内 IP 地址冲突', severity: 'error', sevLabel: '错误' },
-  { id: 'R-25', label: '同 VRF 网段 CIDR 重叠', severity: 'error', sevLabel: '错误' },
-  { id: 'R-26', label: '链路两端二三层模式不匹配', severity: 'error', sevLabel: '错误' },
-  { id: 'R-27', label: 'Trunk 放行 VLAN 或 PVID 不一致', severity: 'warning', sevLabel: '警告' },
-  { id: 'R-28', label: 'VLAN 二层路径断层', severity: 'warning', sevLabel: '警告' },
-  { id: 'R-29', label: '三层 P2P 两端网段或 VRF 不匹配', severity: 'error', sevLabel: '错误' },
-  { id: 'R-30', label: 'IP 游离于已规划网段外或误用边界地址', severity: 'warning', sevLabel: '警告' },
-  { id: 'R-31', label: '业务子网缺失网关或 VRRP 不完整', severity: 'warning', sevLabel: '警告' },
-  { id: 'R-32', label: '引用未登记的 VLAN', severity: 'warning', sevLabel: '警告' },
-  { id: 'R-33', label: 'VLAN 未引用或子网无已分配 IP', severity: 'info', sevLabel: '提示' },
-  { id: 'R-34', label: '设备管理 IP 与 IPAM 记录不一致', severity: 'warning', sevLabel: '警告' }
-]
 
 const metaForm = reactive({
   name: '',
@@ -588,7 +559,7 @@ function hasRegion(name: string): boolean {
 
 function quickAddRegion(name: string) {
   if (hasRegion(name)) return
-  regionItems.value.push({ uid: uidSeq++, originalName: '', name })
+  regionItems.value.push({ uid: uidSeq++, originalName: '', prevName: name, name })
 }
 
 function addRegion() {
@@ -598,19 +569,20 @@ function addRegion() {
     message.warning(`区域 [${val}] 已存在`)
     return
   }
-  regionItems.value.push({ uid: uidSeq++, originalName: '', name: val })
+  regionItems.value.push({ uid: uidSeq++, originalName: '', prevName: val, name: val })
   newRegionInput.value = ''
 }
 
 function onRegionNameEdited(item: EditableRegion) {
   const trimmed = item.name.trim()
   if (!trimmed) return
-  if (item.originalName && item.originalName !== trimmed) {
+  if (item.prevName && item.prevName !== trimmed) {
     for (const rm of roomItems.value) {
-      if (rm.region === item.originalName) rm.region = trimmed
+      if (rm.region === item.prevName) rm.region = trimmed
     }
-    if (defaultRegion.value === item.originalName) defaultRegion.value = trimmed
+    if (defaultRegion.value === item.prevName) defaultRegion.value = trimmed
   }
+  item.prevName = trimmed
 }
 
 function removeRegion(idx: number) {
@@ -635,11 +607,12 @@ function addRoom() {
   }
   const reg = (newRoomRegion.value || '').trim()
   if (reg && !hasRegion(reg)) {
-    regionItems.value.push({ uid: uidSeq++, originalName: '', name: reg })
+    regionItems.value.push({ uid: uidSeq++, originalName: '', prevName: reg, name: reg })
   }
   roomItems.value.push({
     uid: uidSeq++,
     originalName: '',
+    prevName: name,
     name,
     region: reg || null,
     remark: newRoomRemark.value.trim()
@@ -736,28 +709,47 @@ const roomColumns = computed<DataTableColumns<EditableRoom>>(() => [
   }
 ])
 
-function onLogoSelected(ev: Event) {
+function onLogoFileChange(ev: Event) {
   const input = ev.target as HTMLInputElement
   const file = input.files?.[0]
   input.value = ''
-  if (!file) return
+  const seq = ++logoSeq
+  const pid = store.currentProject?.id
+  const session = loadSeq
+  if (!file || loadingData.value || !settingsReady.value) return
+  const isCurrent = () => pid === store.currentProject?.id && session === loadSeq && seq === logoSeq
+  if (!['image/png', 'image/jpeg', 'image/webp'].includes(file.type)) {
+    message.warning('Logo 仅支持 PNG、JPG 或 WebP 图片')
+    return
+  }
   if (file.size > 512 * 1024) {
     message.warning('Logo 图片体积不能超过 512KB')
     return
   }
   const reader = new FileReader()
   reader.onload = () => {
-    if (typeof reader.result === 'string') {
-      tbForm.logo_data_url = reader.result
+    if (!isCurrent()) return
+    if (typeof reader.result !== 'string' || !/^data:image\/(png|jpeg|webp);base64,/i.test(reader.result)) {
+      message.warning('Logo 图片格式无效')
+      return
     }
+    tbForm.logo_data_url = reader.result
+  }
+  reader.onerror = () => {
+    if (isCurrent()) message.error('读取 Logo 图片失败，请重试')
   }
   reader.readAsDataURL(file)
 }
 
 async function loadGlobalTitleBlock() {
+  if (loadingData.value || saving.value || busyTb.value || !settingsReady.value) return
+  const pid = store.currentProject?.id
+  const seq = loadSeq
+  const isCurrent = () => pid === store.currentProject?.id && seq === loadSeq
   busyTb.value = 'load'
   try {
     const cfg = await api.getGlobalTitleBlock()
+    if (!isCurrent()) return
     tbForm.company = cfg.company || ''
     tbForm.designer = cfg.designer || ''
     tbForm.reviewer = cfg.reviewer || ''
@@ -768,19 +760,24 @@ async function loadGlobalTitleBlock() {
     tbForm.logo_data_url = cfg.logo_data_url || ''
     message.success('已载入全局默认工程图签')
   } catch (e: any) {
-    message.error(e?.message || '读取全局默认图签失败')
+    if (isCurrent()) message.error(e?.message || '读取全局默认图签失败')
   } finally {
     busyTb.value = ''
   }
 }
 
 async function saveAsGlobalTitleBlock() {
+  if (loadingData.value || saving.value || busyTb.value || !settingsReady.value) return
+  const pid = store.currentProject?.id
+  const seq = loadSeq
+  const isCurrent = () => pid === store.currentProject?.id && seq === loadSeq
   busyTb.value = 'save_global'
   try {
     await api.saveGlobalTitleBlock({ ...tbForm })
+    if (!isCurrent()) return
     message.success('当前图签已保存为全局默认（新建工程将自动继承）')
   } catch (e: any) {
-    message.error(e?.message || '保存全局默认图签失败')
+    if (isCurrent()) message.error(e?.message || '保存全局默认图签失败')
   } finally {
     busyTb.value = ''
   }
@@ -788,14 +785,19 @@ async function saveAsGlobalTitleBlock() {
 
 async function loadSettingsData() {
   const pid = store.currentProject?.id
+  const seq = ++loadSeq
+  loadedPid.value = ''
+  loadingData.value = !!pid
   if (!pid) return
-  loadingData.value = true
+  const isCurrent = () => pid === store.currentProject?.id && seq === loadSeq
   try {
     const [settings, proj] = await Promise.all([api.getProjectSettings(pid), api.getProject(pid, false)])
-    regionItems.value = (settings.regions || []).map((r) => ({ uid: uidSeq++, originalName: r, name: r }))
+    if (!isCurrent()) return
+    regionItems.value = (settings.regions || []).map((r) => ({ uid: uidSeq++, originalName: r, prevName: r, name: r }))
     roomItems.value = (settings.rooms || []).map((rm) => ({
       uid: uidSeq++,
       originalName: rm.name,
+      prevName: rm.name,
       name: rm.name,
       region: rm.region || null,
       remark: rm.remark || ''
@@ -850,10 +852,11 @@ async function loadSettingsData() {
       metaForm.version = proj.version
       metaForm.description = proj.description
     }
+    loadedPid.value = pid
   } catch (e: any) {
-    message.error(e?.message || '加载项目设置失败')
+    if (isCurrent()) message.error(e?.message || '加载项目设置失败')
   } finally {
-    loadingData.value = false
+    if (isCurrent()) loadingData.value = false
   }
 }
 
@@ -872,8 +875,11 @@ function buildRenames() {
 }
 
 async function saveAllSettings() {
+  if (loadingData.value || saving.value) return
   const pid = store.currentProject?.id
-  if (!pid) return
+  if (!pid || !settingsReady.value) return
+  const seq = loadSeq
+  const isCurrent = () => pid === store.currentProject?.id && seq === loadSeq
   if (!metaForm.name.trim()) {
     message.warning('项目名称不能为空')
     activeTab.value = 'meta'
@@ -894,6 +900,9 @@ async function saveAllSettings() {
     })
 
   const { regionRenames, roomRenames } = buildRenames()
+  const regionBaseline = regionItems.value.map((item) => ({ item, name: item.name.trim() }))
+  const roomBaseline = roomItems.value.map((item) => ({ item, name: item.name.trim() }))
+  const meta = { ...metaForm, name: metaForm.name.trim() }
   saving.value = true
   try {
     const saved = await api.updateProjectSettings(pid, {
@@ -929,19 +938,19 @@ async function saveAllSettings() {
           ? { allowed_optic_models: [...selectedOpticModels.value] }
           : {})
     })
-    await api.updateProject(pid, {
-      name: metaForm.name.trim(),
-      project_code: metaForm.project_code,
-      customer: metaForm.customer,
-      author: metaForm.author,
-      version: metaForm.version,
-      description: metaForm.description
-    })
+    if (!isCurrent()) return
+    for (const { item, name } of [...regionBaseline, ...roomBaseline]) {
+      item.originalName = name
+      item.prevName = item.name.trim()
+    }
+    await api.updateProject(pid, meta)
+    if (!isCurrent()) return
     store.projectSettings = saved
     await Promise.all([store.reloadProjectAll(pid), store.refreshCurrentProjectMeta()])
+    if (!isCurrent()) return
     message.success('项目设置与工程图签已保存并同步')
   } catch (e: any) {
-    message.error(e?.message || '保存项目设置失败')
+    if (isCurrent()) message.error(e?.message || '保存项目设置失败')
   } finally {
     saving.value = false
   }
@@ -958,10 +967,11 @@ function applyIntentNow() {
 watch(() => [store.activeView, store.pendingIntent] as const, () => applyIntentNow(), { immediate: true })
 watch(
   () => store.currentProject?.id,
-  (pid) => {
-    if (pid && store.activeView === 'settings') void loadSettingsData()
-  }
+  () => { void loadSettingsData() },
+  { flush: 'sync' }
 )
+
+onBeforeUnmount(() => { ++loadSeq })
 
 onMounted(() => {
   applyIntentNow()

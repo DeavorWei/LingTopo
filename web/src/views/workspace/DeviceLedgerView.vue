@@ -449,15 +449,15 @@
     >
       <n-form label-placement="top" size="small">
         <n-form-item label="每台克隆份数 (1~20，单次总量 ≤ 100 台)">
-          <n-input-number v-model:value="cloneForm.countPerDevice" :min="1" :max="20" style="width: 100%" />
+          <n-input-number v-model:value="cloneForm.countPerDevice" :min="1" :max="Math.min(20, Math.max(1, Math.floor(100 / Math.max(1, selectedRowKeys.length))))" style="width: 100%" />
         </n-form-item>
         <n-checkbox v-model:checked="cloneForm.placeOnCanvas">克隆后自动放入拓扑画布（已清空 SN、管理 IP 与 U 位）</n-checkbox>
       </n-form>
       <template #footer>
         <div class="modal-footer-end">
           <n-button size="small" @click="batchCloneVisible = false">取消</n-button>
-          <n-button size="small" type="primary" :loading="savingBatchClone" @click="submitBatchClone">
-            确认克隆 {{ selectedRowKeys.length * cloneForm.countPerDevice }} 台设备
+          <n-button size="small" type="primary" :loading="savingBatchClone" :disabled="selectedRowKeys.length * normalizedCloneCount > 100" @click="submitBatchClone">
+            确认克隆 {{ selectedRowKeys.length * normalizedCloneCount }} 台设备
           </n-button>
         </div>
       </template>
@@ -550,6 +550,7 @@ const notification = useNotification()
 
 const searchInputRef = ref<any>(null)
 const selectedRowKeys = ref<string[]>([])
+const selectedRowKeySet = computed(() => new Set(selectedRowKeys.value))
 const columnSettingsVisible = ref(false)
 const columnSetting = ref<TableColumnSetting>(loadTableColumnSetting('devices'))
 function updateColumnSetting(next: TableColumnSetting) {
@@ -921,7 +922,7 @@ function toggleAllFilteredDevices(checked: boolean) {
 function toggleDeviceSelection(id: string, checked: boolean) {
   if (keywordBlocked.value) return
   if (checked) {
-    if (!selectedRowKeys.value.includes(id)) selectedRowKeys.value = [...selectedRowKeys.value, id]
+    if (!selectedRowKeySet.value.has(id)) selectedRowKeys.value = [...selectedRowKeys.value, id]
     return
   }
   selectedRowKeys.value = selectedRowKeys.value.filter((key) => key !== id)
@@ -1011,9 +1012,10 @@ async function placeSingleOrListToCanvas(devs: ProjectDevice[]) {
 }
 
 async function removeFromCanvasWithUndo(devs: ProjectDevice[]) {
-  const pid = store.currentProject?.id
+  const context = store.captureProjectContext()
+  const pid = context?.projectId
   const onCanvasDevs = devs.filter((d) => d.on_canvas)
-  if (!pid || onCanvasDevs.length === 0) {
+  if (!context || !pid || onCanvasDevs.length === 0) {
     message.info('所选设备当前均不在画布上')
     return
   }
@@ -1021,9 +1023,11 @@ async function removeFromCanvasWithUndo(devs: ProjectDevice[]) {
   const undoPatches = onCanvasDevs.map((d) => ({ id: d.id, on_canvas: true, canvas_x: d.canvas_x, canvas_y: d.canvas_y }))
   try {
     await api.patchPositions(pid, removePatches)
-    await store.reloadProjectAll()
+    if (!store.isProjectContextCurrent(context)) return
+    await store.reloadProjectAll(pid)
+    if (!store.isProjectContextCurrent(context)) return
   } catch (e: any) {
-    message.error(e.message)
+    if (store.isProjectContextCurrent(context)) message.error(e.message)
     return
   }
   const notif = notification.info({
@@ -1039,12 +1043,14 @@ async function removeFromCanvasWithUndo(devs: ProjectDevice[]) {
           type: 'primary',
           onClick: async () => {
             notif.destroy()
+            if (!store.isProjectContextCurrent(context)) return
             try {
               await api.patchPositions(pid, undoPatches)
-              await store.reloadProjectAll()
-              message.success('已撤销移出画布')
+              if (!store.isProjectContextCurrent(context)) return
+              await store.reloadProjectAll(pid)
+              if (store.isProjectContextCurrent(context)) message.success('已撤销移出画布')
             } catch (e: any) {
-              message.error(e.message)
+              if (store.isProjectContextCurrent(context)) message.error(e.message)
             }
           }
         },
@@ -1066,13 +1072,16 @@ async function cloneSingleDevice(dev: ProjectDevice) {
 }
 
 async function deleteSingleDeviceDirect(dev: ProjectDevice) {
-  const pid = store.currentProject?.id
-  if (!pid) return
+  const context = store.captureProjectContext()
+  if (!context) return
+  const pid = context.projectId
   try {
     const res = await api.deleteDevice(pid, dev.id)
+    if (!store.isProjectContextCurrent(context)) return
     selectedRowKeys.value = selectedRowKeys.value.filter((id) => id !== dev.id)
     if (store.inspectorDeviceId === dev.id) void store.closeInspector(true)
-    await store.reloadProjectAll()
+    await store.reloadProjectAll(pid)
+    if (!store.isProjectContextCurrent(context)) return
     const notif = notification.success({
       title: `已删除 ${res.hostname || dev.hostname}`,
       content: res.deleted_link_count > 0 ? `同步清理 ${res.deleted_link_count} 条关联连线，移入回收站。` : '已移入回收站。',
@@ -1087,12 +1096,14 @@ async function deleteSingleDeviceDirect(dev: ProjectDevice) {
                 type: 'primary',
                 onClick: async () => {
                   notif.destroy()
+                  if (!store.isProjectContextCurrent(context)) return
                   try {
                     await api.restoreRecycleBinItem(pid, res.recycle_id)
-                    await store.reloadProjectAll()
-                    message.success(`已撤销删除并恢复 [${dev.hostname}]`)
+                    if (!store.isProjectContextCurrent(context)) return
+                    await store.reloadProjectAll(pid)
+                    if (store.isProjectContextCurrent(context)) message.success(`已撤销删除并恢复 [${dev.hostname}]`)
                   } catch (e: any) {
-                    message.error(e.message)
+                    if (store.isProjectContextCurrent(context)) message.error(e.message)
                   }
                 }
               },
@@ -1101,7 +1112,7 @@ async function deleteSingleDeviceDirect(dev: ProjectDevice) {
         : undefined
     })
   } catch (e: any) {
-    message.error(e.message)
+    if (store.isProjectContextCurrent(context)) message.error(e.message)
   }
 }
 
@@ -1243,7 +1254,7 @@ const selectionColumn: DataTableColumns<ProjectDevice>[number] & { disabled: () 
     }),
   render: (row) =>
     h(NCheckbox, {
-      checked: selectedRowKeys.value.includes(row.id),
+      checked: selectedRowKeySet.value.has(row.id),
       disabled: keywordBlocked.value,
       'aria-label': `选择设备 ${row.hostname}`,
       'onUpdate:checked': (checked: boolean) => toggleDeviceSelection(row.id, checked)
@@ -1273,7 +1284,11 @@ const ioMenuOptions = computed(() => [
 async function handleIOCommand(key: string) {
   if (!store.currentProject) return
   if (key === 'template') {
-    await api.downloadExcelTemplate(store.currentProject.id)
+    try {
+      await api.downloadExcelTemplate(store.currentProject.id)
+    } catch (e: any) {
+      message.error(e?.message || '下载导入模板失败')
+    }
   } else if (key === 'import') {
     emit('import-excel')
   } else if (key === 'export_port_panels') {
@@ -1318,7 +1333,7 @@ const batchCanvasOptions = [
 ]
 function handleBatchCanvasAction(key: string) {
   if (keywordBlocked.value || !selectedRowKeys.value.length) return
-  const devs = store.devices.filter((d) => selectedRowKeys.value.includes(d.id))
+  const devs = store.devices.filter((d) => selectedRowKeySet.value.has(d.id))
   if (key === 'place') void placeSingleOrListToCanvas(devs)
   else if (key === 'remove') void removeFromCanvasWithUndo(devs)
 }
@@ -1651,7 +1666,7 @@ async function commitIPAllocation() {
 }
 
 // 4. Batch Chassis Cards (same-template chassis devices)
-const selectedDevicesList = computed(() => store.devices.filter((d) => selectedRowKeys.value.includes(d.id)))
+const selectedDevicesList = computed(() => store.devices.filter((d) => selectedRowKeySet.value.has(d.id)))
 const canBatchChassisCards = computed(() => {
   const list = selectedDevicesList.value
   if (list.length === 0) return false
@@ -1728,7 +1743,9 @@ watch(batchCloneVisible, () => {
   savingBatchClone.value = false
   if (!batchCloneVisible.value) batchCloneContext = null
 }, { flush: 'sync' })
-const cloneForm = reactive({ countPerDevice: 1, placeOnCanvas: false })
+const cloneForm = reactive<{ countPerDevice: number | null; placeOnCanvas: boolean }>({ countPerDevice: 1, placeOnCanvas: false })
+const normalizedCloneCount = computed(() => Number.isFinite(cloneForm.countPerDevice)
+  ? Math.max(1, Math.floor(cloneForm.countPerDevice || 1)) : 1)
 function openBatchCloneModal() {
   const context = captureBatchSelection()
   if (!context) return
@@ -1742,10 +1759,15 @@ async function submitBatchClone() {
   const session = batchCloneSession
   if (!batchCloneVisible.value || !isBatchSelectionCurrent(context) || savingBatchClone.value) return
   const isCurrent = () => session === batchCloneSession && batchCloneVisible.value && isBatchSelectionCurrent(context)
+  const count = normalizedCloneCount.value
+  if (count > 20 || context.ids.length * count > 100) {
+    message.error('每次最多克隆 100 台设备，每台最多克隆 20 份')
+    return
+  }
   savingBatchClone.value = true
   try {
     const res = await api.batchCloneDevices(context.project.projectId, {
-      device_ids: context.ids, count_per_device: cloneForm.countPerDevice, place_on_canvas: cloneForm.placeOnCanvas
+      device_ids: context.ids, count_per_device: count, place_on_canvas: cloneForm.placeOnCanvas
     })
     if (!isCurrent()) return
     batchCloneVisible.value = false

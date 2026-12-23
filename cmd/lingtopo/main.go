@@ -10,6 +10,7 @@ import (
 	"os/exec"
 	"os/signal"
 	"runtime"
+	"strings"
 	"syscall"
 	"time"
 
@@ -22,16 +23,21 @@ import (
 )
 
 func main() {
+	os.Exit(run())
+}
+
+func run() int {
 	cfg, security, err := parseStartupFlags(os.Args[1:])
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "解析启动参数失败: %v\n", err)
-		os.Exit(1)
+		return 1
 	}
+	_ = os.Unsetenv("LINGTOPO_AUTH_TOKEN")
 
 	rotLog, err := logger.InitGlobal(cfg.LogsDir, int64(cfg.LogMaxMB)*1024*1024, true)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "初始化日志系统失败: %v\n", err)
-		os.Exit(1)
+		return 1
 	}
 	defer func() {
 		if err := rotLog.Close(); err != nil {
@@ -44,7 +50,7 @@ func main() {
 	globalDB, err := database.OpenGlobalDB(cfg.GlobalDB)
 	if err != nil {
 		logger.Error("main", "Failed to initialize global.db: %v", err)
-		os.Exit(1)
+		return 1
 	}
 	defer func() {
 		if err := globalDB.Close(); err != nil {
@@ -65,7 +71,7 @@ func main() {
 	if err := projSvc.RecoverPendingProjectFileOperations(); err != nil {
 		logger.Error("main", "Pending project file operation recovery failed: %v", err)
 		fmt.Fprintf(os.Stderr, "恢复未完成的工程文件操作失败: %v\n", err)
-		os.Exit(1)
+		return 1
 	}
 	projSvc.SetBackupService(backupSvc)
 	projSvc.SetExportsDir(cfg.ExportsDir)
@@ -136,7 +142,7 @@ func main() {
 	if err != nil {
 		logger.Error("main", "Failed to start HTTP server: %v", err)
 		fmt.Fprintf(os.Stderr, "服务启动失败: %v\n", err)
-		os.Exit(1)
+		return 1
 	}
 
 	actualAddr := ln.Addr().(*net.TCPAddr)
@@ -208,9 +214,11 @@ func main() {
 	})
 	if err := errors.Join(drainErr, storageErr); err != nil {
 		logger.Error("main", "LingTopo stopped with shutdown warnings: %v", err)
+		return 1
 	} else {
 		logger.Info("main", "LingTopo requests drained and databases checkpointed; backup failures, if any, are logged separately.")
 	}
+	return 0
 }
 
 func openDefaultBrowser(url string) {
@@ -223,7 +231,16 @@ func openDefaultBrowser(url string) {
 	default:
 		cmd = exec.Command("xdg-open", url)
 	}
+	cmd.Env = make([]string, 0)
+	for _, entry := range os.Environ() {
+		key, _, _ := strings.Cut(entry, "=")
+		if !strings.EqualFold(key, "LINGTOPO_AUTH_TOKEN") {
+			cmd.Env = append(cmd.Env, entry)
+		}
+	}
 	if err := cmd.Start(); err != nil {
 		logger.Warn("main", "Auto-open default browser failed (%v), please visit %s manually", err, url)
+		return
 	}
+	go func() { _ = cmd.Wait() }()
 }

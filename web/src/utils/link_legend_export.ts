@@ -14,6 +14,13 @@ export interface LinkLegendExportPlan {
   viewBox: LinkLegendBox
   legendBox: LinkLegendBox
   markup: string
+  elements: LinkLegendElement[]
+}
+
+interface LinkLegendElement {
+  tag: 'rect' | 'line' | 'text'
+  attributes: Record<string, string | number>
+  text?: string
 }
 
 export const LINK_LEGEND_FONT_FAMILY = SYSTEM_FONT_FAMILY
@@ -90,11 +97,10 @@ export function planLinkLegendExport(
     height: Math.max(base.height, TOP_MARGIN + legendHeight + TOP_MARGIN)
   }
   const legendBox: LinkLegendBox = { x: legendX, y: legendY, width: legendWidth, height: legendHeight }
-  const font = 'font-family="' + LINK_LEGEND_FONT_FAMILY + '"'
-  const parts: string[] = []
-  parts.push('<g data-lt-link-legend="1" ' + font + '>')
-  parts.push('<rect x="' + legendX + '" y="' + legendY + '" width="' + legendWidth + '" height="' + legendHeight + '" rx="10" ry="10" fill="' + palette.background + '" stroke="' + palette.border + '" stroke-width="1" />')
-  parts.push('<text x="' + (legendX + PAD) + '" y="' + (legendY + PAD + 15) + '" font-size="12" font-weight="700" fill="' + palette.title + '">' + escapeLinkLegendXML(LINK_LEGEND_TITLE) + '</text>')
+  const elements: LinkLegendElement[] = [
+    { tag: 'rect', attributes: { x: legendX, y: legendY, width: legendWidth, height: legendHeight, rx: 10, ry: 10, fill: palette.background, stroke: palette.border, 'stroke-width': 1 } },
+    { tag: 'text', attributes: { x: legendX + PAD, y: legendY + PAD + 15, 'font-size': 12, 'font-weight': 700, fill: palette.title }, text: LINK_LEGEND_TITLE }
+  ]
   let columnX = legendX + PAD
   columns.forEach((column, columnIndex) => {
     const rowsTop = legendY + PAD + TITLE_HEIGHT
@@ -103,13 +109,17 @@ export function planLinkLegendExport(
       const lineX1 = columnX
       const lineX2 = columnX + SAMPLE_WIDTH
       const textX = lineX2 + SAMPLE_GAP
-      parts.push('<line data-lt-legend-item="' + escapeLinkLegendXML(item.key) + '" x1="' + lineX1 + '" y1="' + cy + '" x2="' + lineX2 + '" y2="' + cy + '" stroke="' + escapeLinkLegendXML(item.color) + '" stroke-width="3" stroke-linecap="round" />')
-      parts.push('<text x="' + textX + '" y="' + cy + '" font-size="12" fill="' + palette.text + '" dominant-baseline="central">' + escapeLinkLegendXML(item.label) + '</text>')
+      elements.push({ tag: 'line', attributes: { 'data-lt-legend-item': item.key, x1: lineX1, y1: cy, x2: lineX2, y2: cy, stroke: item.color, 'stroke-width': 3, 'stroke-linecap': 'round' } })
+      elements.push({ tag: 'text', attributes: { x: textX, y: cy, 'font-size': 12, fill: palette.text, 'dominant-baseline': 'central' }, text: item.label })
     })
     columnX += columnWidths[columnIndex] + COLUMN_GAP
   })
-  parts.push('</g>')
-  return { viewBox, legendBox, markup: parts.join('') }
+  const content = elements.map(({ tag, attributes, text }) => {
+    const attrs = Object.entries(attributes).map(([name, value]) => `${name}="${escapeLinkLegendXML(String(value))}"`).join(' ')
+    return text === undefined ? `<${tag} ${attrs} />` : `<${tag} ${attrs}>${escapeLinkLegendXML(text)}</${tag}>`
+  }).join('')
+  const markup = `<g data-lt-link-legend="1" font-family="${escapeLinkLegendXML(LINK_LEGEND_FONT_FAMILY)}">${content}</g>`
+  return { viewBox, legendBox, markup, elements }
 }
 
 const SVG_NS = 'http://www.w3.org/2000/svg'
@@ -119,8 +129,14 @@ export function injectLinkLegendIntoSVG(svg: SVGSVGElement, plan: LinkLegendExpo
   if (!plan) return
   svg.querySelector('[data-lt-link-legend="1"]')?.remove()
   const doc = svg.ownerDocument || document
-  const template = doc.createElementNS(SVG_NS, 'g')
-  template.innerHTML = plan.markup
-  const legend = template.firstElementChild
-  if (legend) svg.appendChild(legend)
+  const legend = doc.createElementNS(SVG_NS, 'g')
+  legend.setAttribute('data-lt-link-legend', '1')
+  legend.setAttribute('font-family', LINK_LEGEND_FONT_FAMILY)
+  for (const { tag, attributes, text } of plan.elements) {
+    const element = doc.createElementNS(SVG_NS, tag)
+    for (const [name, value] of Object.entries(attributes)) element.setAttribute(name, String(value))
+    if (text !== undefined) element.textContent = text
+    legend.appendChild(element)
+  }
+  svg.appendChild(legend)
 }

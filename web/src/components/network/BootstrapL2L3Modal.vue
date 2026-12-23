@@ -24,12 +24,12 @@
 </template>
 
 <script setup lang="ts">
-import { ref, reactive, computed } from 'vue'
+import { ref, reactive, computed, watch } from 'vue'
 import { NModal, NCheckbox, NForm, NFormItem, NSelect, NButton, useMessage } from 'naive-ui'
 import { useWorkspaceStore } from '@/stores/workspace'
 import { networkApi } from '@/api/network'
 
-defineProps<{ show: boolean }>()
+const props = defineProps<{ show: boolean }>()
 const emit = defineEmits<{ (e: 'update:show', v: boolean): void }>()
 const store = useWorkspaceStore()
 const message = useMessage()
@@ -42,6 +42,12 @@ const form = reactive({
   sync_mgmt_ips: true,
   loopback_pool_id: null as string | null
 })
+let contextSeq = 0
+watch([() => props.show, () => store.currentProject?.id], () => {
+  contextSeq++
+  resultMsgs.value = []
+  Object.assign(form, { sync_lags: true, sync_ha_domains: true, sync_mgmt_ips: true, loopback_pool_id: null })
+}, { flush: 'sync' })
 
 const loPoolOptions = computed(() =>
   store.ipPrefixes.filter((p) => p.node_type === 'loopback_pool' || p.node_type === 'container').map((p) => ({ label: `${p.cidr} (${p.name || p.vrf_name})`, value: p.id }))
@@ -49,8 +55,11 @@ const loPoolOptions = computed(() =>
 
 async function run() {
   const pid = store.currentProject?.id
-  if (!pid) return
+  if (!pid || !props.show || running.value) return
+  const seq = contextSeq
+  const isCurrent = () => seq === contextSeq && props.show && store.currentProject?.id === pid
   running.value = true
+  resultMsgs.value = []
   try {
     const res = await networkApi.bootstrapFromPhysical(pid, {
       sync_lags: form.sync_lags,
@@ -58,11 +67,13 @@ async function run() {
       sync_mgmt_ips: form.sync_mgmt_ips,
       loopback_pool_id: form.loopback_pool_id || undefined
     })
-    resultMsgs.value = res.messages || []
+    if (!isCurrent()) return
     await store.refreshNetworkData(pid)
+    if (!isCurrent()) return
+    resultMsgs.value = res.messages || []
     message.success('初始化完成')
   } catch (e: any) {
-    message.error(e?.message || '初始化失败')
+    if (isCurrent()) message.error(e?.message || '初始化失败')
   } finally {
     running.value = false
   }

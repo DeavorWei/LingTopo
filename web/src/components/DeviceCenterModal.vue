@@ -652,7 +652,7 @@
 </template>
 
 <script setup lang="ts">
-import { ref, reactive, computed, h } from 'vue'
+import { ref, reactive, computed, watch, h } from 'vue'
 import {
   NModal,
   NTabs,
@@ -682,7 +682,7 @@ import { api } from '@/api/client'
 import { usePromptDialog } from '@/composables/usePromptDialog'
 import type { DeviceTemplate, FiberTypeDict, LinecardTemplate, OpticModuleDict, PortAliasDict, PortGroupDef } from '@/types/models'
 
-defineProps<{ modelValue: boolean }>()
+const props = defineProps<{ modelValue: boolean }>()
 defineEmits<{ (e: 'update:modelValue', v: boolean): void }>()
 
 const store = useWorkspaceStore()
@@ -1170,6 +1170,7 @@ function openEditDevice(row: DeviceTemplate) {
 }
 
 async function submitDeviceTemplate() {
+  if (saving.value) return
   if (!devForm.model.trim()) {
     message.warning('请输入设备型号名称')
     return
@@ -1248,6 +1249,14 @@ function handleDeleteTemplate(row: DeviceTemplate) {
 
 // Linecard creation
 const cardEditorVisible = ref(false)
+watch(() => props.modelValue, (open) => {
+  if (open) return
+  aliasModalVisible.value = false
+  opticModalVisible.value = false
+  fiberModalVisible.value = false
+  editorVisible.value = false
+  cardEditorVisible.value = false
+}, { flush: 'sync' })
 const cardForm = reactive<{
   vendor: string
   card_model: string
@@ -1284,6 +1293,7 @@ function onCardSpecChanged(row: PortGroupDef) {
 }
 
 async function submitLinecard() {
+  if (saving.value) return
   if (!cardForm.card_model.trim()) {
     message.warning('请输入板卡型号名称')
     return
@@ -1416,6 +1426,7 @@ function openCreateMedia() {
 }
 
 async function submitOpticModule() {
+  if (saving.value) return
   if (!opticForm.model?.trim()) {
     message.warning('请输入光模块型号')
     return
@@ -1434,6 +1445,7 @@ async function submitOpticModule() {
 }
 
 async function submitFiberType() {
+  if (saving.value) return
   if (!fiberForm.name?.trim()) {
     message.warning('请输入光纤/线缆名称')
     return
@@ -1451,24 +1463,12 @@ async function submitFiberType() {
   }
 }
 
-async function removeOpticModule(row: OpticModuleDict) {
-  try {
-    await api.deleteOpticModule(row.model)
-    await store.refreshDeviceCenter()
-    message.success('已删除光模块条目')
-  } catch (e: any) {
-    message.error(e.message)
-  }
+function removeOpticModule(row: OpticModuleDict) {
+  confirmDictionaryDelete(`确定删除光模块 [${row.model}] 吗？`, () => api.deleteOpticModule(row.model), '已删除光模块条目')
 }
 
-async function removeFiberType(row: FiberTypeDict) {
-  try {
-    await api.deleteFiberType(row.name)
-    await store.refreshDeviceCenter()
-    message.success('已删除光纤/线缆条目')
-  } catch (e: any) {
-    message.error(e.message)
-  }
+function removeFiberType(row: FiberTypeDict) {
+  confirmDictionaryDelete(`确定删除光纤/线缆 [${row.name}] 吗？`, () => api.deleteFiberType(row.name), '已删除光纤/线缆条目')
 }
 
 const filteredPortAliases = computed(() => {
@@ -1519,6 +1519,7 @@ function openCreateAlias() {
 }
 
 async function submitPortAlias() {
+  if (saving.value) return
   if (!aliasForm.alias?.trim() || !aliasForm.canonical?.trim()) {
     message.warning('请填写接口别名前缀和映射标准前缀')
     return
@@ -1536,14 +1537,31 @@ async function submitPortAlias() {
   }
 }
 
-async function removePortAlias(row: PortAliasDict) {
-  try {
-    await api.deletePortAlias(row.alias)
-    await store.refreshDeviceCenter()
-    message.success('已删除接口别名')
-  } catch (e: any) {
-    message.error(e.message)
-  }
+function removePortAlias(row: PortAliasDict) {
+  confirmDictionaryDelete(`确定删除接口别名 [${row.alias}] 吗？`, () => api.deletePortAlias(row.alias), '已删除接口别名')
+}
+
+function confirmDictionaryDelete(content: string, action: () => Promise<unknown>, successText: string) {
+  dialog.warning({
+    title: '删除确认',
+    content,
+    positiveText: '确认删除',
+    negativeText: '取消',
+    onPositiveClick: async () => {
+      if (saving.value || !props.modelValue) return false
+      saving.value = true
+      try {
+        await action()
+        await store.refreshDeviceCenter()
+        message.success(successText)
+      } catch (e: any) {
+        message.error(e.message)
+        return false
+      } finally {
+        saving.value = false
+      }
+    }
+  })
 }
 
 async function exportDevicePack() {
@@ -1556,10 +1574,12 @@ async function exportDevicePack() {
 }
 
 async function onPackFileChosen(ev: Event) {
+  if (saving.value) return
   const input = ev.target as HTMLInputElement
   const file = input.files?.[0]
   input.value = ''
   if (!file) return
+  saving.value = true
   try {
     const res = await api.importDeviceCenterPack(file, false)
     await store.refreshDeviceCenter()
@@ -1571,6 +1591,8 @@ async function onPackFileChosen(ev: Event) {
     }
   } catch (e: any) {
     message.error(e.message)
+  } finally {
+    saving.value = false
   }
 }
 

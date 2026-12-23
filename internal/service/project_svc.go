@@ -1,16 +1,24 @@
 package service
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"database/sql/driver"
+	"encoding/base64"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"image"
+	"image/color"
+	_ "image/jpeg"
+	_ "image/png"
 	"io"
 	"net/url"
 	"os"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -30,6 +38,11 @@ type ProjectService struct {
 	projectsDir       string
 	exportsDir        string
 	fileOperationHook projectFileOperationHook
+}
+
+// GetProjectDB resolves the isolated project database through the manager's recovery guard.
+func (s *ProjectService) GetProjectDB(projectID string) (*sql.DB, error) {
+	return s.projMgr.GetProjectDB(projectID)
 }
 
 func NewProjectService(globalDB *sql.DB, projMgr *database.ProjectDBManager, devCenter *DeviceCenterService, projectsDir string) *ProjectService {
@@ -77,12 +90,17 @@ func (s *ProjectService) ListProjects() ([]model.ProjectRegistry, error) {
 	if err := rows.Err(); err != nil {
 		return nil, err
 	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
 
 	for i := range list {
-		if pdb, err := s.projMgr.GetProjectDB(list[i].ID); err == nil {
-			_ = pdb.QueryRow(`SELECT COUNT(*) FROM project_devices`).Scan(&list[i].DeviceCount)
-			_ = pdb.QueryRow(`SELECT COUNT(*) FROM project_links`).Scan(&list[i].LinkCount)
+		devices, links, err := s.projMgr.ReadProjectSummary(list[i].ID)
+		if err != nil {
+			logger.Warn("project_svc", "Read project summary id=%s failed: %v", list[i].ID, err)
+			continue
 		}
+		list[i].DeviceCount, list[i].LinkCount = devices, links
 	}
 	return list, nil
 }
@@ -309,18 +327,53 @@ func (s *ProjectService) CloneProject(sourceID, newName string) (*model.ProjectR
 // DeleteProject archives the final state and retains existing backup history.
 // SQL failures restore the original file; archive/checkpoint failures abort deletion.
 func (s *ProjectService) DeleteProject(id string) error {
+	return s.deleteProject(id, true)
+}
+
+// Failed starter initialization must not create a deleted-project archive.
+func (s *ProjectService) deleteProject(id string, archive bool) error {
 	if s.backupSvc != nil {
 		// All backup operations acquire this mutex before the manager lock.
 		s.backupSvc.mu.Lock()
 		defer s.backupSvc.mu.Unlock()
 	}
-	p, err := s.GetProject(id, false)
+	var p model.ProjectRegistry
+	err := s.globalDB.QueryRow("SELECT name, db_filename FROM projects_registry WHERE id=?", id).Scan(&p.Name, &p.DBFilename)
+	if err == sql.ErrNoRows {
+		return fmt.Errorf("项目不存在: %s", id)
+	}
 	if err != nil {
 		return err
 	}
 	fullPath := filepath.Join(s.projectsDir, filepath.Base(p.DBFilename))
+	// SwapProjectFile checkpoints existing files and cannot handle missing files.
+	// Recheck under the file lock before removing an orphan registry entry.
+	if _, statErr := os.Stat(fullPath); os.IsNotExist(statErr) {
+		return s.projMgr.WithFileOperations(func() error {
+			var pending int
+			if _, err := s.globalDB.Exec(projectFileJournalDDL); err != nil {
+				return err
+			}
+			if err := s.globalDB.QueryRow("SELECT COUNT(*) FROM project_file_operations WHERE project_id=?", id).Scan(&pending); err != nil {
+				return err
+			}
+			if pending != 0 {
+				return fmt.Errorf("工程文件操作尚待恢复: %s", id)
+			}
+			if _, err := os.Stat(fullPath); !os.IsNotExist(err) {
+				return errors.Join(err, fmt.Errorf("工程文件状态已变化，请重试删除: %s", id))
+			}
+			if err := removeSQLiteSidecars(fullPath); err != nil {
+				return err
+			}
+			_, err := s.globalDB.Exec("DELETE FROM projects_registry WHERE id=?", id)
+			return err
+		})
+	} else if statErr != nil {
+		return statErr
+	}
 	err = s.projMgr.SwapProjectFile(id, func() error {
-		if s.backupSvc != nil {
+		if archive && s.backupSvc != nil {
 			if err := s.backupSvc.archiveDeletedProjectLocked(id, fullPath); err != nil {
 				return err
 			}
@@ -615,12 +668,16 @@ func (s *ProjectService) GetProjectSettings(projectID string) (*model.ProjectSet
 	if err != nil {
 		return nil, err
 	}
+	global, err := s.readProjectSettingsGlobalSnapshot()
+	if err != nil {
+		return nil, err
+	}
 	tx, err := pdb.Begin()
 	if err != nil {
 		return nil, err
 	}
 	defer func() { _ = tx.Rollback() }()
-	settings, err := s.readProjectSettingsDB(tx)
+	settings, err := s.readProjectSettingsSnapshot(tx, global)
 	if err != nil {
 		return nil, err
 	}
@@ -637,6 +694,35 @@ type projectSettingsReader interface {
 
 // The caller owns the snapshot so response validation can also precede a write commit.
 func (s *ProjectService) readProjectSettingsDB(pdb projectSettingsReader) (*model.ProjectSettings, error) {
+	global, err := s.readProjectSettingsGlobalSnapshot()
+	if err != nil {
+		return nil, err
+	}
+	return s.readProjectSettingsSnapshot(pdb, global)
+}
+
+type projectSettingsGlobalSnapshot struct {
+	titleBlock  *model.TitleBlockConfig
+	templates   []string
+	optics      []string
+	titleErr    error
+	templateErr error
+	opticErr    error
+}
+
+// Never call this while holding an engineering database transaction: metadata
+// updates acquire globalDB before the engineering database (the opposite order).
+func (s *ProjectService) readProjectSettingsGlobalSnapshot() (*projectSettingsGlobalSnapshot, error) {
+	global := &projectSettingsGlobalSnapshot{}
+	global.titleBlock, global.titleErr = s.GetGlobalTitleBlock()
+	global.templates, global.templateErr = queryBuiltinTemplateIDs(s.globalDB)
+	global.optics, global.opticErr = queryBuiltinOpticModels(s.globalDB)
+	// A broken default must fail only when inherited, not prevent repairing an
+	// explicitly configured project which does not use that global value.
+	return global, nil
+}
+
+func (s *ProjectService) readProjectSettingsSnapshot(pdb projectSettingsReader, global *projectSettingsGlobalSnapshot) (*model.ProjectSettings, error) {
 	meta := make(map[string]string)
 	rows, err := pdb.Query(`SELECT key, value FROM project_meta WHERE key LIKE 'settings_%'`)
 	if err != nil {
@@ -751,19 +837,31 @@ func (s *ProjectService) readProjectSettingsDB(pdb projectSettingsReader) (*mode
 			return nil, err
 		}
 	} else {
-		globalTB, err := s.GetGlobalTitleBlock()
-		if err != nil {
-			return nil, fmt.Errorf("继承全局默认图签失败: %w", err)
+		if global.titleErr != nil {
+			return nil, fmt.Errorf("继承全局默认图签失败: %w", global.titleErr)
 		}
+		globalTB := global.titleBlock
 		if globalTB == nil {
 			return nil, fmt.Errorf("继承全局默认图签失败: 返回空配置")
 		}
 		settings.TitleBlock = *globalTB
 	}
 
-	scope, err := LoadProjectCatalogScope(pdb, s.globalDB)
+	scope, err := LoadProjectCatalogScope(pdb, nil)
 	if err != nil {
 		return nil, err
+	}
+	if !scope.TemplateScopeRestricted {
+		if global.templateErr != nil {
+			return nil, fmt.Errorf("读取内置设备型号清单失败: %w", global.templateErr)
+		}
+		scope.AllowedTemplateIDs = global.templates
+	}
+	if !scope.OpticScopeRestricted {
+		if global.opticErr != nil {
+			return nil, fmt.Errorf("读取内置光模块清单失败: %w", global.opticErr)
+		}
+		scope.AllowedOpticModels = global.optics
 	}
 	settings.AllowedTemplateIDs = scope.AllowedTemplateIDs
 	settings.AllowedOpticModels = scope.AllowedOpticModels
@@ -917,6 +1015,10 @@ func (s *ProjectService) UpdateProjectSettings(projectID string, req model.Updat
 	if err != nil {
 		return nil, err
 	}
+	global, err := s.readProjectSettingsGlobalSnapshot()
+	if err != nil {
+		return nil, err
+	}
 	tx, err := pdb.Begin()
 	if err != nil {
 		return nil, err
@@ -965,18 +1067,22 @@ func (s *ProjectService) UpdateProjectSettings(projectID string, req model.Updat
 		addRegion(r)
 	}
 
-	roomSet := make(map[string]bool)
+	type roomKey struct{ region, name string }
+	roomSet := make(map[roomKey]bool)
+	roomNames := make(map[string]bool)
 	rooms := []model.ProjectRoomItem{}
 	for _, rm := range req.Rooms {
 		name := strings.TrimSpace(rm.Name)
-		if name == "" || roomSet[name] {
+		reg := strings.TrimSpace(rm.Region)
+		key := roomKey{reg, name}
+		if name == "" || roomSet[key] {
 			continue
 		}
-		reg := strings.TrimSpace(rm.Region)
 		if reg != "" {
 			addRegion(reg)
 		}
-		roomSet[name] = true
+		roomSet[key] = true
+		roomNames[name] = true
 		rooms = append(rooms, model.ProjectRoomItem{
 			Name:   name,
 			Region: reg,
@@ -989,7 +1095,7 @@ func (s *ProjectService) UpdateProjectSettings(projectID string, req model.Updat
 		defaultRegion = ""
 	}
 	defaultRoom := strings.TrimSpace(req.DefaultRoom)
-	if defaultRoom != "" && !roomSet[defaultRoom] {
+	if defaultRoom != "" && !roomNames[defaultRoom] {
 		defaultRoom = ""
 	}
 
@@ -1020,7 +1126,13 @@ func (s *ProjectService) UpdateProjectSettings(projectID string, req model.Updat
 	var mediaWarnings []string
 	now := time.Now().Format("2006-01-02 15:04:05")
 
-	for oldName, newName := range req.RegionRenames {
+	regionRenameKeys := make([]string, 0, len(req.RegionRenames))
+	for oldName := range req.RegionRenames {
+		regionRenameKeys = append(regionRenameKeys, oldName)
+	}
+	sort.Strings(regionRenameKeys)
+	for _, oldName := range regionRenameKeys {
+		newName := req.RegionRenames[oldName]
 		oldClean := strings.TrimSpace(oldName)
 		newClean := strings.TrimSpace(newName)
 		if oldClean == "" || newClean == "" || oldClean == newClean {
@@ -1033,11 +1145,17 @@ func (s *ProjectService) UpdateProjectSettings(projectID string, req model.Updat
 		}, now); cErr != nil {
 			return nil, cErr
 		} else if len(warns) > 0 {
-			mediaWarnings = warns
+			mediaWarnings = append(mediaWarnings, warns...)
 		}
 	}
 
-	for oldName, newName := range req.RoomRenames {
+	roomRenameKeys := make([]string, 0, len(req.RoomRenames))
+	for oldName := range req.RoomRenames {
+		roomRenameKeys = append(roomRenameKeys, oldName)
+	}
+	sort.Strings(roomRenameKeys)
+	for _, oldName := range roomRenameKeys {
+		newName := req.RoomRenames[oldName]
 		oldClean := strings.TrimSpace(oldName)
 		newClean := strings.TrimSpace(newName)
 		if oldClean == "" || newClean == "" || oldClean == newClean {
@@ -1050,7 +1168,7 @@ func (s *ProjectService) UpdateProjectSettings(projectID string, req model.Updat
 		}, now); cErr != nil {
 			return nil, cErr
 		} else if len(warns) > 0 {
-			mediaWarnings = warns
+			mediaWarnings = append(mediaWarnings, warns...)
 		}
 	}
 
@@ -1117,7 +1235,10 @@ func (s *ProjectService) UpdateProjectSettings(projectID string, req model.Updat
 		pairs["settings_link_color_rules_json"] = string(encoded)
 	}
 	if req.TitleBlock != nil {
-		cleanTB := sanitizeTitleBlockConfig(*req.TitleBlock)
+		cleanTB, err := sanitizeTitleBlockConfig(*req.TitleBlock)
+		if err != nil {
+			return nil, err
+		}
 		tbBytes, err := json.Marshal(cleanTB)
 		if err != nil {
 			return nil, fmt.Errorf("编码项目图签失败: %w", err)
@@ -1191,7 +1312,7 @@ func (s *ProjectService) UpdateProjectSettings(projectID string, req model.Updat
 
 	// Validate every retained setting and build the exact response before committing.
 	// A damaged inherited/retained title block must roll back capacity and location writes.
-	res, err := s.readProjectSettingsDB(tx)
+	res, err := s.readProjectSettingsSnapshot(tx, global)
 	if err != nil {
 		return nil, err
 	}
@@ -1206,20 +1327,103 @@ func (s *ProjectService) UpdateProjectSettings(projectID string, req model.Updat
 }
 
 func isSafeRasterLogoDataURL(s string) bool {
-	low := strings.ToLower(strings.TrimSpace(s))
-	if low == "" {
-		return false
-	}
-	return strings.HasPrefix(low, "data:image/png;base64,") ||
-		strings.HasPrefix(low, "data:image/jpeg;base64,") ||
-		strings.HasPrefix(low, "data:image/jpg;base64,") ||
-		strings.HasPrefix(low, "data:image/webp;base64,")
+	return validateRasterLogoDataURL(strings.TrimSpace(s)) == nil
 }
 
-func sanitizeTitleBlockConfig(cfg model.TitleBlockConfig) model.TitleBlockConfig {
+const maxTitleBlockLogoBytes = 4 << 20
+
+func validateRasterLogoDataURL(raw string) error {
+	header, encoded, ok := strings.Cut(raw, ",")
+	format := ""
+	switch header {
+	case "data:image/png;base64":
+		format = "png"
+	case "data:image/jpeg;base64":
+		format = "jpeg"
+	case "data:image/webp;base64":
+		format = "webp"
+	}
+	if !ok || format == "" || len(encoded) > base64.StdEncoding.EncodedLen(maxTitleBlockLogoBytes) {
+		return fmt.Errorf("图签 Logo 必须为不超过 4 MiB 的 PNG、JPEG 或 WebP Base64 Data URL")
+	}
+	data, err := base64.StdEncoding.Strict().DecodeString(encoded)
+	if err != nil || len(data) == 0 || len(data) > maxTitleBlockLogoBytes {
+		return fmt.Errorf("图签 Logo 的 Base64 图片数据无效")
+	}
+	cfg, actual, err := image.DecodeConfig(bytes.NewReader(data))
+	if err != nil || actual != format {
+		return fmt.Errorf("图签 Logo 图片无效或与 MIME 不符")
+	}
+	if cfg.Width <= 0 || cfg.Height <= 0 || cfg.Width > 4096 || cfg.Height > 4096 || int64(cfg.Width)*int64(cfg.Height) > 16_000_000 {
+		return fmt.Errorf("图签 Logo 尺寸不得超过 4096×4096 或 1600 万像素")
+	}
+	return nil
+}
+
+// Register a bounded WebP config reader without introducing a new dependency.
+// Like the standard PNG/JPEG DecodeConfig paths, this checks image headers rather
+// than allocating/decoding pixels. Both VP8 and VP8L frame headers are supported.
+func init() {
+	image.RegisterFormat("webp", "RIFF????WEBP", func(io.Reader) (image.Image, error) {
+		return nil, fmt.Errorf("WebP 仅支持读取图片配置")
+	}, decodeTitleBlockWebPConfig)
+}
+
+func decodeTitleBlockWebPConfig(r io.Reader) (image.Config, error) {
+	data, err := io.ReadAll(io.LimitReader(r, maxTitleBlockLogoBytes+1))
+	invalid := fmt.Errorf("无效的 WebP 图片头")
+	if err != nil {
+		return image.Config{}, err
+	}
+	if len(data) < 20 || len(data) > maxTitleBlockLogoBytes || string(data[:4]) != "RIFF" || string(data[8:12]) != "WEBP" || uint64(binary.LittleEndian.Uint32(data[4:8]))+8 != uint64(len(data)) {
+		return image.Config{}, invalid
+	}
+	var width, height int
+	var canvasW, canvasH int
+	for pos := 12; pos < len(data); {
+		if len(data)-pos < 8 {
+			return image.Config{}, invalid
+		}
+		size := uint64(binary.LittleEndian.Uint32(data[pos+4 : pos+8]))
+		end := uint64(pos) + 8 + size
+		if end+(size&1) > uint64(len(data)) {
+			return image.Config{}, invalid
+		}
+		chunk := data[pos+8 : int(end)]
+		switch string(data[pos : pos+4]) {
+		case "VP8X":
+			if len(chunk) != 10 || chunk[0]&0xc3 != 0 || chunk[1] != 0 || chunk[2] != 0 || chunk[3] != 0 {
+				return image.Config{}, invalid
+			}
+			canvasW = 1 + int(chunk[4]) + int(chunk[5])<<8 + int(chunk[6])<<16
+			canvasH = 1 + int(chunk[7]) + int(chunk[8])<<8 + int(chunk[9])<<16
+		case "VP8 ":
+			if len(chunk) < 10 || chunk[0]&1 != 0 || !bytes.Equal(chunk[3:6], []byte{0x9d, 0x01, 0x2a}) || width != 0 {
+				return image.Config{}, invalid
+			}
+			width = int(binary.LittleEndian.Uint16(chunk[6:8]) & 0x3fff)
+			height = int(binary.LittleEndian.Uint16(chunk[8:10]) & 0x3fff)
+		case "VP8L":
+			if len(chunk) < 5 || chunk[0] != 0x2f || chunk[4]&0xe0 != 0 || width != 0 {
+				return image.Config{}, invalid
+			}
+			bits := binary.LittleEndian.Uint32(chunk[1:5])
+			width, height = int(bits&0x3fff)+1, int((bits>>14)&0x3fff)+1
+		}
+		pos = int(end + (size & 1))
+	}
+	if width <= 0 || height <= 0 || (canvasW != 0 && (width != canvasW || height != canvasH)) {
+		return image.Config{}, invalid
+	}
+	return image.Config{ColorModel: color.NRGBAModel, Width: width, Height: height}, nil
+}
+
+func sanitizeTitleBlockConfig(cfg model.TitleBlockConfig) (model.TitleBlockConfig, error) {
 	logo := strings.TrimSpace(cfg.LogoDataURL)
-	if !isSafeRasterLogoDataURL(logo) {
-		logo = ""
+	if logo != "" {
+		if err := validateRasterLogoDataURL(logo); err != nil {
+			return model.TitleBlockConfig{}, err
+		}
 	}
 	return model.TitleBlockConfig{
 		Company:      strings.TrimSpace(cfg.Company),
@@ -1230,7 +1434,7 @@ func sanitizeTitleBlockConfig(cfg model.TitleBlockConfig) model.TitleBlockConfig
 		Reviewer:     strings.TrimSpace(cfg.Reviewer),
 		Approver:     strings.TrimSpace(cfg.Approver),
 		Date:         strings.TrimSpace(cfg.Date),
-	}
+	}, nil
 }
 
 // GetGlobalTitleBlock reads the global default title block configuration (A6) from global_meta.
@@ -1247,13 +1451,19 @@ func (s *ProjectService) GetGlobalTitleBlock() (*model.TitleBlockConfig, error) 
 	if err := decodeProjectSettingsJSON("default_title_block_json", raw, &cfg, '{'); err != nil {
 		return nil, fmt.Errorf("全局默认图签无效: %w", err)
 	}
-	cleaned := sanitizeTitleBlockConfig(cfg)
+	cleaned, err := sanitizeTitleBlockConfig(cfg)
+	if err != nil {
+		return nil, err
+	}
 	return &cleaned, nil
 }
 
 // SaveGlobalTitleBlock persists the global default title block configuration (A6) in global_meta.
 func (s *ProjectService) SaveGlobalTitleBlock(cfg model.TitleBlockConfig) (*model.TitleBlockConfig, error) {
-	cleaned := sanitizeTitleBlockConfig(cfg)
+	cleaned, err := sanitizeTitleBlockConfig(cfg)
+	if err != nil {
+		return nil, err
+	}
 	b, err := json.Marshal(cleaned)
 	if err != nil {
 		return nil, err

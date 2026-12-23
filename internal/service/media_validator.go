@@ -280,6 +280,12 @@ func ValidateLinkMedia(
 		}
 
 	case "copper_module":
+		if hasSrcOpt {
+			checkOpticAgainstPort("源端", ctx.SrcPortName, ctx.SrcConnector, ctx.SrcPortRate, ctx.SrcSupportedRates, srcOpt, &res)
+		}
+		if hasDstOpt {
+			checkOpticAgainstPort("目的端", ctx.DstPortName, ctx.DstConnector, ctx.DstPortRate, ctx.DstSupportedRates, dstOpt, &res)
+		}
 		if hasFiber && fiberSpec.FiberMode != "Copper" {
 			res.Errors = append(res.Errors, fmt.Sprintf("光电模块方案需配合以太网网线，当前选择了 [%s]", fiberSpec.Name))
 		}
@@ -334,7 +340,7 @@ func checkOpticAgainstPort(sideLabel, portName, portConn, portRate string, suppo
 		res.Errors = append(res.Errors, fmt.Sprintf("%s接口 [%s (%s)] 封装与光模块 [%s (%s)] 不兼容",
 			sideLabel, portName, portConn, om.Model, om.Connector))
 	}
-	if om.Rate != "" && portRate != "" && !strings.EqualFold(om.Rate, portRate) {
+	if om.Rate != "" && (portRate != "" || len(supportedRates) > 0) && !strings.EqualFold(om.Rate, portRate) {
 		supported := false
 		for _, r := range supportedRates {
 			if strings.EqualFold(strings.TrimSpace(r), om.Rate) {
@@ -660,7 +666,13 @@ func RecommendLinkMediaPair(
 		}
 		if fiber == "" {
 			if om, ok := lookupOpticDict(opticMap, srcOptic); ok {
-				for _, ft := range fiberMap {
+				keys := make([]string, 0, len(fiberMap))
+				for key := range fiberMap {
+					keys = append(keys, key)
+				}
+				sort.Strings(keys)
+				for _, key := range keys {
+					ft := fiberMap[key]
 					var tmp MediaValidationResult
 					checkOpticFiberCompatibility("", om, ft, &tmp)
 					if len(tmp.Errors) == 0 {

@@ -156,6 +156,9 @@ const diffBaseId = ref('')
 const diffTargetId = ref('current')
 const comparing = ref(false)
 const diffReport = ref<DesignDiffReport | null>(null)
+const deleting = ref(false)
+let loadSeq = 0
+let modalSession = 0
 
 const snapshotOptions = computed(() => [
   { label: '当前实时工程 (current)', value: 'current' },
@@ -166,32 +169,44 @@ const snapshotOptions = computed(() => [
 ])
 
 watch(
-  () => props.modelValue,
-  async (visible) => {
-    if (visible && store.currentProject) {
-      await loadAll()
-    }
+  () => [store.currentProject?.id, props.modelValue, store.loadingProject] as const,
+  () => {
+    modalSession++
+    loadSeq++
+    loading.value = false
+    diffBaseId.value = ''
+    diffTargetId.value = 'current'
+    diffReport.value = null
+    recycleItems.value = []
+    backups.value = []
+    snapshotLabel.value = ''
+    if (props.modelValue && store.currentProject && !store.loadingProject) void loadAll()
   },
-  { immediate: true }
+  { immediate: true, flush: 'sync' }
 )
 
 async function loadAll() {
-  if (!store.currentProject) return
+  const seq = ++loadSeq
+  const context = store.captureProjectContext()
+  const owner = modalSession
+  if (!context || !props.modelValue) return
+  const isCurrent = () => seq === loadSeq && owner === modalSession && props.modelValue && store.isProjectContextCurrent(context)
   loading.value = true
   try {
     const [rb, bk] = await Promise.all([
-      api.listRecycleBin(store.currentProject.id),
-      api.listBackups(store.currentProject.id)
+      api.listRecycleBin(context.projectId),
+      api.listBackups(context.projectId)
     ])
+    if (!isCurrent()) return
     recycleItems.value = rb || []
     backups.value = bk || []
     if (!diffBaseId.value && backups.value.length > 0) {
       diffBaseId.value = backups.value[0].id
     }
   } catch (e: any) {
-    message.error(e.message)
+    if (isCurrent()) message.error(e.message)
   } finally {
-    loading.value = false
+    if (isCurrent()) loading.value = false
   }
 }
 
@@ -349,15 +364,9 @@ async function restoreRecycle(row: RecycleBinItem) {
   }
 }
 
-async function purgeRecycle(row: RecycleBinItem) {
-  if (!store.currentProject) return
-  try {
-    await api.purgeRecycleBinItem(store.currentProject.id, row.id)
-    await loadAll()
-    message.success('已彻底清除')
-  } catch (e: any) {
-    message.error(e.message)
-  }
+function purgeRecycle(row: RecycleBinItem) {
+  confirmPermanentDelete('彻底删除回收站记录', `确认永久删除 [${row.title}] 吗？此操作不可恢复。`,
+    (projectId) => api.purgeRecycleBinItem(projectId, row.id), '已彻底清除')
 }
 
 async function restoreBatch(batchId: string) {
@@ -378,43 +387,68 @@ async function restoreBatch(batchId: string) {
   }
 }
 
-async function purgeBatch(batchId: string) {
-  if (!store.currentProject || !batchId) return
-  try {
-    await api.purgeRecycleBatch(store.currentProject.id, batchId)
-    await loadAll()
-    message.success('已彻底清除整批记录')
-  } catch (e: any) {
-    message.error(e.message)
-  }
+function purgeBatch(batchId: string) {
+  if (!batchId) return
+  confirmPermanentDelete('彻底删除整批记录', '确认永久删除整批回收站记录吗？此操作不可恢复。',
+    (projectId) => api.purgeRecycleBatch(projectId, batchId), '已彻底清除整批记录')
 }
 
 function handleEmptyRecycle() {
-  if (!store.currentProject) return
+  confirmPermanentDelete('清空回收站', '确认永久清空当前项目的全部回收站记录吗？此操作不可恢复。',
+    (projectId) => api.emptyRecycleBin(projectId), '回收站已清空')
+}
+
+function confirmPermanentDelete(title: string, content: string, action: (projectId: string) => Promise<unknown>, successText: string) {
+  const context = store.captureProjectContext()
+  const owner = modalSession
+  if (!context || !props.modelValue || deleting.value) return
+  deleting.value = true
+  let executing = false
+  const isCurrent = () => owner === modalSession && props.modelValue && store.isProjectContextCurrent(context)
   dialog.warning({
-    title: '清空回收站',
-    content: '确认永久清空当前项目的全部回收站记录吗？此操作不可恢复。',
-    positiveText: '确认清空',
+    title,
+    content,
+    positiveText: '确认永久删除',
     negativeText: '取消',
+    maskClosable: false,
+    closeOnEsc: false,
+    closable: false,
+    onNegativeClick: () => !executing,
+    onAfterLeave: () => { deleting.value = false },
     onPositiveClick: async () => {
-      await api.emptyRecycleBin(store.currentProject!.id)
-      await loadAll()
-      message.success('回收站已清空')
+      if (executing) return false
+      if (!isCurrent()) return
+      executing = true
+      try {
+        await action(context.projectId)
+        if (!isCurrent()) return
+        await loadAll()
+        if (isCurrent()) message.success(successText)
+      } catch (e: any) {
+        if (isCurrent()) message.error(e.message)
+        return false
+      } finally {
+        executing = false
+      }
     }
   })
 }
 
 async function handleCreateBackup() {
-  if (!store.currentProject) return
+  const context = store.captureProjectContext()
+  const owner = modalSession
+  if (!context || creatingBackup.value || !props.modelValue) return
+  const isCurrent = () => owner === modalSession && props.modelValue && store.isProjectContextCurrent(context)
   creatingBackup.value = true
   try {
     const tag = snapshotLabel.value.trim() || 'manual'
-    await api.createBackup(store.currentProject.id, tag)
+    await api.createBackup(context.projectId, tag)
+    if (!isCurrent()) return
     snapshotLabel.value = ''
     await loadAll()
-    message.success('版本/备份快照创建成功')
+    if (isCurrent()) message.success('版本/备份快照创建成功')
   } catch (e: any) {
-    message.error(e.message)
+    if (isCurrent()) message.error(e.message)
   } finally {
     creatingBackup.value = false
   }
@@ -444,12 +478,16 @@ const diffLinkColumns: DataTableColumns<LinkDiffItem> = [
 ]
 
 async function runSnapshotDiff() {
-  if (!store.currentProject) return
+  const context = store.captureProjectContext()
+  const owner = modalSession
+  if (!context || comparing.value || !props.modelValue) return
+  const isCurrent = () => owner === modalSession && props.modelValue && store.isProjectContextCurrent(context)
   comparing.value = true
   try {
-    diffReport.value = await api.compareProjectSnapshots(store.currentProject.id, diffBaseId.value || 'current', diffTargetId.value || 'current')
+    const report = await api.compareProjectSnapshots(context.projectId, diffBaseId.value || 'current', diffTargetId.value || 'current')
+    if (isCurrent()) diffReport.value = report
   } catch (e: any) {
-    message.error(e.message)
+    if (isCurrent()) message.error(e.message)
   } finally {
     comparing.value = false
   }
@@ -484,15 +522,9 @@ function restoreBackupItem(row: BackupItem) {
   })
 }
 
-async function deleteBackupItem(row: BackupItem) {
-  if (!store.currentProject) return
-  try {
-    await api.deleteBackup(store.currentProject.id, row.id)
-    await loadAll()
-    message.success('备份文件已删除')
-  } catch (e: any) {
-    message.error(e.message)
-  }
+function deleteBackupItem(row: BackupItem) {
+  confirmPermanentDelete('删除备份文件', `确认永久删除备份 [${row.filename}] 吗？此操作不可恢复。`,
+    (projectId) => api.deleteBackup(projectId, row.id), '备份文件已删除')
 }
 </script>
 

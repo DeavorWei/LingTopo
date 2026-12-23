@@ -296,6 +296,7 @@ func builtinFiberTypes() []model.FiberTypeDict {
 		{Name: "MPO-MPO OM4多模光纤(16/12芯)", FiberMode: "MM", FiberCores: 16, OpticalInterface: "MPO-16", IsBuiltin: true, Remark: "MPO-16并行多模跳线(400G SR8)"},
 		{Name: "MPO-MPO OM4多模光纤(16芯/双8芯)", FiberMode: "MM", FiberCores: 16, OpticalInterface: "MPO-16", IsBuiltin: true, Remark: "MPO-16/双8芯OM4跳线(800G)"},
 		{Name: "MPO-MPO OS2单模光纤", FiberMode: "SM", FiberCores: 12, OpticalInterface: "MPO-12", IsBuiltin: true, Remark: "MPO-12并行单模跳线(DR4)"},
+		{Name: "MPO-MPO OS2单模光纤(16芯)", FiberMode: "SM", FiberCores: 16, OpticalInterface: "MPO-16", IsBuiltin: true, Remark: "MPO-16并行单模跳线(800G 2DR4)"},
 		{Name: "Cat5e网线", FiberMode: "Copper", FiberCores: 0, OpticalInterface: "RJ45", IsBuiltin: true, Remark: "超五类双绞线"},
 		{Name: "Cat6非屏蔽网线", FiberMode: "Copper", FiberCores: 0, OpticalInterface: "RJ45", IsBuiltin: true, Remark: "六类非屏蔽以太网线"},
 		{Name: "Cat6A屏蔽网线", FiberMode: "Copper", FiberCores: 0, OpticalInterface: "RJ45", IsBuiltin: true, Remark: "超六类屏蔽网线(支持10GBASE-T)"},
@@ -319,5 +320,6 @@ func builtinFiberTypes() []model.FiberTypeDict {
 		{Name: "QSFP+专用堆叠电缆", FiberMode: "Stack", FiberCores: 0, OpticalInterface: "Stack", IsBuiltin: true, Remark: "QSFP+专用堆叠线"},
 		{Name: "QSFP28专用堆叠电缆", FiberMode: "Stack", FiberCores: 0, OpticalInterface: "Stack", IsBuiltin: true, Remark: "QSFP28专用堆叠线"},
 		{Name: "Console通信线缆", FiberMode: "Console", FiberCores: 0, OpticalInterface: "Console", IsBuiltin: true, Remark: "Console串口线"},
+		{Name: "USB Console线缆", FiberMode: "Console", FiberCores: 0, OpticalInterface: "USB", IsBuiltin: true, Remark: "USB Console管理线缆"},
 	}
 }

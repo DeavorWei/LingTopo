@@ -306,7 +306,6 @@
             v-model:value="projForm.name"
             placeholder="如：某数据中心一期核心网络建设"
             autofocus
-            @keyup.enter="submitProject"
           />
         </n-form-item>
 
@@ -407,6 +406,7 @@ const { prompt } = usePromptDialog()
 const importInputRef = ref<HTMLInputElement | null>(null)
 const projDialogVisible = ref(false)
 const submitting = ref(false)
+const importing = ref(false)
 const editingId = ref<string | null>(null)
 const starterTemplates = ref<StarterTemplateInfo[]>([])
 const selectedStarterId = ref('')
@@ -532,6 +532,7 @@ function openEditDialog(p: ProjectRegistry) {
 }
 
 async function submitProject() {
+  if (submitting.value) return
   if (!projForm.name.trim()) {
     message.warning('请填写项目名称')
     return
@@ -598,10 +599,12 @@ function triggerImportFile() {
 }
 
 async function onImportFileSelected(ev: Event) {
+  if (importing.value) return
   const input = ev.target as HTMLInputElement
   const file = input.files?.[0]
   input.value = ''
   if (!file) return
+  importing.value = true
   try {
     const res = await api.importProjectFile(file, '', true)
     await store.refreshProjects()
@@ -613,6 +616,8 @@ async function onImportFileSelected(ev: Event) {
     message.success(`成功导入项目 [${res.project.name}]${syncMsg}`)
   } catch (e: any) {
     message.error(e.message)
+  } finally {
+    importing.value = false
   }
 }
 

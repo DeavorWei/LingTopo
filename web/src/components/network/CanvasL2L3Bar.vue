@@ -74,6 +74,10 @@ const emit = defineEmits<{
 
 const store = useWorkspaceStore()
 const message = useMessage()
+let vlanRequestSeq = 0
+watch([() => store.currentProject?.id, () => props.state.viewMode], () => {
+  vlanRequestSeq++
+}, { flush: 'sync' })
 
 const vlanOptions = computed(() =>
   store.vlans.map((v) => ({ label: `V${v.vlan_id} · ${v.display_name || v.name}`, value: v.id }))
@@ -101,20 +105,25 @@ async function setMode(mode: CanvasViewMode) {
 }
 
 async function onVlanChange(vlanRefId: string | null) {
+  const seq = ++vlanRequestSeq
+  const pid = store.currentProject?.id
+  const isCurrent = () => seq === vlanRequestSeq && store.currentProject?.id === pid &&
+    props.state.viewMode === 'l2_vlan' && props.state.focusVlanId === (vlanRefId || '')
   props.state.focusVlanId = vlanRefId || ''
   if (!vlanRefId) {
     emit('update:vlanTrace', null)
     emit('change')
     return
   }
-  const pid = store.currentProject?.id
-  if (!pid) return
+  if (!pid || props.state.viewMode !== 'l2_vlan') return
+  emit('update:vlanTrace', null)
   try {
     const tr = await networkApi.traceVLAN(pid, vlanRefId)
+    if (!isCurrent()) return
     emit('update:vlanTrace', tr)
     emit('change')
   } catch (e: any) {
-    message.error(e?.message || 'VLAN 路径追踪失败')
+    if (isCurrent()) message.error(e?.message || 'VLAN 路径追踪失败')
   }
 }
 
@@ -133,9 +142,12 @@ function clearPins() {
 }
 
 function onKey(ev: KeyboardEvent) {
+  if (store.activeView !== 'topology') return
+  if (document.querySelector('.n-modal-mask')) return
   if (!ev.shiftKey || ev.ctrlKey || ev.metaKey || ev.altKey) return
-  const tag = (ev.target as HTMLElement | null)?.tagName
-  if (tag === 'INPUT' || tag === 'TEXTAREA') return
+  const target = ev.target as HTMLElement | null
+  const tag = target?.tagName
+  if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || target?.isContentEditable) return
   if (ev.key === '1' || ev.key === '!') void setMode('physical')
   else if (ev.key === '2' || ev.key === '@') void setMode('l2_vlan')
   else if (ev.key === '3' || ev.key === '#') void setMode('l3_ip')
@@ -144,6 +156,9 @@ function onKey(ev: KeyboardEvent) {
 watch(() => store.pendingIntent, async () => {
   const intent = store.pendingIntent
   if (!intent) return
+  if (intent.canvasViewMode || intent.focusVrfId || intent.traceVlanId) {
+    store.consumeViewIntent()
+  }
   if (intent.canvasViewMode) {
     props.state.viewMode = intent.canvasViewMode
   }
@@ -157,13 +172,13 @@ watch(() => store.pendingIntent, async () => {
   } else if (intent.canvasViewMode || intent.focusVrfId) {
     emit('change')
   }
-  if (intent.canvasViewMode || intent.focusVrfId || intent.traceVlanId) {
-    store.consumeViewIntent()
-  }
 }, { immediate: true })
 
 onMounted(() => window.addEventListener('keydown', onKey))
-onBeforeUnmount(() => window.removeEventListener('keydown', onKey))
+onBeforeUnmount(() => {
+  vlanRequestSeq++
+  window.removeEventListener('keydown', onKey)
+})
 </script>
 
 <style scoped>

@@ -42,40 +42,43 @@ func MigrateGlobalDB(db *sql.DB, dbPath string) error {
 		}
 	}
 
-	if _, err := db.Exec(globalSchemaDDL); err != nil {
+	// journal_mode cannot change inside a transaction. All schema and data changes,
+	// including user_version, commit together below.
+	if _, err := db.Exec(`PRAGMA journal_mode = WAL;
+		PRAGMA synchronous = NORMAL;
+		PRAGMA foreign_keys = ON;
+		PRAGMA busy_timeout = 5000;`); err != nil {
+		return err
+	}
+	tx, err := db.Begin()
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	if _, err := tx.Exec(globalSchemaDDL); err != nil {
 		return fmt.Errorf("初始化 global.db 基础表失败: %w", err)
 	}
 
 	if curVer < 2 {
-		if _, err := db.Exec(globalV2DDL); err != nil {
+		if _, err := tx.Exec(globalV2DDL); err != nil {
 			return fmt.Errorf("迁移 global.db 至 v2 失败: %w", err)
 		}
 	}
 
 	if curVer < 3 {
-		if _, err := db.Exec(globalV3DDL); err != nil {
+		if _, err := tx.Exec(globalV3DDL); err != nil {
 			return fmt.Errorf("迁移 global.db 至 v3 失败: %w", err)
 		}
 	}
 
 	if curVer < 4 {
-		tx, err := db.Begin()
-		if err != nil {
-			return err
-		}
 		if _, err := tx.Exec(globalV4DDL); err != nil {
-			_ = tx.Rollback()
 			return fmt.Errorf("迁移 global.db 至 v4 失败: %w", err)
 		}
 		if err := addColumnIfMissing(tx, "device_templates", "power_w", "REAL NOT NULL DEFAULT 0"); err != nil {
-			_ = tx.Rollback()
 			return err
 		}
 		if err := addColumnIfMissing(tx, "device_templates", "weight_kg", "REAL NOT NULL DEFAULT 0"); err != nil {
-			_ = tx.Rollback()
-			return err
-		}
-		if err := tx.Commit(); err != nil {
 			return err
 		}
 	}
@@ -83,26 +86,16 @@ func MigrateGlobalDB(db *sql.DB, dbPath string) error {
 	// Enforce normalized model uniqueness for every open path, including databases already
 	// marked v4 and fresh databases. OpenGlobalDB seeds after this; direct migration callers
 	// must receive the same invariant even when they do not seed builtin rows.
-	invariantTx, err := db.Begin()
-	if err != nil {
-		return err
-	}
-	if err := ensureUniqueTemplateModels(invariantTx, builtins); err != nil {
-		_ = invariantTx.Rollback()
+	if err := ensureUniqueTemplateModels(tx, builtins); err != nil {
 		return fmt.Errorf("建立设备型号唯一约束失败: %w", err)
 	}
-	if err := EnsureGlobalAliasInvariants(invariantTx); err != nil {
-		_ = invariantTx.Rollback()
+	if err := EnsureGlobalAliasInvariants(tx); err != nil {
 		return fmt.Errorf("建立型号别名规范化约束失败: %w", err)
 	}
-	if err := invariantTx.Commit(); err != nil {
-		return fmt.Errorf("提交设备型号与别名唯一约束失败: %w", err)
-	}
-
-	if _, err := db.Exec(fmt.Sprintf(`PRAGMA user_version = %d;`, config.GlobalSchemaVersion)); err != nil {
+	if _, err := tx.Exec(fmt.Sprintf(`PRAGMA user_version = %d;`, config.GlobalSchemaVersion)); err != nil {
 		return fmt.Errorf("更新 global.db user_version 失败: %w", err)
 	}
-	return nil
+	return tx.Commit()
 }
 
 // MigrateProjectDB applies idempotent versioned schema migrations to a .ltopo project DB using PRAGMA user_version.
@@ -119,7 +112,14 @@ func MigrateProjectDB(db *sql.DB, dbPath string) error {
 	if err != nil {
 		return err
 	}
-	if hadTables && curVer < config.ProjectSchemaVersion {
+	needsRepair := false
+	if hadTables && curVer == config.ProjectSchemaVersion {
+		needsRepair, err = projectDataNeedsRepair(db)
+		if err != nil {
+			return fmt.Errorf("检查工程数据不变量失败: %w", err)
+		}
+	}
+	if hadTables && (curVer < config.ProjectSchemaVersion || needsRepair) {
 		if err := CheckpointDB(db); err != nil {
 			return fmt.Errorf("迁移前工程 WAL 落盘失败: %w", err)
 		}

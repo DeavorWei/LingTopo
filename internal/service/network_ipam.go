@@ -168,20 +168,28 @@ func findNextFreeSubnetV4(parent netip.Prefix, targetBits int, existing []netip.
 	step := uint64(1) << uint64(32-targetBits)
 	pStart := uint64(ipv4ToUint32(parent.Addr()))
 	pEnd := pStart + (uint64(1) << uint64(32-parent.Bits())) - 1
-	// Cap scan iterations for safety on huge /8 blocks
-	const maxIter = 4096
-	for iter, cur := 0, pStart; iter < maxIter && cur+step-1 <= pEnd; iter, cur = iter+1, cur+step {
-		cand := netip.PrefixFrom(uint32ToIPv4(uint32(cur)), targetBits)
-		conflict := false
-		for _, ex := range existing {
-			if cand.Overlaps(ex) {
-				conflict = true
-				break
-			}
+	type interval struct{ start, end uint64 }
+	var used []interval
+	for _, ex := range existing {
+		if !ex.IsValid() || !ex.Addr().Is4() || !parent.Overlaps(ex) {
+			continue
 		}
-		if !conflict {
-			return cand, true
+		start := uint64(ipv4ToUint32(ex.Masked().Addr()))
+		used = append(used, interval{start, start + (uint64(1) << uint64(32-ex.Bits())) - 1})
+	}
+	sort.Slice(used, func(i, j int) bool { return used[i].start < used[j].start })
+	cur := pStart
+	for _, ex := range used {
+		if ex.end < cur {
+			continue
 		}
+		if cur+step-1 < ex.start {
+			break
+		}
+		cur = (ex.end + 1 + step - 1) / step * step
+	}
+	if cur+step-1 <= pEnd {
+		return netip.PrefixFrom(uint32ToIPv4(uint32(cur)), targetBits), true
 	}
 	return netip.Prefix{}, false
 }
@@ -409,23 +417,24 @@ func recomputePrefixParentsTx(tx sqlQuerier, vrfID string) error {
 }
 
 func validateLeafOverlapTx(tx sqlQuerier, vrfID, excludeID, nodeType string, pfx netip.Prefix) error {
-	if nodeType == "container" {
+	if nodeType == "container" || nodeType == "p2p_pool" {
 		return nil
 	}
-	rows, err := tx.Query(`SELECT id, cidr FROM project_ip_prefixes WHERE vrf_id = ? AND node_type != 'container' AND id != ?`, vrfID, excludeID)
+	rows, err := tx.Query(`SELECT id, cidr FROM project_ip_prefixes WHERE vrf_id = ? AND node_type NOT IN ('container', 'p2p_pool') AND id != ?`, vrfID, excludeID)
 	if err != nil {
 		return err
 	}
 	defer func() { _ = rows.Close() }()
 	for rows.Next() {
 		var oid, ocidr string
-		if rows.Scan(&oid, &ocidr) == nil {
-			if op, oerr := netip.ParsePrefix(ocidr); oerr == nil && prefixesOverlap(pfx, op.Masked()) {
-				return fmt.Errorf("网段 %s 与同 VRF 下已有网段 %s 重叠", pfx.String(), op.Masked().String())
-			}
+		if err := rows.Scan(&oid, &ocidr); err != nil {
+			return err
+		}
+		if op, oerr := netip.ParsePrefix(ocidr); oerr == nil && prefixesOverlap(pfx, op.Masked()) {
+			return fmt.Errorf("网段 %s 与同 VRF 下已有网段 %s 重叠", pfx.String(), op.Masked().String())
 		}
 	}
-	return nil
+	return rows.Err()
 }
 
 func (s *NetworkService) CreatePrefix(projectID string, req model.ProjectIPPrefix) (*model.ProjectIPPrefix, error) {
@@ -614,6 +623,10 @@ func (s *NetworkService) PreviewSplitPrefix(projectID, parentID string, req mode
 	if err != nil {
 		return nil, err
 	}
+	return previewSplitPrefixQ(pdb, parentID, req)
+}
+
+func previewSplitPrefixQ(pdb sqlQuerier, parentID string, req model.PrefixSplitRequest) (*model.PrefixSplitPreview, error) {
 	var cidrStr, vrfID string
 	if err := pdb.QueryRow(`SELECT cidr, vrf_id FROM project_ip_prefixes WHERE id = ?`, parentID).Scan(&cidrStr, &vrfID); err != nil {
 		return nil, fmt.Errorf("父网段不存在")
@@ -624,19 +637,25 @@ func (s *NetworkService) PreviewSplitPrefix(projectID, parentID string, req mode
 	}
 	parent = parent.Masked()
 
-	// Collect existing non-container children inside this parent
-	cRows, err := pdb.Query(`SELECT cidr FROM project_ip_prefixes WHERE vrf_id = ? AND id != ?`, vrfID, parentID)
+	// Subdividable parent pools are not occupied leaf ranges.
+	cRows, err := pdb.Query(`SELECT cidr FROM project_ip_prefixes WHERE vrf_id = ? AND node_type NOT IN ('container', 'p2p_pool') AND id != ?`, vrfID, parentID)
 	if err != nil {
 		return nil, err
 	}
 	var existing []netip.Prefix
 	for cRows.Next() {
 		var c string
-		if cRows.Scan(&c) == nil {
-			if p, perr := netip.ParsePrefix(c); perr == nil && p.Addr().Is4() && prefixStrictlyContains(parent, p.Masked()) {
-				existing = append(existing, p.Masked())
-			}
+		if err := cRows.Scan(&c); err != nil {
+			_ = cRows.Close()
+			return nil, err
 		}
+		if p, perr := netip.ParsePrefix(c); perr == nil && p.Addr().Is4() && parent.Overlaps(p) {
+			existing = append(existing, p.Masked())
+		}
+	}
+	if err := cRows.Err(); err != nil {
+		_ = cRows.Close()
+		return nil, err
 	}
 	_ = cRows.Close()
 
@@ -704,7 +723,7 @@ func (s *NetworkService) PreviewSplitPrefix(projectID, parentID string, req mode
 				total = 2
 			}
 			bits := 0
-			for (1 << bits) < total && bits < 32 {
+			for (1<<bits) < total && bits < 32 {
 				bits++
 			}
 			targetLen := 32 - bits
@@ -736,10 +755,6 @@ func (s *NetworkService) PreviewSplitPrefix(projectID, parentID string, req mode
 }
 
 func (s *NetworkService) CommitSplitPrefix(projectID, parentID string, req model.PrefixSplitRequest) ([]model.ProjectIPPrefix, error) {
-	preview, err := s.PreviewSplitPrefix(projectID, parentID, req)
-	if err != nil {
-		return nil, err
-	}
 	pdb, err := s.projMgr.GetProjectDB(projectID)
 	if err != nil {
 		return nil, err
@@ -750,6 +765,20 @@ func (s *NetworkService) CommitSplitPrefix(projectID, parentID string, req model
 	}
 	defer func() { _ = tx.Rollback() }()
 
+	var activeIPs, gatewayGroups int
+	if err := tx.QueryRow(`SELECT COUNT(*) FROM project_ip_addresses WHERE prefix_id = ? AND status != 'deprecated'`, parentID).Scan(&activeIPs); err != nil {
+		return nil, err
+	}
+	if err := tx.QueryRow(`SELECT COUNT(*) FROM project_gateway_groups WHERE prefix_id = ?`, parentID).Scan(&gatewayGroups); err != nil {
+		return nil, err
+	}
+	if activeIPs > 0 || gatewayGroups > 0 {
+		return nil, fmt.Errorf("父网段仍有直属活跃 IP 或网关组，不能拆分")
+	}
+	preview, err := previewSplitPrefixQ(tx, parentID, req)
+	if err != nil {
+		return nil, err
+	}
 	var vrfID string
 	if err := tx.QueryRow(`SELECT vrf_id FROM project_ip_prefixes WHERE id = ?`, parentID).Scan(&vrfID); err != nil {
 		return nil, fmt.Errorf("父网段不存在")
@@ -761,6 +790,13 @@ func (s *NetworkService) CommitSplitPrefix(projectID, parentID string, req model
 	now := nowTimestamp()
 	createdIDs := make([]string, 0, len(preview.Items))
 	for _, it := range preview.Items {
+		pfx, err := netip.ParsePrefix(it.CIDR)
+		if err != nil {
+			return nil, err
+		}
+		if err := validateLeafOverlapTx(tx, vrfID, parentID, it.NodeType, pfx); err != nil {
+			return nil, err
+		}
 		id := "pfx_" + uuid.NewString()[:12]
 		if _, err := tx.Exec(`
 			INSERT INTO project_ip_prefixes (id, vrf_id, parent_id, cidr, ip_version, prefix_len, node_type, status, name, vlan_id, gateway_ip, gateway_mode, dhcp_mode, dhcp_range, region, room, remark, created_at, updated_at)
@@ -872,6 +908,9 @@ func (s *NetworkService) MergePrefixes(projectID string, req model.PrefixMergeRe
 		}
 	}
 	newID := "pfx_" + uuid.NewString()[:12]
+	if err := validateLeafOverlapTx(tx, vrfRef, "", "subnet", merged); err != nil {
+		return nil, err
+	}
 	now := nowTimestamp()
 	if _, err := tx.Exec(`
 		INSERT INTO project_ip_prefixes (id, vrf_id, parent_id, cidr, ip_version, prefix_len, node_type, status, name, vlan_id, gateway_ip, gateway_mode, dhcp_mode, dhcp_range, region, room, remark, created_at, updated_at)
@@ -966,16 +1005,17 @@ func checkIPConflictTx(tx sqlQuerier, vrfID, ipAddr, role string, gwGroupID *str
 	for rows.Next() {
 		var oid, orole, ostatus string
 		var ogw sql.NullString
-		if rows.Scan(&oid, &orole, &ogw, &ostatus) == nil {
-			// Exempt same gateway group Anycast / VRRP VIP sharing
-			if gwGroupID != nil && *gwGroupID != "" && ogw.Valid && ogw.String == *gwGroupID &&
-				(role == "anycast_gw" || role == "vip_vrrp") && (orole == "anycast_gw" || orole == "vip_vrrp") {
-				continue
-			}
-			return fmt.Errorf("同 VRF 下 IP 地址 %s 已被占用 (记录 %s)", ipAddr, oid)
+		if err := rows.Scan(&oid, &orole, &ogw, &ostatus); err != nil {
+			return err
 		}
+		// Exempt same gateway group Anycast / VRRP VIP sharing
+		if gwGroupID != nil && *gwGroupID != "" && ogw.Valid && ogw.String == *gwGroupID &&
+			(role == "anycast_gw" || role == "vip_vrrp") && (orole == "anycast_gw" || orole == "vip_vrrp") {
+			continue
+		}
+		return fmt.Errorf("同 VRF 下 IP 地址 %s 已被占用 (记录 %s)", ipAddr, oid)
 	}
-	return nil
+	return rows.Err()
 }
 
 func findLongestContainingPrefixTx(tx sqlQuerier, vrfID string, addr netip.Addr) (*string, int) {
@@ -1003,6 +1043,18 @@ func findLongestContainingPrefixTx(tx sqlQuerier, vrfID string, addr netip.Addr)
 		return nil, -1
 	}
 	return &bestID, bestBits
+}
+
+func validateAddressPrefixTx(q sqlQuerier, prefixID, vrfID string, addr netip.Addr) (int, error) {
+	var cidr, prefixVRF string
+	if err := q.QueryRow(`SELECT cidr, vrf_id FROM project_ip_prefixes WHERE id = ?`, prefixID).Scan(&cidr, &prefixVRF); err != nil {
+		return -1, fmt.Errorf("指定网段不存在: %w", err)
+	}
+	pfx, err := netip.ParsePrefix(cidr)
+	if err != nil || prefixVRF != vrfID || !pfx.Contains(addr) {
+		return -1, fmt.Errorf("指定网段必须属于同一 VRF 且包含 IP %s", addr)
+	}
+	return pfx.Bits(), nil
 }
 
 func (s *NetworkService) CreateIPAddress(projectID string, req model.ProjectIPAddress) (*model.ProjectIPAddress, error) {
@@ -1037,6 +1089,10 @@ func (s *NetworkService) CreateIPAddress(projectID string, req model.ProjectIPAd
 	}
 	prefixID, pfxBits := findLongestContainingPrefixTx(tx, vrfID, addr)
 	if req.PrefixID != nil && *req.PrefixID != "" {
+		pfxBits, err = validateAddressPrefixTx(tx, *req.PrefixID, vrfID, addr)
+		if err != nil {
+			return nil, err
+		}
 		prefixID = req.PrefixID
 	}
 	maskLen := req.PrefixLen
@@ -1217,7 +1273,10 @@ func (s *NetworkService) AllocateNextIP(projectID string, req model.AllocateNext
 			targetLen = 31
 		}
 		var existing []netip.Prefix
-		pRows, _ := tx.Query(`SELECT cidr FROM project_ip_prefixes WHERE vrf_id = ? AND ip_version = 4 AND node_type != 'container'`, vrfID)
+		pRows, err := tx.Query(`SELECT cidr FROM project_ip_prefixes WHERE vrf_id = ? AND ip_version = 4 AND node_type NOT IN ('container', 'p2p_pool') AND id != ?`, vrfID, req.PrefixID)
+		if err != nil {
+			return nil, err
+		}
 		if pRows != nil {
 			for pRows.Next() {
 				var c string

@@ -23,6 +23,7 @@ const (
 	authSessionTTL        = 8 * time.Hour
 	authMaxSessions       = 64
 	authAttemptWindow     = 5 * time.Minute
+	authMaxAttemptSources = 4096
 	authSessionContextKey = "lingtopo.auth.session"
 )
 
@@ -30,13 +31,12 @@ const (
 // Only SHA-256 digests of the administrator token and session cookies are retained.
 // Restarting the server revokes all sessions; no credentials are persisted.
 type AuthManager struct {
-	mu             sync.Mutex
-	tokenHash      [32]byte
-	secure         bool
-	sessions       map[[32]byte]*authSession
-	attempts       map[string]authAttempts
-	globalAttempts authAttempts
-	now            func() time.Time
+	mu        sync.Mutex
+	tokenHash [32]byte
+	secure    bool
+	sessions  map[[32]byte]*authSession
+	attempts  map[string]authAttempts
+	now       func() time.Time
 }
 
 type authAttempts struct {
@@ -68,6 +68,13 @@ func (s *authSession) active(now time.Time) bool {
 func NewAuthManager(token string, secure bool) (*AuthManager, error) {
 	if len(token) < 32 || len(token) > 1024 || strings.TrimSpace(token) != token || strings.ContainsAny(token, "\r\n\x00") {
 		return nil, errors.New("LINGTOPO_AUTH_TOKEN 必须为32至1024字节、无首尾空白的随机秘密")
+	}
+	characters := make(map[rune]struct{})
+	for _, character := range token {
+		characters[character] = struct{}{}
+	}
+	if len(characters) < 8 {
+		return nil, errors.New("LINGTOPO_AUTH_TOKEN 必须包含至少8种不同字符，请使用随机生成的秘密")
 	}
 	return &AuthManager{tokenHash: sha256.Sum256([]byte(token)), secure: secure,
 		sessions: make(map[[32]byte]*authSession), attempts: make(map[string]authAttempts), now: time.Now}, nil
@@ -134,23 +141,35 @@ func (a *AuthManager) allowLogin(remote string) bool {
 	ip, _, err := net.SplitHostPort(remote)
 	if err != nil {
 		ip = "unknown"
+	} else if address := net.ParseIP(strings.SplitN(ip, "%", 2)[0]); address != nil && address.To4() == nil {
+		ip = address.Mask(net.CIDRMask(64, 128)).String() + "/64"
 	}
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	now := a.now()
 	a.pruneLocked(now)
-	if now.Sub(a.globalAttempts.start) >= authAttemptWindow {
-		a.globalAttempts = authAttempts{start: now}
+	attempt, exists := a.attempts[ip]
+	if !exists {
+		// pruneLocked has already removed expired windows. Evict the oldest
+		// remaining source before inserting, without locking out other peers.
+		if len(a.attempts) >= authMaxAttemptSources {
+			var oldestIP string
+			var oldest time.Time
+			first := true
+			for source, entry := range a.attempts {
+				if first || entry.start.Before(oldest) {
+					oldestIP, oldest = source, entry.start
+					first = false
+				}
+			}
+			delete(a.attempts, oldestIP)
+		}
+		attempt = authAttempts{start: now}
 	}
-	attempt := a.attempts[ip]
-	if attempt.start.IsZero() {
-		attempt.start = now
-	}
-	if attempt.count >= 8 || a.globalAttempts.count >= 128 {
+	if attempt.count >= 8 {
 		return false
 	}
 	attempt.count++
-	a.globalAttempts.count++
 	a.attempts[ip] = attempt
 	return true
 }

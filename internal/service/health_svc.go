@@ -13,10 +13,10 @@ import (
 
 // HealthService implements A1 pre-delivery design health checks across devices, racks, links, and media consistency.
 type HealthService struct {
-	projMgr   *database.ProjectDBManager
-	devCenter *DeviceCenterService
-	projSvc   *ProjectService
-	devSvc    *DeviceService
+	projMgr    *database.ProjectDBManager
+	devCenter  *DeviceCenterService
+	projSvc    *ProjectService
+	devSvc     *DeviceService
 	linkSvc    *LinkService
 	rackSvc    *RackService
 	networkSvc *NetworkService
@@ -75,14 +75,24 @@ func (s *HealthService) RunHealthCheck(projectID string) (*model.HealthCheckSumm
 
 	summary := EvaluateHealthCheck(settings, devices, links, racks, opticMap, fiberMap)
 	if s.networkSvc != nil {
-		if snap, nerr := s.networkSvc.GetProjectNetworkSnapshot(projectID); nerr == nil && snap != nil && snap.HasL2L3Data {
-			var traces []*model.VLANTraceResult
+		snap, nerr := s.networkSvc.GetProjectNetworkSnapshot(projectID)
+		if nerr != nil {
+			return nil, fmt.Errorf("读取网络快照失败: %w", nerr)
+		}
+		if snap != nil && snap.HasL2L3Data {
+			var vlanIDs []string
 			for _, v := range snap.VLANs {
 				if v.DeviceCount > 1 {
-					if tr, terr := s.networkSvc.TraceVLAN(projectID, v.ID); terr == nil && tr != nil {
-						traces = append(traces, tr)
-					}
+					vlanIDs = append(vlanIDs, v.ID)
 				}
+			}
+			traceMap, err := s.networkSvc.TraceVLANsBatch(projectID, vlanIDs)
+			if err != nil {
+				return nil, fmt.Errorf("VLAN 批量追踪失败: %w", err)
+			}
+			traces := make([]*model.VLANTraceResult, 0, len(vlanIDs))
+			for _, vlanID := range vlanIDs {
+				traces = append(traces, traceMap[vlanID])
 			}
 			EvaluateNetworkHealth(summary, settings, devices, links, snap, traces)
 			summary.Passed = summary.ErrorCount == 0
@@ -188,6 +198,9 @@ func EvaluateHealthCheck(
 	totalLinkCount := make(map[string]int, len(devices))
 	mgmtLinkCount := make(map[string]int, len(devices))
 	for _, l := range links {
+		if l.SrcDeviceID == l.DstDeviceID {
+			continue
+		}
 		totalLinkCount[l.SrcDeviceID]++
 		totalLinkCount[l.DstDeviceID]++
 		if l.LinkUsage == "mgmt" {
@@ -412,11 +425,16 @@ func EvaluateHealthCheck(
 			})
 		}
 
-		if !strings.EqualFold(l.SrcPortRate, l.DstPortRate) && l.SrcPortRate != "" && l.DstPortRate != "" {
+		srcRate, dstRate := strings.TrimSpace(l.SrcPortRate), strings.TrimSpace(l.DstPortRate)
+		if !strings.EqualFold(srcRate, dstRate) && srcRate != "" && dstRate != "" {
+			severity, prefix := "error", ""
+			if confirmed {
+				severity, prefix = "info", "[已人工确认] "
+			}
 			addIssue(model.HealthCheckIssue{
-				RuleID: "R-09", RuleName: "两端模块或速率不匹配", Severity: "error",
+				RuleID: "R-09", RuleName: "两端模块或速率不匹配", Severity: severity,
 				ObjectType: "link", ObjectID: l.ID, ObjectName: linkLabel,
-				Message:   fmt.Sprintf("连线 [%s] 两端当前速率不一致 (%s ↔ %s)", linkLabel, l.SrcPortRate, l.DstPortRate),
+				Message:   prefix + fmt.Sprintf("连线 [%s] 两端当前速率不一致 (%s ↔ %s)", linkLabel, srcRate, dstRate),
 				FixAction: "edit_link", FixLabel: "编辑连线",
 			})
 		}
@@ -493,7 +511,22 @@ func evaluateHAClusterAndLAGHealth(
 		stackLinks int
 	}
 	pairs := make(map[string]*pairStats)
-	haLinkedPairs := make(map[string]bool)
+	haParent := make(map[string]string)
+	stackParent := make(map[string]string)
+	stackDegree := make(map[string]int)
+	var component func(map[string]string, string) string
+	component = func(parent map[string]string, id string) string {
+		if parent[id] == "" {
+			parent[id] = id
+		}
+		if parent[id] != id {
+			parent[id] = component(parent, parent[id])
+		}
+		return parent[id]
+	}
+	join := func(parent map[string]string, a, b string) {
+		parent[component(parent, a)] = component(parent, b)
+	}
 
 	getPair := func(id1, id2 string) *pairStats {
 		a, b := canonicalPair(id1, id2)
@@ -524,12 +557,15 @@ func evaluateHAClusterAndLAGHealth(
 			switch l.LinkUsage {
 			case "peer-link":
 				ps.peerLinks++
-				haLinkedPairs[ps.a+"::"+ps.b] = true
+				join(haParent, ps.a, ps.b)
 			case "dad":
 				ps.dadLinks++
 			case "stack-link":
 				ps.stackLinks++
-				haLinkedPairs[ps.a+"::"+ps.b] = true
+				join(haParent, ps.a, ps.b)
+				join(stackParent, ps.a, ps.b)
+				stackDegree[ps.a]++
+				stackDegree[ps.b]++
 			}
 		}
 
@@ -553,6 +589,15 @@ func evaluateHAClusterAndLAGHealth(
 		pairKeys = append(pairKeys, k)
 	}
 	sort.Strings(pairKeys)
+	stackRedundant := make(map[string]bool)
+	for id := range stackParent {
+		stackRedundant[component(stackParent, id)] = true
+	}
+	for id, degree := range stackDegree {
+		if degree < 2 {
+			stackRedundant[component(stackParent, id)] = false
+		}
+	}
 
 	for _, k := range pairKeys {
 		ps := pairs[k]
@@ -575,12 +620,16 @@ func evaluateHAClusterAndLAGHealth(
 				FixAction: "manual", FixLabel: "人工确认",
 			})
 		}
-		// R-13: Single stack-link redundancy warning
-		if ps.stackLinks == 1 {
+		// R-13: A stack component is redundant only when every node has degree >= 2.
+		if ps.stackLinks > 0 && !stackRedundant[component(stackParent, ps.a)] {
+			message := fmt.Sprintf("设备对 [%s] 已规划 %d 条 stack-link，但所在堆叠连通分量存在堆叠度不足 2 的节点，建议补齐冗余堆叠链路", pairLabel, ps.stackLinks)
+			if ps.stackLinks == 1 {
+				message = fmt.Sprintf("设备对 [%s] 仅规划了 1 条 stack-link，建议至少配置 2 条交叉堆叠链路以保证可靠性", pairLabel)
+			}
 			addIssue(model.HealthCheckIssue{
 				RuleID: "R-13", RuleName: "堆叠链路单链路无冗余", Severity: "warning",
 				ObjectType: "device", ObjectID: ps.a, ObjectName: pairLabel,
-				Message:   fmt.Sprintf("设备对 [%s] 仅规划了 1 条 stack-link，建议至少配置 2 条交叉堆叠链路以保证可靠性", pairLabel),
+				Message:   message,
 				FixAction: "manual", FixLabel: "人工确认",
 			})
 		}
@@ -632,13 +681,10 @@ func evaluateHAClusterAndLAGHealth(
 			})
 		}
 
-		// Allow cross-device M-LAG Eth-Trunk terminating on 2 peers if those 2 peers have peer-link or stack-link
+		// Multiple peers are valid when all belong to one HA/stack component.
 		peerAnomaly := false
-		if len(peerIDs) > 2 {
-			peerAnomaly = true
-		} else if len(peerIDs) == 2 {
-			p1, p2 := canonicalPair(peerIDs[0], peerIDs[1])
-			if !haLinkedPairs[p1+"::"+p2] {
+		for _, peerID := range peerIDs[1:] {
+			if component(haParent, peerID) != component(haParent, peerIDs[0]) {
 				peerAnomaly = true
 			}
 		}
@@ -721,7 +767,7 @@ func evaluateMgmtIPHealth(
 	var subnetPfx netip.Prefix
 	hasSubnet := false
 	if settings != nil && strings.TrimSpace(settings.MgmtSubnetCIDR) != "" {
-		if pfx, err := netip.ParsePrefix(strings.TrimSpace(settings.MgmtSubnetCIDR)); err == nil && pfx.Addr().Is4() {
+		if pfx, err := netip.ParsePrefix(strings.TrimSpace(settings.MgmtSubnetCIDR)); err == nil {
 			subnetPfx = pfx.Masked()
 			hasSubnet = true
 		}
@@ -736,10 +782,16 @@ func evaluateMgmtIPHealth(
 			continue
 		}
 		ipOnly := stripCIDRSuffix(rawIP)
+		addr, err := netip.ParseAddr(ipOnly)
+		if err != nil {
+			continue
+		}
+		addr = addr.Unmap()
+		ipOnly = addr.String()
 		ipOwners[ipOnly] = append(ipOwners[ipOnly], d)
 
 		if hasSubnet {
-			if addr, err := netip.ParseAddr(ipOnly); err == nil && addr.Is4() && !subnetPfx.Contains(addr) {
+			if !subnetPfx.Contains(addr) {
 				addIssue(model.HealthCheckIssue{
 					RuleID: "R-16", RuleName: "管理IP不在预设网段内", Severity: "info",
 					ObjectType: "device", ObjectID: d.ID, ObjectName: d.Hostname,

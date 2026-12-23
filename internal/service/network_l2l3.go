@@ -547,8 +547,8 @@ func (s *NetworkService) UpdateL3Interface(projectID, id string, req model.Devic
 		return nil, err
 	}
 	defer func() { _ = tx.Rollback() }()
-	var devID string
-	if err := tx.QueryRow(`SELECT device_id FROM device_l3_interfaces WHERE id = ?`, id).Scan(&devID); err != nil {
+	var devID, oldVRF string
+	if err := tx.QueryRow(`SELECT device_id, vrf_id FROM device_l3_interfaces WHERE id = ?`, id).Scan(&devID, &oldVRF); err != nil {
 		return nil, fmt.Errorf("三层接口不存在")
 	}
 	vrfID, err := ensureVRFExistsQ(tx, req.VRFId)
@@ -567,8 +567,14 @@ func (s *NetworkService) UpdateL3Interface(projectID, id string, req model.Devic
 	if err != nil {
 		return nil, err
 	}
-	_, _ = tx.Exec(`INSERT OR IGNORE INTO device_vrfs (device_id, vrf_id) VALUES (?, ?)`, devID, vrfID)
-	_, _ = tx.Exec(`UPDATE project_ip_addresses SET vrf_id = ? WHERE l3_interface_id = ?`, vrfID, id)
+	if _, err := tx.Exec(`INSERT OR IGNORE INTO device_vrfs (device_id, vrf_id) VALUES (?, ?)`, devID, vrfID); err != nil {
+		return nil, err
+	}
+	if oldVRF != vrfID {
+		if err := moveInterfaceIPsTx(tx, id, vrfID); err != nil {
+			return nil, err
+		}
+	}
 	if err := tx.Commit(); err != nil {
 		return nil, err
 	}
@@ -582,6 +588,46 @@ func (s *NetworkService) UpdateL3Interface(projectID, id string, req model.Devic
 		}
 	}
 	return nil, fmt.Errorf("三层接口不存在")
+}
+
+// moveInterfaceIPsTx validates and rebinds every address before the transaction commits.
+func moveInterfaceIPsTx(tx sqlQuerier, interfaceID, vrfID string) error {
+	rows, err := tx.Query(`SELECT id, ip_addr, role, gateway_group_id FROM project_ip_addresses WHERE l3_interface_id = ?`, interfaceID)
+	if err != nil {
+		return err
+	}
+	type address struct {
+		id, ip, role string
+		group        sql.NullString
+	}
+	var addresses []address
+	for rows.Next() {
+		var a address
+		if err := rows.Scan(&a.id, &a.ip, &a.role, &a.group); err != nil {
+			_ = rows.Close()
+			return err
+		}
+		addresses = append(addresses, a)
+	}
+	err = rows.Err()
+	_ = rows.Close()
+	if err != nil {
+		return err
+	}
+	for _, a := range addresses {
+		addr, err := netip.ParseAddr(a.ip)
+		if err != nil {
+			return err
+		}
+		if err := checkIPConflictTx(tx, vrfID, addr.String(), a.role, nullStringPtr(a.group), a.id); err != nil {
+			return err
+		}
+		prefixID, _ := findLongestContainingPrefixTx(tx, vrfID, addr)
+		if _, err := tx.Exec(`UPDATE project_ip_addresses SET vrf_id = ?, prefix_id = ?, updated_at = ? WHERE id = ?`, vrfID, nullableStr(prefixID), nowTimestamp(), a.id); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func (s *NetworkService) DeleteL3Interface(projectID, id string) error {
@@ -795,7 +841,9 @@ func (s *NetworkService) SaveGatewayGroup(projectID string, req model.GatewayGro
 		`, nullableStr(req.VLANRefID), nullableStr(req.PrefixID), vrfID, mode, req.VRID, vipAddr.String(), strings.TrimSpace(req.Remark), now, id); err != nil {
 			return nil, err
 		}
-		_, _ = tx.Exec(`DELETE FROM gateway_group_members WHERE group_id = ?`, id)
+		if _, err := tx.Exec(`DELETE FROM gateway_group_members WHERE group_id = ?`, id); err != nil {
+			return nil, err
+		}
 	}
 	for _, m := range req.Members {
 		if strings.TrimSpace(m.L3InterfaceID) == "" || strings.TrimSpace(m.DeviceID) == "" {
@@ -811,9 +859,16 @@ func (s *NetworkService) SaveGatewayGroup(projectID string, req model.GatewayGro
 	// Sync gateway IP entry for VIP/Anycast
 	pfxID, pfxBits := findLongestContainingPrefixTx(tx, vrfID, vipAddr)
 	if req.PrefixID != nil && *req.PrefixID != "" {
+		pfxBits, err = validateAddressPrefixTx(tx, *req.PrefixID, vrfID, vipAddr)
+		if err != nil {
+			return nil, err
+		}
 		pfxID = req.PrefixID
 	}
 	maskLen := 24
+	if vipAddr.Is6() {
+		maskLen = 64
+	}
 	if pfxBits >= 0 {
 		maskLen = pfxBits
 	}
@@ -821,7 +876,12 @@ func (s *NetworkService) SaveGatewayGroup(projectID string, req model.GatewayGro
 	if mode == "anycast" {
 		role = "anycast_gw"
 	}
-	_, _ = tx.Exec(`DELETE FROM project_ip_addresses WHERE gateway_group_id = ?`, id)
+	if _, err := tx.Exec(`DELETE FROM project_ip_addresses WHERE gateway_group_id = ?`, id); err != nil {
+		return nil, err
+	}
+	if err := checkIPConflictTx(tx, vrfID, vipAddr.String(), role, &id, ""); err != nil {
+		return nil, err
+	}
 	ipVer := 4
 	if vipAddr.Is6() {
 		ipVer = 6
@@ -834,7 +894,9 @@ func (s *NetworkService) SaveGatewayGroup(projectID string, req model.GatewayGro
 		return nil, err
 	}
 	if req.PrefixID != nil && *req.PrefixID != "" {
-		_, _ = tx.Exec(`UPDATE project_ip_prefixes SET gateway_ip = ?, gateway_mode = ? WHERE id = ?`, vipAddr.String(), mode, *req.PrefixID)
+		if _, err := tx.Exec(`UPDATE project_ip_prefixes SET gateway_ip = ?, gateway_mode = ? WHERE id = ?`, vipAddr.String(), mode, *req.PrefixID); err != nil {
+			return nil, err
+		}
 	}
 	if err := tx.Commit(); err != nil {
 		return nil, err
@@ -1054,24 +1116,35 @@ func (s *NetworkService) QuickConfigLink(projectID, linkID string, req model.Qui
 		var sub netip.Prefix
 		var subID string
 		var srcIP, dstIP string
+		ipVersion := 4
 		maskLen := req.P2PMaskLen
 		if maskLen != 31 {
 			maskLen = 30
 		}
-		if strings.TrimSpace(req.SrcIP) != "" && strings.TrimSpace(req.DstIP) != "" {
+		if strings.TrimSpace(req.SrcIP) != "" || strings.TrimSpace(req.DstIP) != "" {
 			sa, e1 := netip.ParseAddr(strings.TrimSpace(req.SrcIP))
 			da, e2 := netip.ParseAddr(strings.TrimSpace(req.DstIP))
-			if e1 != nil || e2 != nil {
+			if e1 != nil || e2 != nil || sa.Is4() != da.Is4() || sa == da || sa.Zone() != "" || da.Zone() != "" {
 				return nil, fmt.Errorf("源目 IP 格式无效")
+			}
+			if sa.Is6() {
+				ipVersion = 6
+				maskLen = req.P2PMaskLen
+				if maskLen == 0 {
+					maskLen = 127
+				}
+				if maskLen < 1 || maskLen > 127 {
+					return nil, fmt.Errorf("IPv6 P2P 掩码必须在 1~127 之间")
+				}
 			}
 			srcIP, dstIP = sa.String(), da.String()
 			sub = netip.PrefixFrom(sa, maskLen).Masked()
-			subID = "pfx_" + uuid.NewString()[:12]
-			_, _ = tx.Exec(`INSERT OR IGNORE INTO project_ip_prefixes (id, vrf_id, parent_id, cidr, ip_version, prefix_len, node_type, status, name, vlan_id, gateway_ip, gateway_mode, dhcp_mode, dhcp_range, region, room, remark, created_at, updated_at) VALUES (?, ?, NULL, ?, 4, ?, 'subnet', 'active', ?, NULL, '', 'none', 'none', '', '', '', '', ?, ?)`,
-				subID, vrfID, sub.String(), maskLen, fmt.Sprintf("P2P %s↔%s", srcHost, dstHost), now, now)
+			if !sub.Contains(da) {
+				return nil, fmt.Errorf("源目 IP 必须位于同一子网")
+			}
 		} else if strings.TrimSpace(req.P2PCIDR) != "" {
 			p, perr := netip.ParsePrefix(strings.TrimSpace(req.P2PCIDR))
-			if perr != nil || !p.Addr().Is4() {
+			if perr != nil || !p.Addr().Is4() || (p.Bits() != 30 && p.Bits() != 31) {
 				return nil, fmt.Errorf("P2P CIDR 格式无效")
 			}
 			sub = p.Masked()
@@ -1082,9 +1155,6 @@ func (s *NetworkService) QuickConfigLink(projectID, linkID string, req model.Qui
 			} else {
 				srcIP, dstIP = uint32ToIPv4(base+1).String(), uint32ToIPv4(base+2).String()
 			}
-			subID = "pfx_" + uuid.NewString()[:12]
-			_, _ = tx.Exec(`INSERT OR IGNORE INTO project_ip_prefixes (id, vrf_id, parent_id, cidr, ip_version, prefix_len, node_type, status, name, vlan_id, gateway_ip, gateway_mode, dhcp_mode, dhcp_range, region, room, remark, created_at, updated_at) VALUES (?, ?, NULL, ?, 4, ?, 'subnet', 'active', ?, NULL, '', 'none', 'none', '', '', '', '', ?, ?)`,
-				subID, vrfID, sub.String(), maskLen, fmt.Sprintf("P2P %s↔%s", srcHost, dstHost), now, now)
 		} else if strings.TrimSpace(req.P2PPoolID) != "" {
 			var poolCIDR string
 			if err := tx.QueryRow(`SELECT vrf_id, cidr FROM project_ip_prefixes WHERE id = ?`, req.P2PPoolID).Scan(&vrfID, &poolCIDR); err != nil {
@@ -1095,7 +1165,10 @@ func (s *NetworkService) QuickConfigLink(projectID, linkID string, req model.Qui
 				return nil, fmt.Errorf("地址池格式无效")
 			}
 			var existing []netip.Prefix
-			pRows, _ := tx.Query(`SELECT cidr FROM project_ip_prefixes WHERE vrf_id = ? AND ip_version = 4 AND node_type != 'container'`, vrfID)
+			pRows, err := tx.Query(`SELECT cidr FROM project_ip_prefixes WHERE vrf_id = ? AND ip_version = 4 AND node_type NOT IN ('container', 'p2p_pool') AND id != ?`, vrfID, req.P2PPoolID)
+			if err != nil {
+				return nil, err
+			}
 			if pRows != nil {
 				for pRows.Next() {
 					var c string
@@ -1126,6 +1199,22 @@ func (s *NetworkService) QuickConfigLink(projectID, linkID string, req model.Qui
 		} else {
 			return nil, fmt.Errorf("请选择 P2P 地址池或填写子网 CIDR / 两端 IP")
 		}
+		if subID == "" {
+			err := tx.QueryRow(`SELECT id FROM project_ip_prefixes WHERE vrf_id = ? AND cidr = ?`, vrfID, sub.String()).Scan(&subID)
+			if err != nil && err != sql.ErrNoRows {
+				return nil, err
+			}
+			if err := validateLeafOverlapTx(tx, vrfID, subID, "subnet", sub); err != nil {
+				return nil, err
+			}
+			if subID == "" {
+				subID = "pfx_" + uuid.NewString()[:12]
+				if _, err := tx.Exec(`INSERT INTO project_ip_prefixes (id, vrf_id, parent_id, cidr, ip_version, prefix_len, node_type, status, name, vlan_id, gateway_ip, gateway_mode, dhcp_mode, dhcp_range, region, room, remark, created_at, updated_at) VALUES (?, ?, NULL, ?, ?, ?, 'subnet', 'active', ?, NULL, '', 'none', 'none', '', '', '', '', ?, ?)`,
+					subID, vrfID, sub.String(), ipVersion, maskLen, fmt.Sprintf("P2P %s↔%s", srcHost, dstHost), now, now); err != nil {
+					return nil, err
+				}
+			}
+		}
 
 		for _, side := range []struct {
 			did, tt, tid, tname, ip string
@@ -1146,8 +1235,12 @@ func (s *NetworkService) QuickConfigLink(projectID, linkID string, req model.Qui
 			} else {
 				physPtr = &side.tid
 			}
-			var l3ID string
-			if tx.QueryRow(`SELECT id FROM device_l3_interfaces WHERE device_id = ? AND LOWER(if_name) = LOWER(?)`, side.did, side.tname).Scan(&l3ID) != nil || l3ID == "" {
+			var l3ID, oldVRF string
+			lookupErr := tx.QueryRow(`SELECT id, vrf_id FROM device_l3_interfaces WHERE device_id = ? AND LOWER(if_name) = LOWER(?)`, side.did, side.tname).Scan(&l3ID, &oldVRF)
+			if lookupErr != nil && lookupErr != sql.ErrNoRows {
+				return nil, lookupErr
+			}
+			if lookupErr == sql.ErrNoRows {
 				l3ID = "l3if_" + uuid.NewString()[:12]
 				if _, err := tx.Exec(`
 					INSERT INTO device_l3_interfaces (id, device_id, if_type, if_name, vrf_id, vlan_ref_id, dot1q_vlan_id, physical_interface_id, lag_id, purpose, mtu, description, created_at, updated_at)
@@ -1155,15 +1248,29 @@ func (s *NetworkService) QuickConfigLink(projectID, linkID string, req model.Qui
 				`, l3ID, side.did, ifType, side.tname, vrfID, nullableStr(physPtr), nullableStr(lagPtr), req.MTU, now, now); err != nil {
 					return nil, err
 				}
+			} else if oldVRF != vrfID {
+				if err := moveInterfaceIPsTx(tx, l3ID, vrfID); err != nil {
+					return nil, err
+				}
+				if _, err := tx.Exec(`UPDATE device_l3_interfaces SET vrf_id = ?, updated_at = ? WHERE id = ?`, vrfID, now, l3ID); err != nil {
+					return nil, err
+				}
 			}
-			_, _ = tx.Exec(`INSERT OR IGNORE INTO device_vrfs (device_id, vrf_id) VALUES (?, ?)`, side.did, vrfID)
-			_, _ = tx.Exec(`DELETE FROM project_ip_addresses WHERE l3_interface_id = ? AND is_secondary = 0`, l3ID)
+			if _, err := tx.Exec(`INSERT OR IGNORE INTO device_vrfs (device_id, vrf_id) VALUES (?, ?)`, side.did, vrfID); err != nil {
+				return nil, err
+			}
+			if _, err := tx.Exec(`DELETE FROM project_ip_addresses WHERE l3_interface_id = ? AND is_secondary = 0`, l3ID); err != nil {
+				return nil, err
+			}
+			if err := checkIPConflictTx(tx, vrfID, side.ip, "p2p", nil, ""); err != nil {
+				return nil, err
+			}
 			aid := "ip_" + uuid.NewString()[:12]
 			pfxRef, _ := findLongestContainingPrefixTx(tx, vrfID, netip.MustParseAddr(side.ip))
 			if _, err := tx.Exec(`
 				INSERT INTO project_ip_addresses (id, vrf_id, prefix_id, ip_addr, prefix_len, ip_version, role, status, device_id, l3_interface_id, gateway_group_id, owner_label, is_secondary, remark, created_at, updated_at)
-				VALUES (?, ?, ?, ?, ?, 4, 'p2p', 'active', ?, ?, NULL, '', 0, '', ?, ?)
-			`, aid, vrfID, nullableStr(pfxRef), side.ip, maskLen, side.did, l3ID, now, now); err != nil {
+				VALUES (?, ?, ?, ?, ?, ?, 'p2p', 'active', ?, ?, NULL, '', 0, '', ?, ?)
+			`, aid, vrfID, nullableStr(pfxRef), side.ip, maskLen, ipVersion, side.did, l3ID, now, now); err != nil {
 				return nil, err
 			}
 		}
@@ -1192,7 +1299,7 @@ func (s *NetworkService) QuickConfigLink(projectID, linkID string, req model.Qui
 		subDev, subTT, subTID, subName := dstDev, dType, dTID, dName
 		if subSide == "src" {
 			trunkDev, trunkTT, trunkTID = dstDev, dType, dTID
-			subDev, subTT, subTID, subName = srcDev, sType, sTID, srcPort
+			subDev, subTT, subTID, subName = srcDev, sType, sTID, sName
 		}
 		if err := upsertPortConfigTx(tx, model.DevicePortL2L3Config{
 			DeviceID: trunkDev, TargetType: trunkTT, TargetID: trunkTID,

@@ -425,10 +425,14 @@ const lastSrcIdx = ref<number | null>(null)
 const lastDstIdx = ref<number | null>(null)
 
 const LAST_PARTS_KEY = 'lingtopo_last_link_parts_v1'
-const hasLastSavedParts = computed(() => {
+const hasLastSavedParts = ref((() => {
   if (typeof window === 'undefined') return false
-  return Boolean(window.localStorage.getItem(LAST_PARTS_KEY))
-})
+  try {
+    return Boolean(window.localStorage.getItem(LAST_PARTS_KEY))
+  } catch {
+    return false
+  }
+})())
 
 const selectedPartIdx = ref(0)
 const cableLengthInput = ref('')
@@ -877,6 +881,7 @@ function saveLastLinkParts(parsedLength: number | null, parts: Pick<typeof form,
         cable_length: parsedLength
       })
     )
+    hasLastSavedParts.value = true
   } catch {
     // ignore storage errors
   }
@@ -1018,12 +1023,16 @@ async function loadDstInterfaces() {
 }
 
 async function handleSwitchPortRate(p: DeviceInterface, rate: string) {
-  if (!store.currentProject) return
-  const pid = store.currentProject.id
+  const session = linkSession.value
+  if (!session || !ownsLinkSession(session)) return
+  const pid = session.context.projectId
   const runSwitch = async (confirmLinked: boolean) => {
+    if (!ownsLinkSession(session)) return
     const res = await api.switchInterfaceRate(pid, p.id, rate, confirmLinked)
+    if (!ownsLinkSession(session)) return
     p.port_rate = rate
-    await store.reloadProjectAll()
+    await store.reloadProjectAll(pid)
+    if (!ownsLinkSession(session)) return
     message.success(`接口 ${p.port_name} 速率已切换为 ${rate}`)
     if (res?.warnings?.length) {
       message.warning(`速率变更提示：${res.warnings[0]}`)
@@ -1032,6 +1041,7 @@ async function handleSwitchPortRate(p: DeviceInterface, rate: string) {
   try {
     await runSwitch(false)
   } catch (e: any) {
+    if (!ownsLinkSession(session)) return
     if (e?.status === 409 && e?.data?.requires_confirm) {
       dialog.warning({
         title: '已连线端口速率切换保护',
@@ -1042,7 +1052,7 @@ async function handleSwitchPortRate(p: DeviceInterface, rate: string) {
           try {
             await runSwitch(true)
           } catch (err2: any) {
-            message.error(err2.message)
+            if (ownsLinkSession(session)) message.error(err2.message)
           }
         }
       })

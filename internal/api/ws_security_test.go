@@ -2,9 +2,14 @@ package api
 
 import (
 	"context"
+	"encoding/json"
+	"fmt"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -15,14 +20,247 @@ import (
 
 func wsTestServer(t *testing.T) (*WSHub, *httptest.Server) {
 	t.Helper()
+	return wsTestServerWithSession(t, nil)
+}
+
+func wsTestServerWithSession(t *testing.T, session *authSession) (*WSHub, *httptest.Server) {
+	t.Helper()
 	h := NewWSHub()
 	h.configure(func(id string) bool { return id == "p1" || id == "p2" }, nil)
 	r := gin.New()
 	r.Use(requestSecurity(&ServerDeps{Config: &config.AppConfig{Host: "127.0.0.1"}}))
+	if session != nil {
+		r.Use(func(c *gin.Context) { c.Set(authSessionContextKey, session); c.Next() })
+	}
 	r.GET("/ws", h.HandleWS)
 	s := httptest.NewServer(r)
 	t.Cleanup(func() { _ = h.Close(context.Background()); s.Close() })
 	return h, s
+}
+
+// Block server writes after the handshake, without relying on OS socket buffers.
+type wsBlockedConn struct {
+	net.Conn
+	blocked atomic.Bool
+	entered chan struct{}
+	closed  chan struct{}
+	once    sync.Once
+}
+
+func (c *wsBlockedConn) Write(p []byte) (int, error) {
+	if c.blocked.Load() {
+		select {
+		case c.entered <- struct{}{}:
+		default:
+		}
+		<-c.closed
+		return 0, net.ErrClosed
+	}
+	return c.Conn.Write(p)
+}
+
+func (c *wsBlockedConn) Close() error {
+	c.once.Do(func() { close(c.closed) })
+	return c.Conn.Close()
+}
+
+type wsBlockedListener struct {
+	net.Listener
+	accepted chan *wsBlockedConn
+}
+
+func (l *wsBlockedListener) Accept() (net.Conn, error) {
+	c, err := l.Listener.Accept()
+	if err != nil {
+		return nil, err
+	}
+	conn := &wsBlockedConn{Conn: c, entered: make(chan struct{}, 1), closed: make(chan struct{})}
+	l.accepted <- conn
+	return conn, nil
+}
+
+func wsBlockedTestServer(t *testing.T, session *authSession) (*WSHub, *httptest.Server, <-chan *wsBlockedConn) {
+	t.Helper()
+	h := NewWSHub()
+	h.configure(func(id string) bool { return id == "p1" || id == "p2" }, nil)
+	r := gin.New()
+	if session != nil {
+		r.Use(func(c *gin.Context) { c.Set(authSessionContextKey, session); c.Next() })
+	}
+	r.GET("/ws", h.HandleWS)
+	s := httptest.NewUnstartedServer(r)
+	l := &wsBlockedListener{Listener: s.Listener, accepted: make(chan *wsBlockedConn, maxWSClients)}
+	s.Listener = l
+	s.Start()
+	t.Cleanup(func() { _ = h.Close(context.Background()); s.Close() })
+	return h, s, l.accepted
+}
+
+func TestWSSlowClientDoesNotBlockBroadcast(t *testing.T) {
+	h, s, accepted := wsBlockedTestServer(t, nil)
+	_ = dialWS(t, s, "p1")
+	slow := <-accepted
+	healthy := dialWS(t, s, "p2")
+	<-accepted
+	slow.blocked.Store(true)
+	h.BroadcastProjectUpdate("p1", "", "block-writer")
+	select {
+	case <-slow.entered:
+	case <-time.After(time.Second):
+		t.Fatal("writer did not start")
+	}
+	for i := 0; i < wsSendBuffer; i++ {
+		h.BroadcastProjectUpdate("p1", "", "fill-queue")
+	}
+	start := time.Now()
+	h.BroadcastGlobalUpdate("", "still-responsive")
+	if elapsed := time.Since(start); elapsed > 100*time.Millisecond {
+		t.Fatalf("broadcast blocked for %s", elapsed)
+	}
+	h.mu.RLock()
+	remaining := len(h.clients)
+	h.mu.RUnlock()
+	if remaining != 1 {
+		t.Fatalf("slow client not removed: %d clients", remaining)
+	}
+	_ = healthy.SetReadDeadline(time.Now().Add(time.Second))
+	var event WSEvent
+	if err := healthy.ReadJSON(&event); err != nil || event.Reason != "still-responsive" {
+		t.Fatalf("healthy client starved: event=%+v err=%v", event, err)
+	}
+	select {
+	case <-slow.closed:
+	case <-time.After(time.Second):
+		t.Fatal("slow writer not interrupted")
+	}
+}
+
+func TestWSRevokedSessionDoesNotBlockBroadcast(t *testing.T) {
+	session := &authSession{expires: time.Now().Add(time.Hour), revoked: make(chan struct{})}
+	h, s, accepted := wsBlockedTestServer(t, session)
+	dialWS(t, s, "p1")
+	slow := <-accepted
+	slow.blocked.Store(true)
+	h.BroadcastProjectUpdate("p1", "", "block-writer")
+	select {
+	case <-slow.entered:
+	case <-time.After(time.Second):
+		t.Fatal("writer did not start")
+	}
+	close(session.revoked)
+	start := time.Now()
+	h.BroadcastProjectUpdate("p1", "", "revoked")
+	if elapsed := time.Since(start); elapsed > 100*time.Millisecond {
+		t.Fatalf("revoked session blocked broadcast for %s", elapsed)
+	}
+	h.mu.RLock()
+	remaining := len(h.clients)
+	h.mu.RUnlock()
+	if remaining != 0 {
+		t.Fatalf("revoked session not removed: %d", remaining)
+	}
+	select {
+	case <-slow.closed:
+	case <-time.After(time.Second):
+		t.Fatal("revoked connection not closed")
+	}
+}
+
+func TestWSConnectionLimits(t *testing.T) {
+	for _, kind := range []string{"source", "session", "global"} {
+		t.Run(kind, func(t *testing.T) {
+			var session *authSession
+			if kind == "session" {
+				session = &authSession{expires: time.Now().Add(time.Hour), revoked: make(chan struct{})}
+			}
+			h, s := wsTestServerWithSession(t, session)
+			if kind == "source" {
+				for i := 0; i < maxWSClientsPerSource; i++ {
+					dialWS(t, s, "p1")
+				}
+			} else {
+				// Reserved upgrades must count too, before becoming active clients.
+				count := maxWSClients
+				if kind == "session" {
+					count = maxWSClientsPerSource
+				}
+				h.mu.Lock()
+				for i := 0; i < count; i++ {
+					h.slots[&wsClient{source: fmt.Sprintf("source-%d", i), session: session}] = struct{}{}
+				}
+				h.mu.Unlock()
+			}
+			conn, resp, err := websocket.DefaultDialer.Dial("ws"+strings.TrimPrefix(s.URL, "http")+"/ws?projectId=p1", http.Header{"Origin": {s.URL}})
+			if conn != nil {
+				_ = conn.Close()
+			}
+			if resp != nil {
+				defer resp.Body.Close()
+			}
+			if err == nil || resp == nil || resp.StatusCode != http.StatusTooManyRequests {
+				t.Fatalf("limit bypassed: resp=%v err=%v", resp, err)
+			}
+			var body map[string]interface{}
+			if err := json.NewDecoder(resp.Body).Decode(&body); err != nil || body["message"] == nil {
+				t.Fatalf("expected JSON error: body=%v err=%v", body, err)
+			}
+		})
+	}
+}
+
+func TestWSCloseConcurrentBlockedWritersReturnsQuickly(t *testing.T) {
+	h, s, accepted := wsBlockedTestServer(t, nil)
+	const count = 16
+	blocked := make([]*wsBlockedConn, 0, count)
+	for i := 0; i < count; i++ {
+		dialWS(t, s, "p1")
+		conn := <-accepted
+		conn.blocked.Store(true)
+		blocked = append(blocked, conn)
+	}
+	h.BroadcastProjectUpdate("p1", "", "block-writers")
+	for _, conn := range blocked {
+		select {
+		case <-conn.entered:
+		case <-time.After(time.Second):
+			t.Fatal("writer did not start")
+		}
+	}
+	start := time.Now()
+	results := make(chan error, 4)
+	for i := 0; i < cap(results); i++ {
+		go func() { results <- h.Close(context.Background()) }()
+	}
+	for i := 0; i < cap(results); i++ {
+		if err := <-results; err != nil {
+			t.Fatalf("close did not drain workers: %v", err)
+		}
+	}
+	if elapsed := time.Since(start); elapsed >= 500*time.Millisecond {
+		t.Fatalf("serial shutdown took %s", elapsed)
+	}
+	h.mu.RLock()
+	remaining, slots := len(h.clients), len(h.slots)
+	h.mu.RUnlock()
+	if remaining != 0 || slots != 0 {
+		t.Fatalf("shutdown leaked clients=%d slots=%d", remaining, slots)
+	}
+}
+
+func TestWSDisconnectProject(t *testing.T) {
+	h, s := wsTestServer(t)
+	a, b := dialWS(t, s, "p1"), dialWS(t, s, "p2")
+	h.DisconnectProject("p1")
+	_ = a.SetReadDeadline(time.Now().Add(time.Second))
+	if _, _, err := a.ReadMessage(); !websocket.IsCloseError(err, websocket.ClosePolicyViolation, websocket.CloseGoingAway) {
+		t.Fatalf("target subscription not disconnected: %v", err)
+	}
+	h.BroadcastProjectUpdate("p2", "", "unaffected")
+	_ = b.SetReadDeadline(time.Now().Add(time.Second))
+	var event WSEvent
+	if err := b.ReadJSON(&event); err != nil || event.Reason != "unaffected" {
+		t.Fatalf("unrelated subscription affected: event=%+v err=%v", event, err)
+	}
 }
 
 func dialWS(t *testing.T, s *httptest.Server, project string) *websocket.Conn {

@@ -3,6 +3,7 @@ package filter
 import (
 	"encoding/json"
 	"fmt"
+	"sort"
 	"strconv"
 	"strings"
 	"unicode"
@@ -116,7 +117,14 @@ func ValidateColumnFilters(scope string, raw map[string][]string) (map[string][]
 		return nil, fmt.Errorf("列筛选数量超过上限 (%d)", MaxColumnFilterColumns)
 	}
 	normalized := make(map[string][]string, len(raw))
-	for rawCol, values := range raw {
+	keys := make([]string, 0, len(raw))
+	for key := range raw {
+		keys = append(keys, key)
+	}
+	// Resolve whitespace aliases in lexical order, rather than map iteration order.
+	sort.Strings(keys)
+	for _, rawCol := range keys {
+		values := raw[rawCol]
 		col := strings.TrimSpace(rawCol)
 		if col == "" {
 			continue

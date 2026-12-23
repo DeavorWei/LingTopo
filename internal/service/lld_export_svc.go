@@ -9,6 +9,7 @@ import (
 	_ "image/jpeg"
 	_ "image/png"
 	"math"
+	"regexp"
 	"strings"
 	"time"
 
@@ -20,9 +21,9 @@ import (
 
 // LLDExportService generates the comprehensive Excel LLD deliverable (Sheets 1-6 + Sheet 7 Procurement + optional Sheet 8 Health Check).
 type LLDExportService struct {
-	projSvc   *ProjectService
-	devSvc    *DeviceService
-	linkSvc   *LinkService
+	projSvc    *ProjectService
+	devSvc     *DeviceService
+	linkSvc    *LinkService
 	rackSvc    *RackService
 	devCenter  *DeviceCenterService
 	networkSvc *NetworkService
@@ -226,6 +227,36 @@ func (s *LLDExportService) GenerateLLDWorkbook(projectID string, opts LLDExportO
 		}
 	}
 	health := EvaluateHealthCheck(settings, devices, links, racks, opticMap, fiberMap)
+	var snap *model.ProjectNetworkSnapshot
+	if s.networkSvc != nil {
+		snap, err = s.networkSvc.GetProjectNetworkSnapshot(projectID)
+		if err != nil {
+			return nil, "", err
+		}
+		if snap != nil && snap.HasL2L3Data {
+			var vlanIDs []string
+			for _, vlan := range snap.VLANs {
+				if vlan.DeviceCount > 1 {
+					vlanIDs = append(vlanIDs, vlan.ID)
+				}
+			}
+			traceMap, traceErr := s.networkSvc.TraceVLANsBatch(projectID, vlanIDs)
+			if traceErr != nil {
+				return nil, "", fmt.Errorf("VLAN 批量追踪失败: %w", traceErr)
+			}
+			traces := make([]*model.VLANTraceResult, 0, len(traceMap))
+			for _, id := range vlanIDs {
+				if trace := traceMap[id]; trace != nil {
+					traces = append(traces, trace)
+				}
+			}
+			EvaluateNetworkHealth(health, settings, devices, links, snap, traces)
+			health.Passed = health.ErrorCount == 0
+		}
+	}
+	if _, err := decodeDataURLPNGChecked(opts.TopologyPNGDataURL); err != nil {
+		return nil, "", err
+	}
 
 	opticRatio := clampSpareRatio(opts.OpticSpareRatio)
 	cableRatio := clampSpareRatio(opts.CableSpareRatio)
@@ -273,23 +304,21 @@ func (s *LLDExportService) GenerateLLDWorkbook(projectID string, opts LLDExportO
 		_, _ = f.NewSheet(s10)
 		s.buildSheet10CableLabels(f, s10, styles, links)
 	}
-	if s.networkSvc != nil {
-		if snap, nerr := s.networkSvc.GetProjectNetworkSnapshot(projectID); nerr == nil && snap != nil {
-			shouldInclude := snap.HasL2L3Data
-			if opts.IncludeNetworkSheets != nil {
-				shouldInclude = *opts.IncludeNetworkSheets
-			}
-			if shouldInclude {
-				s11 := "11.VRF与VLAN规划表"
-				_, _ = f.NewSheet(s11)
-				s.buildSheet11VRFAndVLAN(f, s11, styles, snap)
-				s12 := "12.IP网段与地址规划表"
-				_, _ = f.NewSheet(s12)
-				s.buildSheet12IPAM(f, s12, styles, snap)
-				s13 := "13.设备逻辑接口与二三层端口表"
-				_, _ = f.NewSheet(s13)
-				s.buildSheet13LogicalInterfaces(f, s13, styles, snap)
-			}
+	if snap != nil {
+		shouldInclude := snap.HasL2L3Data
+		if opts.IncludeNetworkSheets != nil {
+			shouldInclude = *opts.IncludeNetworkSheets
+		}
+		if shouldInclude {
+			s11 := "11.VRF与VLAN规划表"
+			_, _ = f.NewSheet(s11)
+			s.buildSheet11VRFAndVLAN(f, s11, styles, snap)
+			s12 := "12.IP网段与地址规划表"
+			_, _ = f.NewSheet(s12)
+			s.buildSheet12IPAM(f, s12, styles, snap)
+			s13 := "13.设备逻辑接口与二三层端口表"
+			_, _ = f.NewSheet(s13)
+			s.buildSheet13LogicalInterfaces(f, s13, styles, snap)
 		}
 	}
 
@@ -330,7 +359,7 @@ func (s *LLDExportService) buildSheet1Overview(
 	}
 
 	_ = f.MergeCell(sheet, "B2", "G2")
-	_ = f.SetCellValue(sheet, "B2", fmt.Sprintf("%s —— 网络物理拓扑与详细设计台账 (LLD)", proj.Name))
+	_ = f.SetCellValue(sheet, "B2", neutralizeExcelFormula(fmt.Sprintf("%s —— 网络物理拓扑与详细设计台账 (LLD)", proj.Name)))
 	_ = f.SetCellStyle(sheet, "B2", "G2", st.titleBanner)
 
 	// Project metadata table
@@ -345,7 +374,7 @@ func (s *LLDExportService) buildSheet1Overview(
 			valCol, _ := excelize.ColumnNumberToName(3 + pair*2)
 			_ = f.SetCellValue(sheet, fmt.Sprintf("%s%d", lblCol, rowNo), r[pair*2])
 			_ = f.SetCellStyle(sheet, fmt.Sprintf("%s%d", lblCol, rowNo), fmt.Sprintf("%s%d", lblCol, rowNo), st.metaLabel)
-			_ = f.SetCellValue(sheet, fmt.Sprintf("%s%d", valCol, rowNo), r[pair*2+1])
+			_ = f.SetCellValue(sheet, fmt.Sprintf("%s%d", valCol, rowNo), neutralizeExcelFormula(r[pair*2+1]))
 			_ = f.SetCellStyle(sheet, fmt.Sprintf("%s%d", valCol, rowNo), fmt.Sprintf("%s%d", valCol, rowNo), st.metaValue)
 		}
 	}
@@ -406,7 +435,8 @@ func (s *LLDExportService) buildSheet1Overview(
 	_ = f.SetCellValue(sheet, "B12", "二、 网络物理拓扑架构图")
 	_ = f.SetCellStyle(sheet, "B12", "G12", st.sectionHeader)
 
-	if imgBytes := decodeDataURLPNG(pngDataURL); len(imgBytes) > 0 {
+	imgBytes := decodeDataURLPNG(pngDataURL)
+	if len(imgBytes) > 0 {
 		scale := computeOverviewPNGScale(imgBytes)
 		_ = f.AddPictureFromBytes(sheet, "B13", &excelize.Picture{
 			Extension: ".png",
@@ -426,7 +456,7 @@ func (s *LLDExportService) buildSheet1Overview(
 	st.applyOuterBorder(f, sheet, 2, 2, 7, 2)
 	st.applyOuterBorder(f, sheet, 2, 4, 7, 5)
 	st.applyOuterBorder(f, sheet, 2, 7, 7, 10)
-	if len(decodeDataURLPNG(pngDataURL)) > 0 {
+	if len(imgBytes) > 0 {
 		st.applyOuterBorder(f, sheet, 2, 12, 7, 12)
 	}
 }
@@ -471,6 +501,7 @@ func (s *LLDExportService) buildSheet2Devices(f *excelize.File, sheet string, st
 			rowStyle = st.tdAlertRed
 		}
 		for cIdx, v := range vals {
+			v = neutralizeExcelValue(v)
 			col, _ := excelize.ColumnNumberToName(cIdx + 1)
 			cell := fmt.Sprintf("%s%d", col, r)
 			_ = f.SetCellValue(sheet, cell, v)
@@ -542,6 +573,7 @@ func (s *LLDExportService) buildSheet3CableMatrix(f *excelize.File, sheet string
 			SpaceTypeLabel(l.SpaceType), l.IsCrossCabinet, l.IsCrossRoom, remark, FormatCableTag(idx + 1),
 		}
 		for cIdx, v := range vals {
+			v = neutralizeExcelValue(v)
 			col, _ := excelize.ColumnNumberToName(cIdx + 1)
 			cell := fmt.Sprintf("%s%d", col, r)
 			_ = f.SetCellValue(sheet, cell, v)
@@ -610,6 +642,7 @@ func (s *LLDExportService) buildSheet4OpticsBOM(f *excelize.File, sheet string, 
 			vals = []any{idx + 1, it.OpticType, it.ModuleClass, it.Rate, it.Connector, it.TotalCount, it.RoomsSummary}
 		}
 		for cIdx, v := range vals {
+			v = neutralizeExcelValue(v)
 			col, _ := excelize.ColumnNumberToName(cIdx + 1)
 			cell := fmt.Sprintf("%s%d", col, row)
 			_ = f.SetCellValue(sheet, cell, v)
@@ -660,6 +693,7 @@ func (s *LLDExportService) buildSheet4OpticsBOM(f *excelize.File, sheet string, 
 			totalRoomOptics += it.Count
 			vals := []any{idx + 1, it.Room, it.OpticType, it.Count}
 			for cIdx, v := range vals {
+				v = neutralizeExcelValue(v)
 				col, _ := excelize.ColumnNumberToName(cIdx + 1)
 				cell := fmt.Sprintf("%s%d", col, row)
 				_ = f.SetCellValue(sheet, cell, v)
@@ -698,6 +732,7 @@ func (s *LLDExportService) buildSheet4OpticsBOM(f *excelize.File, sheet string, 
 	for idx, d := range bom.OpticsByDevice {
 		vals := []any{idx + 1, d.Room, d.Hostname, d.Model, d.OpticType, d.Count}
 		for cIdx, v := range vals {
+			v = neutralizeExcelValue(v)
 			col, _ := excelize.ColumnNumberToName(cIdx + 1)
 			cell := fmt.Sprintf("%s%d", col, row)
 			_ = f.SetCellValue(sheet, cell, v)
@@ -772,6 +807,7 @@ func (s *LLDExportService) buildSheet5CablesBOM(f *excelize.File, sheet string, 
 			vals = []any{idx + 1, cp.FiberType, lenCell, cp.SpaceLabel, cp.Count, metersCell}
 		}
 		for cIdx, v := range vals {
+			v = neutralizeExcelValue(v)
 			col, _ := excelize.ColumnNumberToName(cIdx + 1)
 			cell := fmt.Sprintf("%s%d", col, row)
 			_ = f.SetCellValue(sheet, cell, v)
@@ -833,6 +869,7 @@ func (s *LLDExportService) buildSheet5CablesBOM(f *excelize.File, sheet string, 
 			}
 			vals := []any{idx + 1, rc.Room, rc.FiberType, rc.Count, metersCell}
 			for cIdx, v := range vals {
+				v = neutralizeExcelValue(v)
 				col, _ := excelize.ColumnNumberToName(cIdx + 1)
 				cell := fmt.Sprintf("%s%d", col, row)
 				_ = f.SetCellValue(sheet, cell, v)
@@ -882,6 +919,7 @@ func (s *LLDExportService) buildSheet5CablesBOM(f *excelize.File, sheet string, 
 		for idx, cr := range bom.CrossRoomRoutes {
 			vals := []any{idx + 1, cr.EndpointA, cr.EndpointB, cr.FiberType, cr.LengthLabel, cr.Count, cr.TotalMeters, cr.UsageSummary}
 			for cIdx, v := range vals {
+				v = neutralizeExcelValue(v)
 				col, _ := excelize.ColumnNumberToName(cIdx + 1)
 				cell := fmt.Sprintf("%s%d", col, row)
 				_ = f.SetCellValue(sheet, cell, v)
@@ -923,6 +961,7 @@ func (s *LLDExportService) buildSheet5CablesBOM(f *excelize.File, sheet string, 
 		for idx, cc := range bom.CrossCabinetRoutes {
 			vals := []any{idx + 1, cc.Room, cc.CabinetPair, cc.FiberType, cc.LengthLabel, cc.Count, cc.TotalMeters}
 			for cIdx, v := range vals {
+				v = neutralizeExcelValue(v)
 				col, _ := excelize.ColumnNumberToName(cIdx + 1)
 				cell := fmt.Sprintf("%s%d", col, row)
 				_ = f.SetCellValue(sheet, cell, v)
@@ -1100,7 +1139,7 @@ func (s *LLDExportService) buildSheet6RackElevation(f *excelize.File, sheet stri
 					if topCell != botCell {
 						_ = f.MergeCell(sheet, topCell, botCell)
 					}
-					_ = f.SetCellValue(sheet, topCell, dv.Hostname)
+					_ = f.SetCellValue(sheet, topCell, neutralizeExcelFormula(dv.Hostname))
 					_ = f.SetCellStyle(sheet, topCell, botCell, pickRackDeviceStyle(st, dv))
 				}
 
@@ -1319,21 +1358,64 @@ func freezeTopRow(f *excelize.File, sheet string) {
 }
 
 func decodeDataURLPNG(dataURL string) []byte {
+	b, _ := decodeDataURLPNGChecked(dataURL)
+	return b
+}
+
+func decodeDataURLPNGChecked(dataURL string) ([]byte, error) {
 	s := strings.TrimSpace(dataURL)
 	if s == "" {
-		return nil
+		return nil, nil
 	}
 	if idx := strings.Index(s, ","); idx >= 0 {
 		s = s[idx+1:]
 	}
 	b, err := base64.StdEncoding.DecodeString(s)
 	if err != nil {
-		return nil
+		return nil, fmt.Errorf("PNG Base64 解码失败: %w", err)
 	}
-	if _, format, err := image.Decode(bytes.NewReader(b)); err != nil || format != "png" {
-		return nil
+	if err := validatePNGImage(b); err != nil {
+		return nil, err
 	}
-	return b
+	return b, nil
+}
+
+func validatePNGImage(b []byte) error {
+	if !bytes.HasPrefix(b, pngMagicHeader) {
+		return fmt.Errorf("不是有效的 PNG 图像数据")
+	}
+	cfg, format, err := image.DecodeConfig(bytes.NewReader(b))
+	if err != nil || format != "png" {
+		return fmt.Errorf("PNG 图像结构无效")
+	}
+	if cfg.Width <= 0 || cfg.Height <= 0 || cfg.Width > 16384 || cfg.Height > 16384 || int64(cfg.Width)*int64(cfg.Height) > 64_000_000 {
+		return fmt.Errorf("PNG 图像尺寸超限（最大宽高 16384，总像素 64000000）")
+	}
+	return nil
+}
+
+var excelNegativeNumber = regexp.MustCompile(`^-(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?$`)
+
+func neutralizeExcelFormula(s string) string {
+	if s == "" {
+		return s
+	}
+	switch s[0] {
+	case '=', '+', '@', '\t', '\r':
+		return "'" + s
+	case '-':
+		if s != "-" && !excelNegativeNumber.MatchString(s) {
+			return "'" + s
+		}
+	}
+	return s
+}
+
+func neutralizeExcelValue(value any) any {
+	if text, ok := value.(string); ok {
+		return neutralizeExcelFormula(text)
+	}
+	return value
 }
 
 // computeOverviewPNGScale computes a proportional graphic scale so both small (e.g. 20-node)
@@ -1466,6 +1548,7 @@ func (s *LLDExportService) buildSheet7Procurement(f *excelize.File, sheet string
 			item.TotalCount, item.NewCount, item.ReusedCount, item.RelocatedCount, item.RetiredCount, item.RoomsSummary,
 		}
 		for cIdx, v := range vals {
+			v = neutralizeExcelValue(v)
 			col, _ := excelize.ColumnNumberToName(cIdx + 1)
 			cell := fmt.Sprintf("%s%d", col, row)
 			_ = f.SetCellValue(sheet, cell, v)
@@ -1519,6 +1602,7 @@ func (s *LLDExportService) buildSheet7Procurement(f *excelize.File, sheet string
 			totRetiredCards += item.RetiredCount
 			vals := []any{idx + 1, item.CardModel, item.TotalCount, item.NewCount, item.OldCount, item.PlacementsSummary, item.RetiredCount}
 			for cIdx, v := range vals {
+				v = neutralizeExcelValue(v)
 				col, _ := excelize.ColumnNumberToName(cIdx + 1)
 				cell := fmt.Sprintf("%s%d", col, row)
 				_ = f.SetCellValue(sheet, cell, v)
@@ -1568,6 +1652,7 @@ func (s *LLDExportService) buildSheet7Procurement(f *excelize.File, sheet string
 			accRet += item.RetiredCount
 			vals := []any{idx + 1, item.Vendor, "机柜附件", "无源/配套", item.UHeight, item.Model, item.TotalCount, item.NewCount, item.ReusedCount, item.RelocatedCount, item.RetiredCount, item.RoomsSummary}
 			for cIdx, v := range vals {
+				v = neutralizeExcelValue(v)
 				col, _ := excelize.ColumnNumberToName(cIdx + 1)
 				cell := fmt.Sprintf("%s%d", col, row)
 				_ = f.SetCellValue(sheet, cell, v)
@@ -1637,6 +1722,7 @@ func (s *LLDExportService) buildSheet8HealthReport(f *excelize.File, sheet strin
 		}
 		vals := []any{idx + 1, iss.RuleID, sevLabel, iss.RuleName, iss.ObjectName, iss.Message, iss.FixLabel}
 		for cIdx, v := range vals {
+			v = neutralizeExcelValue(v)
 			col, _ := excelize.ColumnNumberToName(cIdx + 1)
 			cell := fmt.Sprintf("%s%d", col, r)
 			_ = f.SetCellValue(sheet, cell, v)
@@ -2153,7 +2239,7 @@ func (s *LLDExportService) buildFilteredPortsSheetContext(ctx context.Context, f
 		for i, value := range values {
 			col, _ := excelize.ColumnNumberToName(i + 1)
 			cell := fmt.Sprintf("%s%d", col, count+1)
-			if err := f.SetCellValue(sheet, cell, value); err != nil {
+			if err := f.SetCellValue(sheet, cell, neutralizeExcelValue(value)); err != nil {
 				return err
 			}
 			if err := f.SetCellStyle(sheet, cell, cell, st.tdNormal); err != nil {
@@ -2243,6 +2329,7 @@ func buildOOBCoverageSheet(f *excelize.File, sheet string, st lldStyleBundle, de
 		}
 		vals := []any{idx + 1, d.Hostname, d.Tier, d.MgmtIP, covered, len(peers), strings.Join(peers, "; ")}
 		for cIdx, v := range vals {
+			v = neutralizeExcelValue(v)
 			col, _ := excelize.ColumnNumberToName(cIdx + 1)
 			cell := fmt.Sprintf("%s%d", col, r)
 			_ = f.SetCellValue(sheet, cell, v)
@@ -2358,6 +2445,7 @@ func (s *LLDExportService) buildSheet9PortAllocation(f *excelize.File, sheet str
 				emptyFallback(alloc.cableTag, "-"), alloc.remark,
 			}
 			for cIdx, v := range vals {
+				v = neutralizeExcelValue(v)
 				col, _ := excelize.ColumnNumberToName(cIdx + 1)
 				cell := fmt.Sprintf("%s%d", col, row)
 				_ = f.SetCellValue(sheet, cell, v)
@@ -2447,6 +2535,7 @@ func (s *LLDExportService) buildSheet10CableLabels(f *excelize.File, sheet strin
 				e.peerDev, e.peerLoc, e.peerPort, emptyFallback(l.FiberType, partCategoryLabel(l.PartCategory)), lenVal, sticker,
 			}
 			for cIdx, v := range vals {
+				v = neutralizeExcelValue(v)
 				col, _ := excelize.ColumnNumberToName(cIdx + 1)
 				cell := fmt.Sprintf("%s%d", col, row)
 				_ = f.SetCellValue(sheet, cell, v)

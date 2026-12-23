@@ -121,6 +121,8 @@ const preview = ref<ChangeTemplatePreview | null>(null)
 const manualMappings = reactive<Record<string, string>>({})
 const updateUHeight = ref(false)
 const deleteUnmatched = ref(false)
+let previewSeq = 0
+let previewContext: ReturnType<typeof store.captureProjectContext> = null
 
 const templateOptions = computed(() =>
   store.projectTemplates
@@ -199,61 +201,85 @@ const unresolvedUnmatchedCount = computed(() => {
 })
 
 const canSubmit = computed(() => {
-  if (!preview.value || !targetTemplateId.value || submitting.value) return false
+  if (!preview.value || !targetTemplateId.value || submitting.value || loadingPreview.value) return false
   if (unresolvedUnmatchedCount.value > 0 && !deleteUnmatched.value) return false
   return true
 })
 
 watch(
-  () => props.modelValue,
-  (open) => {
-    if (open) {
-      targetTemplateId.value = null
-      preview.value = null
-      updateUHeight.value = false
-      deleteUnmatched.value = false
-      for (const k of Object.keys(manualMappings)) delete manualMappings[k]
-    }
+  () => [props.modelValue, store.currentProject?.id, props.device?.id, store.loadingProject] as const,
+  () => {
+    previewSeq++
+    loadingPreview.value = false
+    previewContext = null
+    targetTemplateId.value = null
+    preview.value = null
+    updateUHeight.value = false
+    deleteUnmatched.value = false
+    for (const k of Object.keys(manualMappings)) delete manualMappings[k]
   },
-  { immediate: true }
+  { immediate: true, flush: 'sync' }
 )
 
 async function loadPreview(tplId: string | null) {
+  const seq = ++previewSeq
+  const context = store.captureProjectContext()
+  const deviceId = props.device?.id
+  previewContext = null
+  loadingPreview.value = false
   preview.value = null
   for (const k of Object.keys(manualMappings)) delete manualMappings[k]
-  if (!tplId || !store.currentProject || !props.device) return
+  if (!tplId || !context || !deviceId || !props.modelValue) return
+  const isCurrent = () => seq === previewSeq && tplId === targetTemplateId.value && props.modelValue && props.device?.id === deviceId && store.isProjectContextCurrent(context)
   loadingPreview.value = true
   try {
-    const res = await api.previewChangeDeviceTemplate(store.currentProject.id, props.device.id, tplId)
+    const res = await api.previewChangeDeviceTemplate(context.projectId, deviceId, tplId)
+    if (!isCurrent()) return
     preview.value = res
+    previewContext = context
     updateUHeight.value = false
     deleteUnmatched.value = false
   } catch (e: any) {
-    message.error(e.message)
+    if (isCurrent()) message.error(e.message)
   } finally {
-    loadingPreview.value = false
+    if (isCurrent()) loadingPreview.value = false
   }
 }
 
 async function confirmChangeTemplate() {
-  if (!store.currentProject || !props.device || !targetTemplateId.value) return
+  if (submitting.value) return
+  const context = previewContext
+  const device = props.device
+  const seq = previewSeq
+  if (!context || !store.isProjectContextCurrent(context) || !device || !targetTemplateId.value || !canSubmit.value || !props.modelValue) return
+  const targets = [
+    ...preview.value!.matched_mappings.map((row) => manualMappings[row.old_interface_id] ?? row.new_port_name),
+    ...preview.value!.unmatched_links.map((row) => manualMappings[row.old_interface_id]).filter(Boolean)
+  ]
+  if (new Set(targets).size !== targets.length) {
+    message.warning('多条链路不能映射到同一目标端口，请调整端口映射')
+    return
+  }
+  const isCurrent = () => seq === previewSeq && props.modelValue && props.device?.id === device.id && store.isProjectContextCurrent(context)
   submitting.value = true
   try {
-    const res = await api.changeDeviceTemplate(store.currentProject.id, props.device.id, {
+    const res = await api.changeDeviceTemplate(context.projectId, device.id, {
       new_template_id: targetTemplateId.value,
       manual_mappings: { ...manualMappings },
       update_u_height: updateUHeight.value,
       delete_unmatched_links: deleteUnmatched.value
     })
-    await store.reloadProjectAll()
-    message.success(`设备 [${props.device.hostname}] 已更换为 ${res.device.model}（迁移连线 ${res.migrated_links} 条，移入回收站 ${res.deleted_links} 条）`)
+    if (!isCurrent()) return
+    await store.reloadProjectAll(context.projectId)
+    if (!isCurrent()) return
+    message.success(`设备 [${device.hostname}] 已更换为 ${res.device.model}（迁移连线 ${res.migrated_links} 条，移入回收站 ${res.deleted_links} 条）`)
     if (res.warnings?.length) {
       message.warning(`请核查迁移后链路告警：${res.warnings[0]}`)
     }
     emit('changed')
     emit('update:modelValue', false)
   } catch (e: any) {
-    message.error(e.message)
+    if (isCurrent()) message.error(e.message)
   } finally {
     submitting.value = false
   }

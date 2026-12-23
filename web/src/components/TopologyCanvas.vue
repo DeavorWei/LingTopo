@@ -1188,7 +1188,7 @@ import {
   Check
 } from 'lucide-vue-next'
 import { useWorkspaceStore } from '@/stores/workspace'
-import { api, getWriteHeaders } from '@/api/client'
+import { api, http, getWriteHeaders } from '@/api/client'
 import { checkSessionResponse } from '@/api/auth_session'
 import { createCanvasHistoryOptions } from '@/utils/canvasHistory'
 import { feLogger } from '@/utils/fe_logger'
@@ -1470,16 +1470,31 @@ function applyL2L3CanvasOverlay() {
   if (!graph) return
   clearVirtualSubnetCells()
   const mode = l2l3State.viewMode
+  // Rebuild physical presentation before applying a different perspective.
+  const pairCounts = new Map<string, number>()
+  for (const edge of graph.getEdges()) {
+    const key = edge.getData()?.pairKey
+    if (key) pairCounts.set(key, (pairCounts.get(key) || 0) + 1)
+  }
+  for (const edge of graph.getEdges()) {
+    const data = edge.getData()
+    if (!data?.linkIds?.length || data.isVisualEdge || data.isSchematic) continue
+    const style = edgeVisualStyle(data.linkIds, data.linkIds.length, Boolean(data.isIndividual))
+    edge.attr('line', { stroke: style.stroke, strokeWidth: style.width, strokeDasharray: style.dash, opacity: 1 })
+    const metrics = computePairParallelMetrics(data.pairA, data.pairB, pairCounts.get(data.pairKey) || 1)
+    edge.setLabels(data.isIndividual
+      ? buildIndividualLinkLabels(data.srcPortName, data.dstPortName, style.stroke, style.textColor, metrics.dotDist, metrics.portDist)
+      : buildAggregatedEdgeLabel(data.edgeLabel, style.textColor, style.stroke))
+  }
+  refreshVisualProjection()
+  refreshNodeHighlights(true)
   if (mode === 'physical') {
     for (const node of graph.getNodes()) {
-      if (node.getData?.()?.isVirtualSubnetPin) continue
-      node.setVisible(true)
-      node.attr('body/opacity', 1)
+      if (node.id === VIEW_HISTORY_ID || !node.isVisible()) continue
+      node.attr('./opacity', 1)
     }
-    for (const edge of graph.getEdges()) {
-      if (edge.getData?.()?.isVirtualSubnetPin) continue
-      edge.attr('line/opacity', 1)
-    }
+    refreshVisualProjection()
+    refreshNodeHighlights(true)
     return
   }
 
@@ -1508,8 +1523,8 @@ function applyL2L3CanvasOverlay() {
     const shouldHide =
       (mode === 'l2_vlan' && l2l3State.l2OnlyRelated && ov.dimmed) ||
       (mode === 'l3_ip' && l2l3State.l3HidePureL2 && ov.dimmed)
-    node.setVisible(!shouldHide)
-    node.attr('body/opacity', ov.dimmed ? 0.22 : 1)
+    if (shouldHide) node.hide()
+    node.attr('./opacity', ov.dimmed ? 0.22 : 1)
   }
 
   for (const edge of graph.getEdges()) {
@@ -1566,6 +1581,7 @@ watch([() => store.vlans, () => store.vrfs, () => store.ipPrefixes, () => store.
   if (l2l3State.viewMode !== 'physical') applyL2L3CanvasOverlay()
 })
 watch(() => store.currentProject?.id, () => {
+  closePortPicker()
   Object.assign(l2l3State, structuredClone(DEFAULT_CANVAS_L2L3_PREFS))
   l2l3VlanTrace.value = null
   clearVirtualSubnetCells()
@@ -1836,9 +1852,17 @@ function setHoveredEdge(edge: any | null) {
   refreshNodeHighlights(false, prevId ? [prevId, edge.id] : [edge.id])
 }
 
+let hoverMoveFrame: number | null = null
+let hoverPointer = { x: 0, y: 0 }
+let cachedWrapperRect: DOMRect | null = null
+
+function invalidateWrapperRect() {
+  cachedWrapperRect = null
+}
+
 function resolveHoverableEdgeAtPoint(clientX: number, clientY: number): any | null {
   if (!graph || !wrapperRef.value || typeof document.elementFromPoint !== 'function') return null
-  const rect = wrapperRef.value.getBoundingClientRect()
+  const rect = cachedWrapperRect ||= wrapperRef.value.getBoundingClientRect()
   if (clientX < rect.left || clientX > rect.right || clientY < rect.top || clientY > rect.bottom) return null
   const hitEl = document.elementFromPoint(clientX, clientY)
   const edgeEl = hitEl?.closest?.('.x6-edge') as Element | null
@@ -1867,7 +1891,12 @@ function reconcileHoveredEdgeAtPoint(clientX: number, clientY: number) {
 
 function onGlobalMouseMove(ev: MouseEvent) {
   if (!hoveredEdgeId.value) return
-  reconcileHoveredEdgeAtPoint(ev.clientX, ev.clientY)
+  hoverPointer = { x: ev.clientX, y: ev.clientY }
+  if (hoverMoveFrame !== null) return
+  hoverMoveFrame = requestAnimationFrame(() => {
+    hoverMoveFrame = null
+    if (hoveredEdgeId.value) reconcileHoveredEdgeAtPoint(hoverPointer.x, hoverPointer.y)
+  })
 }
 
 function onDocumentMouseOut(ev: MouseEvent) {
@@ -3405,9 +3434,14 @@ async function ctxSetColor(color: string) {
   if (isPreviewMode.value) return
   const dev = ctxDevice.value
   closeContextMenu()
-  if (!dev || !store.currentProject) return
-  await api.batchUpdateDeviceColors(store.currentProject.id, [dev.id], color)
-  await store.reloadProjectAll()
+  const pid = store.currentProject?.id
+  if (!dev || !pid || pid !== canvasProjectId) return
+  try {
+    await api.batchUpdateDeviceColors(pid, [dev.id], color)
+    if (store.currentProject?.id === pid) await store.reloadProjectAll(pid)
+  } catch (e: any) {
+    message.error(e?.message || '更新设备颜色失败')
+  }
 }
 
 function openEditAnnotationModal(ann: CanvasAnnotation) {
@@ -3429,10 +3463,16 @@ async function ctxDeleteAnnotation() {
   if (isPreviewMode.value) return
   const ann = ctxAnnotation.value
   closeContextMenu()
-  if (!ann || !store.currentProject) return
-  await api.deleteAnnotation(store.currentProject.id, ann.id)
-  await store.reloadProjectAll()
-  message.success('已删除标注')
+  const pid = store.currentProject?.id
+  if (!ann || !pid || pid !== canvasProjectId) return
+  try {
+    await api.deleteAnnotation(pid, ann.id)
+    if (store.currentProject?.id !== pid) return
+    await store.reloadProjectAll(pid)
+    message.success('已删除标注')
+  } catch (e: any) {
+    message.error(e?.message || '删除标注失败')
+  }
 }
 
 function ctxAddAnnotationAt(kind: CanvasAnnotationKind) {
@@ -3451,6 +3491,15 @@ const pendingSrc = ref<{
 } | null>(null)
 const queuedDstDeviceId = ref<string | null>(null)
 const pointerPos = ref<{ x: number; y: number } | null>(null)
+
+let portPickerSeq = 0
+let portPickerController: AbortController | null = null
+
+function abortPortPickerRequest() {
+  portPickerSeq++
+  portPickerController?.abort()
+  portPickerController = null
+}
 
 const portPicker = reactive<{
   visible: boolean
@@ -3878,6 +3927,8 @@ function cancelConnectFlow(exitConnectMode = false) {
 }
 
 function closePortPicker() {
+  abortPortPickerRequest()
+  portPicker.loading = false
   portPicker.visible = false
   portPicker.deviceId = ''
   portPicker.keyword = ''
@@ -3918,7 +3969,7 @@ function categoryTheme(dev: ProjectDevice) {
   }
 
   const custom = (dev.canvas_color || '').trim()
-  if (custom && /^#[0-9a-fA-F]{3,6}$/.test(custom)) {
+  if (custom && /^#(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{6})$/.test(custom)) {
     const light = isLightHex(custom)
     return {
       header: light ? darkenHex(custom, 0.48) : darkenHex(custom, 0.2),
@@ -3934,6 +3985,14 @@ function categoryTheme(dev: ProjectDevice) {
 
 function refreshNodeHighlights(force = false, onlyEdgeIds?: Iterable<string>) {
   if (!graph) return
+  const overlayNodes = l2l3State.viewMode === 'physical' ? null : computeNodeL2L3Overlays({
+    devices: store.devices, vrfs: store.vrfs, l3Interfaces: store.l3Interfaces,
+    gatewayGroups: store.gatewayGroups, prefs: l2l3State, vlanTrace: l2l3VlanTrace.value
+  })
+  const overlayEdges = l2l3State.viewMode === 'physical' ? null : computeEdgeL2L3Overlays({
+    links: store.links, lags: store.deviceLags, portConfigs: store.portL2L3Configs,
+    l3Interfaces: store.l3Interfaces, vrfs: store.vrfs, prefs: l2l3State, vlanTrace: l2l3VlanTrace.value
+  })
   const isConnectMode = interactionMode.value === 'connect'
   const hoveredId = isConnectMode ? hoveredConnectDeviceId.value : null
   const activeDevId = portPicker.visible ? portPicker.deviceId : pendingSrc.value?.deviceId || ''
@@ -3969,7 +4028,8 @@ function refreshNodeHighlights(force = false, onlyEdgeIds?: Iterable<string>) {
         const isActiveConnect = activeDevId === dev.id
         const isSelected = selectedSet.has(dev.id)
         const isPreviewHovered = interactionMode.value === 'preview' && hoveredDeviceId.value === dev.id && !isSelected
-        const dimmed = neighborSet !== null && !neighborSet.has(dev.id) && !isHoveredConnect && !isPreviewHovered
+        const dimmed = Boolean(overlayNodes?.get(dev.id)?.dimmed) ||
+          (neighborSet !== null && !neighborSet.has(dev.id) && !isHoveredConnect && !isPreviewHovered)
 
         let modeKey = 'normal'
         if (isHoveredConnect) {
@@ -4034,7 +4094,7 @@ function refreshNodeHighlights(force = false, onlyEdgeIds?: Iterable<string>) {
           patch = {
             card: { stroke: '#3b82f6', strokeWidth: 2.8, filter: 'drop-shadow(0 0 8px rgba(59, 130, 246, 0.42))' },
             connectHalo: { opacity: 0 },
-            '.': { opacity: 1 }
+              '.': { opacity: dimmed ? 0.22 : 1 }
           }
         } else {
           patch = {
@@ -4060,6 +4120,7 @@ function refreshNodeHighlights(force = false, onlyEdgeIds?: Iterable<string>) {
     for (const edge of edgeList) {
       if (!edge.isVisible()) continue
       const edata = edge.getData()
+      const overlay = (edata?.linkIds || [edge.id]).map((id: string) => overlayEdges?.get(id)).find(Boolean)
       const isEdgeHovered = hoveredEdgeId.value === edge.id
       let nextOpacity = 1
       if (edata?.isSchematic) {
@@ -4100,15 +4161,16 @@ function refreshNodeHighlights(force = false, onlyEdgeIds?: Iterable<string>) {
         labelFontSize = isEdgeHovered ? 11.5 : 10.5
         labelStrokeWidth = isEdgeHovered ? 4.5 : 3.5
       }
-      const edgeSig = `${nextOpacity}|${isEdgeHovered ? 1 : 0}|${labelDisplay}|${labelOpacity}|${labelFontSize}`
+      if (overlay?.dimmed) nextOpacity = Math.min(nextOpacity, 0.16)
+      const edgeSig = `${nextOpacity}|${isEdgeHovered ? 1 : 0}|${labelDisplay}|${labelOpacity}|${labelFontSize}|${overlay?.strokeWidth ?? ''}`
       if (!force && lastEdgeHighlightSig.get(edge.id) === edgeSig) {
         continue
       }
       lastEdgeHighlightSig.set(edge.id, edgeSig)
       if (!edata?.isSchematic) {
-        const baseW = typeof edata?.baseStrokeWidth === 'number'
+        const baseW = overlay?.strokeWidth ?? (typeof edata?.baseStrokeWidth === 'number'
           ? edata.baseStrokeWidth
-          : edgeVisualStyle(edata?.linkIds, edata?.linkIds?.length || 1, Boolean(edata?.isIndividual)).width
+          : edgeVisualStyle(edata?.linkIds, edata?.linkIds?.length || 1, Boolean(edata?.isIndividual)).width)
         edge.setAttrs({
           line: {
             opacity: nextOpacity,
@@ -4126,13 +4188,13 @@ function refreshNodeHighlights(force = false, onlyEdgeIds?: Iterable<string>) {
           fontSize: labelFontSize,
           strokeWidth: labelStrokeWidth
         }
-        if (typeof edge.setPropByPath === 'function') {
+        if (edge.getLabels().length >= 4 && typeof edge.setPropByPath === 'function') {
           for (const idx of [1, 2] as const) {
             edge.setPropByPath(['labels', String(idx), 'attrs', 'txt'], patch, { async: false })
           }
         } else if (typeof edge.getLabels === 'function' && typeof edge.setLabels === 'function') {
           const labels = edge.getLabels()
-          if (labels.length === 4) {
+          if (labels.length >= 4) {
             const next = labels.map((label, idx) =>
               (idx === 1 || idx === 2) && label.attrs?.txt
                 ? { ...label, attrs: { ...label.attrs, txt: { ...label.attrs.txt, ...patch } } }
@@ -4154,9 +4216,18 @@ function refreshNodeHighlights(force = false, onlyEdgeIds?: Iterable<string>) {
 
 async function openPortPickerForNode(deviceId: string, step: 'src' | 'dst') {
   if (!graph || !wrapperRef.value || !store.currentProject) return
+  const pid = store.currentProject.id
+  if (pid !== canvasProjectId) return
   const dev = store.devices.find((d) => d.id === deviceId)
   const node = graph.getCellById(deviceId)
   if (!dev || !node || !node.isNode()) return
+  abortPortPickerRequest()
+  const seq = portPickerSeq
+  const controller = new AbortController()
+  portPickerController = controller
+  const isCurrent = () => seq === portPickerSeq && !controller.signal.aborted &&
+    store.currentProject?.id === pid && canvasProjectId === pid && portPicker.visible &&
+    portPicker.deviceId === deviceId && portPicker.step === step
 
   const bbox = node.getBBox()
   const rightTop = graph.localToGraph(bbox.x + bbox.width + 10, bbox.y)
@@ -4183,15 +4254,23 @@ async function openPortPickerForNode(deviceId: string, step: 'src' | 'dst') {
   refreshNodeHighlights()
 
   try {
-    const list = await api.listDeviceInterfaces(store.currentProject.id, deviceId)
-    if (portPicker.visible && portPicker.deviceId === deviceId) {
+    const list = await http.get<any, DeviceInterface[]>(
+      `/projects/${encodeURIComponent(pid)}/devices/${encodeURIComponent(deviceId)}/interfaces`,
+      { signal: controller.signal }
+    )
+    if (isCurrent() && portPicker.visible && portPicker.deviceId === deviceId) {
       portPicker.ports = list || []
     }
   } catch (e: any) {
-    message.error(`加载设备接口失败: ${e.message}`)
-    closePortPicker()
+    if (isCurrent()) {
+      message.error(`加载设备接口失败: ${e?.message || '未知错误'}`)
+      closePortPicker()
+    }
   } finally {
-    portPicker.loading = false
+    if (isCurrent()) {
+      portPicker.loading = false
+      portPickerController = null
+    }
   }
 }
 
@@ -4362,6 +4441,9 @@ function onGlobalKeyDown(ev: KeyboardEvent) {
   }
 
   const ctrlOrMeta = ev.ctrlKey || ev.metaKey
+  const modalBlocked = annModalVisible.value || bundleDialogVisible.value || layoutModalVisible.value ||
+    batchTagModalVisible.value || tagManagerVisible.value || Boolean(document.querySelector('.n-modal-mask'))
+  if (modalBlocked && ((ctrlOrMeta && ['z', 'y', 'a', 'd'].includes(ev.key.toLowerCase())) || ev.key === 'Delete')) return
   if (['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown'].includes(ev.key) &&
       !ctrlOrMeta && !ev.altKey && !spacePanActive.value && interactionMode.value !== 'connect' && interactionMode.value !== 'preview' &&
       !annModalVisible.value && !bundleDialogVisible.value && !layoutModalVisible.value &&
@@ -4401,7 +4483,7 @@ function onGlobalKeyDown(ev: KeyboardEvent) {
     if (isPreviewMode.value) return
     ev.preventDefault()
     if (!graph) return
-    const devNodes = graph.getNodes().filter((n) => Boolean(n.getData()?.deviceId))
+    const devNodes = graph.getNodes().filter((n) => n.isVisible() && Boolean(n.getData()?.deviceId))
     graph.resetSelection?.(devNodes)
     return
   }
@@ -4608,6 +4690,7 @@ function applyGraphThemeAndGrid() {
 }
 
 function syncGraphSize() {
+  invalidateWrapperRect()
   if (!props.active || !graph || !wrapperRef.value) return
   // X6 fixes its stage dimensions inline; measure the available layout instead.
   const width = wrapperRef.value.clientWidth
@@ -7555,6 +7638,7 @@ function syncGraphFromStore(opts?: { immediate?: boolean; progressiveEdges?: boo
         if (hasExtraHighlight) {
           refreshNodeHighlights(false)
         }
+        if (l2l3State.viewMode !== 'physical') applyL2L3CanvasOverlay()
 
         if (pid && pid !== lastCleanedProjectId) {
           lastCleanedProjectId = pid
@@ -9931,6 +10015,8 @@ onMounted(() => {
   window.addEventListener('keyup', onGlobalKeyUp)
   window.addEventListener('blur', onWindowBlur)
   window.addEventListener('mousemove', onGlobalMouseMove, { passive: true })
+  window.addEventListener('resize', invalidateWrapperRect, { passive: true })
+  window.addEventListener('scroll', invalidateWrapperRect, { passive: true, capture: true })
   document.addEventListener('mouseout', onDocumentMouseOut)
   window.addEventListener('beforeunload', onBeforeUnload)
   window.addEventListener('pagehide', onPageHide)
@@ -9938,6 +10024,10 @@ onMounted(() => {
 })
 
 onBeforeUnmount(() => {
+  abortPortPickerRequest()
+  if (hoverMoveFrame !== null) cancelAnimationFrame(hoverMoveFrame)
+  hoverMoveFrame = null
+  cachedWrapperRect = null
   viewHistoryGeneration++
   queuedViewHistory.length = 0
   resetViewChipPress()
@@ -9955,6 +10045,8 @@ onBeforeUnmount(() => {
   window.removeEventListener('keyup', onGlobalKeyUp)
   window.removeEventListener('blur', onWindowBlur)
   window.removeEventListener('mousemove', onGlobalMouseMove)
+  window.removeEventListener('resize', invalidateWrapperRect)
+  window.removeEventListener('scroll', invalidateWrapperRect, true)
   document.removeEventListener('mouseout', onDocumentMouseOut)
   window.removeEventListener('beforeunload', onBeforeUnload)
   window.removeEventListener('pagehide', onPageHide)

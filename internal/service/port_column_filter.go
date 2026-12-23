@@ -15,10 +15,10 @@ const (
 	portLocExprSQL    = `COALESCE(NULLIF(TRIM(d.room), ''), '-') || ' / ' || COALESCE(NULLIF(TRIM(d.cabinet), ''), '-')`
 	portStatusExprSQL = `CASE WHEN i.occupied_link_id IS NOT NULL AND i.occupied_link_id != '' THEN 'used' ELSE 'free' END`
 	portRateMbpsSQL   = `CASE
-		WHEN TRIM(i.port_rate) GLOB '[0-9]*' AND UPPER(TRIM(i.port_rate)) LIKE '%T%' THEN CAST(TRIM(i.port_rate) AS REAL) * 1000000.0
-		WHEN TRIM(i.port_rate) GLOB '[0-9]*' AND UPPER(TRIM(i.port_rate)) LIKE '%G%' THEN CAST(TRIM(i.port_rate) AS REAL) * 1000.0
-		WHEN TRIM(i.port_rate) GLOB '[0-9]*' AND UPPER(TRIM(i.port_rate)) LIKE '%M%' THEN CAST(TRIM(i.port_rate) AS REAL)
-		WHEN TRIM(i.port_rate) GLOB '[0-9]*' AND UPPER(TRIM(i.port_rate)) LIKE '%K%' THEN CAST(TRIM(i.port_rate) AS REAL) * 0.001
+		WHEN TRIM(i.port_rate) GLOB '[0-9]*' AND UPPER(LTRIM(LTRIM(TRIM(i.port_rate), '0123456789.'), ' ')) LIKE 'T%' THEN CAST(TRIM(i.port_rate) AS REAL) * 1000000.0
+		WHEN TRIM(i.port_rate) GLOB '[0-9]*' AND UPPER(LTRIM(LTRIM(TRIM(i.port_rate), '0123456789.'), ' ')) LIKE 'G%' THEN CAST(TRIM(i.port_rate) AS REAL) * 1000.0
+		WHEN TRIM(i.port_rate) GLOB '[0-9]*' AND UPPER(LTRIM(LTRIM(TRIM(i.port_rate), '0123456789.'), ' ')) LIKE 'M%' THEN CAST(TRIM(i.port_rate) AS REAL)
+		WHEN TRIM(i.port_rate) GLOB '[0-9]*' AND UPPER(LTRIM(LTRIM(TRIM(i.port_rate), '0123456789.'), ' ')) LIKE 'K%' THEN CAST(TRIM(i.port_rate) AS REAL) * 0.001
 		ELSE NULL
 	END`
 	portDefaultOrderBySQL = `d.hostname ASC, CASE WHEN i.slot_no = '' THEN 0 ELSE CAST(i.slot_no AS INTEGER) END ASC, i.slot_no ASC, i.port_index ASC, i.port_name ASC, i.id ASC`
@@ -35,7 +35,7 @@ func portColumnExprSQL(column string) (expr string, needsLinkJoin bool, ok bool)
 	case "hostname":
 		return `TRIM(COALESCE(d.hostname, ''))`, false, true
 	case "loc":
-		return portLocExprSQL, false, true
+		return `CASE WHEN TRIM(COALESCE(d.room, '')) = '' AND TRIM(COALESCE(d.cabinet, '')) = '' THEN '' ELSE ` + portLocExprSQL + ` END`, false, true
 	case "slot_no":
 		return `TRIM(COALESCE(i.slot_no, ''))`, false, true
 	case "port_name":
@@ -182,6 +182,9 @@ func portRowColumnValue(row model.ProjectInterfaceRow, column string) string {
 		return strings.TrimSpace(row.Hostname)
 	case "loc":
 		room := strings.TrimSpace(row.Room)
+		if room == "" && strings.TrimSpace(row.Cabinet) == "" {
+			return ""
+		}
 		if room == "" {
 			room = "-"
 		}

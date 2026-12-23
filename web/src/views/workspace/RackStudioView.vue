@@ -237,11 +237,11 @@
               <span>{{ cab.conflicts.join('；') }}</span>
             </div>
 
-            <div v-if="getOutOfBoundsDevices(cab).length > 0" class="rack-oob-zone">
+            <div v-if="(outOfBoundsByCabinet.get(cab.id)?.length || 0) > 0" class="rack-oob-zone">
               <div class="oob-title">越界 U 位设备（可拖拽回空闲 U 位）：</div>
               <div class="oob-chips">
                 <div
-                  v-for="dv in getOutOfBoundsDevices(cab)"
+                  v-for="dv in outOfBoundsByCabinet.get(cab.id)"
                   :key="dv.device_id"
                   class="oob-chip"
                   :class="{ 'tag-dimmed': !matchesRackHighlight(dv.device_id) }"
@@ -261,7 +261,7 @@
 
             <div class="rack-rails">
               <div
-                v-for="row in buildRackRows(cab)"
+                v-for="row in rowsByCabinet.get(cab.id)"
                 :key="row.u"
                 class="u-row"
                 :style="{ height: `${row.span * 22}px` }"
@@ -812,6 +812,11 @@ function buildRackRows(cab: ProjectCabinet): RenderedRow[] {
   return out
 }
 
+const rowsByCabinet = computed<Map<string, RenderedRow[]>>(() =>
+  new Map(store.racks.map((cab) => [cab.id, buildRackRows(cab)])))
+const outOfBoundsByCabinet = computed<Map<string, RackDeviceSlot[]>>(() =>
+  new Map(store.racks.map((cab) => [cab.id, getOutOfBoundsDevices(cab)])))
+
 function deviceColorClass(dv: RackDeviceSlot): string {
   if (dv.has_conflict) return 'lg-conflict'
   if (dv.category === 'Accessory') return 'lg-accessory'
@@ -882,6 +887,9 @@ watch([() => store.currentProject?.id, () => store.projectEpoch], () => {
   poolTagMode.value = 'any'
   highlightTags.value = []
   highlightTagMode.value = 'any'
+  createModalVisible.value = false
+  editModalVisible.value = false
+  batchUModalVisible.value = false
   onDeviceDragEnd()
 })
 
@@ -1022,14 +1030,15 @@ function openCreateCabinetModal() {
 }
 
 async function submitCreateCabinet() {
-  if (!store.currentProject) return
+  const context = store.captureProjectContext()
+  if (!context || savingCreate.value) return
   if (!createForm.room.trim() || !createForm.cabinet.trim()) {
     message.warning('请填写所属机房和机柜编号')
     return
   }
   savingCreate.value = true
   try {
-    const cab = await api.createRack(store.currentProject.id, {
+    const cab = await api.createRack(context.projectId, {
       region: createForm.region || '默认区域',
       room: createForm.room.trim(),
       cabinet: createForm.cabinet.trim(),
@@ -1038,12 +1047,14 @@ async function submitCreateCabinet() {
       max_weight_kg: createForm.max_weight_kg,
       remark: createForm.remark.trim()
     })
+    if (!store.isProjectContextCurrent(context)) return
     createModalVisible.value = false
-    await store.reloadProjectAll()
+    await store.reloadProjectAll(context.projectId)
+    if (!store.isProjectContextCurrent(context)) return
     focusCabinet(cab)
     message.success(`已创建空机柜 ${cab.room} / ${cab.cabinet}`)
   } catch (e: any) {
-    message.error(e?.message || '创建机柜失败')
+    if (store.isProjectContextCurrent(context)) message.error(e?.message || '创建机柜失败')
   } finally {
     savingCreate.value = false
   }
@@ -1077,44 +1088,64 @@ function openEditCabinetModal(cab: ProjectCabinet) {
 }
 
 async function submitEditCabinet(forceShrink: boolean) {
-  if (!store.currentProject || !editingCabId.value) return
+  const context = store.captureProjectContext()
+  if (!context || !editingCabId.value || savingEdit.value) return
   if (!editForm.room.trim() || !editForm.cabinet.trim()) {
     message.warning('所属机房与机柜编号不能为空')
     return
   }
-  savingEdit.value = true
-  try {
-    const res = await api.updateRack(store.currentProject.id, editingCabId.value, {
-      region: editForm.region || '默认区域',
-      room: editForm.room.trim(),
-      cabinet: editForm.cabinet.trim(),
-      total_u: editForm.total_u,
-      sort_order: editForm.sort_order,
-      remark: editForm.remark.trim(),
-      force: forceShrink,
-      max_power_w: editForm.max_power_w,
-      max_weight_kg: editForm.max_weight_kg
-    })
+  const cabinetId = editingCabId.value
+  const payload = Object.freeze({
+    region: editForm.region || '默认区域',
+    room: editForm.room.trim(),
+    cabinet: editForm.cabinet.trim(),
+    total_u: editForm.total_u,
+    sort_order: editForm.sort_order,
+    remark: editForm.remark.trim(),
+    max_power_w: editForm.max_power_w,
+    max_weight_kg: editForm.max_weight_kg
+  })
+  const save = async (force: boolean) => {
+    if (!store.isProjectContextCurrent(context)) return
+    const res = await api.updateRack(context.projectId, cabinetId, { ...payload, force })
+    if (!store.isProjectContextCurrent(context)) return
     editModalVisible.value = false
-    await store.reloadProjectAll()
+    await store.reloadProjectAll(context.projectId)
+    if (!store.isProjectContextCurrent(context)) return
     message.success('机柜参数及空间绑定已更新')
     if (res?.media_warnings?.length) {
       message.warning(`链路空间提示：${res.media_warnings[0]}`)
     }
+  }
+  savingEdit.value = true
+  let confirming = false
+  try {
+    await save(forceShrink)
   } catch (e: any) {
+    if (!store.isProjectContextCurrent(context)) return
     if (!forceShrink && String(e.message || '').includes('缩容保护')) {
+      confirming = true
+      const unlock = () => { savingEdit.value = false }
       dialog.warning({
         title: '机柜缩容安全保护',
         content: e.message,
         positiveText: '仍要强制缩小 (标红冲突)',
         negativeText: '取消',
-        onPositiveClick: () => submitEditCabinet(true)
+        onNegativeClick: unlock,
+        onClose: unlock,
+        onMaskClick: unlock,
+        onPositiveClick: async () => {
+          try { await save(true) }
+          catch (err: any) {
+            if (store.isProjectContextCurrent(context)) message.error(err?.message || '更新机柜失败')
+          } finally { unlock() }
+        }
       })
       return
     }
     message.error(e?.message || '更新机柜失败')
   } finally {
-    savingEdit.value = false
+    if (!confirming) savingEdit.value = false
   }
 }
 
@@ -1160,37 +1191,50 @@ function openBatchUModal() {
 }
 
 async function applyBatchRackU() {
-  if (!store.currentProject) return
+  const context = store.captureProjectContext()
+  if (!context || savingBatchU.value) return
   savingBatchU.value = true
   try {
-    const res = await api.batchUpdateRackU(store.currentProject.id, batchRackU.value)
-    await store.reloadProjectAll()
+    const res = await api.batchUpdateRackU(context.projectId, batchRackU.value)
+    if (!store.isProjectContextCurrent(context)) return
+    await store.reloadProjectAll(context.projectId)
+    if (!store.isProjectContextCurrent(context)) return
     batchUModalVisible.value = false
     message.success(`已将当前项目机柜（共 ${res.affected_count} 个）及默认 U 高调整为 ${res.total_u}U`)
   } catch (e: any) {
-    message.error(e.message)
+    if (store.isProjectContextCurrent(context)) message.error(e.message)
   } finally {
     savingBatchU.value = false
   }
 }
 
+const exportingSVG = ref(false)
+const exportingPDF = ref(false)
 async function exportRackSVG() {
-  if (!store.currentProject) return
+  const context = store.captureProjectContext()
+  if (!context || exportingSVG.value) return
+  exportingSVG.value = true
   try {
-    await api.exportRackElevationSVG(store.currentProject.id, rackExportRoomFilter.value)
-    message.success('机柜立面安装图 (.svg) 已导出')
+    await api.exportRackElevationSVG(context.projectId, rackExportRoomFilter.value)
+    if (store.isProjectContextCurrent(context)) message.success('机柜立面安装图 (.svg) 已导出')
   } catch (e: any) {
-    message.error(e.message)
+    if (store.isProjectContextCurrent(context)) message.error(e.message)
+  } finally {
+    exportingSVG.value = false
   }
 }
 
 async function exportRackPDF() {
-  if (!store.currentProject) return
+  const context = store.captureProjectContext()
+  if (!context || exportingPDF.value) return
+  exportingPDF.value = true
   try {
-    await api.exportRackElevationPDF(store.currentProject.id, { room_filter: rackExportRoomFilter.value, paper_size: 'A3' })
-    message.success('机柜立面安装图 PDF 已导出')
+    await api.exportRackElevationPDF(context.projectId, { room_filter: rackExportRoomFilter.value, paper_size: 'A3' })
+    if (store.isProjectContextCurrent(context)) message.success('机柜立面安装图 PDF 已导出')
   } catch (e: any) {
-    message.error(e.message)
+    if (store.isProjectContextCurrent(context)) message.error(e.message)
+  } finally {
+    exportingPDF.value = false
   }
 }
 

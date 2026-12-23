@@ -4,11 +4,13 @@ import (
 	"database/sql"
 	"encoding/json"
 	"fmt"
+	"math"
 	"regexp"
 	"sort"
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/google/uuid"
 	"lingtopo/internal/config"
@@ -109,9 +111,17 @@ func (s *DeviceCenterService) ReorderInterfaceTypes(codes []string) ([]model.Int
 	var remaining []string
 	for rows.Next() {
 		var code string
-		if rows.Scan(&code) == nil && !seen[code] {
+		if err := rows.Scan(&code); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		if !seen[code] {
 			remaining = append(remaining, code)
 		}
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return nil, err
 	}
 	rows.Close()
 	for _, code := range remaining {
@@ -182,8 +192,8 @@ func (s *DeviceCenterService) ListTemplates(category, formFactor, keyword string
 		args = append(args, formFactor)
 	}
 	if strings.TrimSpace(keyword) != "" {
-		kw := "%" + strings.TrimSpace(keyword) + "%"
-		query += ` AND (model LIKE ? OR display_name LIKE ? OR vendor LIKE ?)`
+		kw := "%" + strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`).Replace(strings.TrimSpace(keyword)) + "%"
+		query += ` AND (model LIKE ? ESCAPE '\' OR display_name LIKE ? ESCAPE '\' OR vendor LIKE ? ESCAPE '\')`
 		args = append(args, kw, kw, kw)
 	}
 	query += ` ORDER BY is_builtin DESC, category ASC, model ASC`
@@ -230,7 +240,7 @@ func (s *DeviceCenterService) FindTemplateByModel(modelName string) (*model.Devi
 	row := s.globalDB.QueryRow(`
 		SELECT id, vendor, category, form_factor, model, display_name, u_height, power_w, weight_kg, icon_type,
 		       port_groups_json, chassis_slots_json, remark, is_builtin, created_at, updated_at
-		FROM device_templates WHERE LOWER(TRIM(model)) = LOWER(TRIM(?))
+		FROM device_templates WHERE lingtopo_normalize_name(model) = lingtopo_normalize_name(?)
 		ORDER BY is_builtin DESC, id ASC LIMIT 1
 	`, modelName)
 	t, err := scanDeviceTemplateRow(row)
@@ -279,7 +289,7 @@ func (s *DeviceCenterService) CreateTemplate(req *model.DeviceTemplate) (*model.
 
 // UpdateTemplate updates an existing user-created custom template in global.db.
 func (s *DeviceCenterService) UpdateTemplate(id string, req *model.DeviceTemplate) (*model.DeviceTemplate, error) {
-	existing, err := s.GetTemplate(id)
+	existing, err := s.getTemplateMetadata(id)
 	if err != nil {
 		return nil, err
 	}
@@ -329,7 +339,7 @@ func (s *DeviceCenterService) CloneTemplate(sourceID, newModel string) (*model.D
 
 // DeleteTemplate deletes a custom template from global.db (existing project instances keep their snapshots safely).
 func (s *DeviceCenterService) DeleteTemplate(id string) error {
-	existing, err := s.GetTemplate(id)
+	existing, err := s.getTemplateMetadata(id)
 	if err != nil {
 		return err
 	}
@@ -341,6 +351,21 @@ func (s *DeviceCenterService) DeleteTemplate(id string) error {
 		logger.Info("device_center", "Deleted custom device template id=%s model=%s", id, existing.Model)
 	}
 	return err
+}
+
+// Metadata reads deliberately avoid decoding potentially damaged custom JSON.
+func (s *DeviceCenterService) getTemplateMetadata(id string) (*model.DeviceTemplate, error) {
+	var t model.DeviceTemplate
+	var isBuiltin int
+	err := s.globalDB.QueryRow(`SELECT id, is_builtin, model FROM device_templates WHERE id = ?`, id).Scan(&t.ID, &isBuiltin, &t.Model)
+	if err == sql.ErrNoRows {
+		return nil, fmt.Errorf("设备模板不存在: %s", id)
+	}
+	if err != nil {
+		return nil, err
+	}
+	t.IsBuiltin = isBuiltin == 1
+	return &t, nil
 }
 
 // ListLinecards returns all modular linecard templates (builtin + custom).
@@ -443,11 +468,16 @@ func (s *DeviceCenterService) CreateLinecard(req *model.LinecardTemplate) (*mode
 
 // DeleteLinecard removes a custom linecard template from global.db.
 func (s *DeviceCenterService) DeleteLinecard(id string) error {
-	c, err := s.GetLinecard(id)
+	var c model.LinecardTemplate
+	var isBuiltin int
+	err := s.globalDB.QueryRow(`SELECT id, is_builtin, card_model FROM linecard_templates WHERE id = ?`, id).Scan(&c.ID, &isBuiltin, &c.CardModel)
+	if err == sql.ErrNoRows {
+		return fmt.Errorf("板卡模板不存在: %s", id)
+	}
 	if err != nil {
 		return err
 	}
-	if c.IsBuiltin {
+	if isBuiltin == 1 {
 		return fmt.Errorf("系统预置板卡样板不可删除")
 	}
 	_, err = s.globalDB.Exec(`DELETE FROM linecard_templates WHERE id = ? AND is_builtin = 0`, id)
@@ -485,11 +515,10 @@ func (s *DeviceCenterService) ListOpticModules() ([]model.OpticModuleDict, error
 	return list, rows.Err()
 }
 
-// SaveOpticModule upserts a custom optical module characteristic entry.
-func (s *DeviceCenterService) SaveOpticModule(req *model.OpticModuleDict) (*model.OpticModuleDict, error) {
+func normalizeAndValidateOpticModule(req *model.OpticModuleDict) error {
 	req.Model = strings.TrimSpace(req.Model)
 	if req.Model == "" {
-		return nil, fmt.Errorf("光模块型号不能为空")
+		return fmt.Errorf("光模块型号不能为空")
 	}
 	req.Rate = strings.TrimSpace(req.Rate)
 	if req.Rate == "" {
@@ -504,7 +533,7 @@ func (s *DeviceCenterService) SaveOpticModule(req *model.OpticModuleDict) (*mode
 		req.FiberMode = "SM"
 	}
 	if req.FiberCores < 0 {
-		req.FiberCores = 2
+		return fmt.Errorf("光模块纤芯数不能为负数")
 	}
 	req.OpticalInterface = strings.TrimSpace(req.OpticalInterface)
 	if req.OpticalInterface == "" {
@@ -514,9 +543,22 @@ func (s *DeviceCenterService) SaveOpticModule(req *model.OpticModuleDict) (*mode
 	if req.InteropGroup == "" {
 		req.InteropGroup = req.Rate + "-" + req.FiberMode
 	}
+	req.NominalDistance = strings.TrimSpace(req.NominalDistance)
+	req.PairGroup = strings.TrimSpace(req.PairGroup)
+	req.Remark = strings.TrimSpace(req.Remark)
+	return nil
+}
 
+// SaveOpticModule upserts a custom optical module characteristic entry.
+func (s *DeviceCenterService) SaveOpticModule(req *model.OpticModuleDict) (*model.OpticModuleDict, error) {
+	if err := normalizeAndValidateOpticModule(req); err != nil {
+		return nil, err
+	}
 	var existingBuiltin int
 	err := s.globalDB.QueryRow(`SELECT is_builtin FROM optic_module_dict WHERE model = ?`, req.Model).Scan(&existingBuiltin)
+	if err != nil && err != sql.ErrNoRows {
+		return nil, err
+	}
 	if err == nil && existingBuiltin == 1 {
 		return nil, fmt.Errorf("系统预置光模块特性不可修改")
 	}
@@ -536,6 +578,7 @@ func (s *DeviceCenterService) SaveOpticModule(req *model.OpticModuleDict) (*mode
 			interop_group=excluded.interop_group,
 			pair_group=excluded.pair_group,
 			remark=excluded.remark
+		WHERE is_builtin = 0
 	`, req.Model, req.Rate, req.Connector, req.FiberMode, req.FiberCores, req.OpticalInterface,
 		strings.TrimSpace(req.NominalDistance), req.InteropGroup, strings.TrimSpace(req.PairGroup), strings.TrimSpace(req.Remark))
 	if err != nil {
@@ -587,11 +630,13 @@ func (s *DeviceCenterService) ListFiberTypes() ([]model.FiberTypeDict, error) {
 	return list, rows.Err()
 }
 
-// SaveFiberType upserts a custom fiber/cable characteristic entry.
-func (s *DeviceCenterService) SaveFiberType(req *model.FiberTypeDict) (*model.FiberTypeDict, error) {
+func normalizeAndValidateFiberType(req *model.FiberTypeDict) error {
 	req.Name = strings.TrimSpace(req.Name)
 	if req.Name == "" {
-		return nil, fmt.Errorf("光纤/线缆名称不能为空")
+		return fmt.Errorf("光纤/线缆名称不能为空")
+	}
+	if req.FiberCores < 0 {
+		return fmt.Errorf("光纤/线缆纤芯数不能为负数")
 	}
 	req.FiberMode = strings.TrimSpace(req.FiberMode)
 	if req.FiberMode == "" {
@@ -601,8 +646,20 @@ func (s *DeviceCenterService) SaveFiberType(req *model.FiberTypeDict) (*model.Fi
 	if req.OpticalInterface == "" {
 		req.OpticalInterface = "LC"
 	}
+	req.Remark = strings.TrimSpace(req.Remark)
+	return nil
+}
+
+// SaveFiberType upserts a custom fiber/cable characteristic entry.
+func (s *DeviceCenterService) SaveFiberType(req *model.FiberTypeDict) (*model.FiberTypeDict, error) {
+	if err := normalizeAndValidateFiberType(req); err != nil {
+		return nil, err
+	}
 	var existingBuiltin int
 	err := s.globalDB.QueryRow(`SELECT is_builtin FROM fiber_type_dict WHERE name = ?`, req.Name).Scan(&existingBuiltin)
+	if err != nil && err != sql.ErrNoRows {
+		return nil, err
+	}
 	if err == nil && existingBuiltin == 1 {
 		return nil, fmt.Errorf("系统预置光纤/线缆类型不可修改")
 	}
@@ -615,6 +672,7 @@ func (s *DeviceCenterService) SaveFiberType(req *model.FiberTypeDict) (*model.Fi
 			fiber_cores=excluded.fiber_cores,
 			optical_interface=excluded.optical_interface,
 			remark=excluded.remark
+		WHERE is_builtin = 0
 	`, req.Name, req.FiberMode, req.FiberCores, req.OpticalInterface, strings.TrimSpace(req.Remark))
 	if err != nil {
 		return nil, err
@@ -678,6 +736,9 @@ func (s *DeviceCenterService) normalizeAndValidateTemplate(req *model.DeviceTemp
 	if req.UHeight < 1 || req.UHeight > 48 {
 		return fmt.Errorf("设备占用 U 高需在 1 ~ 48U 之间")
 	}
+	if err := validateTemplatePhysicalValues(req); err != nil {
+		return err
+	}
 	if req.IconType == "" {
 		switch {
 		case req.FormFactor == "chassis":
@@ -731,7 +792,7 @@ type ExpandedPortItem struct {
 	PortRole          string
 }
 
-var leadingSlotPattern = regexp.MustCompile(`^([A-Za-z-]+)\d+(/0/.*)$`)
+var leadingSlotPattern = regexp.MustCompile(`^([A-Za-z0-9.-]*[A-Za-z-])\d+(/0/.*)$`)
 
 // ExpandPortGroups expands batch PortGroupDefs into concrete physical ports, ensuring no duplicate names.
 func ExpandPortGroups(groups []model.PortGroupDef, slotNo string) ([]ExpandedPortItem, error) {
@@ -753,7 +814,9 @@ func ExpandPortGroups(groups []model.PortGroupDef, slotNo string) ([]ExpandedPor
 		if slotNo != "" {
 			if strings.Contains(prefix, "{slot}") {
 				prefix = strings.ReplaceAll(prefix, "{slot}", slotNo)
-			} else if !g.NoIndex {
+			} else if g.NoIndex {
+				prefix = fmt.Sprintf("Slot%s-%s", slotNo, prefix)
+			} else {
 				if m := leadingSlotPattern.FindStringSubmatch(prefix); len(m) == 3 {
 					prefix = m[1] + slotNo + m[2]
 				} else {
@@ -1006,7 +1069,7 @@ func (s *DeviceCenterService) SavePortAlias(req *model.PortAliasDict) (*model.Po
 
 	var existingBuiltin int
 	var existingAlias string
-	err := s.globalDB.QueryRow(`SELECT alias, is_builtin FROM port_alias_dict WHERE LOWER(TRIM(alias)) = LOWER(TRIM(?)) ORDER BY is_builtin DESC, alias ASC LIMIT 1`, req.Alias).Scan(&existingAlias, &existingBuiltin)
+	err := s.globalDB.QueryRow(`SELECT alias, is_builtin FROM port_alias_dict WHERE lingtopo_normalize_name(alias) = lingtopo_normalize_name(?) ORDER BY is_builtin DESC, alias ASC LIMIT 1`, req.Alias).Scan(&existingAlias, &existingBuiltin)
 	if err != nil && err != sql.ErrNoRows {
 		return nil, err
 	}
@@ -1154,7 +1217,7 @@ func (s *DeviceCenterService) ImportDeviceCenterPack(pack *model.DeviceCenterPac
 
 		var existID string
 		var isBuiltin int
-		qErr := tx.QueryRow(`SELECT id, is_builtin FROM device_templates WHERE LOWER(TRIM(model)) = LOWER(TRIM(?)) ORDER BY is_builtin DESC, id ASC LIMIT 1`, tpl.Model).Scan(&existID, &isBuiltin)
+		qErr := tx.QueryRow(`SELECT id, is_builtin FROM device_templates WHERE lingtopo_normalize_name(model) = lingtopo_normalize_name(?) ORDER BY is_builtin DESC, id ASC LIMIT 1`, tpl.Model).Scan(&existID, &isBuiltin)
 		if qErr != nil && qErr != sql.ErrNoRows {
 			return nil, qErr
 		}
@@ -1245,8 +1308,8 @@ func (s *DeviceCenterService) ImportDeviceCenterPack(pack *model.DeviceCenterPac
 		if om.IsBuiltin {
 			continue
 		}
-		om.Model = strings.TrimSpace(om.Model)
-		if om.Model == "" {
+		if err := normalizeAndValidateOpticModule(&om); err != nil {
+			res.Warnings = append(res.Warnings, fmt.Sprintf("跳过光模块 [%s]: %v", om.Model, err))
 			res.SkippedCount++
 			continue
 		}
@@ -1259,9 +1322,6 @@ func (s *DeviceCenterService) ImportDeviceCenterPack(pack *model.DeviceCenterPac
 			res.SkippedCount++
 			continue
 		}
-		if om.FiberCores <= 0 && om.FiberMode != "Copper" {
-			om.FiberCores = 2
-		}
 		if _, err := tx.Exec(`
 			INSERT INTO optic_module_dict (
 				model, rate, connector, fiber_mode, fiber_cores, optical_interface,
@@ -1272,6 +1332,7 @@ func (s *DeviceCenterService) ImportDeviceCenterPack(pack *model.DeviceCenterPac
 				fiber_cores=excluded.fiber_cores, optical_interface=excluded.optical_interface,
 				nominal_distance=excluded.nominal_distance, interop_group=excluded.interop_group,
 				pair_group=excluded.pair_group, remark=excluded.remark
+			WHERE is_builtin = 0
 		`, om.Model, om.Rate, om.Connector, om.FiberMode, om.FiberCores, om.OpticalInterface,
 			om.NominalDistance, om.InteropGroup, om.PairGroup, om.Remark); err != nil {
 			return nil, err
@@ -1284,8 +1345,8 @@ func (s *DeviceCenterService) ImportDeviceCenterPack(pack *model.DeviceCenterPac
 		if ft.IsBuiltin {
 			continue
 		}
-		ft.Name = strings.TrimSpace(ft.Name)
-		if ft.Name == "" {
+		if err := normalizeAndValidateFiberType(&ft); err != nil {
+			res.Warnings = append(res.Warnings, fmt.Sprintf("跳过光纤/线缆 [%s]: %v", ft.Name, err))
 			res.SkippedCount++
 			continue
 		}
@@ -1304,6 +1365,7 @@ func (s *DeviceCenterService) ImportDeviceCenterPack(pack *model.DeviceCenterPac
 			ON CONFLICT(name) DO UPDATE SET
 				fiber_mode=excluded.fiber_mode, fiber_cores=excluded.fiber_cores,
 				optical_interface=excluded.optical_interface, remark=excluded.remark
+			WHERE is_builtin = 0
 		`, ft.Name, ft.FiberMode, ft.FiberCores, ft.OpticalInterface, ft.Remark); err != nil {
 			return nil, err
 		}
@@ -1328,7 +1390,7 @@ func (s *DeviceCenterService) ImportDeviceCenterPack(pack *model.DeviceCenterPac
 		}
 		var isBuiltin int
 		var existingAlias string
-		qErr := tx.QueryRow(`SELECT alias, is_builtin FROM port_alias_dict WHERE LOWER(TRIM(alias)) = LOWER(TRIM(?)) ORDER BY is_builtin DESC, alias ASC LIMIT 1`, pa.Alias).Scan(&existingAlias, &isBuiltin)
+		qErr := tx.QueryRow(`SELECT alias, is_builtin FROM port_alias_dict WHERE lingtopo_normalize_name(alias) = lingtopo_normalize_name(?) ORDER BY is_builtin DESC, alias ASC LIMIT 1`, pa.Alias).Scan(&existingAlias, &isBuiltin)
 		if qErr != nil && qErr != sql.ErrNoRows {
 			return nil, qErr
 		}
@@ -1358,6 +1420,16 @@ func (s *DeviceCenterService) ImportDeviceCenterPack(pack *model.DeviceCenterPac
 	return res, nil
 }
 
+func validateTemplatePhysicalValues(req *model.DeviceTemplate) error {
+	if req.PowerW < 0 || math.IsNaN(req.PowerW) || math.IsInf(req.PowerW, 0) {
+		return fmt.Errorf("设备功率必须为非负有限数值")
+	}
+	if req.WeightKg < 0 || math.IsNaN(req.WeightKg) || math.IsInf(req.WeightKg, 0) {
+		return fmt.Errorf("设备重量必须为非负有限数值")
+	}
+	return nil
+}
+
 func normalizeAndValidateTemplateWithSpecs(req *model.DeviceTemplate, isLinecard bool, specMap map[string]model.InterfaceTypeDict) error {
 	req.Model = strings.TrimSpace(req.Model)
 	if req.Model == "" {
@@ -1374,6 +1446,9 @@ func normalizeAndValidateTemplateWithSpecs(req *model.DeviceTemplate, isLinecard
 	}
 	if req.UHeight < 1 || req.UHeight > 48 {
 		return fmt.Errorf("设备占用 U 高需在 1 ~ 48U 之间")
+	}
+	if err := validateTemplatePhysicalValues(req); err != nil {
+		return err
 	}
 	if req.IconType == "" {
 		switch {
@@ -1409,6 +1484,26 @@ func normalizeAndValidateTemplateWithSpecs(req *model.DeviceTemplate, isLinecard
 }
 
 var specTextCountPattern = regexp.MustCompile(`^(\d+)\s*[xX×\*]\s*(.+)$`)
+var specTextPackagePattern = regexp.MustCompile(`(?i)(?:Q?SFP|OSFP)[0-9]*$`)
+var specText5GPattern = regexp.MustCompile(`(^|[^0-9.])5G`)
+
+func splitSpecText(raw string) []string {
+	runes := []rune(raw)
+	var tokens []string
+	start := 0
+	for i, r := range runes {
+		separator := strings.ContainsRune(",，;；\n\r、", r)
+		if r == '+' && !specTextPackagePattern.MatchString(string(runes[start:i])) {
+			separator = (i > 0 && unicode.IsSpace(runes[i-1])) ||
+				(i+1 < len(runes) && (unicode.IsSpace(runes[i+1]) || unicode.IsDigit(runes[i+1]) || strings.ContainsRune("xX×*", runes[i+1])))
+		}
+		if separator {
+			tokens = append(tokens, string(runes[start:i]))
+			start = i + 1
+		}
+	}
+	return append(tokens, string(runes[start:]))
+}
 
 // ParseSpecTextToPortGroups parses concise spec strings such as "48×10GE SFP+ + 6×40/100GE QSFP28 + 1×ETH" into PortGroupDef slices (C4).
 func (s *DeviceCenterService) ParseSpecTextToPortGroups(specText string) ([]model.PortGroupDef, []string, error) {
@@ -1422,10 +1517,8 @@ func (s *DeviceCenterService) ParseSpecTextToPortGroups(specText string) ([]mode
 		return nil, nil, err
 	}
 
-	// Split by +, comma, semicolon, or newline (preserve '/' for 40/100GE!)
-	tokens := strings.FieldsFunc(raw, func(r rune) bool {
-		return r == '+' || r == ',' || r == '，' || r == ';' || r == '；' || r == '\n' || r == '\r' || r == '、'
-	})
+	// Preserve package suffixes such as SFP+ and '/' in rates such as 40/100GE.
+	tokens := splitSpecText(raw)
 
 	var groups []model.PortGroupDef
 	var warnings []string
@@ -1528,16 +1621,16 @@ func matchSpecCodeFromText(desc string, specMap map[string]model.InterfaceTypeDi
 		return pick("OPTIC_SFP56_50G")
 	case strings.Contains(compact, "25G") || strings.Contains(compact, "SFP28") || strings.Contains(compact, "10/25G"):
 		return pick("OPTIC_SFP28_25G")
-	case strings.Contains(compact, "MULTIGE") || strings.Contains(compact, "5G"):
+	case strings.Contains(compact, "2.5G") && (strings.Contains(compact, "SFP") || strings.Contains(desc, "光口")):
+		return pick("OPTIC_SFP_2_5G")
+	case strings.Contains(compact, "2.5G"):
+		return pick("ETH_RJ45_2_5G", "OPTIC_SFP_2_5G")
+	case strings.Contains(compact, "MULTIGE") || specText5GPattern.MatchString(compact):
 		return pick("ETH_RJ45_MULTIGE")
 	case strings.Contains(compact, "10G") && (strings.Contains(compact, "RJ45") || strings.Contains(compact, "BASE-T") || strings.Contains(desc, "电口")):
 		return pick("ETH_RJ45_10G", "ETH_RJ45_MULTIGE")
 	case strings.Contains(compact, "10G") || strings.Contains(compact, "XGE") || strings.Contains(compact, "SFP+"):
 		return pick("OPTIC_SFP_PLUS_10G")
-	case strings.Contains(compact, "2.5G") && (strings.Contains(compact, "SFP") || strings.Contains(desc, "光口")):
-		return pick("OPTIC_SFP_2_5G")
-	case strings.Contains(compact, "2.5G"):
-		return pick("ETH_RJ45_2_5G", "OPTIC_SFP_2_5G")
 	case (strings.Contains(compact, "1G") || strings.Contains(compact, "GE") || strings.Contains(compact, "1000M") || strings.Contains(compact, "SFP")) &&
 		(strings.Contains(compact, "SFP") || strings.Contains(compact, "ESFP") || strings.Contains(desc, "光口")):
 		return pick("OPTIC_ESFP_1G")

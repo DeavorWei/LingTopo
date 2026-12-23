@@ -51,6 +51,9 @@ func decodeFrontendLogs(raw []byte) ([]model.FrontendLogItem, error) {
 	default:
 		return nil, fmt.Errorf("日志请求必须是日志对象或数组")
 	}
+	if len(items) > 100 {
+		return nil, fmt.Errorf("单次日志批量最多允许 100 条，实际收到 %d 条", len(items))
+	}
 	for i, item := range items {
 		if strings.TrimSpace(item.Message) == "" {
 			return nil, fmt.Errorf("日志第 %d 条 message 不能为空", i+1)

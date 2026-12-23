@@ -104,16 +104,19 @@ func TestCanvasLayoutDetailHTTPReadOnlyOwnershipAndCorruptSiblingIsolation(t *te
 			t.Errorf("GET %s: got %d want %d", tc.path, status, tc.status)
 		}
 	}
-	// Only the detail GET bypasses the full-layout guard. Existing mutation
-	// ownership checks must still reject foreign and absent resources.
-	for _, tc := range []struct{ method, path string }{
-		{http.MethodPut, otherBase + "/canvas/layouts/" + saved.ID},
-		{http.MethodDelete, otherBase + "/canvas/layouts/" + saved.ID},
-		{http.MethodPost, otherBase + "/canvas/layouts/" + saved.ID + "/apply"},
-		{http.MethodDelete, otherBase + "/canvas/layouts/missing"},
-		{http.MethodPut, base + "/canvas/layouts/" + saved.ID},
+	// Ownership checks reject foreign and absent resources without parsing
+	// unrelated layouts. An owned layout reaches validation and rejects corruption.
+	for _, tc := range []struct {
+		method, path string
+		status       int
+	}{
+		{http.MethodPut, otherBase + "/canvas/layouts/" + saved.ID, http.StatusNotFound},
+		{http.MethodDelete, otherBase + "/canvas/layouts/" + saved.ID, http.StatusNotFound},
+		{http.MethodPost, otherBase + "/canvas/layouts/" + saved.ID + "/apply", http.StatusNotFound},
+		{http.MethodDelete, otherBase + "/canvas/layouts/missing", http.StatusNotFound},
+		{http.MethodPut, base + "/canvas/layouts/" + saved.ID, http.StatusBadRequest},
 	} {
-		if status := env.doJSON(tc.method, tc.path, map[string]any{"name": "Must stay unchanged"}, nil); status != http.StatusNotFound {
+		if status := env.doJSON(tc.method, tc.path, map[string]any{"name": "Must stay unchanged"}, nil); status != tc.status {
 			t.Errorf("guard for %s %s: %d", tc.method, tc.path, status)
 		}
 	}

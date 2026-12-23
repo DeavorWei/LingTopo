@@ -332,11 +332,38 @@ func queryEnrichedLinks(pdb interface {
 	if err := rows.Close(); err != nil {
 		return nil, err
 	}
+	confirmationRows, err := pdb.Query(`SELECT link_id, payload_json FROM link_media_confirmations`)
+	if err != nil {
+		if strings.Contains(err.Error(), "no such table: link_media_confirmations") {
+			return links, nil
+		}
+		return nil, err
+	}
+	defer confirmationRows.Close()
+	linkIndex := make(map[string]int, len(links))
 	for i := range links {
-		links[i].MediaConfirmation, err = LoadLinkMediaConfirmation(pdb, links[i].ID)
-		if err != nil {
+		linkIndex[links[i].ID] = i
+	}
+	for confirmationRows.Next() {
+		var id, raw string
+		if err := confirmationRows.Scan(&id, &raw); err != nil {
 			return nil, err
 		}
+		i, ok := linkIndex[id]
+		if !ok {
+			continue
+		}
+		var confirmation model.LinkMediaConfirmation
+		if err := json.Unmarshal([]byte(raw), &confirmation); err != nil {
+			return nil, fmt.Errorf("连线 [%s] 人工确认证据损坏: %w", id, err)
+		}
+		if confirmation.Version != 1 || len(confirmation.Fingerprint) != 64 || len(confirmation.Errors) == 0 || confirmation.ConfirmedAt == "" {
+			return nil, fmt.Errorf("连线 [%s] 人工确认证据结构无效", id)
+		}
+		links[i].MediaConfirmation = &confirmation
+	}
+	if err := confirmationRows.Err(); err != nil {
+		return nil, err
 	}
 	return links, nil
 }
@@ -396,6 +423,9 @@ func (s *LinkService) CreateLinks(projectID string, inputs []CreateLinkInput) ([
 		dstInfo, err := inspectInterfaceTx(tx, in.DstInterfaceID)
 		if err != nil {
 			return nil, err
+		}
+		if (in.SrcDeviceID != "" && in.SrcDeviceID != srcInfo.devID) || (in.DstDeviceID != "" && in.DstDeviceID != dstInfo.devID) {
+			return nil, fmt.Errorf("设备 ID 与接口实际归属不一致")
 		}
 		if srcInfo.occupiedBy != "" {
 			return nil, fmt.Errorf("源端接口 [%s : %s] 已被其他连线占用", srcInfo.hostname, srcInfo.portName)
@@ -622,6 +652,9 @@ func (s *LinkService) UpdateLink(projectID, linkID string, in CreateLinkInput) (
 	dstInfo, err := inspectInterfaceTx(tx, newDstIf)
 	if err != nil {
 		return nil, err
+	}
+	if (in.SrcDeviceID != "" && in.SrcDeviceID != srcInfo.devID) || (in.DstDeviceID != "" && in.DstDeviceID != dstInfo.devID) {
+		return nil, fmt.Errorf("设备 ID 与接口实际归属不一致")
 	}
 	if srcInfo.occupiedBy != "" && srcInfo.occupiedBy != linkID {
 		return nil, fmt.Errorf("源端接口 [%s : %s] 已被其他连线占用", srcInfo.hostname, srcInfo.portName)
@@ -873,7 +906,12 @@ func (s *LinkService) BatchDeleteLinks(projectID string, linkIDs []string) (*mod
 	for i, id := range cleanIDs {
 		args[i] = id
 	}
-	rows, err := pdb.Query(fmt.Sprintf(`SELECT id FROM project_links WHERE id IN (%s)`, placeholders), args...)
+	tx, err := pdb.Begin()
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = tx.Rollback() }()
+	rows, err := tx.Query(fmt.Sprintf(`SELECT id FROM project_links WHERE id IN (%s)`, placeholders), args...)
 	if err != nil {
 		return nil, err
 	}
@@ -895,12 +933,6 @@ func (s *LinkService) BatchDeleteLinks(projectID string, linkIDs []string) (*mod
 	if len(validIDs) == 0 {
 		return nil, fmt.Errorf("所选连线不存在或已被删除")
 	}
-
-	tx, err := pdb.Begin()
-	if err != nil {
-		return nil, err
-	}
-	defer func() { _ = tx.Rollback() }()
 
 	batchID := "batch_" + strings.ReplaceAll(uuid.NewString()[:12], "-", "")
 	for _, id := range validIDs {
@@ -982,9 +1014,9 @@ func batchPreviewDigest(tx *sql.Tx, projectID string, filter model.BatchLengthFi
 	// Raw SQL rows retain fields absent from ProjectLink (roles, spec codes, slot, U values, occupancy).
 	var dependencies [][]any
 	for _, query := range []string{
-		`SELECT * FROM project_links ORDER BY id`,
-		`SELECT * FROM device_interfaces WHERE device_id IN (SELECT src_device_id FROM project_links UNION SELECT dst_device_id FROM project_links) ORDER BY id`,
-		`SELECT * FROM project_devices WHERE id IN (SELECT src_device_id FROM project_links UNION SELECT dst_device_id FROM project_links) ORDER BY id`,
+		`SELECT id, src_device_id, src_interface_id, dst_device_id, dst_interface_id, part_category, src_optic_type, dst_optic_type, fiber_type, cable_length, link_group, link_usage, remark, tags_json FROM project_links ORDER BY id`,
+		`SELECT id, device_id, port_name, port_rate, supported_rates_json, connector, interface_spec_code, port_role, slot_no, port_index, occupied_link_id FROM device_interfaces WHERE device_id IN (SELECT src_device_id FROM project_links UNION SELECT dst_device_id FROM project_links) ORDER BY id`,
+		`SELECT id, hostname, model, region, room, cabinet, u_start, u_height FROM project_devices WHERE id IN (SELECT src_device_id FROM project_links UNION SELECT dst_device_id FROM project_links) ORDER BY id`,
 	} {
 		rows, err := tx.Query(query)
 		if err != nil {
@@ -1182,6 +1214,13 @@ func (s *LinkService) BatchUpdateLinkAttributes(projectID string, req model.Batc
 
 // ApplyBatchLinkUpdate updates length, usage, link_group, remark, and/or media parts across filtered links with B1 validation (C3).
 func (s *LinkService) ApplyBatchLinkUpdate(projectID string, req model.BatchLinkUpdateRequest) (int, []string, error) {
+	if req.UpdateUsage {
+		usage, err := normalizeBatchLinkUsage(req.TargetUsage)
+		if err != nil {
+			return 0, nil, err
+		}
+		req.TargetUsage = usage
+	}
 	if req.UpdateLength && req.TargetLength != nil && !isFinitePositive(*req.TargetLength) {
 		return 0, nil, fmt.Errorf("目标线缆长度必须大于 0 米（若需清空长度请传空值）")
 	}
@@ -1189,12 +1228,18 @@ func (s *LinkService) ApplyBatchLinkUpdate(projectID string, req model.BatchLink
 		return 0, nil, fmt.Errorf("请至少勾选一项要批量修改的属性")
 	}
 	if req.UpdateTags {
+		req.TagOp = strings.TrimSpace(req.TagOp)
 		if req.TagOp != "append" && req.TagOp != "remove" && req.TagOp != "replace" {
 			return 0, nil, fmt.Errorf("链路标签批量操作仅支持 append、remove 或 replace")
 		}
-		if _, err := model.NormalizeLinkTags(req.Tags); err != nil {
+		clean, err := model.NormalizeLinkTags(req.Tags)
+		if err != nil {
 			return 0, nil, err
 		}
+		if req.TagOp != "replace" && len(clean) == 0 {
+			return 0, nil, fmt.Errorf("追加或移除链路标签时至少需要提供一个有效标签")
+		}
+		req.Tags = clean
 	}
 
 	var opticMap map[string]model.OpticModuleDict
@@ -1247,7 +1292,7 @@ func (s *LinkService) ApplyBatchLinkUpdate(projectID string, req model.BatchLink
 		}
 		usage := l.LinkUsage
 		if req.UpdateUsage {
-			usage = normalizeLinkUsage(req.TargetUsage)
+			usage = req.TargetUsage
 		}
 		group := l.LinkGroup
 		if req.UpdateGroup {
@@ -1363,6 +1408,9 @@ func filterLinksForBatchLength(links []model.ProjectLink, f model.BatchLengthFil
 	epA := strings.TrimSpace(f.EndpointA)
 	epB := strings.TrimSpace(f.EndpointB)
 	roomScope := strings.TrimSpace(f.RoomScope)
+	matchesRoomScope := func(region, room string) bool {
+		return strings.TrimSpace(room) == roomScope || formatRegionRoom(region, room) == roomScope
+	}
 	fiberFilter := strings.TrimSpace(f.FiberType)
 	spaceFilter := strings.TrimSpace(f.SpaceType)
 	usageFilter := strings.TrimSpace(f.UsageFilter)
@@ -1387,9 +1435,9 @@ func filterLinksForBatchLength(links []model.ProjectLink, f model.BatchLengthFil
 		case "link_ids":
 			match = idSet[l.ID]
 		case "region_pair":
-			sReg := strings.TrimSpace(l.SrcRegion)
-			dReg := strings.TrimSpace(l.DstRegion)
-			match = matchPair(sReg, dReg, epA, epB, f.Bidirectional)
+			sReg := NormalizeRegion(l.SrcRegion)
+			dReg := NormalizeRegion(l.DstRegion)
+			match = matchPair(sReg, dReg, NormalizeRegion(epA), NormalizeRegion(epB), f.Bidirectional)
 		case "room_pair":
 			sRoom := strings.TrimSpace(l.SrcRoom)
 			dRoom := strings.TrimSpace(l.DstRoom)
@@ -1398,14 +1446,14 @@ func filterLinksForBatchLength(links []model.ProjectLink, f model.BatchLengthFil
 			match = matchPair(sRoom, dRoom, epA, epB, f.Bidirectional) ||
 				matchPair(sFull, dFull, epA, epB, f.Bidirectional)
 		case "cabinet_pair":
-			if roomScope != "" && (strings.TrimSpace(l.SrcRoom) != roomScope || strings.TrimSpace(l.DstRoom) != roomScope) {
+			if roomScope != "" && (!matchesRoomScope(l.SrcRegion, l.SrcRoom) || !matchesRoomScope(l.DstRegion, l.DstRoom)) {
 				match = false
 			} else {
 				match = matchPair(strings.TrimSpace(l.SrcCabinet), strings.TrimSpace(l.DstCabinet), epA, epB, f.Bidirectional)
 			}
 		case "space_type":
 			if roomScope != "" {
-				match = strings.TrimSpace(l.SrcRoom) == roomScope && strings.TrimSpace(l.DstRoom) == roomScope
+				match = matchesRoomScope(l.SrcRegion, l.SrcRoom) && matchesRoomScope(l.DstRegion, l.DstRoom)
 			} else {
 				match = true
 			}
@@ -1596,7 +1644,7 @@ func BuildBOMSummaryFromLinksWithSettings(links []model.ProjectLink, settings *m
 		}
 		rItem.Count++
 
-		dKey := room + "||" + host + "||" + opticType
+		dKey := rm + "||" + strings.TrimSpace(host) + "||" + opticType
 		dItem, exists := devOpticMap[dKey]
 		if !exists {
 			dItem = &model.OpticsDeviceDetailItem{
@@ -1717,9 +1765,9 @@ func BuildBOMSummaryFromLinksWithSettings(links []model.ProjectLink, settings *m
 
 		// 4. Sheet 5-3 Intra-Room Cross-Cabinet Routes
 		if l.SpaceType == "cross_cabinet" {
-			c1, c2 := canonicalPair(l.SrcCabinet, l.DstCabinet)
+			c1, c2 := canonicalPair(strings.TrimSpace(l.SrcCabinet), strings.TrimSpace(l.DstCabinet))
 			pairStr := fmt.Sprintf("%s <-> %s", c1, c2)
-			rm := emptyFallback(l.SrcRoom, "默认机房")
+			rm := emptyFallback(formatRegionRoom(l.SrcRegion, l.SrcRoom), "默认机房")
 			ccKey := rm + "||" + pairStr + "||" + fiber + "||" + rawLenLabel
 			ccItem, ok := crossCabMap[ccKey]
 			if !ok {
@@ -1957,7 +2005,7 @@ func FormatLengthLabel(v *float64) string {
 }
 
 func formatRegionRoom(region, room string) string {
-	reg := strings.TrimSpace(region)
+	reg := NormalizeRegion(region)
 	rm := strings.TrimSpace(room)
 	if reg != "" && reg != "默认区域" {
 		return reg + "-" + rm

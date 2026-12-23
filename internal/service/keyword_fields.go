@@ -167,6 +167,7 @@ func projectInterfaceKeywordSQL(flt model.ProjectInterfacesFilter) (string, []an
 	}
 	conditions := make([]string, 0, len(columns))
 	args := make([]any, 0, len(columns))
+	// Text searches preserve the legacy SQL LIKE percent/underscore wildcards.
 	for _, column := range columns {
 		condition := "LOWER(" + column + ") LIKE ?"
 		if field == "peer_hostname" || field == "peer_port_name" {

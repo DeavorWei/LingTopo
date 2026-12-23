@@ -523,9 +523,12 @@ const linkTagScopeOptions = [
 
 // ===================== Subview 1: Links Ledger =====================
 const selectedLinkIds = ref<string[]>([])
+const selectedLinkIdSet = computed(() => new Set(selectedLinkIds.value))
 const linkBatchAttrVisible = ref(false)
 const linkBatchAttrIds = ref<string[]>([])
 const batchDeletingLinks = ref(false)
+let batchDeleteLinkRequest = 0
+let batchDeleteLinkDialog: ReturnType<typeof dialog.warning> | null = null
 const linkFilters = reactive<{
   keyword: string
   usage: string | null
@@ -789,7 +792,7 @@ const someFilteredLinksSelected = computed(() =>
 function toggleLinkSelection(id: string, checked: boolean) {
   if (linkQueryBlocked.value) return
   if (checked) {
-    if (!selectedLinkIds.value.includes(id)) selectedLinkIds.value = [...selectedLinkIds.value, id]
+    if (!selectedLinkIdSet.value.has(id)) selectedLinkIds.value = [...selectedLinkIds.value, id]
     return
   }
   selectedLinkIds.value = selectedLinkIds.value.filter((key) => key !== id)
@@ -819,7 +822,7 @@ const linkSelectionColumn: DataTableColumns<ProjectLink>[number] & { disabled: (
     }),
   render: (row) =>
     h(NCheckbox, {
-      checked: selectedLinkIds.value.includes(row.id),
+      checked: selectedLinkIdSet.value.has(row.id),
       disabled: linkQueryBlocked.value,
       'aria-label': `选择连线 ${row.src_hostname} ↔ ${row.dst_hostname}`,
       'onUpdate:checked': (checked: boolean) => toggleLinkSelection(row.id, checked)
@@ -943,7 +946,7 @@ const baseLinkColumns: DataTableColumns<ProjectLink> = [
         class: ['inline-len-input', { empty: row.cable_length === null }],
         value: row.cable_length ?? '',
         placeholder: '手填米数',
-        onChange: (e: Event) => quickSaveLength(row, (e.target as HTMLInputElement).value)
+        onChange: (e: Event) => quickSaveLength(row, e.target as HTMLInputElement)
       })
   },
   {
@@ -992,15 +995,15 @@ const linkColumns = computed<DataTableColumns<ProjectLink>>(() => [
 ])
 const linkTableScrollX = computed(() => sumTableColumnWidths(linkColumns.value))
 
-async function quickSaveLength(row: ProjectLink, rawVal: string) {
+async function quickSaveLength(row: ProjectLink, input: HTMLInputElement) {
   if (!store.currentProject) return
-  const trimmed = rawVal.trim()
+  const trimmed = input.value.trim()
   let lenVal: number | null = null
   if (trimmed !== '') {
     const n = Number(trimmed)
-    if (Number.isNaN(n) || n <= 0) {
-      message.warning('线缆长度须为大于 0 的数值')
-      await store.reloadProjectAll()
+    if (!Number.isFinite(n) || n <= 0) {
+      input.value = row.cable_length == null ? '' : String(row.cable_length)
+      message.error('线缆长度须为大于 0 的数值')
       return
     }
     lenVal = n
@@ -1029,11 +1032,14 @@ async function quickSaveLength(row: ProjectLink, rawVal: string) {
 
 // L2-Single: direct soft delete without confirmation modal, backed by 6s undo notification
 async function softDeleteSingleLink(linkID: string) {
-  const pid = store.currentProject?.id
-  if (!pid) return
+  const context = store.captureProjectContext()
+  if (!context) return
+  const pid = context.projectId
   try {
     const res = await api.deleteLink(pid, linkID)
-    await Promise.all([store.reloadProjectAll(), activeSubTab.value === 'ports' ? fetchProjectPorts() : Promise.resolve()])
+    if (!store.isProjectContextCurrent(context)) return
+    await Promise.all([store.reloadProjectAll(pid), activeSubTab.value === 'ports' ? fetchProjectPorts() : Promise.resolve()])
+    if (!store.isProjectContextCurrent(context)) return
     if (res.recycle_id) {
       const nRef = notification.info({
         title: '连线已软删除',
@@ -1049,15 +1055,17 @@ async function softDeleteSingleLink(linkID: string) {
               size: 'small',
               onClick: async () => {
                 nRef.destroy()
+                if (!store.isProjectContextCurrent(context)) return
                 try {
                   const restored = await api.restoreRecycleBinItem(pid, res.recycle_id)
+                  if (!store.isProjectContextCurrent(context)) return
                   await Promise.all([
-                    store.reloadProjectAll(),
+                    store.reloadProjectAll(pid),
                     activeSubTab.value === 'ports' ? fetchProjectPorts() : Promise.resolve()
                   ])
-                  message.success(restored.message)
+                  if (store.isProjectContextCurrent(context)) message.success(restored.message)
                 } catch (err2: any) {
-                  message.error(err2?.message || '撤销删除失败')
+                  if (store.isProjectContextCurrent(context)) message.error(err2?.message || '撤销删除失败')
                 }
               }
             },
@@ -1068,7 +1076,7 @@ async function softDeleteSingleLink(linkID: string) {
       message.success('连线已删除，两端端口已释放')
     }
   } catch (e: any) {
-    message.error(e?.message || '删除连线失败')
+    if (store.isProjectContextCurrent(context)) message.error(e?.message || '删除连线失败')
   }
 }
 
@@ -1086,10 +1094,15 @@ async function confirmBatchDeleteLinks() {
   const context = store.captureProjectContext()
   if (!context || linkQueryBlocked.value || selectedLinkIds.value.length === 0 || batchDeletingLinks.value) return
   const generation = linkFilterGeneration
-  const isCurrent = () => generation === linkFilterGeneration && !linkQueryBlocked.value && store.isProjectContextCurrent(context)
+  const request = ++batchDeleteLinkRequest
+  const isCurrent = () => request === batchDeleteLinkRequest && generation === linkFilterGeneration && !linkQueryBlocked.value && store.isProjectContextCurrent(context)
   const pid = context.projectId
   const ids = [...selectedLinkIds.value]
   batchDeletingLinks.value = true
+  let confirming = false
+  const unlock = () => {
+    if (request === batchDeleteLinkRequest) batchDeletingLinks.value = false
+  }
   try {
     const prev = await api.previewBatchDeleteLinks(pid, ids)
     if (!isCurrent()) return
@@ -1097,17 +1110,26 @@ async function confirmBatchDeleteLinks() {
       selectedLinkIds.value = []
       return
     }
-    dialog.warning({
+    confirming = true
+    batchDeleteLinkDialog = dialog.warning({
       title: '批量删除物理连线确认',
       content: `即将删除选中的 ${prev.link_count} 条物理连线，涉及 ${prev.affected_device_count} 台设备并释放 ${prev.freed_port_count} 个端口。删除后将作为同一批次存入回收站，支持一键整批恢复。`,
       positiveText: `确认删除 (${prev.link_count} 条)`,
       negativeText: '取消',
+      maskClosable: false,
+      closeOnEsc: false,
+      closable: false,
+      onNegativeClick: unlock,
+      onClose: unlock,
+      onMaskClick: unlock,
       onPositiveClick: async () => {
-        if (!isCurrent()) return
+        if (!isCurrent()) { unlock(); return }
         try {
           const res = await api.batchDeleteLinks(pid, ids)
+          if (!store.isProjectContextCurrent(context)) return
           selectedLinkIds.value = []
-          await store.reloadProjectAll()
+          await store.reloadProjectAll(pid)
+          if (!store.isProjectContextCurrent(context)) return
           const nRef = notification.info({
             title: '连线批量删除完成',
             content: `${res.summary}，已暂存至回收站。`,
@@ -1122,12 +1144,14 @@ async function confirmBatchDeleteLinks() {
                   size: 'small',
                   onClick: async () => {
                     nRef.destroy()
+                    if (!store.isProjectContextCurrent(context)) return
                     try {
                       const restored = await api.restoreRecycleBatch(pid, res.batch_id)
-                      await store.reloadProjectAll()
-                      message.success(restored.message)
+                      if (!store.isProjectContextCurrent(context)) return
+                      await store.reloadProjectAll(pid)
+                      if (store.isProjectContextCurrent(context)) message.success(restored.message)
                     } catch (err2: any) {
-                      message.error(err2?.message || '撤销恢复失败')
+                      if (store.isProjectContextCurrent(context)) message.error(err2?.message || '撤销恢复失败')
                     }
                   }
                 },
@@ -1135,14 +1159,16 @@ async function confirmBatchDeleteLinks() {
               )
           })
         } catch (err: any) {
-          message.error(err?.message || '批量删除连线失败')
+          if (store.isProjectContextCurrent(context)) message.error(err?.message || '批量删除连线失败')
+        } finally {
+          unlock()
         }
       }
     })
   } catch (e: any) {
-    message.error(e?.message || '获取批量删除连线预览失败')
+    if (store.isProjectContextCurrent(context)) message.error(e?.message || '获取批量删除连线预览失败')
   } finally {
-    batchDeletingLinks.value = false
+    if (!confirming) unlock()
   }
 }
 
@@ -1887,11 +1913,23 @@ watch(() => [filteredOOBRows.value.length, oobPagination.pageSize], () => {
 })
 
 watch([() => store.currentProject?.id, () => store.projectEpoch], () => {
+  ++batchDeleteLinkRequest
+  batchDeleteLinkDialog?.destroy()
+  batchDeleteLinkDialog = null
+  batchDeletingLinks.value = false
   resetPortFilters(false)
   appliedPortQuery.value = null
   linkFilters.tags = []
   linkFilters.tagMode = 'any'
   linkFilters.tagScope = 'either'
+  linkFilters.linkTags = []
+  linkFilters.linkTagMode = 'any'
+  linkFilters.usage = null
+  linkFilters.spaceType = null
+  linkFilters.onlyMissingLength = false
+  linkFilters.onlyMediaWarning = false
+  linkBatchAttrVisible.value = false
+  linkBatchAttrIds.value = []
   linkHeaderFilter.resetAll()
   selectedLinkIds.value = []
   oobTags.value = []

@@ -152,10 +152,23 @@ func (s *BackupService) BackupAllOpenProjects(reason string) {
 
 // ListBackups lists stored .ltopo snapshots for a project sorted newest-first.
 func (s *BackupService) ListBackups(projectID string) ([]model.BackupItem, error) {
+	if s.backupsDir == "" {
+		return nil, fmt.Errorf("未配置备份目录")
+	}
 	if _, err := s.projMgr.ResolveProjectDBPath(projectID); err != nil {
 		return nil, err
 	}
 	projDir := filepath.Join(s.backupsDir, filepath.Base(projectID))
+	dirInfo, err := os.Lstat(projDir)
+	if os.IsNotExist(err) {
+		return []model.BackupItem{}, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	if !dirInfo.IsDir() {
+		return nil, fmt.Errorf("备份工程目录无效或为符号链接: %s", projDir)
+	}
 	entries, err := os.ReadDir(projDir)
 	if os.IsNotExist(err) {
 		return []model.BackupItem{}, nil
@@ -169,8 +182,8 @@ func (s *BackupService) ListBackups(projectID string) ([]model.BackupItem, error
 		if ent.IsDir() || !strings.HasSuffix(ent.Name(), ".ltopo") {
 			continue
 		}
-		info, err := ent.Info()
-		if err != nil {
+		info, err := os.Lstat(filepath.Join(projDir, ent.Name()))
+		if err != nil || !info.Mode().IsRegular() {
 			continue
 		}
 		items = append(items, model.BackupItem{
@@ -200,6 +213,10 @@ func (s *BackupService) RestoreBackup(projectID, backupID string) error {
 
 	backupPath, err := s.ResolveBackupPath(projectID, backupID)
 	if err != nil {
+		return err
+	}
+	// Inspect the original read-only before any SQLite snapshot can process it.
+	if err := validateBackupSQLiteIntegrity(backupPath); err != nil {
 		return err
 	}
 	livePath, err := s.projMgr.ResolveProjectDBPath(projectID)
@@ -275,11 +292,12 @@ func removeSQLiteSidecars(path string) error {
 
 // DeleteBackup removes a specific backup snapshot file.
 func (s *BackupService) DeleteBackup(projectID, backupID string) error {
-	safeID := filepath.Base(strings.TrimSpace(backupID))
-	if safeID == "" || safeID != backupID || !strings.HasSuffix(safeID, ".ltopo") {
-		return fmt.Errorf("无效的备份文件名")
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	backupPath, err := s.ResolveBackupPath(projectID, backupID)
+	if err != nil {
+		return err
 	}
-	backupPath := filepath.Join(s.backupsDir, filepath.Base(projectID), safeID)
 	if err := os.Remove(backupPath); err != nil && !os.IsNotExist(err) {
 		return err
 	}
@@ -1199,12 +1217,27 @@ func (s *BackupService) EmptyRecycleBin(projectID string) error {
 	if err != nil {
 		return err
 	}
-	var cnt int
-	if err := pdb.QueryRow(`SELECT COUNT(*) FROM recycle_bin_items`).Scan(&cnt); err != nil {
+	rows, err := pdb.Query(`SELECT id FROM recycle_bin_items`)
+	if err != nil {
 		return err
 	}
+	var ids []string
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			_ = rows.Close()
+			return err
+		}
+		ids = append(ids, id)
+	}
+	if err := errors.Join(rows.Err(), rows.Close()); err != nil {
+		return err
+	}
+	if len(ids) == 0 {
+		return nil
+	}
 	var maintenanceWarning error
-	if cnt > 0 && s.backupsDir != "" {
+	if s.backupsDir != "" {
 		if item, bErr := s.CreateBackup(projectID, "before_empty_recycle"); bErr != nil {
 			var warning *BackupPruneWarning
 			if item == nil || !errors.As(bErr, &warning) {
@@ -1213,7 +1246,17 @@ func (s *BackupService) EmptyRecycleBin(projectID string) error {
 			maintenanceWarning = bErr
 		}
 	}
-	if _, err = pdb.Exec(`DELETE FROM recycle_bin_items`); err != nil {
+	tx, err := pdb.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	for _, id := range ids {
+		if _, err := tx.Exec(`DELETE FROM recycle_bin_items WHERE id = ?`, id); err != nil {
+			return err
+		}
+	}
+	if err := tx.Commit(); err != nil {
 		return err
 	}
 	return maintenanceWarning
@@ -1547,6 +1590,17 @@ func validateBackupSQLiteIntegrity(path string) error {
 	}
 	defer db.Close()
 
+	if _, err := db.Exec(`PRAGMA trusted_schema = OFF`); err != nil {
+		return fmt.Errorf("禁用备份数据库可信模式失败: %w", err)
+	}
+	var objectName string
+	err = db.QueryRow(`SELECT name FROM sqlite_master WHERE type IN ('trigger', 'view') OR UPPER(COALESCE(sql, '')) LIKE 'CREATE VIRTUAL TABLE%' LIMIT 1`).Scan(&objectName)
+	if err == nil {
+		return fmt.Errorf("备份包含不允许的数据库对象: %s", objectName)
+	}
+	if !errors.Is(err, sql.ErrNoRows) {
+		return fmt.Errorf("检查备份数据库对象失败: %w", err)
+	}
 	var qc string
 	if err := db.QueryRow(`PRAGMA quick_check`).Scan(&qc); err != nil || !strings.EqualFold(strings.TrimSpace(qc), "ok") {
 		return fmt.Errorf("备份数据库完整性校验失败 (%v / %s)", err, qc)
@@ -1595,9 +1649,17 @@ func (s *BackupService) ResolveBackupPath(projectID, backupID string) (string, e
 	if safeName == "" || safeName == "." || safeName == ".." || safeName != backupID || !strings.HasSuffix(safeName, ".ltopo") || strings.Contains(safeName, "..") {
 		return "", fmt.Errorf("无效的快照文件名: %s", backupID)
 	}
-	full := filepath.Join(s.backupsDir, filepath.Base(projectID), safeName)
-	if _, err := os.Stat(full); err != nil {
+	projDir := filepath.Join(s.backupsDir, filepath.Base(projectID))
+	if info, err := os.Lstat(projDir); err != nil || !info.IsDir() {
+		return "", fmt.Errorf("备份工程目录无效或为符号链接: %s", projDir)
+	}
+	full := filepath.Join(projDir, safeName)
+	info, err := os.Lstat(full)
+	if err != nil {
 		return "", fmt.Errorf("读取快照文件 %s 失败: %w", safeName, err)
+	}
+	if !info.Mode().IsRegular() {
+		return "", fmt.Errorf("快照必须为普通文件，不能为符号链接: %s", safeName)
 	}
 	return full, nil
 }

@@ -3,6 +3,7 @@ package api
 import (
 	"context"
 	"encoding/json"
+	"net"
 	"net/http"
 	"strings"
 	"sync"
@@ -11,6 +12,18 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/gorilla/websocket"
 )
+
+const (
+	wsSendBuffer          = 64
+	maxWSClients          = 256
+	maxWSClientsPerSource = 32
+	wsCloseGrace          = 100 * time.Millisecond
+)
+
+type wsCloseRequest struct {
+	code   int
+	reason string
+}
 
 // WSEvent represents a server-to-client real-time state sync broadcast message.
 type WSEvent struct {
@@ -23,13 +36,16 @@ type WSEvent struct {
 }
 
 type wsClient struct {
-	conn      *websocket.Conn
-	projectID string
-	clientID  string
-	writeMu   sync.Mutex
-	done      chan struct{}
-	closeOnce sync.Once
-	session   *authSession
+	conn        *websocket.Conn
+	projectID   string
+	clientID    string
+	source      string
+	send        chan []byte
+	closeReq    chan wsCloseRequest
+	requestOnce sync.Once
+	done        chan struct{}
+	closeOnce   sync.Once
+	session     *authSession
 }
 
 func (cl *wsClient) close() {
@@ -37,15 +53,26 @@ func (cl *wsClient) close() {
 }
 
 func (cl *wsClient) closeAuth() {
-	_ = cl.conn.WriteControl(websocket.CloseMessage, websocket.FormatCloseMessage(websocket.ClosePolicyViolation, "登录会话已结束"), time.Now().Add(time.Second))
-	cl.close()
+	cl.requestClose(websocket.ClosePolicyViolation, "登录会话已结束")
+}
+
+// Only writeLoop explicitly writes frames (Gorilla serializes automatic replies).
+// Force-close also interrupts a blocked data write.
+// send is never closed, so concurrent broadcasts cannot panic during removal.
+func (cl *wsClient) requestClose(code int, reason string) {
+	cl.requestOnce.Do(func() {
+		cl.closeReq <- wsCloseRequest{code, reason}
+		time.AfterFunc(wsCloseGrace, cl.close)
+	})
 }
 
 // WSHub owns upgraded sockets and their goroutines, which http.Server.Shutdown
 // deliberately does not close or wait for.
 type WSHub struct {
-	mu             sync.RWMutex
-	clients        map[*wsClient]struct{}
+	mu      sync.RWMutex
+	clients map[*wsClient]struct{}
+	// slots includes in-flight upgrades, preventing concurrent quota bypasses.
+	slots          map[*wsClient]struct{}
 	closing        bool
 	workers        sync.WaitGroup
 	closed         chan struct{}
@@ -55,7 +82,7 @@ type WSHub struct {
 }
 
 func NewWSHub() *WSHub {
-	return &WSHub{clients: make(map[*wsClient]struct{}), closed: make(chan struct{})}
+	return &WSHub{clients: make(map[*wsClient]struct{}), slots: make(map[*wsClient]struct{}), closed: make(chan struct{})}
 }
 
 func (h *WSHub) configure(projectExists func(string) bool, origins []string) {
@@ -88,22 +115,52 @@ func (h *WSHub) HandleWS(c *gin.Context) {
 		// The router checks Host independently, before this exact-origin comparison.
 		return validOrigin(r, &ServerDeps{AllowedOrigins: origins}, true)
 	}}
-	conn, err := upgrader.Upgrade(c.Writer, c.Request, nil)
+	source, _, err := net.SplitHostPort(c.Request.RemoteAddr)
 	if err != nil {
+		source = c.Request.RemoteAddr
+	}
+	cl := &wsClient{projectID: projectID, clientID: c.Query("clientId"), source: source,
+		done: make(chan struct{}), send: make(chan []byte, wsSendBuffer), closeReq: make(chan wsCloseRequest, 1), session: authSessionFromContext(c)}
+	h.mu.Lock()
+	sourceCount, sessionCount := 0, 0
+	for existing := range h.slots {
+		if existing.source == source {
+			sourceCount++
+		}
+		if cl.session != nil && existing.session == cl.session {
+			sessionCount++
+		}
+	}
+	if h.closing || len(h.slots) >= maxWSClients || sourceCount >= maxWSClientsPerSource || sessionCount >= maxWSClientsPerSource {
+		h.mu.Unlock()
+		c.AbortWithStatusJSON(http.StatusTooManyRequests, gin.H{"code": -1, "message": "WebSocket 连接数已达上限"})
 		return
 	}
-	cl := &wsClient{conn: conn, projectID: projectID, clientID: c.Query("clientId"), done: make(chan struct{}), session: authSessionFromContext(c)}
+	h.slots[cl] = struct{}{}
+	h.workers.Add(1)
+	h.mu.Unlock()
+	defer h.workers.Done()
+	conn, err := upgrader.Upgrade(c.Writer, c.Request, nil)
+	if err != nil {
+		h.mu.Lock()
+		delete(h.slots, cl)
+		h.mu.Unlock()
+		return
+	}
+	cl.conn = conn
 	h.mu.Lock()
 	if h.closing {
+		delete(h.slots, cl)
 		h.mu.Unlock()
 		cl.close()
 		return
 	}
 	h.clients[cl] = struct{}{}
-	h.workers.Add(2)
+	h.workers.Add(3)
 	h.mu.Unlock()
 	go h.readLoop(cl)
-	go h.pingLoop(cl)
+	go h.writeLoop(cl)
+	go h.authLoop(cl)
 }
 
 func (h *WSHub) readLoop(cl *wsClient) {
@@ -112,6 +169,7 @@ func (h *WSHub) readLoop(cl *wsClient) {
 		cl.close()
 		h.mu.Lock()
 		delete(h.clients, cl)
+		delete(h.slots, cl)
 		h.mu.Unlock()
 	}()
 	conn := cl.conn
@@ -124,7 +182,8 @@ func (h *WSHub) readLoop(cl *wsClient) {
 			return
 		}
 		if cl.session != nil && !cl.session.active(time.Now()) {
-			cl.close()
+			cl.closeAuth()
+			<-cl.done
 			return
 		}
 		var sub struct {
@@ -135,7 +194,8 @@ func (h *WSHub) readLoop(cl *wsClient) {
 			continue
 		}
 		if !h.validProject(sub.ProjectID) {
-			_ = conn.WriteControl(websocket.CloseMessage, websocket.FormatCloseMessage(websocket.ClosePolicyViolation, "订阅工程不存在"), time.Now().Add(time.Second))
+			cl.requestClose(websocket.ClosePolicyViolation, "订阅工程不存在")
+			<-cl.done
 			return
 		}
 		h.mu.Lock()
@@ -148,27 +208,47 @@ func (h *WSHub) readLoop(cl *wsClient) {
 	}
 }
 
-func (h *WSHub) pingLoop(cl *wsClient) {
+// Keep authentication revocation responsive even while writeLoop is in socket I/O.
+func (h *WSHub) authLoop(cl *wsClient) {
 	defer h.workers.Done()
+	if cl.session == nil {
+		return
+	}
+	timer := time.NewTimer(time.Until(cl.session.expires))
+	defer timer.Stop()
+	select {
+	case <-cl.done:
+		return
+	case <-timer.C:
+	case <-cl.session.revoked:
+	}
+	cl.closeAuth()
+}
+
+func (h *WSHub) writeLoop(cl *wsClient) {
+	defer h.workers.Done()
+	defer cl.close()
 	ticker := time.NewTicker(30 * time.Second)
 	defer ticker.Stop()
-	var expired <-chan time.Time
-	var revoked <-chan struct{}
-	if cl.session != nil {
-		timer := time.NewTimer(time.Until(cl.session.expires))
-		defer timer.Stop()
-		expired, revoked = timer.C, cl.session.revoked
-	}
 	for {
+		// Prioritize shutdown over queued application events.
+		select {
+		case req := <-cl.closeReq:
+			_ = cl.conn.WriteControl(websocket.CloseMessage, websocket.FormatCloseMessage(req.code, req.reason), time.Now().Add(wsCloseGrace))
+			return
+		default:
+		}
 		select {
 		case <-cl.done:
 			return
-		case <-expired:
-			cl.closeAuth()
+		case req := <-cl.closeReq:
+			_ = cl.conn.WriteControl(websocket.CloseMessage, websocket.FormatCloseMessage(req.code, req.reason), time.Now().Add(wsCloseGrace))
 			return
-		case <-revoked:
-			cl.closeAuth()
-			return
+		case payload := <-cl.send:
+			_ = cl.conn.SetWriteDeadline(time.Now().Add(5 * time.Second))
+			if err := cl.conn.WriteMessage(websocket.TextMessage, payload); err != nil {
+				return
+			}
 		case <-ticker.C:
 			if err := cl.conn.WriteControl(websocket.PingMessage, []byte("ping"), time.Now().Add(5*time.Second)); err != nil {
 				cl.close()
@@ -179,8 +259,10 @@ func (h *WSHub) pingLoop(cl *wsClient) {
 }
 
 // Close prevents further upgrades, closes every socket, and waits for readers
-// (including subscription lookups) and ping goroutines to finish.
+// (including subscription lookups) and writers to finish, within 500ms.
 func (h *WSHub) Close(ctx context.Context) error {
+	ctx, cancel := context.WithTimeout(ctx, 500*time.Millisecond)
+	defer cancel()
 	h.closeOnce.Do(func() {
 		h.mu.Lock()
 		h.closing = true
@@ -190,14 +272,7 @@ func (h *WSHub) Close(ctx context.Context) error {
 		}
 		h.mu.Unlock()
 		for _, cl := range clients {
-			if ctx.Err() == nil {
-				deadline := time.Now().Add(100 * time.Millisecond)
-				if limit, ok := ctx.Deadline(); ok && limit.Before(deadline) {
-					deadline = limit
-				}
-				_ = cl.conn.WriteControl(websocket.CloseMessage, websocket.FormatCloseMessage(websocket.CloseGoingAway, "server shutting down"), deadline)
-			}
-			cl.close()
+			cl.requestClose(websocket.CloseGoingAway, "server shutting down")
 		}
 		go func() { h.workers.Wait(); close(h.closed) }()
 	})
@@ -206,6 +281,18 @@ func (h *WSHub) Close(ctx context.Context) error {
 		return nil
 	case <-ctx.Done():
 		return ctx.Err()
+	}
+}
+
+// DisconnectProject revokes current subscriptions without blocking the caller.
+func (h *WSHub) DisconnectProject(projectID string) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	for cl := range h.clients {
+		if cl.projectID == projectID {
+			delete(h.clients, cl)
+			cl.requestClose(websocket.ClosePolicyViolation, "订阅工程已移除")
+		}
 	}
 }
 
@@ -241,14 +328,21 @@ func (h *WSHub) broadcast(projectID, sourceClientID, reason string, global bool,
 	for _, cl := range targets {
 		if cl.session != nil && !cl.session.active(time.Now()) {
 			cl.closeAuth()
+			h.removeClient(cl)
 			continue
 		}
-		cl.writeMu.Lock()
-		_ = cl.conn.SetWriteDeadline(time.Now().Add(5 * time.Second))
-		err := cl.conn.WriteMessage(websocket.TextMessage, payload)
-		cl.writeMu.Unlock()
-		if err != nil {
-			cl.close()
+		select {
+		case <-cl.done:
+		case cl.send <- payload:
+		default:
+			cl.requestClose(websocket.ClosePolicyViolation, "客户端接收过慢")
+			h.removeClient(cl)
 		}
 	}
+}
+
+func (h *WSHub) removeClient(cl *wsClient) {
+	h.mu.Lock()
+	delete(h.clients, cl)
+	h.mu.Unlock()
 }

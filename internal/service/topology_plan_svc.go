@@ -342,6 +342,13 @@ func (s *TopologyPlanService) RestoreTopologyFromExcel(
 
 	var maintenanceWarnings []string
 	if opts.ReplaceExistingLinks {
+		preflight, err := buildAndValidateTopologyPlan(pdb, fileBytes, opts, specMap, opticMap, fiberMap, portAliases)
+		if err != nil {
+			return nil, err
+		}
+		if !preflight.CanRestore {
+			return &model.TopologyRestoreResult{Preview: *preflight, SummaryMessage: preflight.SummaryMessage}, fmt.Errorf("%s", preflight.SummaryMessage)
+		}
 		if s.backupSvc == nil {
 			return nil, fmt.Errorf("替换拓扑前未配置保护备份服务，已中止还原")
 		}
@@ -510,7 +517,7 @@ func (s *TopologyPlanService) RestoreTopologyFromExcel(
 func loadTopologyLinkMediaContext(q dbQuerier, link model.ProjectLink) (LinkMediaContext, error) {
 	type endpoint struct {
 		hostname, spec, port, connector, rate, role string
-		rates                                     []string
+		rates                                       []string
 	}
 	load := func(deviceID, interfaceID string) (endpoint, error) {
 		var e endpoint
@@ -627,6 +634,11 @@ func buildAndValidateTopologyPlan(
 	devs, ifsByDev, existingLinks, err := loadProjectPlanSnapshot(q)
 	if err != nil {
 		return nil, err
+	}
+	aliasRules := preparePortAliasRules(portAliases)
+	portIndexes := make(map[string]*planPortIndex, len(ifsByDev))
+	for deviceID, ports := range ifsByDev {
+		portIndexes[deviceID] = newPlanPortIndex(ports, aliasRules)
 	}
 	scope, err := LoadProjectCatalogScope(q, nil)
 	if err != nil {
@@ -779,7 +791,7 @@ func buildAndValidateTopologyPlan(
 			continue
 		}
 
-		srcIf, srcPortErr := matchDeviceInterfaceWithAliases(srcDev, ifsByDev[srcDev.ID], srcPortRaw, portAliases)
+		srcIf, srcPortErr := portIndexes[srcDev.ID].match(srcDev, srcPortRaw, aliasRules)
 		if srcPortErr != nil {
 			resp.RowIssues = append(resp.RowIssues, model.LinkPlanRowIssue{
 				RowNo:        excelRowNo,
@@ -788,7 +800,7 @@ func buildAndValidateTopologyPlan(
 				Message:      srcPortErr.Error(),
 			})
 		}
-		dstIf, dstPortErr := matchDeviceInterfaceWithAliases(dstDev, ifsByDev[dstDev.ID], dstPortRaw, portAliases)
+		dstIf, dstPortErr := portIndexes[dstDev.ID].match(dstDev, dstPortRaw, aliasRules)
 		if dstPortErr != nil {
 			resp.RowIssues = append(resp.RowIssues, model.LinkPlanRowIssue{
 				RowNo:        excelRowNo,
@@ -1305,42 +1317,59 @@ func matchDeviceInterface(dev *planDeviceRecord, ports []*planInterfaceRecord, r
 }
 
 func matchDeviceInterfaceWithAliases(dev *planDeviceRecord, ports []*planInterfaceRecord, rawPort string, aliases []model.PortAliasDict) (*planInterfaceRecord, error) {
-	if len(ports) == 0 {
+	rules := preparePortAliasRules(aliases)
+	return newPlanPortIndex(ports, rules).match(dev, rawPort, rules)
+}
+
+type planPortIndex struct {
+	ports          []*planInterfaceRecord
+	exact, compact map[string]*planInterfaceRecord
+	alias          map[string][]*planInterfaceRecord
+}
+
+func newPlanPortIndex(ports []*planInterfaceRecord, rules []model.PortAliasDict) *planPortIndex {
+	idx := &planPortIndex{ports: ports, exact: make(map[string]*planInterfaceRecord), compact: make(map[string]*planInterfaceRecord), alias: make(map[string][]*planInterfaceRecord)}
+	for _, p := range ports {
+		exact := strings.ToLower(strings.TrimSpace(p.PortName))
+		compact := strings.ReplaceAll(exact, " ", "")
+		if idx.exact[exact] == nil {
+			idx.exact[exact] = p
+		}
+		if idx.compact[compact] == nil {
+			idx.compact[compact] = p
+		}
+		alias := canonicalizePortAliasPrepared(compact, rules)
+		idx.alias[alias] = append(idx.alias[alias], p)
+	}
+	return idx
+}
+
+func (idx *planPortIndex) match(dev *planDeviceRecord, rawPort string, rules []model.PortAliasDict) (*planInterfaceRecord, error) {
+	if idx == nil || len(idx.ports) == 0 {
 		return nil, fmt.Errorf("设备 [%s] 没有任何物理接口", dev.Hostname)
 	}
 	wantExact := strings.ToLower(strings.TrimSpace(rawPort))
 	wantCompact := strings.ReplaceAll(wantExact, " ", "")
 
 	// 1. Exact case-insensitive match
-	for _, p := range ports {
-		if strings.ToLower(strings.TrimSpace(p.PortName)) == wantExact {
-			return p, nil
-		}
+	if p := idx.exact[wantExact]; p != nil {
+		return p, nil
 	}
 	// 2. Space-insensitive match
-	for _, p := range ports {
-		if strings.ToLower(strings.ReplaceAll(strings.TrimSpace(p.PortName), " ", "")) == wantCompact {
-			return p, nil
-		}
+	if p := idx.compact[wantCompact]; p != nil {
+		return p, nil
 	}
 	// 3. Symmetric multi-vendor CLI full-name / short alias expansion match (e.g. XGigabitEthernet1/0/1 <-> 10GE1/0/1)
-	aliasCompact := canonicalizePortAliasWithRules(wantCompact, aliases)
+	aliasCompact := canonicalizePortAliasPrepared(wantCompact, rules)
 	if aliasCompact != "" {
-		var matched []*planInterfaceRecord
-		for _, p := range ports {
-			pCompact := strings.ToLower(strings.ReplaceAll(strings.TrimSpace(p.PortName), " ", ""))
-			pNorm := canonicalizePortAliasWithRules(pCompact, aliases)
-			if pNorm == aliasCompact {
-				matched = append(matched, p)
-			}
-		}
+		matched := idx.alias[aliasCompact]
 		if len(matched) == 1 {
 			return matched[0], nil
 		}
 	}
 
 	return nil, fmt.Errorf("设备 [%s] (%s) 不存在接口 [%s]（可用接口参考: %s）",
-		dev.Hostname, dev.Model, strings.TrimSpace(rawPort), summarizeDevicePorts(ports))
+		dev.Hostname, dev.Model, strings.TrimSpace(rawPort), summarizeDevicePorts(idx.ports))
 }
 
 func canonicalizePortAlias(lowerCompact string) string {
@@ -1348,6 +1377,10 @@ func canonicalizePortAlias(lowerCompact string) string {
 }
 
 func canonicalizePortAliasWithRules(lowerCompact string, aliases []model.PortAliasDict) string {
+	return canonicalizePortAliasPrepared(lowerCompact, preparePortAliasRules(aliases))
+}
+
+func preparePortAliasRules(aliases []model.PortAliasDict) []model.PortAliasDict {
 	// Always ensure longer prefixes match before shorter prefixes.
 	// Custom aliases take precedence, but the built-in multi-vendor fallback rules are ALWAYS
 	// appended afterwards so a partial custom alias config never disables them entirely.
@@ -1384,9 +1417,12 @@ func canonicalizePortAliasWithRules(lowerCompact string, aliases []model.PortAli
 		rules = append(rules, model.PortAliasDict{Alias: fb.full, Canonical: fb.short})
 	}
 	sort.SliceStable(rules, func(i, j int) bool {
-		return len(rules[i].Alias) > len(rules[j].Alias)
+		return len(strings.TrimSpace(rules[i].Alias)) > len(strings.TrimSpace(rules[j].Alias))
 	})
+	return rules
+}
 
+func canonicalizePortAliasPrepared(lowerCompact string, rules []model.PortAliasDict) string {
 	for _, rp := range rules {
 		full := strings.ToLower(strings.ReplaceAll(strings.TrimSpace(rp.Alias), " ", ""))
 		short := strings.ToLower(strings.TrimSpace(rp.Canonical))
@@ -1660,7 +1696,13 @@ func resolveLinkParts(
 		// If user specified an optic model explicitly, match a compatible fiber from fiberMap first
 		if cat == "optic_fiber" && srcOpt != "" {
 			if om, ok := lookupOpticDict(opticMap, srcOpt); ok {
-				for _, ft := range fiberMap {
+				keys := make([]string, 0, len(fiberMap))
+				for key := range fiberMap {
+					keys = append(keys, key)
+				}
+				sort.Strings(keys)
+				for _, key := range keys {
+					ft := fiberMap[key]
 					var tmp MediaValidationResult
 					checkOpticFiberCompatibility("", om, ft, &tmp)
 					if len(tmp.Errors) == 0 {
@@ -1967,10 +2009,16 @@ func applyRestoredCanvasLayoutTx(
 
 		// Query link_usage for HA pair affinity
 		uRows, uErr := tx.Query(`SELECT src_device_id, dst_device_id, link_usage FROM project_links`)
+		if uErr != nil {
+			return 0, 0, uErr
+		}
 		if uErr == nil {
 			for uRows.Next() {
 				var sID, dID, usage string
-				if uRows.Scan(&sID, &dID, &usage) == nil {
+				if err := uRows.Scan(&sID, &dID, &usage); err != nil {
+					uRows.Close()
+					return 0, 0, err
+				} else {
 					if usage == "peer-link" || usage == "dad" || usage == "stack-link" {
 						if haPartner[sID] == nil {
 							haPartner[sID] = make(map[string]bool)
@@ -1983,7 +2031,13 @@ func applyRestoredCanvasLayoutTx(
 					}
 				}
 			}
-			uRows.Close()
+			if err := uRows.Err(); err != nil {
+				uRows.Close()
+				return 0, 0, err
+			}
+			if err := uRows.Close(); err != nil {
+				return 0, 0, err
+			}
 		}
 
 		bucketMap := make(map[string]*roomBucket)
@@ -2113,6 +2167,8 @@ func roomGroupKey(region, room string) string {
 	return rm
 }
 
+var deviceEdgeTokenRe = regexp.MustCompile(`(^|[^a-z0-9])(fw|rt)([0-9]*)([^a-z0-9]|$)`)
+
 func classifyDeviceTier(d planDeviceRecord, degree int) int {
 	explicitTier := strings.ToLower(strings.TrimSpace(d.Tier))
 	if explicitTier != "" {
@@ -2140,7 +2196,7 @@ func classifyDeviceTier(d planDeviceRecord, degree int) int {
 	text := role + " " + host
 
 	if cat == "router" || cat == "firewall" || strings.Contains(text, "出口") || strings.Contains(text, "边界") ||
-		strings.Contains(text, "fw") || strings.Contains(text, "rt") {
+		deviceEdgeTokenRe.MatchString(text) {
 		return 0
 	}
 	if d.FormFactor == "chassis" || strings.Contains(text, "核心") || strings.Contains(text, "core") || strings.Contains(text, "spine") {

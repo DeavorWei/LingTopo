@@ -7,7 +7,7 @@
         <n-input v-model:value="keyword" size="small" clearable placeholder="搜 CIDR / 名称 / IP..." style="width: 200px" />
       </div>
       <div class="bar-right">
-        <n-button size="small" secondary :disabled="selectedMergeIds.length < 2" @click="doMerge">合并选中 ({{ selectedMergeIds.length }})</n-button>
+        <n-button size="small" secondary :disabled="selectedMergeIds.length < 2" :loading="merging" @click="doMerge">合并选中 ({{ selectedMergeIds.length }})</n-button>
         <n-button type="primary" size="small" @click="openPrefixEdit(null)">+ 新建网段</n-button>
       </div>
     </div>
@@ -76,8 +76,8 @@
                 <n-radio-button value="grid">点阵图</n-radio-button>
                 <n-radio-button value="table">明细表</n-radio-button>
               </n-radio-group>
-              <n-button size="small" secondary @click="allocateNext('single')">+ 分配下个 IP</n-button>
-              <n-button v-if="selectedPrefix.node_type === 'p2p_pool'" size="small" secondary @click="allocateNext('p2p_30')">+ 分配 /30</n-button>
+              <n-button size="small" secondary :loading="allocating" @click="allocateNext('single')">+ 分配下个 IP</n-button>
+              <n-button v-if="selectedPrefix.node_type === 'p2p_pool'" size="small" secondary :loading="allocating" @click="allocateNext('p2p_30')">+ 分配 /30</n-button>
               <n-button size="small" type="primary" @click="openIpEdit(null, '')">+ 手动录入 IP</n-button>
             </div>
           </div>
@@ -136,7 +136,7 @@
       </n-form>
       <template #footer>
         <div class="modal-end">
-          <n-button v-if="ipForm.id" type="error" quaternary style="margin-right:auto" @click="deleteIp">删除</n-button>
+          <n-button v-if="ipForm.id" type="error" quaternary :loading="deletingIp" style="margin-right:auto" @click="deleteIp">删除</n-button>
           <n-button @click="ipModalVisible = false">取消</n-button>
           <n-button type="primary" :loading="saving" @click="saveIp">保存</n-button>
         </div>
@@ -177,6 +177,21 @@ const ipModalVisible = ref(false)
 const splitVisible = ref(false)
 const splitTarget = ref<ProjectIPPrefix | null>(null)
 const saving = ref(false)
+const merging = ref(false)
+const allocating = ref(false)
+const deletingIp = ref(false)
+let projectSeq = 0
+
+watch(() => store.currentProject?.id, () => {
+  projectSeq++
+  selectedPrefixId.value = null
+  selectedMergeIds.value = []
+  splitTarget.value = null
+  splitVisible.value = false
+  pfxModalVisible.value = false
+  ipModalVisible.value = false
+  filterVrf.value = null
+}, { flush: 'sync' })
 
 watch(() => props.focusPrefixId, (id) => { if (id) selectedPrefixId.value = id })
 watch(() => props.focusVrfId, (id) => { if (id) filterVrf.value = id })
@@ -243,13 +258,24 @@ interface TreeRow {
   gap?: FreePrefixGap
 }
 
+const ipsByPrefixId = computed(() => {
+  const index = new Map<string, ProjectIPAddress[]>()
+  for (const address of store.ipAddresses) {
+    if (!address.prefix_id) continue
+    const addresses = index.get(address.prefix_id) || []
+    addresses.push(address)
+    index.set(address.prefix_id, addresses)
+  }
+  return index
+})
+
 const flatRows = computed<TreeRow[]>(() => {
   const kw = keyword.value.trim().toLowerCase()
   const filtered = store.ipPrefixes.filter((p) => {
     if (filterVrf.value && p.vrf_id !== filterVrf.value) return false
     if (filterType.value && p.node_type !== filterType.value) return false
     if (kw && !p.cidr.toLowerCase().includes(kw) && !p.name.toLowerCase().includes(kw) && !(p.gateway_ip || '').includes(kw)) {
-      const hitIp = store.ipAddresses.some((a) => a.prefix_id === p.id && a.ip_addr.includes(kw))
+      const hitIp = ipsByPrefixId.value.get(p.id)?.some((a) => a.ip_addr.includes(kw))
       if (!hitIp) return false
     }
     return true
@@ -283,7 +309,7 @@ const flatRows = computed<TreeRow[]>(() => {
 
 const selectedPrefix = computed(() => store.ipPrefixes.find((p) => p.id === selectedPrefixId.value) || null)
 const selectedPrefixIps = computed(() =>
-  selectedPrefix.value ? store.ipAddresses.filter((a) => a.prefix_id === selectedPrefix.value!.id) : []
+  selectedPrefix.value ? ipsByPrefixId.value.get(selectedPrefix.value.id) || [] : []
 )
 
 const pfxForm = reactive({
@@ -393,15 +419,21 @@ function openSplit(p: ProjectIPPrefix) {
 
 async function doMerge() {
   const pid = store.currentProject?.id
-  if (!pid) return
+  if (!pid || merging.value || selectedMergeIds.value.length < 2) return
+  const seq = projectSeq
+  merging.value = true
   try {
-    const merged = await networkApi.mergePrefixes(pid, { prefix_ids: selectedMergeIds.value })
+    const merged = await networkApi.mergePrefixes(pid, { prefix_ids: [...selectedMergeIds.value] })
+    if (seq !== projectSeq || store.currentProject?.id !== pid) return
     selectedMergeIds.value = []
     selectedPrefixId.value = merged.id
     await store.refreshNetworkData(pid)
+    if (seq !== projectSeq || store.currentProject?.id !== pid) return
     message.success(`已合并为 ${merged.cidr}`)
   } catch (e: any) {
-    message.error(e?.message || '合并失败')
+    if (seq === projectSeq) message.error(e?.message || '合并失败')
+  } finally {
+    merging.value = false
   }
 }
 
@@ -442,27 +474,40 @@ async function saveIp() {
 
 async function deleteIp() {
   const pid = store.currentProject?.id
-  if (!pid || !ipForm.id) return
+  if (!pid || !ipForm.id || deletingIp.value || saving.value) return
+  const seq = projectSeq
+  const id = ipForm.id
+  deletingIp.value = true
   try {
-    await networkApi.deleteIP(pid, ipForm.id)
+    await networkApi.deleteIP(pid, id)
+    if (seq !== projectSeq || store.currentProject?.id !== pid) return
     await store.refreshNetworkData(pid)
-    ipModalVisible.value = false
+    if (seq !== projectSeq || store.currentProject?.id !== pid) return
+    if (ipForm.id === id) ipModalVisible.value = false
     message.success('已删除')
   } catch (e: any) {
-    message.error(e?.message || '删除失败')
+    if (seq === projectSeq) message.error(e?.message || '删除失败')
+  } finally {
+    deletingIp.value = false
   }
 }
 
 async function allocateNext(mode: 'single' | 'p2p_30') {
   const pid = store.currentProject?.id
-  if (!pid || !selectedPrefix.value) return
+  if (!pid || !selectedPrefix.value || allocating.value) return
+  const seq = projectSeq
+  allocating.value = true
   try {
     const res = await networkApi.allocateNextIP(pid, { prefix_id: selectedPrefix.value.id, mode })
+    if (seq !== projectSeq || store.currentProject?.id !== pid) return
     await store.refreshNetworkData(pid)
+    if (seq !== projectSeq || store.currentProject?.id !== pid) return
     const ips = res.addresses.map((a) => a.ip_addr).join(' / ')
     message.success(`已分配: ${ips}`)
   } catch (e: any) {
-    message.error(e?.message || '自动分配失败')
+    if (seq === projectSeq) message.error(e?.message || '自动分配失败')
+  } finally {
+    allocating.value = false
   }
 }
 </script>

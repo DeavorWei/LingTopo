@@ -156,10 +156,13 @@ const columns = computed(() => {
   cols.push(
     {
       title: 'VLAN ID', key: 'vlan_id', width: 95,
-      render: (r: ProjectVLAN) => h('span', { style: 'display:inline-flex;align-items:center;gap:6px;font-weight:600' }, [
-        h('span', { style: `width:8px;height:8px;border-radius:50%;background:${r.color || '#2563eb'}` }),
-        String(r.vlan_id)
-      ])
+      render: (r: ProjectVLAN) => {
+        const safeColor = r.color && typeof CSS !== 'undefined' && CSS.supports('color', r.color) ? r.color : '#2563eb'
+        return h('span', { style: 'display:inline-flex;align-items:center;gap:6px;font-weight:600' }, [
+          h('span', { style: { width: '8px', height: '8px', borderRadius: '50%', background: safeColor } }),
+          String(r.vlan_id)
+        ])
+      }
     },
     { title: '英文短名', key: 'name', width: 140 },
     { title: '中文业务名', key: 'display_name', minWidth: 140 },
